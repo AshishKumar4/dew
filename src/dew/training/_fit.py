@@ -1622,9 +1622,9 @@ def fit_policies[LossT, EffectsT](objective: Objective[LossT, EffectsT], best, s
     return selection, plateau, pause
 
 
-def first_batch(loader: Loader, partition: DataPartition, position: bytes | None = None) -> Batch:
-    """Read the first batch at a cursor, closing the reader when done."""
-    return _available(loader, partition, _first_read(loader, partition, position))
+def first_batch(loader: Loader, partition: DataPartition) -> Batch:
+    """The first batch of `partition`'s share, its reader closed after."""
+    return _available(loader, partition, _first_read(loader, partition))
 
 
 def _available(loader: Loader, partition: DataPartition, batch: Batch | None) -> Batch:
@@ -1725,12 +1725,11 @@ def _positioned(stream: object) -> Checkpointable:
     return stream
 
 
-def _first_read(loader: Loader, partition: DataPartition, position: bytes | None = None, *,
-                kept: bool = False) -> Batch | None:
-    """The first batch `loader`'s training stream gives `partition`'s share, from `position` where given,
-    the stream then closed; None where it holds none. A batch `kept` holds copies of its arrays, which
-    outlive the stream, as a batch a stream yields does only until its next read (`Loader`)."""
-    with opened_at(loader, partition, position) as stream:
+def _first_read(loader: Loader, partition: DataPartition, *, kept: bool = False) -> Batch | None:
+    """The first batch `loader`'s training stream gives `partition`'s share, the stream then closed; None
+    where it holds none. A batch `kept` holds copies of its arrays, which outlive the stream, as a batch a
+    stream yields does only until its next read (`Loader`)."""
+    with opened_at(loader, partition, None) as stream:
         batch = next(iter(stream), None)
         if kept and batch is not None:
             batch = jax.tree.map(lambda leaf: np.array(leaf) if isinstance(leaf, np.ndarray) else leaf, batch)
@@ -2003,7 +2002,7 @@ class Start:
         A resume has its own read already under way."""
         from dew.nn.kernels.begun import attempting
 
-        if (self.resume is not None or step.tune_kernels or jax.process_count() > 1
+        if (self.resume is not None or jax.process_count() > 1
                 or not any(s.memory_kind == "pinned_host" for s in jax.tree.leaves(self.shardings))):
             yield self
             return

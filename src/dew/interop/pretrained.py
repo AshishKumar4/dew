@@ -80,7 +80,13 @@ from dew.interop.routes import (
     routed_source,
     unread_overrides,
 )
-from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, joined_tensors, tensor_specs
+from dew.interop.safetensors_io import (
+    MAX_SHARD_SIZE,
+    LazyTensors,
+    joined_tensors,
+    named_tensors,
+    tensor_specs,
+)
 from dew.interop.saved_sources import (
     RunModel,
     RunPipeline,
@@ -1868,11 +1874,8 @@ def _with_folder_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[s
 def _folder_part(tensors: Mapping[str, np.ndarray], prefix: str) -> Mapping[str, np.ndarray]:
     """The tensors named under `prefix`, the prefix off, each built as `tensors` builds it; the empty
     prefix with no folder's name (`_folders`) keeps the rest, the root's."""
-    specs = tensor_specs(tensors)
-    names = {name.removeprefix(prefix): name for name in specs
-             if (name.startswith(prefix) if prefix else "/" not in name)}
-    return LazyTensors({local: specs[name] for local, name in names.items()},
-                       lambda local: tensors[names[local]])
+    return named_tensors(tensors, {name.removeprefix(prefix): name for name in tensors
+                                   if (name.startswith(prefix) if prefix else "/" not in name)})
 
 
 def _language_model_tensors(tensors: Mapping[str, unread.Stored], record: decoder_parts.WrapperFields
@@ -1880,10 +1883,7 @@ def _language_model_tensors(tensors: Mapping[str, unread.Stored], record: decode
     """A wrapper's language model's tensors under its text family's names
     (`decoders.language_model_names`), each read only when the translation reads it; the media
     towers' are neither among them nor read."""
-    names = decoders.language_model_names(tensors, tensors.__getitem__, record)
-    specs = tensor_specs(tensors)
-    return LazyTensors({local: specs[name] for local, name in names.items()},
-                       lambda local: tensors[names[local]])
+    return named_tensors(tensors, decoders.language_model_names(tensors, tensors.__getitem__, record))
 
 
 class _Built(NamedTuple):
@@ -1955,10 +1955,7 @@ def _spelled_source_weights(spelling: Mapping[str, str], model: CausalTransforme
     family's encoder writes to the one the source stored it under (`DecoderFamily.spelling`); each tensor
     built as it is read, as the encoder's table builds it."""
     written = decoders.export_decoder_weights(model, variables, config)
-    named = {spelling.get(name, name): name for name in written}
-    specs = tensor_specs(written)
-    return LazyTensors({stored: specs[name] for stored, name in named.items()},
-                       lambda stored: written[named[stored]])
+    return named_tensors(written, {spelling.get(name, name): name for name in written})
 
 
 def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.Stored], directory: Path,

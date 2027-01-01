@@ -124,8 +124,7 @@ def suffix_sums(x: jax.Array) -> jax.Array:
     tokens), in at least float32 (a float64 truth's own): a reversed cumulative sum, a term no position's sum
     takes meeting no arithmetic of it, where a product with the chunk's upper triangle of ones multiplied it
     by zero, a nonfinite one NaN in every sum (a turned gradient's entering-memory term of 2^126 times its
-    cotangent, `recurrence_turned`). Kimi delta attention's decay gradient's sums run in its own
-    pairs' launch (`own_pairs._suffix_summed`)."""
+    cotangent, `recurrence_turned`)."""
     x = widened(x)
     return jnp.flip(jnp.cumsum(jnp.flip(x, -2), axis=-2), -2)
 
@@ -208,8 +207,8 @@ def between(later, earlier):
     chunk's prefix (its 64 tokens' at most 2^18 each), not truncated into the scale for any size, which
     costs every pair's decay time. Every pair's decay whose exponent may be either sign, the ports' of their
     separated prefix and the template's of its limbs under the accurate forms (`decayed`; the fast forms'
-    `plain_decay`), and the ports' ranges; a decay whose exponent is at most zero is `decay`'s; the
-    template's ranges (`range_decay`) and a decay from the prefix's start are `raised`'s."""
+    `plain_decay`), and the ports' ranges; a decay whose exponent is at most zero is `decay`'s, and
+    one from the prefix's start `raised`'s."""
     (whole, fraction), (other, its_fraction) = later, earlier
     return exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
 
@@ -489,10 +488,10 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     absent one zero), their differences summed into one fp32 exponent: fla's and mamba_ssm's `exp(g_i -
     g_j)` of their chunks' one fp32 cumulative sum (the run's fast forms), to
     the exponent's fp32 rounding at a chunk's span of it,
-    where `range_decay`'s, `between`'s and `raised`'s exact exponents serve the accurate forms. Its range is
+    where `between`'s and `raised`'s exact exponents serve the accurate forms. Its range is
     theirs where a caller's exponent is a decay's, at most zero: it flushes where they flush. A pair past
     its token (a tile's upper triangle) may overflow to infinity, which every caller selects away; a factor
-    past one (a pair split at an anchor, `own_anchored`) keeps its guarded form. The device's own exp2, as
+    past one (a pair split at an anchor) keeps its guarded form. The device's own exp2, as
     the references' (fla's, mamba_ssm's, and the portable math's on a TPU core, whose own exp2 is no
     closer): the accurate forms' exponents alone take fp32's rounding (`exp2`), whose polynomial on a TPU
     core slowed the template's 16-bit SSD forward by more than a third. A GPU's exp2 in a Mosaic launch
@@ -535,15 +534,12 @@ def selective_step(pre, bias):
 def selective_decay(step, rate, kept=None):
     """Mamba's selective scan's decay of a state by a token, `exp(dt A)` of its `rate` `A`, zero at a
     document's first token (`kept` 0, where given): the one decay form of the scan's every path (Rime's
-    walk's meaning, the portable scan), the token and adjoint functions' `a`
-    (`selective_token`, `selective_adjoint`), which the scan's schedules take a token or a block of tokens at
+    walk's meaning, the portable scan), the token and adjoint functions' `a`,
+    which the scan's schedules take a token or a block of tokens at
     a time. The step multiplies the rate before the exponential reads it,
     so a rate past float32's range times a padded token's zero step is zero, not `0 * -inf` (row 8491: A = -3
     2^126 made `A log2(e)` -inf and a padded token's decay NaN), and a step past it times a small rate its
     decay (`dt = 3 2^126` with `A = -2^-126` is `exp(-3)`). Natural `exp`, not `exp2` of `dt A log2(e)`,
-    whose rounded argument loses a decay the same at every token the recurrence's precision; a Mosaic GPU
-    kernel
-    compiled with approx_math lowers both to the hardware's `ex2.approx` of `x log2(e)` alike, and one without
-    to libdevice's expf (`selective.Scan.approx_math`: a forked call's, row 14282)."""
+    whose rounded argument loses a decay the same at every token the recurrence's precision."""
     decay = jnp.exp(jnp.multiply(step, rate))
     return decay if kept is None else decay * kept

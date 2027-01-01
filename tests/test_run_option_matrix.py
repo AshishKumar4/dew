@@ -9,7 +9,6 @@ are tests/test_run_options.py's, its runs tests/run_kinds.py's. Nothing here rea
 
 import dataclasses
 import json
-import os
 import shutil
 from pathlib import Path
 
@@ -194,51 +193,4 @@ def test_a_kinds_record_saved_beside_a_numbered_entry_trains_where_it_names(kind
     (record / "7").write_text("a recipe's own")
     assert main(["train", str(record / "run.json")]) == 0
     assert saved(tmp_path / "runs" / "named") == [1]
-
-
-def _tuning_run(tmp_path, name, kernels, **model):
-    """A one-step `dew train` with its own writable timing store and no other process's GPU reservation."""
-    import jax
-    from lane_environment import DETERMINISTIC_OPS, without_flags
-    from process_support import READ_ONLY, REPO_ROOT
-
-    from dew._cache import kernel_picks_path
-
-    compiled = tmp_path / "compiled"
-    cached = jax.config.jax_compilation_cache_dir
-    jax.config.update("jax_compilation_cache_dir", str(compiled))
-    try:
-        picks = kernel_picks_path(jax.devices()[0].device_kind)
-    finally:
-        jax.config.update("jax_compilation_cache_dir", cached)
-    # This process holds its share of the GPU; the run takes memory as it needs it, not the 95% a
-    # training process preallocates (`dew._devices`), which a 40 GB card cannot give beside it.
-    measuring = without_flags(os.environ.get("XLA_FLAGS", ""),
-                              *(flag.split("=")[0] for flag in (DETERMINISTIC_OPS, READ_ONLY)))
-    environment = {**os.environ, "JAX_COMPILATION_CACHE_DIR": str(compiled),
-                   "PYTHONPATH": str(REPO_ROOT / "src"), "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
-                   "XLA_FLAGS": measuring}
-    record, settings = train_record("lm", tmp_path, name, **{
-        "trainer.steps": 1, "diagnostics.tune_kernels": True, "trainer.mesh": {},
-        "trainer.compilation_cache_dir": str(compiled), "diagnostics.kernels": kernels,
-        **{f"model.{field}": value for field, value in model.items()}})
-    return str(set_record(record, settings) / "run.json"), environment, picks
-
-
-def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
-    """Read the measured timings of the LM's gated delta rule launches (fla's port) back through the tuning
-    store."""
-    from process_support import dew_train
-
-    from dew.nn.kernels import fla_gdn, pick_store
-
-    mixer = {"class": "gated_delta_net", "fields": {"linear_num_key_heads": 2, "linear_num_value_heads": 4,
-                                                  "linear_key_head_dim": 32, "linear_value_head_dim": 32,
-                                                  "linear_conv_kernel_dim": 4}}
-    run, environment, path = _tuning_run(tmp_path, "tuned", {"gated_delta_rule": "fla"},
-                                          dtype="bfloat16", emb_features=64, mixer=mixer)
-    dew_train(tmp_path, environment, run)
-    picks, _ = pick_store._read(path)
-    assert any(isinstance(op, fla_gdn.ChunkFwdH) and pick.timings for (op, _), pick in picks.items())
-
 

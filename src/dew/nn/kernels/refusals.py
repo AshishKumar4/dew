@@ -48,13 +48,11 @@ _log = logging.getLogger("dew.kernels")
 
 @dataclasses.dataclass(frozen=True)
 class Launch:
-    """A template launch as it traced: its identity apart from its config (`_identity`), its op's name and
-    its config, none of its traced values; and the share of its tile grid its tails pad
-    (`tuning.KernelOp.padded`), None where its op states none."""
+    """A launch as it traced: its identity apart from its config (`_identity`), its op's name and its config,
+    none of its traced values."""
     identity: str
     op: str
     config: Hashable
-    padded: float | None = None
     context: PriceContext | None = None
     """The portable context under which the call traced its kernels."""
     provenance: frozenset[str] | None = dataclasses.field(default=None, compare=False)
@@ -180,8 +178,8 @@ def reading(entries: tuple, *, frozen: bool = False) -> Iterator[Reading]:
 
 
 class Exhausted(ValueError):
-    """A derivation that finds no config left for a launch (`base.Unfitted`): a relowering after a spill
-    that ends so refuses the program (`compiled`), which no compile keeps spilling."""
+    """A derivation that finds no config left for a launch (`tuning.KernelOp.exhausted`): a relowering
+    after a spill that ends so refuses the program (`compiled`), which no compile keeps spilling."""
 
 
 @dataclasses.dataclass(frozen=True)

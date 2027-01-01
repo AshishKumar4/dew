@@ -169,8 +169,7 @@ class QuantizedRows:
     12721). The recipe-owned block reader and its caller-owned activation are separate: only the latter
     needs restricting from the whole product, a codec reading its format's blocks whole. Column-local
     (`hooks.column_local`) where `activation` is none or declared so: its blocks whole at every read-out a
-    launch takes (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or
-    64). `scale_axes`: the axes of the trailing fp32 vectors that scale the sums first
+    launch takes. `scale_axes`: the axes of the trailing fp32 vectors that scale the sums first
     (`gemm.nvfp4_block_finished`'s tensor scales)."""
 
     activation: Callable | None = None
@@ -253,11 +252,11 @@ def _rounding_as_traced():
 class Form(NamedTuple):
     """How a several-output call stores one of its outputs (`Hooks.out_forms`; a tile of its own where None):
     `divisor` of its tile's columns a stored value. Reduced (the default): the value its epilogue broadcast
-    across each `divisor`-column block, one a row a block (a next product's block scales, `BlockRows`),
+    across each `divisor`-column block, one a row a block (a next product's block scales),
     `transposed` its rows contiguous (`[columns // divisor, rows]`, as a block-scaled product reads them).
     `packed`: two 4-bit codes a byte (`divisor` 2, row-major), the even column's in its low nibble, as a
     sub-byte array packs them (NVFP4's E2M1 codes, `paired`; row 12743). `summed`: each block's row sum of
-    the epilogue's own values (`BlockRows`), fp32 and transposed, `[columns // divisor, rows]`: a row's
+    the epilogue's own values, fp32 and transposed, `[columns // divisor, rows]`: a row's
     partial sums, whose sum over the blocks (a finishing reduction past the launch) is its sum over the
     product's columns, so no `[rows, columns]` value is stored for a row reduction."""
 

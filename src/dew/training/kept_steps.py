@@ -56,7 +56,7 @@ def name(digest: str, mesh: Mesh, rung: JSON, *, run: str) -> str | None:
 def found(asked: str, mesh: Mesh) -> AheadOfTime | None:
     """The step kept for `mesh` by the name `asked`, else the one a start that asked by it settled on
     (`keep`); None where there is none this Dew reads, or where a fact its traces read of their
-    process, such as which kernels measured fastest there, answers another way in this one. A cache that
+    process answers another way in this one. A cache that
     fails where JAX raises that raises here, for the round the run's processes look in to raise on each."""
     held_by = functools.partial(restarts.entry, restarts.kept_here(), called=_CALLED)
 

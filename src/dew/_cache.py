@@ -278,7 +278,7 @@ def enable_compilation_cache(path: str):
 
     A bucket's cache (gs://, `is_uri`) is JAX's to read and write; XLA's picks and
     the lowerings, files of this host's, are kept where `_sidecars` says (row 15452),
-    Dew's kernels' picks and verdicts in the bucket (`records_root`).
+    Dew's kernels' verdicts in the bucket (`records_root`).
     JAX's settings the caller made are theirs (`_asked`, row 15453): a kernel
     cache they asked JAX for takes the picks' place, and a threshold they set
     is kept; one they left unset keeps every program (`_keep_every_program`).
@@ -511,8 +511,8 @@ def topology_digest(serialized: bytes) -> str:
 def autotune_dir(path: str) -> str:
     """Where the GPU picks of the executables cached under `path` go, for this
     jaxlib and the build of each CUDA PJRT plugin installed beside it (`plugin_builds`): XLA's
-    per fusion, and Dew's kernels' beside them (`kernel_picks_path`), each pick's speed the plugin's
-    compile's."""
+    per fusion, each pick's speed the plugin's compile's, and Dew's own records beside them
+    (`records_root`)."""
     return os.path.join(path, 'autotune', f"jaxlib-{_jaxlib()}{plugin_builds()}")
 
 
@@ -524,13 +524,13 @@ def _jaxlib() -> str:
 
 def records_root() -> str:
     """Where Dew's own records of the executable cache this process compiles to are kept, beside its
-    executables (`autotune_dir`, whether or not this process can write there): its kernels' measured picks
-    (`kernel_picks_path`), certification's verdicts and derived choices (`dew.nn.kernels.tuning`), each read
-    and written where its reader states. A bucket's cache (gs://, `is_uri`) keeps them in the bucket, read
-    and written as objects (`tuning._contents`, `tuning._published`), so every node reading the cache reads
-    them too: kept on each host apart, a node of a pool new to the cache certified and measured every kernel
-    again (row 15528's were made under a `gs:` tree in the working directory instead). A bucket that takes
-    no conditional write (`_publishing`: a zonal GCS bucket's), or none known, keeps them on this host."""
+    executables (`autotune_dir`, whether or not this process can write there): certification's verdicts
+    (`dew.nn.kernels.verdict_store`), each read and written where its reader states. A bucket's cache (gs://,
+    `is_uri`) keeps them in the bucket, read and written as objects (`verdict_store._contents`,
+    `verdict_store._published`), so every node reading the cache reads them too: kept on each host apart, a
+    node of a pool new to the cache certified and measured every kernel again (row 15528's were made under a
+    `gs:` tree in the working directory instead). A bucket that takes no conditional write (`_publishing`: a
+    zonal GCS bucket's), or none known, keeps them on this host."""
     cache = default_compilation_cache_dir()
     return autotune_dir(cache if is_uri(cache) and _publishing(cache) else _sidecar_place(cache))
 
@@ -551,15 +551,6 @@ def _publishing(root: str) -> bool:
             return False
         known = _PUBLISHING[root] = bool(store.publishes(root))
     return known
-
-
-def kernel_picks_path(device_kind: str) -> str:
-    """The file of Dew's kernel configs measured on GPUs of `device_kind`
-    (`dew.nn.kernels.tuning`), beside XLA's picks (`records_root`), one file a jax: Pallas lowers a kernel
-    in jax, which a release moves without jaxlib, so a store shared by every jax kept each fork's copy of a
-    GPU's picks that every other jax's read parsed (row 3837)."""
-    name = device_kind.lower().replace(' ', '_').replace('/', '_')
-    return os.path.join(records_root(), 'kernels', f"jax-{jax.__version__}", f"{name}.json")
 
 
 def silicon_profile_path(device_kind: str, *, host: str | None = None,
@@ -702,15 +693,6 @@ def _registered(context, *, priced: bool, portable: bool = True) -> None:
         UNPORTABLE.append(context)
 
 
-KERNEL_TUNES = _context(0, priced=False)
-"""How many times this process's kernel picks changed (`dew.nn.kernels.tuning_run.tune`):
-a context JAX keys its trace and compile caches on, so a program lowered
-after picks change traces again. Made at `import dew`, as JAX makes a user
-context only beside no other JAX call. A count no other process shares, it states
-nothing a store keeps (`priced=False`): a launch's picks are its configs, which its
-program and its kernels' names hold; counted in a price's context, a tuned cold
-start kept every body under names its warm restart never read (a B300 step walking
-its 450 bodies again before each compile-cache hit)."""
 
 class IdentityCache[K, V]:
     """Weak identity-keyed cache mapping live objects `K` to values `V` outside `__dict__` without invoking
@@ -755,7 +737,7 @@ def cached_hash[T](cls: type[T]) -> type[T]:
 BARRIERED = _context(default_value=False)
 """Whether precision's error-free transforms hold their operands behind an optimization barrier where the
 running jaxlib marks their arithmetic uncontracted instead (`dew.nn.precision.rounding_alone`), keyed on as
-`KERNEL_TUNES` is: the suite runs the barrier path on a lane whose jaxlib marks (row 8378), and a program
+`KERNEL_PINS` is: the suite runs the barrier path on a lane whose jaxlib marks (row 8378), and a program
 traced on one path is never run on the other."""
 
 WHOLE = _context(default_value=False)
@@ -875,12 +857,12 @@ COLLECTING: dict[Hashable, Collecting] = {}
 """The contexts a trace collects into for the block around it (a weighing's selected calls, a pricing's
 regions, a discovery's fusible products), each beside how it collects (`Collecting`). A trace held apart
 from its block (a marked span's, `dew.nn.derivatives._span_key`) keys on whether each collects, never on
-its collection (`collecting_as_stated`), and collects apart (`collected_apart`), each entry's receipt
+its collection (`unrecorded_trace_context`), and collects apart (`collected_apart`), each entry's receipt
 collected again wherever its held trace is taken (`collect_again`, `dew.nn.derivatives.Recorded.replay`),
 its first time too: no held trace keeps another trace's values."""
 
 COLLECTS = "collecting"
-"""What a context collecting holds in a held trace's key (`collecting_as_stated`)."""
+"""What a context collecting holds in a held trace's key (`unrecorded_trace_context`)."""
 
 
 def _fresh[Collection](held: Collection) -> Collection:
@@ -1007,11 +989,12 @@ def unrecorded() -> Iterator[None]:
 
 KERNEL_PINS = _context(())
 """The `(kernel, config)` pairs `dew.nn.kernels.tuning.pinned` holds in this
-thread, keyed on as `KERNEL_TUNES` is."""
+thread: a context JAX keys its trace and compile caches on. Made at `import dew`, as JAX makes a user
+context only beside no other JAX call."""
 
 KERNEL_ASSUMED = _context(None, priced=False)
 """The device `dew.nn.kernels.generation.assumed` stands in for in this thread (`generation.Assumption`:
-its generation and its facts where given them), keyed on as `KERNEL_TUNES` is, so a program traced for one
+its generation and its facts where given them), keyed on as `KERNEL_PINS` is, so a program traced for one
 device's launches traces again for another's. No price or kernel's name states it: its lowering mode is the
 price context's own (`dew.nn.kernels.options._lowering_mode`), the same for a GPU's own unassumed lowering
 and an assumption of that GPU, which a lowering worker lowering its parent's launch makes."""
@@ -1024,7 +1007,7 @@ KERNEL_TRIAL = _context(None, priced=False)
 def trial() -> Iterator[None]:
     """A block whose traces are trials no program emits as traced (`dew.nn.kernels.report`'s
     `certified`): a route asking whether a launch keeps its tile; their launches certify nothing, a program
-    tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
+    tracing them for itself certifying each. Keyed on as `KERNEL_PINS` is (`KERNEL_TRIAL`), so a program
     never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
     with KERNEL_TRIAL("trial"):
         yield
@@ -1032,7 +1015,7 @@ def trial() -> Iterator[None]:
 
 KERNEL_CHOICES = _context(())
 """The `(choice, kernel)` pairs `dew.nn.kernels.generation.chosen` holds in
-this thread, keyed on as `KERNEL_TUNES` is, so a program traced before a
+this thread, keyed on as `KERNEL_PINS` is, so a program traced before a
 choice traces again within it."""
 
 FORWARD_MODE_ATTENTION = _context(0)
@@ -1067,7 +1050,7 @@ trace within another's is that draw's (row 12092)."""
 
 NUMERICS = _context(None)
 """The run's numerics `dew.nn.kernels.generation.run_precision` holds in this thread
-(`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
+(`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_PINS` is, so a program traced under one
 run's numerics, its outputs' dtype and its ops' forms, traces again under another's."""
 
 PROJECTION_ROLE = _fact_context(None, priced=False)
@@ -1079,7 +1062,7 @@ roles."""
 
 QUANTIZED_TRACE = _context(None)
 """What a quantized model's methods trace under, its provider's kind and spec
-(`dew.quantization`), keyed on as `KERNEL_TUNES` is. Qwix intercepts
+(`dew.quantization`), keyed on as `KERNEL_PINS` is. Qwix intercepts
 `jax.lax.dot_general` by swapping its code while a wrapped method runs, and
 `jnp.matmul`, `jnp.dot` and the other contractions that reach it are jitted,
 so a trace of one taken under the swap holds its quantized product, which JAX's
@@ -1605,15 +1588,9 @@ def _lowering_states() -> None:
 
 _lowering_states()
 
-TUNING_READS = _context(default_value=None, priced=False)
-"""Whether traces read stored tuning picks (`tuning.reading`), keyed in JAX's trace context so a tuned
-trace never aliases an earlier untuned trace of the same `jax.jit` callable without renumbering earlier
-`STATE_LABELS` entries (row 18968)."""
-
 OFFLOADED = _context((), priced=False)
 """The names a block's remat rung offloads to pinned host memory (`dew.nn.residuals.recomputing`), keyed on
-as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing context labels never
-shift."""
+as `RECOMPUTED` and `RETAINED` are."""
 
 
 @dataclasses.dataclass(frozen=True, eq=False, init=False)
@@ -1728,18 +1705,18 @@ same under any of them, as the persistent cache's key reads none."""
 
 
 def keeps_picks() -> bool:
-    """Whether this process reads and stores GPU picks, XLA's and the
-    kernels' alike: not under `--xla_gpu_deterministic_ops`, whose kernels
-    must stay the same between a run and its resumption while other runs
-    measure into the cache. There XLA takes the first configuration that
-    compiles (`enable_compilation_cache`) and Dew's kernels their heuristic
-    ones (`dew.nn.kernels.tuning`), the same in every process."""
+    """Whether this process reads and stores XLA's GPU picks: not under
+    `--xla_gpu_deterministic_ops`, whose kernels must stay the same between
+    a run and its resumption while other runs measure into the cache. There
+    XLA takes the first configuration that compiles
+    (`enable_compilation_cache`), the same in every process, as Dew's
+    kernels always derive theirs."""
     return not deterministic_ops_requested()
 
 
 def measures_picks() -> bool:
-    """Whether this process may measure GPU picks and store them, XLA's and
-    the kernels' alike: where it keeps picks at all (`keeps_picks`), and
+    """Whether this process may have XLA measure its GPU picks and store
+    them: where it keeps picks at all (`keeps_picks`), and
     not beside other work on its GPU, where `gpu-run -n 0.5` asks XLA to
     read its picks and write none (AUTOTUNE_CACHE_MODE_READ), since a
     measurement there is unfair."""

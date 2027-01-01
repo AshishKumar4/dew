@@ -61,7 +61,7 @@ from dew.registry import from_record
 _QSA_FIELDS = ('indexer_n_heads', 'indexer_head_dim', 'indexer_budget', 'indexer_compress_ratio')
 
 _NAMES: Renames = (('mlp.shared_expert', 'mlp.shared_experts'),)
-"""The shared expert, as Qwen3.5-MoE's (`qwen35_moe_path`)."""
+"""The shared expert, as Qwen3.5-MoE's (`qwen._QWEN_MOE_NAMES`)."""
 
 _SITES = {'attn_hyper_connection': 'attn_hc', 'mlp_hyper_connection': 'ffn_hc'}
 _LEAVES = {

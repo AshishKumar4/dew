@@ -33,7 +33,6 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
     """Verify a matching device loads kept single- and multi-output programs via native
     `PlacedProgramKey` bindings while a second device or reordered device tuple builds its own."""
     import dataclasses
-    import pickle
 
     from dew.nn.kernels.options import owned_program, placed, program_digest
     from dew.telemetry.compiles import Costs
@@ -57,30 +56,11 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
     assert saved.kept_binding_version == _BINDING_VERSION
     assert all("@" not in key and len(key) == 64 for key in saved.kept)
 
-    # Row 19163: pre-cutover keyed `keeping().save()` archives (missing `kept_binding_version`) and
-    # version-mismatched keyed archives must fail loudly at `AheadPrograms.load`, while pre-cutover
-    # named archives (`kept=None`) migrate cleanly.
-    def _write_without_binding_version(obj: AheadPrograms, dest) -> None:
-        raw = object.__new__(AheadPrograms)
-        for field in dataclasses.fields(AheadPrograms):
-            if field.name != "kept_binding_version":
-                object.__setattr__(raw, field.name, getattr(obj, field.name))
-        dest.write_bytes(pickle.dumps(raw, protocol=pickle.HIGHEST_PROTOCOL))
-
-    legacy_kept = tmp_path / "legacy_kept.programs"
-    _write_without_binding_version(saved, legacy_kept)
+    # Keyed archives of another binding format are refused as they load, never missed at every lookup.
+    other = tmp_path / "other.programs"
+    dataclasses.replace(saved, kept_binding_version=_BINDING_VERSION + 1).save(other)
     with pytest.raises(ValueError):
-        AheadPrograms.load(legacy_kept)
-
-    wrong_ver = tmp_path / "wrong_ver.programs"
-    dataclasses.replace(saved, kept_binding_version=99).save(wrong_ver)
-    with pytest.raises(ValueError):
-        AheadPrograms.load(wrong_ver)
-
-    legacy_named = tmp_path / "legacy_named.programs"
-    _write_without_binding_version(dataclasses.replace(saved, kept=None), legacy_named)
-    migrated = AheadPrograms.load(legacy_named)
-    assert migrated.kept is None and migrated.kept_binding_version is None
+        AheadPrograms.load(other)
 
     with kept(tmp_path / "kept.programs"):
         for device in (first, second):

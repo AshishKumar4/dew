@@ -144,7 +144,7 @@ def _cadence_argument(kind: CadenceKind, option: str):
 @dataclasses.dataclass(frozen=True)
 class Diagnostics:
     """What a run pins of how its programs run, apart from what it trains and how: each op's kernel, the
-    links of its split axes, the measuring of its launches and extra XLA flags, set where a run diagnoses or
+    links of its split axes and extra XLA flags, set where a run diagnoses or
     measures, every one derived where it states none (`RunConfig.diagnostics`, `--diagnostics.*`)."""
 
     kernels: Kernels = dataclasses.field(default_factory=Kernels)
@@ -158,17 +158,6 @@ class Diagnostics:
     would, `--diagnostics.links '{"tensor": {"bytes_per_second": 4.5e11, "flops_per_second": 9.9e14}}'`.
     Unnamed, an axis's link is measured on its devices, and on compile-only ones none is: a step
     compiled ahead compiles with these and records them (`AheadOfTime.links`)."""
-    tune_kernels: bool = False
-    """Measure each Pallas launch of the step that has no config measured on this GPU.
-
-    Only a process with the GPU to itself measures, and the picks persist beside
-    the compilation cache for every later run that sets it too, each pick read for
-    its own launch alone. It measures each of Dew's own launches that declares
-    variants to time (the kernel templates and the norms); Rime's launches take the
-    configs Rime's plan derives.
-    Unset, nothing is measured or read: every launch takes the config it derives
-    from the GPU's facts (row 4837).
-    """
     xla_flags: str | None = None
     """Extra XLA_FLAGS for this run, appended to the environment by `prepare_process`.
 
@@ -689,7 +678,7 @@ class TrainerConfig:
         return self.interval(self.checkpoint_every, dataset, "--trainer.checkpoint-every")
 
     def interval(self, value, dataset: Loader, option: str) -> int | str | Counted | AtSteps | None:
-        """A cadence (`eval_every`, `checkpoint_every`, a split's `RunConfig.val_every`) the command
+        """A cadence (`eval_every`, `checkpoint_every`, a split's `Suite.every`) the command
         line's `option` (`--trainer.eval-every`) sets, resolved against `dataset`: steps for `epoch`, or
         the source examples a pass holds where the run reads its epochs as passes over them
         (`Loader.epochs`, `Loader.pass_examples`); for `passes`, the same where the run counts its data's

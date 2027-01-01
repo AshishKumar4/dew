@@ -229,22 +229,28 @@ def pre_call_capture(keep: Callable) -> Callable:
     return keep
 
 
+def _capture(module: nn.Module) -> tuple[Callable[[nn.Module, str], bool] | None, bool]:
+    """The filter of a caller's capture of `module`'s outputs (`capture_intermediates`, its `intermediates`
+    collection open), None for none, and whether it takes modules' calls alone: Flax's own filter, or one of
+    Dew's that reads what a call sets up (`PRE_CALL_CAPTURES`)."""
+    from flax.linen import module as flax_module
+
+    captures = flax_module._context.capture_stack if module.is_mutable_collection('intermediates') else ()
+    if not (keep := captures[-1] if captures else None):
+        return None, False
+    # Matched by identity: a caller's filter may be an unhashable callable (row 11876).
+    method = keep.__func__ if isinstance(keep, types.MethodType) else keep
+    return keep, (method is flax_module.capture_call_intermediates
+                  or any(method is each for each in PRE_CALL_CAPTURES))
+
+
 def captures_any_method(module: nn.Module) -> bool:
     """Whether a caller's capture (`capture_intermediates`, `module`'s `intermediates` collection open) may
     keep the output of a method other than a call: a filter of the caller's own, which may take a helper
     method returning no array (a layer's resolved kind, a submodule), where Flax's call filter and Dew's
     pre-call filters (`PRE_CALL_CAPTURES`) keep modules' calls."""
-    from flax.linen import module as flax_module
-
-    if not module.is_mutable_collection('intermediates'):
-        return False
-    captures = flax_module._context.capture_stack
-    keep = captures[-1] if captures else None
-    if not keep:
-        return False
-    method = keep.__func__ if isinstance(keep, types.MethodType) else keep
-    return not (method is flax_module.capture_call_intermediates
-                or any(method is each for each in PRE_CALL_CAPTURES))
+    keep, of_calls = _capture(module)
+    return keep is not None and not of_calls
 
 
 def uncached_flax_hooks(module: nn.Module) -> bool:
@@ -261,19 +267,8 @@ def observed(module: nn.Module) -> bool:
     row 11820: a capture of the layers' states leaves a merge to its own rules), a filter that may read what
     the call sets up taking it (`PRE_CALL_CAPTURES`); a caller intercepting them is `intercepting`'s (a
     watch's, node perturbation's)."""
-    from flax.linen import module as flax_module
-
-    if not module.is_mutable_collection('intermediates'):
-        return False
-    captures = flax_module._context.capture_stack
-    keep = captures[-1] if captures else None
-    if not keep:
-        return False
-    method = keep.__func__ if isinstance(keep, types.MethodType) else keep
-    # Matched by identity: a caller's filter may be an unhashable callable (row 11876).
-    if method is flax_module.capture_call_intermediates or any(method is each for each in PRE_CALL_CAPTURES):
-        return bool(keep(module, "__call__"))
-    return True
+    keep, of_calls = _capture(module)
+    return keep is not None and (not of_calls or bool(keep(module, "__call__")))
 
 
 def intercepted() -> bool:

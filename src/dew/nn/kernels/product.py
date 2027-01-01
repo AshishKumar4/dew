@@ -94,7 +94,7 @@ def promoted(*, above: bool, outputs: tuple) -> bool:
     whose sums a 16-bit output's one rounding hides, and the product is asked above the default precision
     (`above`). At the default precision a 16-bit product's fp32 sums stay in the tensor cores, as cuBLAS's
     do, matching cuBLAS's accumulation error relative to float64 without the speed and tile-size overhead of
-    `exact_sums` (row 4331). An underfilled wave's split of the contraction (`gemm.pricing.best_splits`)
+    `exact_sums` (row 4331). An underfilled wave's split of the contraction
     shortens each sum as cuBLAS's split-K does. An FP8 product promotes apart whatever its outputs
     (`declared`)."""
     return above and jnp.dtype(jnp.float32) in {jnp.dtype(dtype) for dtype in outputs}

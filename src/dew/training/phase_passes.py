@@ -413,7 +413,7 @@ class PhasePasses[L, E]:
     @property
     def program(self) -> Hashable:
         """What the step being compiled runs beside its batch (`current`, `first`; `_program`), which keys
-        it (`key`) and the plan kept for it (`dew.training.compiler.StepCompiler._plan_key`)."""
+        it (`key`) and the plan kept for it (`dew.training.compiler.StepCompiler.plan_key`)."""
         return self._program(self.current, self.first)
 
     def _program(self, passes: int | None, first: int) -> Hashable:

@@ -29,8 +29,7 @@ history.
   rows and a product can apply a gate, bias, route weight or block quantizer before storing its output.
   A reduction spanning several output tiles requires an owner for the complete row.
 - **Backends.** Rime owns NVIDIA kernel generation. Dew retains independent Pallas Triton implementations
-  and TPU kernels, including Splash. An optional Pallas tuning run can time legal configurations.
-  The ordinary forward pass and the first training step require no tuning.
+  and TPU kernels, including Splash. Every launch takes the configuration it derives: no run tunes one.
 
 ## 1. The bar, with the comparison defined
 
@@ -311,8 +310,7 @@ unknown.
 registers the marked call, correctly rounded divide and reduced-precision lowering together.
 `dew._rime.triton.launch` reads the actual grid and static loop counts from a Triton program and
 prices the work of the slices its instructions read and write. An operation with no price cannot
-contribute zero by omission. Tuning must measure the resulting candidate when it cannot price the
-complete program. TPU schedules use the chip's own tile, DMA and scoped-memory constraints.
+contribute zero by omission. TPU schedules use the chip's own tile, DMA and scoped-memory constraints.
 
 **Qualification.** Check each mainloop against an independent high-precision oracle and the stability
 suite, including hooks, partial tiles and training gradients. Exercise deterministic mode repeatedly
@@ -361,11 +359,9 @@ belongs to the specific shape, generation, dtype and phase measured. Timings fro
 do not establish the performance of its successor. An unmeasured call uses the eligible default
 for its family and still needs qualification.
 
-**Optional Pallas tuning.** A `KernelOp` supplies the legal configurations for the launches it
-owns. The tuner measures proven configurations outside the program trace, keyed by the device,
-shapes and program identity. It uses the same precision and placement as the run. A pinned choice
-takes precedence. Reuse a measured choice only where the launch still accepts it. Keep contexts
-isolated when workers compile different placements and precision policies concurrently.
+**Pallas configurations.** A `KernelOp` derives the configuration of the launch it owns, and steps it to the
+next one where a compile finds its kernel spilling. A pinned choice takes precedence. Keep contexts isolated
+when workers compile different placements and precision policies concurrently.
 
 ## 8. Determinism, D and the backward
 

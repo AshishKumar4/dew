@@ -727,8 +727,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """The walk's splits and its start's index while its first ask compiles (`beside_start`)."""
     beside: Beside = dataclasses.field(default_factory=Beside)
     """The steps lowered and prefetched beside a compile (`beside_start`, frontier waves)."""
-    tuned: bool = False
-    """Whether it tunes launches on the devices (`Trainer`'s `_tune_kernels`): none lowered beside one."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`refusals.misses`, `spill_record`), each launch config they refused
@@ -1331,7 +1329,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         forecast's miss seeds a jump, the start's ladder intact past it."""
         start = self.rung_now()
         stated = keeping.stated(start.trained)
-        beside = cold and not self.tuned and is_gpu(self.mesh.devices.flat[0].platform)
+        beside = cold and is_gpu(self.mesh.devices.flat[0].platform)
         if cold and not self.remat_set and not self.loop_gathered and stated is not None:
             picked = self.prospective(start, candidates)
             if picked is not None:

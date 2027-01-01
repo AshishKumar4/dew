@@ -426,6 +426,7 @@ record of one means what today's, which has none, does. A saved run's records re
 
 DECODED_REMOVED: Mapping[str, Mapping[str, frozenset[str] | None]] = {
     "dew.kernels:Kernels": RETIRED_KERNELS,
+    "dew.config.trainer:Diagnostics": {"tune_kernels": None},
     "dew.config.trainer:TrainerConfig": {"checkpoint_faults": None,
                                          "checkpoint_codec": frozenset({"planes"})}}
 """The fields a saved record's class lost since, or the values of them it no longer takes, that the decoder
@@ -434,7 +435,8 @@ kernels retired since (`RETIRED_KERNELS`), which only a field typed as kernel ch
 looks like them; a trainer's `checkpoint_faults`, which every run's record held, its default among them,
 until a save its storage fails never ended a run (row 21655), so a run saved before reads as one saved now
 (row 21719: a saved run's load and its named resume refused it); its `checkpoint_codec` "planes", an alias of
-the default "plane" it no longer takes. A live record holding one is refused.
+the default "plane" it no longer takes; a run's `tune_kernels`, which timed each launch's one config (row
+21124). A live record holding one is refused.
 `REMOVED_FIELDS` stay `earlier_fields`' alone."""
 
 

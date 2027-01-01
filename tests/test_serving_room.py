@@ -104,19 +104,19 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     """A server over two processes started again over the cache its first run left: neither process traces one
     of the programs both run, nor one the other ran on its own devices, and each draws what it drew. The
     first compiles none either (a CPU pool's others key an executable by their own devices, which JAX's
-    cache keeps the first process's of: `dew._cache.persist_compilations`). Where one process reads none, as
-    one that measures its launches, both trace each program they share, and draw the same. Where one's read
-    fails, of kept shapes or of a program, and JAX is asked to raise it, both raise, neither waiting for the
-    other's vote (row 19840), but where it starts a server of its own, which raises there (row 19880)."""
+    cache keeps the first process's of: `dew._cache.persist_compilations`). Where one process holds none, both
+    trace each program they share, and draw the same. Where one's read fails, of kept shapes or of a program,
+    and JAX is asked to raise it, both raise, neither waiting for the other's vote (row 19840), but where it
+    starts a server of its own, which raises there (row 19880)."""
     kept = kept_programs(tmp_path)
-    first, again, measured = (
+    first, again, bare = (
         run_pool(mode, tmp_path / f"run{turn}", 2, timeout=300, script=WORKER, devices=2, fsdp_size=4,
                  interleaved=True, environment=kept)
-        for turn, mode in enumerate(("pooled_server", "pooled_server", "measured_server")))
+        for turn, mode in enumerate(("pooled_server", "pooled_server", "bare_server")))
     compiled = [report.pop("compiled") for report in again]
-    assert all(report["traced"] for report in (*first, *measured))
+    assert all(report["traced"] for report in (*first, *bare))
     assert ([report.pop("traced") for report in again], compiled[0]) == ([0, 0], 0)
-    for run in (first, measured):
+    for run in (first, bare):
         assert again == [{name: report[name] for name in again[0]} for report in run]
     # Within less than the four minutes a process waits for a vote its peer never casts.
     unread = run_pool("unread_server", tmp_path / "unread", 2, timeout=150, script=WORKER, devices=2,

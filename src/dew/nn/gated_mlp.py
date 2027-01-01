@@ -97,7 +97,8 @@ class GatedCase:
     which the base paired product's epilogue does not hold."""
     adapter_b: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None = None
     """Abstract `(b_spec, counts_spec_or_none, other_is_gate)` geometry of the adapter `b` `PriorGated`
-    launch when `adapted` can fuse the activation into `b`'s `prior=` epilogue and retain `fused_down`."""
+    launch when `adapted` can fuse the activation into `b`'s `prior=` epilogue and keep the
+    down product's gated prologue."""
     down_adapted: bool = False
     """Whether the down projection also carries a live adapter (`adapted.adapts(2)`), in which case execution
     runs an unhooked plain down GEMM over `formed_rows` rather than a gated-prologue down launch."""
@@ -259,7 +260,7 @@ def _route(case) -> Route:
     """The GEMM selector's route for a grouped product's `case` (`grouped_matmul.grouped_case`), reported
     nowhere (`selection.decided`): the kernel it takes, the one it prefers and why that one refused, and the
     kernel the run names for grouped products."""
-    # Read at a call: a run configuration imports this module, whose domain imports no tuner (test_imports).
+    # Read at a call: a run configuration imports this module, whose domain imports no launch (test_imports).
     from dew.nn.kernels import grouped_matmul
 
     return selection.decided(grouped_matmul.GROUPED, case)
@@ -495,7 +496,7 @@ FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS, rime=True)
 
 ADAPTED_FUSED = Kernel[GatedCase]('adapted_fused', ADAPTED_FUSED_SUPPORTS, rime=True)
 """Grouped adapted experts fusing the gated activation into adapter `b`'s `PriorGated` epilogue and
-retaining `fused_down`'s prologue on Rime's GEMMs."""
+keeping the down product's gated prologue, on Rime's GEMMs."""
 
 @dataclasses.dataclass(frozen=True)
 class AdaptedPlan:

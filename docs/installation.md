@@ -196,7 +196,7 @@ The `profile` extra excludes XProf 2.23.2, which cannot be installed beside PyTo
 
 On Linux, the `cuda12` and `cuda13` extras also install a kernel wheel that Dew builds: `dew-flash-attn-cu12` or `-cu13` holds FlashAttention-2 for SM 8.x and 12.0 GPUs and FlashAttention-3 for Hopper (SM 9.0). Dew runs it where it is the fastest kernel measured on that GPU and the call meets its requirements, and logs once when a call does not.
 
-Dew derives each kernel's configuration from the GPU's facts and the call's shape, so no tuning is needed. An opt-in tuner times a few variants of each kernel on a free GPU and keeps the fastest for that GPU model: `python tools/kernel_picks.py`, or a configured run's `--diagnostics.tune-kernels`. Only runs that turn tuning on read its picks. [Kernels and precision](concepts/distributed.md#kernels-and-precision) says how Dew chooses the kernel for each call.
+Dew derives each kernel's configuration from the GPU's facts and the call's shape, so no tuning is needed. [Kernels and precision](concepts/distributed.md#kernels-and-precision) says how Dew chooses the kernel for each call.
 
 ## Development install
 

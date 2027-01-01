@@ -171,6 +171,17 @@ def _compiled(template: str, slots: Mapping[str, Slot], *, leaf: bool) -> re.Pat
     return re.compile(''.join(pieces) + re.escape(template[end:]))
 
 
+def _slot_values(match: re.Match[str] | None, slots: Mapping[str, Slot], when: Condition | None,
+                 config: Config) -> dict[str, str] | None:
+    """The leaf side of each slot a stored name's `match` holds (`INDEX`'s where undeclared); None where the
+    name did not match, a slot takes its text nowhere, or the route does not hold for them (`when`)."""
+    if match is None:
+        return None
+    read = {slot: slots.get(slot, INDEX).to_leaf(text, config) for slot, text in match.groupdict().items()}
+    held = {slot: value for slot, value in read.items() if value is not None}
+    return held if len(held) == len(read) and (when is None or when(config, held)) else None
+
+
 @dataclass(frozen=True)
 class Leaf:
     """Where a stored tensor goes: its leaf's `path`, None for a tensor that fills none of its own (a tied
@@ -233,14 +244,8 @@ class Route:
         return self.slots.get(name, INDEX)
 
     def read(self, name: str, config: Config) -> Leaf | None:
-        match = self._stored.fullmatch(name)
-        if match is None:
-            return None
-        values = {slot: self._slot(slot).to_leaf(text, config) for slot, text in match.groupdict().items()}
-        if any(value is None for value in values.values()):
-            return None
-        held = {slot: value for slot, value in values.items() if value is not None}
-        if self.when is not None and not self.when(config, held):
+        held = _slot_values(self._stored.fullmatch(name), self.slots, self.when, config)
+        if held is None:
             return None
         return Leaf(None if self.leaf is None else tuple(self.leaf.format(**held).split('/')))
 
@@ -532,14 +537,8 @@ class Rebased:
 
     def read(self, name: str, config: Config) -> Leaf | None:
         match = self._stored.match(name)
-        if match is None:
-            return None
-        values = {slot: self.slots.get(slot, INDEX).to_leaf(text, config)
-                  for slot, text in match.groupdict().items()}
-        if any(value is None for value in values.values()):
-            return None
-        held = {slot: value for slot, value in values.items() if value is not None}
-        if self.when is not None and not self.when(config, held):
+        held = _slot_values(match, self.slots, self.when, config)
+        if match is None or held is None:
             return None
         found = self.routes.read(self.base + name[match.end():], config)
         if found is None or found.path is None or found.path[1:2] != (self.layer,):

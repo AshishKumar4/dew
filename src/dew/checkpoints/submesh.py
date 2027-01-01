@@ -30,7 +30,7 @@ import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol, TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 import jax
 import jax.numpy as jnp
@@ -332,17 +332,8 @@ def unique_shards(value: jax.Array, *, replica_id: int | None
     return tuple(first.values())
 
 
-class _HasProcessIndex(Protocol):
-    @property
-    def process_index(self) -> int: ...
-
-    @property
-    def id(self) -> int: ...
-
-
 def _replica_plane_shards(
     value: jax.Array, *, replica_id: int | None, parallel: bool, min_slice: int,
-    host_of: Callable[[_HasProcessIndex], int] = lambda dev: dev.process_index,
 ) -> tuple[tuple[tuple[tuple[slice, ...], jax.Array | np.ndarray], ...], tuple[int, ...]]:
     """Plan this process's `(global_index, shard_slice)` fragments and Zarr chunk shape.
 
@@ -366,9 +357,8 @@ def _replica_plane_shards(
         skey = _unique(g_idx)
         slice_by_key.setdefault(skey, g_idx)
         hosts = hosts_by_slice.setdefault(skey, [])
-        pid = host_of(dev)
-        if pid not in hosts:
-            hosts.append(pid)
+        if dev.process_index not in hosts:
+            hosts.append(dev.process_index)
     if not hosts_by_slice:
         return unique_shards(value, replica_id=replica_id), shard_shape
     for hosts in hosts_by_slice.values():

@@ -55,6 +55,7 @@ from dew.nn.protocols import ProjectionGroup
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
+    _bias_added,
     bias_epilogue,
     device_rows,
     held_whole,
@@ -464,11 +465,6 @@ def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], j
     return _biased(projection, inputs, kernel, dimensions, None, lambda bias: bias, taken=taken)
 
 
-def _add_side(acc: jax.Array, other: jax.Array) -> jax.Array:
-    """Add a row/column-aligned cotangent side directly into the GEMM accumulator before final rounding."""
-    return acc + other.astype(acc.dtype)
-
-
 def _gated_projections_pulled(
     x_flat: jax.Array | None, wd: jax.Array, wu: jax.Array, down: jax.Array, inj_raw: jax.Array | None,
     act: jax.Array | None, up: jax.Array | None, d_read: jax.Array | None, d_injected: jax.Array | None, *,
@@ -521,7 +517,7 @@ def _gated_projections_pulled(
         else:
             d_wd = None
         if want_x:
-            epilogue = (Hook(_add_side, (Side(d_x_gated, ("rows", "columns")),))
+            epilogue = (Hook(_bias_added, (Side(d_x_gated, ("rows", "columns")),))
                         if d_x_gated is not None else NO_HOOK)
             d_x = gemm.gemm(d_down_inj, wd, None, transpose_rhs=True, epilogue=epilogue,
                             out_dtype=compute, precision=precision)

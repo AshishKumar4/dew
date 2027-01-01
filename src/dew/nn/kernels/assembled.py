@@ -61,7 +61,7 @@ class Binary:
     spilled_in: tuple[str, ...] | None = ()
     """The roles whose code its spill stands in (`spilled_roles`: `PRODUCER`, `CONSUMERS`), read `decoded` or
     for its `spills` (`binaries`, certification's); empty where it spills none; None where not read or no
-    disassembler listed it (`disassembler`)."""
+    disassembler listed it (`dew._devices.nvdisasm`)."""
     threads: int | None = None
     """Threads per block from the executable's launch dimensions. A standalone cubin has only
     its declared limit (`.nv.info`'s `EIATTR_MAX_THREADS`), if supplied."""

@@ -67,7 +67,7 @@ REVIEWED = {
         "the module of a fact a kept program's record names (`_facts.traced_fact`), whose trace read it: the "
         "record is kept under the digest of all of Dew's code (`restarts.place`)",
     "dew.nn.kernels.value_json:_module:module":
-        "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
+        "the module a kernel's stored record names, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
     "dew.quantization:_qwix:module": "Qwix's modules, a library's",
     "dew._cache:qwix_module:name": "Qwix's modules, a library's, where some code imported Qwix",
@@ -313,8 +313,8 @@ def provenance(values: Sequence[object]) -> frozenset[str] | None:
     wrapper (a `functools.partial`) or an instance of a class made in a function. A kernel's identity traces
     a hook at one tile alone, and no value names the code a wrapper calls
     (row 10743). A callable instance of a class of Dew's at its module's top level (a Flax module, a
-    template's hook such as `Capped`) is its class's code, as any other instance is, its fields walked as
-    theirs are."""
+    kernel's hook such as `dew.nn.norms.RowNorm`) is its class's code, as any other instance is, its fields
+    walked as theirs are."""
     parts = [part for value in values for part in _held(value)]
     if any(callable(part) and not isinstance(part, type) and not stated_class(type(part)) for part in parts):
         return None
@@ -648,12 +648,8 @@ def _kept_closure(roots: tuple[str, ...], apart: tuple[str, ...] = ()
         assert isinstance(held, list) and isinstance(at, list)
         return frozenset(map(str, held)), tuple(map(str, at))
     else:
-        seed = (found if isinstance(found, dict) and isinstance(found.get("entries"), dict)
-                and (not shared or (newest is not None
-                                    and newest.name.rsplit("-", 1)[-1] == _record_own(found)))
-                else None)
-        if seed is None:
-            seed = _seed_record(directory, prefix, newest, shared=shared)
+        seed = (_seedable(found, newest, shared=shared)
+                or _seed_record(directory, prefix, newest, shared=shared))
         if seed is not None:
             with _WALK.seeding(_seed_from(seed, apart)):
                 modules, sites = closure(*roots, apart=apart)
@@ -704,6 +700,15 @@ def _newest(directory: Path, named: str) -> Path | None:
     return max(directory.glob(f"{named}-*"), key=recency, default=None)
 
 
+def _seedable(found: JSON | None, path: Path | None, *, shared: bool) -> dict[str, JSON] | None:
+    """The record `found` at `path` where a walk can start from its entries: one of a directory processes
+    share named by its own digest (`_record_own`); None for any other."""
+    if not isinstance(found, dict) or not isinstance(found.get("entries"), dict):
+        return None
+    named = not shared or (path is not None and path.name.rsplit("-", 1)[-1] == _record_own(found))
+    return found if named else None
+
+
 def _seed_record(directory: Path, prefix: str, tried: Path | None, *, shared: bool = False
                  ) -> dict[str, JSON] | None:
     """The largest kept record of a closure walked whole in `directory` sharing `prefix` (same Python minor
@@ -729,10 +734,7 @@ def _seed_record(directory: Path, prefix: str, tried: Path | None, *, shared: bo
             best_key = key
             best_path = path
     found = None if best_path is None else read_kept(best_path)
-    selected = (found if isinstance(found, dict) and isinstance(found.get("entries"), dict)
-                and (not shared or (best_path is not None
-                                    and best_path.name.rsplit("-", 1)[-1] == _record_own(found)))
-                else None)
+    selected = _seedable(found, best_path, shared=shared)
     with _making:
         _cross_seeds.setdefault(cache_key, selected)
     return selected

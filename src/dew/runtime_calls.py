@@ -245,7 +245,7 @@ def _attends(device: Device) -> bool:
     needs (`dew.nn.attention_kernels.CUDNN_ATTENTION_LEAST`), in a process whose CUDA plugin loads a cuDNN,
     which its trace reads (`dew._cache.cuda_libraries`), one that plans it with no device where `device` is a
     compile-only GPU (`dew._cache.deviceless_cudnn`). Elsewhere a convolution probes, which a compile with no
-    device leaves to run time, so a build keeps none of it (`compiling.left_at_run`)."""
+    device leaves to run time, so a build keeps none of it."""
     from dew import _cache
     from dew._devices import deviceless
     from dew.nn.attention_kernels import CUDNN_ATTENTION_LEAST

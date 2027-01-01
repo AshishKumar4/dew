@@ -152,7 +152,7 @@ class Forked:
     def entry_specs(rows, heads) -> tuple:
         """The entry write's placements on a shard map (`manual_map`), over the mesh axes that split the
         call's `rows` and value `heads`: its keys and values `[B, D, R, H, .]` and weights `[B, D, H]`
-        (`specs`, `recurrence_chunk._tpu_specs`)."""
+        (`specs`, `recurrence_chunk._shard_specs`)."""
         P = jax.sharding.PartitionSpec
         return (P(rows, None, None, heads, None),) * 2 + (P(rows, None, heads),)
 

@@ -513,8 +513,8 @@ def segments_priced(flat: jcore.Jaxpr, target: targets.GpuTarget, opening: Calla
     contiguous segment between them priced as Rime prices XLA's fused schedule (`priced`, analytically:
     `facts.Fused` uncalibrated) with the bytes it writes for the launches after it: its seconds and each
     segment's work, (0, None) where only zero-cost views sit around the launches; None where an unpriceable
-    XLA op appears or `target` leaves any work unpriced. A tuner's candidate's (`tuning_run._xla_side`) and a
-    ranking pass's (`dew.nn.kernels.launches.mixed_seconds`)."""
+    XLA op appears or `target` leaves any work unpriced. A ranking pass's
+    (`dew.nn.kernels.launches.mixed_seconds`)."""
     segments: list[tuple[list[jcore.JaxprEqn], set[jcore.Var]]] = []
     cur: list[jcore.JaxprEqn] = []
     later: set[jcore.Var] = {v for v in flat.outvars if isinstance(v, jcore.Var)}

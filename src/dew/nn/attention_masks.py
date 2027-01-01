@@ -517,7 +517,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         start, end = _read_runs(jnp.asarray(runs, jnp.int32), start, end, keys,
                                 (by_places, sides, positions), (place, own, block_groups))
     # The call's hard bounds last, once, on every path: a block widens a query's keys past its causal and
-    # window bounds alone (`_grouped`, `_whole_blocks`), never past its row's lengths or starts.
+    # window bounds alone (`_grouped`), never past its row's lengths or starts.
     if lengths is not None:
         end = jnp.minimum(end, lengths.astype(jnp.int32).reshape(-1, *(1,) * (end.ndim - 1)))
     if starts is not None:
@@ -661,7 +661,7 @@ def _read_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int, nar
     holding each query's own key whole within its run (`blocks`, `(place, own, block_groups)`,
     `_grouped`) where the call has block groups. No run a query (R = 0, a selection of nothing) is one
     empty run `[0, 0)`, no key, so every path reads one representation of it and no reduction over runs
-    (`block_map`'s, the reference's) is over an empty axis."""
+    (the reference's block map's) is over an empty axis."""
     if runs.shape[-2] == 0:
         runs = jnp.zeros((*runs.shape[:-2], 1, 2), runs.dtype)
     by_places, windowed, positions = narrowings

@@ -42,6 +42,7 @@ from dew.interop.safetensors_io import (
     first_shard,
     flatten,
     joined_tensors,
+    named_tensors,
     save_sharded,
     tensor_specs,
     weight_payload,
@@ -355,9 +356,7 @@ def _sidecars_written(tensors: Mapping[str, np.ndarray], sidecars: Mapping[str, 
     for filename, prefix in sidecars.items():
         names = {name.removeprefix(prefix): name for name in specs if name.startswith(prefix)}
         if names:
-            write_file(LazyTensors({name: specs[source] for name, source in names.items()},
-                                   lambda name, names=names: tensors[names[name]]),
-                       root / filename, {"format": "pt"})
+            write_file(named_tensors(tensors, names), root / filename, {"format": "pt"})
             taken.update(names.values())
     if not taken:
         return tensors
@@ -376,12 +375,10 @@ def _renamed(tensors: Mapping[str, np.ndarray], strip: str, prefix: str) -> Mapp
     """`tensors` named with `prefix` for `strip`, each read from its own as it is read."""
     if not strip and not prefix:
         return tensors
-    specs = tensor_specs(tensors)
-    names = {f"{prefix}{name.removeprefix(strip)}": name for name in specs}
-    if len(names) < len(specs):
+    names = {f"{prefix}{name.removeprefix(strip)}": name for name in tensors}
+    if len(names) < len(tensors):
         raise ValueError(f"two tensors are one name with {strip!r} taken off")
-    return LazyTensors({name: specs[source] for name, source in names.items()},
-                       lambda name: tensors[names[name]])
+    return named_tensors(tensors, names)
 
 
 def writable(plan: ReleasePlan | Unwritable, subject: str) -> ReleasePlan:

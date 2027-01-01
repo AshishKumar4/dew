@@ -235,8 +235,7 @@ class Executable:
     """A program compiled ahead, serialized, and the trees of its inputs and outputs, as
     `serialize_executable.serialize` gives them, and its memory as XLA analysed it where it was compiled
     (`compiled_memory`), so a run's need is read before any device loads it (the GPU tier's workers sized
-    by their parts' programs); None where its backend states none, and for one filed before it was
-    recorded."""
+    by their parts' programs); None where its backend states none."""
 
     executable: bytes
     trees: tuple
@@ -386,12 +385,14 @@ class AheadOfTime:
     code_bytes: int
     links: dict[str, Link]
     """The links used by projections while building the step. A live run traces with these links."""
+    target: GpuTarget
+    """The launch target retained for live verification. The device must run the target's launches."""
+    plan: JSON
+    """All probes and the selected plan."""
+    built: BuildTarget
+    """Compatibility facts checked before loading."""
     live_bytes: int | None = None
     """XLA's maximum live storage, separate from the allocation reserved for all temporaries."""
-    target: GpuTarget | None = None
-    """The launch target retained for live verification. The device must run the target's launches."""
-    plan: JSON = None
-    """All probes and the selected plan."""
     planned_seconds: float | None = None
     """The seconds that search took, its derivations and every compile: the time a run spends planning
     before its first step on those GPUs."""
@@ -407,8 +408,6 @@ class AheadOfTime:
     """The window's commit, of a step that runs it apart (`_candidates.commits_apart`): one a run compiled for
     itself and kept (`dew.training.kept_steps`). None where the step's own program commits, as one compiled
     ahead does."""
-    built: BuildTarget | None = None
-    """Compatibility facts checked before loading."""
     refusals: tuple = ()
     """Launch choices ruled out during compilation and excluded from verification."""
     at_run: bool = False
@@ -418,14 +417,14 @@ class AheadOfTime:
     probes: dict[str, Executable] | None = None
     """The runtime's probes of a GPU of its target, by their fingerprints (`probes_built`): what its run takes
     in place of compiling each as it readies (`dew._process.ready_process`) and admits its programs; None
-    for a file saved before they were built with it, or a target the runtime probes none of."""
+    for a step a run kept (`dew.training.kept_steps`), or a target the runtime probes none of."""
     calls: tuple[str, ...] | None = None
     """The runtime's library calls its programs make (`probes_built`), the handles its run readies alone
-    (`runtime_calls.hand_probes`); None for a file saved before it said them, whose run readies every one."""
+    (`runtime_calls.hand_probes`); None for a step a run kept, whose run readies every one."""
     pretrace_key: dict[str, JSON] | None = None
     """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
     threshold + plan rung) allowing a matching live run to load `executable` directly without re-tracing
-    JAX, Rime, or Mosaic (row 18761); None on artifacts saved before pre-trace caching."""
+    JAX or Rime (row 18761); None where the build recorded none (`StepCompiler.recording_pretrace`)."""
     copies: tuple[tuple[tuple[str, ...], str], ...] = ()
     """Narrowed compute-copy `(path, dtype_name)` table captured alongside `pretrace_key` so pre-trace loads
     reconstruct `Candidate.copies` without tracing the loss."""
@@ -439,19 +438,6 @@ class AheadOfTime:
         startup bundle digests, topology, and ordered XLA flags."""
         from dew import _stated
 
-        build_digest = (
-            self.built.compatibility_digest()
-            if self.built is not None
-            else _stated.config_key(
-                "dew.ahead.target_fallback.v1",
-                {
-                    "generation": self.generation,
-                    "devices": self.devices,
-                    "target": None if self.target is None else self.target._rime_handle.semantic_key(),
-                },
-                "AheadOfTime.target",
-            )
-        )
         def identity(program: AheadProgram | None):
             return None if program is None else (program.program, program.executable.digest)
 
@@ -474,12 +460,10 @@ class AheadOfTime:
         if len(program_hex) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in program_hex):
             program_hex = _rime.blake3_domain_bytes("dew.ahead.program_compat.v1", program_hex.encode())
         mesh_shape = [(str(axis), int(size)) for axis, size in self.mesh.items()]
-        topology = None if self.built is None else self.built.topology
-        xla_flags = (
-            [] if self.built is None else [span for span in self.built.flags if span.startswith("-")]
-        )
-        return _rime.derive_ahead_artifact_key(self.generation, int(self.devices), mesh_shape, build_digest,
-                                               program_hex, bundle_digest, topology, xla_flags)
+        xla_flags = [span for span in self.built.flags if span.startswith("-")]
+        return _rime.derive_ahead_artifact_key(
+            self.generation, int(self.devices), mesh_shape, self.built.compatibility_digest(), program_hex,
+            bundle_digest, self.built.topology, xla_flags)
 
     def taking(self, devices: Sequence | None = None) -> contextlib.AbstractContextManager[None]:
         """A fit's startup programs on its mesh in mesh order. Verify the shared target once on first use."""
@@ -548,17 +532,10 @@ class AheadOfTime:
         if step.binding_version != _BINDING_VERSION:
             raise ValueError(f"{path} holds a step with program binding version {step.binding_version!r} "
                              f"(expected {_BINDING_VERSION}): compile it ahead again")
-        if "autotuned" not in record(step.plan, "plan"):
-            raise ValueError(f"{path} holds a step compiled ahead before its plan said whether XLA tuned it "
-                             "(`autotuned`); compile it ahead again")
-        companions: list[Executable] = []
         for companion, label in ((step.sampled, "a sampled step"), (step.prepare, "a prepare companion"),
                                  (step.commit, "a window's commit")):
             if companion is not None:
                 _same_fields(path, companion, label)
-                companions.append(companion.executable)
-        _current(path, "step", [step.executable, *companions])
-        _bound(path, [step.executable, *(step.probes or {}).values()])
         return step
 
     def loaded(self, devices: Sequence | None = None) -> jax.stages.Compiled:
@@ -582,9 +559,6 @@ class AheadOfTime:
 
     def held(self, devices: Sequence | None = None) -> list:
         """The exact ordered assignment checked against the build. A process can host several meshes."""
-        if self.built is None:
-            raise ValueError("this step was compiled ahead before steps recorded the target they were built "
-                             "for, which a process loading it must be; compile it ahead again")
         found = self.built.loaded_devices(self.executable.device_ids) if devices is None else list(devices)
         with measured("verified"):
             self.built.held(found)
@@ -595,7 +569,7 @@ class AheadOfTime:
 
     def _supports_device(self, device: GpuTarget) -> bool:
         """Whether `device` runs launches derived for `self.target` (`derived_for`, `load_pretraced`)."""
-        if self.target is None or device.generation != self.target.generation:
+        if device.generation != self.target.generation:
             return False
         return tpu(self.target) or (device.shared_limit is not None and self.target.shared_limit is not None
             and device.shared_limit >= self.target.shared_limit
@@ -607,9 +581,6 @@ class AheadOfTime:
         it is of its generation and, a GPU, of its multiprocessors (`BuildTarget`) and holds at least the
         shared memory a block of its launches takes, both known. Refused for any other, on which the
         program's launches are not known to run."""
-        if self.target is None:
-            raise ValueError("this step was compiled ahead before steps recorded the GPU their launches were "
-                             "derived for, which a run reproduces it under; compile it ahead again")
         if not self._supports_device(device):
             raise ValueError(f"the step was compiled ahead for {self.target.device_kind} "
                              f"({self.target.generation}, {self.target.multiprocessors} multiprocessors, "
@@ -639,7 +610,7 @@ class AheadOfTime:
         18876, 18939)."""
         if self.pretrace_key is None or live_key is None:
             return False
-        if (live_key != self.pretrace_key or self.built is None or (has_sampled and self.sampled is None)
+        if (live_key != self.pretrace_key or (has_sampled and self.sampled is None)
                 or (has_prepare != (self.prepare is not None))):
             return False
         found = list(devices)
@@ -794,12 +765,11 @@ class BuildTarget:
     tpu_compiler: str | None = None
     """The mapped TPU compiler identity (`dew._builds.tpu_compiler_identity`) a TPU build compiled under,
     enforced at `BuildTarget.differences` across every executable load boundary (`loaded`, `taken`, `taking`,
-    `runnable`, `pretrace_admits`; row 18876). None for non-TPU builds or unsealed legacy files."""
+    `runnable`, `pretrace_admits`; row 18876). None for non-TPU builds."""
     compiler: str = "xla"
     """What compiled the programs: 'xla', any of XLA's backends, or 'rime', Rime's PJRT
     plugin (`RIME_PLATFORMS`), which serializes executables of its own. A CUDA GPU's programs read the same
-    generation under both, so this alone keeps one's executables from the other's loader. A file an earlier
-    Dew saved, which states none, was XLA's: the class's default reads for it."""
+    generation under both, so this alone keeps one's executables from the other's loader."""
 
     @staticmethod
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
@@ -1007,15 +977,14 @@ class AheadPrograms:
     alone."""
     kept_binding_version: int | None = None
     """Format version of `kept`'s `options.placed` keys (`_BINDING_VERSION` for `keeping().save()`,
-    `None` for named `compile_programs` archives). Refused at load if missing or mismatched on a keyed
-    archive so pre-cutover archives never silently miss every lookup (row 19163)."""
+    `None` for named `compile_programs` archives). Refused at load where it differs on a keyed archive, whose
+    every lookup would miss (row 19163)."""
     probes: dict[str, Executable] | None = None
     """The runtime's probes of a GPU of their target, by their fingerprints (`probes_built`), which their
-    load takes in place of compiling each as it admits them; None for programs kept (`keeping`), or a file
-    saved before they were built with it."""
+    load takes in place of compiling each as it admits them; None for programs kept (`keeping`)."""
     calls: tuple[str, ...] | None = None
     """The runtime's library calls the programs make (`probes_built`), the handles a process loading them
-    readies alone (`runtime_calls.hand_probes`); None for programs kept or filed before it was said."""
+    readies alone (`runtime_calls.hand_probes`); None for programs kept."""
 
     def save(self, path: str | Path) -> None:
         """Write the programs to `path`, for `load` in a process of their target."""
@@ -1030,9 +999,6 @@ class AheadPrograms:
                 f"{path} holds kept programs with binding key version {programs.kept_binding_version!r} "
                 f"(expected {_BINDING_VERSION}): rebuild and save them again with keeping()"
             )
-        _current(path, "programs", [*programs.programs.values(),
-                                    *(each.executable for each in (programs.kept or {}).values())])
-        _bound(path, (programs.probes or {}).values())
         return programs
 
     def loaded(self) -> dict[str, jax.stages.Compiled]:
@@ -1057,17 +1023,10 @@ class AheadPrograms:
             return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
-_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "probes", "calls"})
-"""Optional `AheadOfTime` fields added after initial release, which prior artifacts migrate with defaults
-(`None`, `()`, `False`), still reaching trace-and-fingerprint admission (row 18795)."""
-
-
 def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, kind: type[Saved], what: str
                                                 ) -> Saved:
     """What a `save` of `kind` wrote to `path`, the file's `whole`, refused where it is not one (`what` it
-    holds), or where it was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`),
-    migrating optional fields of the supported binding format. Steps referencing the former native
-    target module predate that format and must be compiled again."""
+    holds), or where it was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`)."""
     try:
         loaded = pickle.loads(whole)
     except (ModuleNotFoundError, AttributeError, ValueError, TypeError, pickle.UnpicklingError) as err:
@@ -1075,37 +1034,6 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, 
                          "again") from err
     if not isinstance(loaded, kind):
         raise ValueError(f"{path} holds no {what} compiled ahead of time")
-    if isinstance(loaded, AheadOfTime) and kind is AheadOfTime:
-        # Early v1 steps distinguished a restart's picks from another process's and repeated a
-        # compiler identity that BuildTarget already checks.
-        vars(loaded).pop("own", None)
-        if loaded.pretrace_key is not None:
-            loaded.pretrace_key.pop("tpu_compiler", None)
-        held = set(vars(loaded))
-        known = {field.name for field in dataclasses.fields(AheadOfTime)}
-        if "binding_version" not in held:
-            raise ValueError(
-                f"{path} holds {what} saved with pre-cutover program binding keys "
-                f"(expected binding format v{_BINDING_VERSION}): compile it ahead again"
-            )
-        if not (held - known) and (known - held) and (known - held) <= _OPTIONAL_AHEAD_FIELDS:
-            rebuilt = kind(**vars(loaded))
-            _same_fields(path, rebuilt, what)
-            return rebuilt
-    if isinstance(loaded, AheadPrograms) and kind is AheadPrograms:
-        held = set(vars(loaded))
-        known = {field.name for field in dataclasses.fields(AheadPrograms)}
-        missing = known - held
-        if not (held - known) and missing and missing <= {"kept_binding_version", "probes", "calls"}:
-            if "kept_binding_version" in missing and loaded.kept is not None:
-                raise ValueError(
-                    f"{path} holds kept programs saved with pre-cutover binding keys "
-                    f"(expected binding format v{_BINDING_VERSION}): "
-                    "rebuild and save them again with keeping()"
-                )
-            rebuilt = kind(**{**vars(loaded), **dict.fromkeys(missing)})
-            _same_fields(path, rebuilt, what)
-            return rebuilt
     _same_fields(path, loaded, what)
     return loaded
 
@@ -1120,22 +1048,6 @@ def _same_fields(path: str | Path, loaded: AheadOfTime | AheadPrograms | AheadPr
         differ = ", ".join(sorted(held ^ known))
         raise ValueError(f"{path} holds {what} compiled ahead by another Dew, whose files held other fields "
                          f"({differ}): compile it ahead again")
-
-
-def _current(path: str | Path, what: str, held: Sequence[object]) -> None:
-    """Refuse the `what` saved at `path` where its executables `held` are not this Dew's one form
-    (`Executable`): saved by an earlier Dew, they are compiled again."""
-    if not all(isinstance(executable, Executable) for executable in held):
-        raise ValueError(f"{path} holds {what} saved by an earlier Dew, whose executables this one does not "
-                         "load: compile them ahead again")
-
-
-def _bound(path: str | Path, held: Iterable[Executable]) -> None:
-    """Refuse the file at `path` where an executable it loads onto its recorded devices (a step, a runtime
-    probe, `held`) was saved without them, by an earlier Dew: it is compiled again (`probes_handed`)."""
-    if any(executable.device_ids is None for executable in held):
-        raise ValueError(f"{path} holds a step or runtime probe saved without its device assignment; compile "
-                         "it ahead again")
 
 
 def host_cpu() -> str | None:
@@ -1334,8 +1246,8 @@ def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildT
     """The block a run of programs compiled ahead holds their runtime probes (`probes_built`) and readies
     their library calls (`calls`) alone in (`runtime_calls.handing`), each GPU a probe runs on taking them,
     opening no backend: loaded onto it by their fingerprints there (`options.placed`) where it is one of
-    `target`'s (`BuildTarget.differences` of it none). A file stating no calls, saved before probes were
-    admitted as programs are (a convolution's left to run time among them), hands none."""
+    `target`'s (`BuildTarget.differences` of it none). Programs a run kept state no calls, and hand
+    none."""
     if calls is None or target is None:
         return contextlib.nullcontext()
     one = dataclasses.replace(target, devices=1)
@@ -1878,7 +1790,7 @@ class LaterPlans:
         # a one-phase fit over such a loader raised after its first step).
         first = phase_of(batch)
         if (not trainer.phase_passes.phased or first + 1 >= phases or jax.process_count() > 1
-                or trainer.host_master or trainer.rollout is not None or trainer._tune_kernels or pgle_runs()
+                or trainer.host_master or trainer.rollout is not None or pgle_runs()
                 or state.inner is not None):
             return None
         from dew.training._candidates import _shapes
@@ -2115,16 +2027,6 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     # facts as its run does (row 13252); a canonical GPU's stands for any of its generation.
     kind = None if on_tpus or not set(devices) <= _HOSTS_GPUS else host_kind(devices)
     stated = None if on_tpus else built_target(generation, devices[0].core_count, capacity, device_kind=kind)
-    if trainer._tune_kernels:
-        from dew.nn.kernels import tuning_run
-
-        if (
-            on_tpus
-            or tuning_run.tuning_mode(physical=False, target=stated) != "oracle"
-        ):
-            raise ValueError(
-                f"{what} cannot run kernel tuning on absent GPUs without a compatible nvgpu-lean oracle"
-            )
     on = generation if stated is None else stated
     # A canonical target's devices stand for any GPU of the generation; a host's own topology's, for its own.
     portable = not on_tpus and not set(devices) <= _HOSTS_GPUS

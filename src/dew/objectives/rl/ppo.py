@@ -392,8 +392,8 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         return self.actor.task_settings()
 
     def run_tokenizer(self) -> "Tokenizer | None":
-        """The actor's tokenizer, whose files its settings state (`task_settings`) and a checkpoint holds
-        (`dew.inference.tasks.hold_tokenizer`)."""
+        """The actor's tokenizer, whose files its settings state (`task_settings`) and a checkpoint
+        holds."""
         return self.actor.run_tokenizer()
 
     def recorded_model(self) -> nn.Module:

@@ -1233,7 +1233,7 @@ def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
              pool_gather: Callable[[_records.JSON], list] | None = None) -> jax.stages.Compiled:
     """`lowered` compiled and kept, its communicators admitted against the room the process's pool left
     them before it runs (`dew.communicators.admit`): every program Dew compiles passes here. One running a
-    template's kernels (`reads_binaries`) is kept as certification keeps it (`report.kept`: a launch whose
+    Triton kernel (`triton_names`) is kept as certification keeps it (`report.kept`: a launch whose
     kernel spills refused, the program `relower`ed past it); any other is its first compile, certification
     neither loaded nor read. `first` is its first compile where another thread made it (`attempts`);
     `kept_from` given, the lowering the kept executable was compiled from is appended to it."""

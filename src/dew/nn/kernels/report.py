@@ -948,7 +948,7 @@ def _recorded(found: list, *, stepped: bool) -> None:
 def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compiled,
                       read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None) -> list["Binary"]:
     """The kernels of `executable`, `lowered` compiled, its assembler refuses (`Binary.refused`), read by
-    `read` (`binaries` where None), where it runs a template's (`reads_binaries`)."""
+    `read` (`binaries` where None), where it runs a Triton kernel (`compiling.triton_names`)."""
     named = compiling.triton_names(lowered)
     if not named:
         return []

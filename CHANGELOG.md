@@ -12,6 +12,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   (`read="memory"`, `Memory`) is copied to each worker, and its first was started by what a worker's imports
   take: a large corpus could take the host out of memory before the first step or at the first evaluation.
   Such a read now runs in the training process.
+- The kernel tuner is gone: `--diagnostics.tune-kernels`, `tools/kernel_picks.py` and the picks they stored.
+  Every kernel it timed states one configuration, the one it derives, so a tuned run chose what an untuned run
+  did. A run saved with `tune_kernels` still loads, resumes and exports.
+- `dew.training.ahead.AheadOfTime` requires `target`, `built` and `plan`, which every step compiled ahead
+  states. A step or program file saved by an earlier Dew with other fields is refused as it is read, naming
+  them. It loaded before, then was refused for the jaxlib it was built with.
 - `dew.GpuFacts` no longer states `bundles`, the thread counts of Pallas Mosaic GPU launches, which no kernel
   of Dew's makes, and `dew.nn.kernels.targets` no longer names them (`register_bundles`, `MMA`, `WGMMA` and
   their variants). A GPU's clocks, memories and instruction facts are as they were.

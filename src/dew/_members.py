@@ -162,8 +162,8 @@ def member_schema(member: type | Callable[..., Configured]) -> MemberSchema:
 
 
 def member_fields(member: type | Callable[..., Configured]) -> Iterator[tuple[str, Configured, Annotation]]:
-    """Each field `_member_flags` flags (`member_schema`): its name, its default, made (`dataclasses.MISSING`
-    for none), and its annotation."""
+    """Each of `member`'s fields (`member_schema`): its name, its default, made (`dataclasses.MISSING` for
+    none), and its annotation."""
     for name, (annotation, given) in member_schema(member).items():
         if isinstance(given, dataclasses.Field):
             default = given.default_factory() if callable(given.default_factory) else given.default

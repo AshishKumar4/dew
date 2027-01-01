@@ -122,18 +122,14 @@ FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation",
 FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs", "dew.nn.kernels")}
 
 # A launch's base, its derivations, its kernels' naming, Dew's program runner and a step's lowering load no
-# kernel certification (`report`: a launch's kernels compiled alone), no reader of their binaries
-# (`assembled`), and no opt-in tuning run (`tuning_run`), each loaded where a launch is certified, a binary is
-# read or a run is tuned: an edit to any re-runs none of a model's tests.
+# kernel certification (`report`: a launch's kernels compiled alone) and no reader of their binaries
+# (`assembled`), each loaded where a launch is certified or a binary is read: an edit to either re-runs none
+# of a model's tests.
 FOREIGN |= dict.fromkeys(("dew.nn.kernels.tuning", "dew.nn.kernels.options",
                           "dew.nn.kernels.refusals", "dew.nn.kernels.compiling",
                           "dew.nn.kernels.launch_names", "dew.nn.kernels.lowered",
                           "dew.training._lowering"),
-                         ("dew.nn.kernels.report", "dew.nn.kernels.assembled",
-                          "dew.nn.kernels.tuning_run"))
-# The opt-in tuner loads no binary reader until a GPU candidate's binaries are read: a server settling its
-# picks (`serving.resident_formats`) or a CPU run tunes nothing that reads one.
-FOREIGN |= {"dew.nn.kernels.tuning_run": ("dew.nn.kernels.assembled",)}
+                         ("dew.nn.kernels.report", "dew.nn.kernels.assembled"))
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).
@@ -158,14 +154,14 @@ print(json.dumps(sorted(sys.modules)))
             if name in foreign or name.startswith(tuple(f"{prefix}." for prefix in foreign))] == []
 
 
-def test_dews_launches_and_their_tuning_import_no_other_librarys_launch_base():
-    """`import dew` and a launch's whole machinery, its base, its stored picks, its tuner and the fla port's
-    launches, import no tokamax: Dew's launches are its own (`tuning.KernelOp`), and `import dew` makes no
-    JAX user context of another library's (row 21789)."""
+def test_dews_launches_import_no_other_librarys_launch_base():
+    """`import dew` and a launch's whole machinery, its base and the fla port's launches, import no tokamax:
+    Dew's launches are its own (`tuning.KernelOp`), and `import dew` makes no JAX user context of another
+    library's (row 21789)."""
     script = """
 import json, sys
 import dew
-from dew.nn.kernels import fla_gdn, fla_kda, pick_store, tuning_run
+from dew.nn.kernels import fla_gdn, fla_kda, tuning
 print(json.dumps(sorted(name for name in sys.modules if name.split(".")[0] == "tokamax")))
 """
     run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,

@@ -1017,13 +1017,7 @@ def _check_mhc_stream_mix_tp_layout(rng) -> None:
     from dew.nn.kernels import refusals
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.norm_swiglu import (
-        BlendPlan,
-        StreamMixPlan,
-        blend_kernel,
-        memory_blend,
-        stream_mix_kernel,
-    )
+    from dew.nn.kernels.norm_swiglu import MixPlan, blend_kernel, memory_blend, stream_mix_kernel
     from dew.nn.sharding import RESIDUAL
     from dew.telemetry.instrumentation import declined_launches
     from dew.training import MeshSpec
@@ -1042,7 +1036,7 @@ def _check_mhc_stream_mix_tp_layout(rng) -> None:
         s_spec = jax.ShapeDtypeStruct((b, s, hc, width), jnp.bfloat16,
                                       sharding=NamedSharding(b4, P("fsdp", None, None, "tensor")))
         chosen_mix, mix_plan = stream_mix_kernel("auto", s_spec, c_spec, p_spec, o_spec, axes=RESIDUAL)
-        assert chosen_mix == "rime" and isinstance(mix_plan, StreamMixPlan) and mix_plan.feat_split, (
+        assert chosen_mix == "rime" and isinstance(mix_plan, MixPlan) and mix_plan.feat_split, (
             chosen_mix, mix_plan)
         lowered = jax.jit(jax.value_and_grad(_mhc_mix_loss, argnums=(0, 1, 2, 3), has_aux=True)).trace(
             p_spec, c_spec, o_spec, s_spec).lower()
@@ -1056,7 +1050,7 @@ def _check_mhc_stream_mix_tp_layout(rng) -> None:
     def blend_loss(lanes, mixing, rate, total):
         chosen_b, b_plan = blend_kernel("auto", lanes, mixing, rate, total, axes=RESIDUAL)
         if chosen_b == "rime":
-            assert isinstance(b_plan, BlendPlan) and b_plan.feat_split, b_plan
+            assert isinstance(b_plan, MixPlan) and b_plan.feat_split, b_plan
             y = memory_blend(lanes, mixing, rate, total, _portable_blend, plan=b_plan)
         else:
             y = _portable_blend(lanes, mixing, rate, total)

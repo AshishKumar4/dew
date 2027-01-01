@@ -291,9 +291,9 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None, *, fresh: 
     (`Checkpoints.standing`'s scope) until the scope closes, as a fit closes it once placed
     (`Trainer._started_fit`). Nested readers borrow that scope and its choice. Entered and left within its
     owner's hold, the owner's work alone let in (`selecting`: `Trainer._fit`, `Trainer.place`;
-    `TrainerConfig.read_resume`; a fit closes it as it starts within one, `scope_closed`), so the scope is
-    taken, published with what lets it go, and let go whole however its owner ends (the review of the swept
-    reads' fix)."""
+    `TrainerConfig.read_resume`; a fit closes it as it starts within one, `interrupts_let_within`), so the
+    scope is taken, published with what lets it go, and let go whole however its owner ends (the review of the
+    swept reads' fix)."""
     from dew.checkpoints import _local  # Which reads this module's step headers.
 
     if (reading := checkpoints._reading_resume) is not None:
@@ -322,12 +322,6 @@ def selecting[T](checkpoints: Checkpoints | None, work: Callable[[contextlib.Exi
             return let(lambda: work(scope))
     with interrupts_held_but() as let, chose(checkpoints, fresh=fresh) as (scope, _):
         return let(lambda: work(scope))
-
-
-def scope_closed[T](scope: contextlib.ExitStack, work: Callable[[], T]) -> T:
-    """`work` let in, then `scope` closed held, as a fit closes its resume's choice at its start (`chose`)."""
-    with interrupts_held_but() as let, scope:
-        return let(work)
 
 
 def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:

@@ -99,8 +99,8 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     map holds manual too, every operand replicated over them (a data axis beside an Explicit tensor one, row
     17871). A mesh axis splitting both, the rows' alone (`ragged_placement`'s rule: an axis places the first
     dimension it splits), the columns gathered along it. The rows' columns split under a prologue only
-    where it computes each device's share of them from that share alone (`_prologue_follows`: a cast, a
-    scale a column, declared column-local), its sides along them split alike. None where no such
+    where it computes each device's share of them from that share alone (a cast, a scale a
+    column, declared column-local), its sides along them split alike. None where no such
     split holds (the call whole, its contracted rows or tables split, another split; a prologue reading the
     rows' columns whole) or no cell computes the translated logical hook, or a device's columns hold no whole
     cells of it (`locality.resolve_local_hook`: a hook needing its whole output, or one reading 32-column
@@ -487,7 +487,7 @@ def _prologue_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_
     """The kernel a kernel gradient with `prologue` on its rows runs on, where it is the launch its plain
     product runs on (`grouped_matmul.GROUPED`'s choice, read without reporting it: `selection.selected`),
     each the call `_gemm_t` makes of it (`grouped_matmul.tgmm_call`), and forms them once there: its tile one
-    column tile of the gradient (`_formed_once`). Elsewhere (a launch taking no prologue on its kernel
+    column tile of the gradient. Elsewhere (a launch taking no prologue on its kernel
     gradient; a gradient wider than its tile) the rows are formed by XLA and the product is the plain one's
     (`_kernel_gradient`), never XLA's program of the whole product: None."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
@@ -530,7 +530,7 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     `lhs_dtype`'s and `rhs_dtype`'s: where the product is fp32's and asked whole above the default precision,
     which the families' tensor cores multiply only in TF32, each operand's bf16 parts
     (`product.bf16_part_count`: derived via `error.product_precision` for fp32, `product.parts` for 16-bit),
-    each pair's product exact and their sums fp32's (`TermPlan`); None where the product is the operands'
+    each pair's product exact and their sums fp32's; None where the product is the operands'
     own (a 16-bit one's, an fp32 one at the default precision TF32's, a declared algorithm's a portable
     route's)."""
     if (product_dtype(lhs_dtype, rhs_dtype) != jnp.float32
@@ -543,8 +543,7 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
 class Beside(NamedTuple):
     """`rows` (`[rows, depth]`) by `matrices` side by side (`gemm`'s `beside`, each `[depth, width]`, one
     output each in `out_dtype`) as `gemm` binds them, a dense call's (`beside`): its grouped case
-    (`grouped_matmul.grouped_case`), the one candidate `side_by_side`'s route, its pin's check and
-    `beside_pays`' price read.
+    (`grouped_matmul.grouped_case`), which `side_by_side`'s route and its pin's check read.
     The operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
     automatic mesh axis splits them; a device's own rows where the caller maps them per shard)."""
 

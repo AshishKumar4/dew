@@ -26,7 +26,7 @@ import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache, newton_schulz
-from dew._devices import cuda_lowering, deviceless
+from dew._devices import cuda_lowering
 from dew._records import scoped
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
@@ -65,7 +65,7 @@ from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import Count, TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
-from dew.training._lowering import Routed, kernel_report, routed
+from dew.training._lowering import kernel_report, routed
 from dew.training._windows import window_shapes
 from dew.training.ahead import stepping_whole, whole_steps
 from dew.training.candidate import Candidate
@@ -182,11 +182,11 @@ class RunShape:
 class StepSettings[LossT, EffectsT]:
     """What a run states of the step it compiles, as its trainer holds it when it compiles
     (`Trainer._settings`): its objective, its optimizer once built (`optimizer`), its layout and device
-    mesh, the steps a commit pools (`accumulation`), a custom step, its loss scaler, DiLoCo, whether it
-    tunes its kernels, its inspection, the microbatches a pipelined step feeds, whether its steps record
-    what they read, the CUDA generation its first step lowers for in place of compiling it (`lower_for`),
-    where a CPU-owned run keeps its state (`state_mesh`, the device mesh otherwise) and whether its steps skip
-    one that is not finite (`skip_nonfinite`)."""
+    mesh, the steps a commit pools (`accumulation`), a custom step, its loss scaler, DiLoCo, its inspection,
+    the microbatches a pipelined step feeds, whether its steps record what they read, the CUDA generation its
+    first step lowers for in place of compiling it (`lower_for`), where a CPU-owned run keeps its state
+    (`state_mesh`, the device mesh otherwise) and whether its steps skip one that is not finite
+    (`skip_nonfinite`)."""
 
     objective: Objective[LossT, EffectsT]
     built_optimizer: optax.GradientTransformation | None
@@ -196,7 +196,6 @@ class StepSettings[LossT, EffectsT]:
     step: Callable | None
     dynamic_scale: bool
     diloco: DiLoCo | None
-    tune_kernels: bool
     inspection: Inspection | None
     microbatches: int
     record: bool
@@ -295,7 +294,7 @@ where 4 kept none and each fit traced its ladder again."""
 
 
 class _Traced(NamedTuple):
-    """A kept step's trace (`_candidate`'s untuned one) and the routes its dispatches reported as it traced:
+    """A kept step's trace (`_candidate`'s) and the routes its dispatches reported as it traced:
     what lowers the step again, its routes reported over the new lowering (`kernel_report`)."""
 
     traced: jax.stages.Traced
@@ -348,12 +347,12 @@ def _bufferless(traced: _Traced) -> bool:
     return not calls_the_host(traced.traced.jaxpr.jaxpr)
 
 
-def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
+def _kept(key: Hashable, candidate: Candidate, traced: _Traced) -> None:
     """Keep `candidate` under `key` and its indexes, with its trace where keeping it keeps no device buffer
     (`_bufferless`), under `_KEEPING`, the oldest past `KEPT_CANDIDATES` let go."""
     _dropped(key)
     _LOWERABLE.pop(key, None)
-    lowerable = traced is not None and _bufferless(traced)
+    lowerable = _bufferless(traced)
     _CANDIDATES[key] = _Held(candidate, traced if lowerable else None)
     if (made := _MADE.get()) is not None:
         made.append((key, weakref.ref(candidate.lowered)))
@@ -612,7 +611,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
             with _KEEPING:
                 held_until_release(_KEPT)
                 _kept(key, saved, traced)
-        elif plan is not None and traced is not None and _bufferless(traced):
+        elif plan is not None and _bufferless(traced):
             plan[key] = _replay(saved, traced)
 
     # Bind both companion lowerings to this reader's trainer. Cached candidates carry neither
@@ -726,12 +725,10 @@ def _rows_share(given: Batch) -> float:
 def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
                                 schedule: Schedule, placement, replicated, split: int, narrow: bool, *,
                                 mesh: Mesh | AbstractMesh | None = None,
-                                platforms: tuple[str, ...] | None = None) -> tuple[Candidate, _Traced | None]:
+                                platforms: tuple[str, ...] | None = None) -> tuple[Candidate, _Traced]:
     """The step reading `batch` in `split` microbatches, lowered at the objective's current rung, with what
-    the fit check holds beside it, and its trace with the routes it reported (`_Traced`), None where the run
-    tunes its launches. Each launch takes its derived config, but where the run measures configs
-    (`tune_kernels`), whose lowering settles them (`tune`). `mesh` and `platforms` lower it for other
-    devices, untuned (`lowered_for`)."""
+    the fit check holds beside it, and its trace with the routes it reported (`_Traced`). `mesh` and
+    `platforms` lower it for other devices (`lowered_for`)."""
     settings = stepping.settings
     micro = microbatch_shapes(batch, split)
     shapes, copies, prepared, _, once = prepared_for(stepping, state, micro, schedule, split, narrow)
@@ -805,26 +802,9 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         programs[:] = [made.jaxpr.jaxpr.replace()]
         return made
 
-    lower = Routed(functools.partial(
-        lambda *arguments: noted(lambda: kept_trace(*arguments).lower(lowering_platforms=platforms)),
-        *step_args))
-    mode = "off"
-    if settings.tune_kernels:
-        from dew.nn.kernels.tuning_run import tuning_mode
-
-        mode = tuning_mode(physical=mesh is None and platforms is None and isinstance(replicated.mesh, Mesh)
-                           and not deviceless(replicated.mesh.devices.flat[0]))
-    traced = None
-    if mode != "off":
-        from dew.nn.kernels.tuning_run import tune
-
-        lowered, kernels = tune(lower, measure=mode == "physical"), lower.report()
-    else:
-        # The tuner is off: each launch takes its derived config, nothing settled or read.
-        made, found = routed(lambda: noted(lambda: kept_trace(*step_args)))
-        lowered = made.lower(lowering_platforms=platforms)
-        kernels = kernel_report(found, lowered)
-        traced = _Traced(made, tuple(found))
+    made, found = routed(lambda: noted(lambda: kept_trace(*step_args)))
+    lowered = made.lower(lowering_platforms=platforms)
+    kernels = kernel_report(found, lowered)
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
                           prepare=None if preparing is None else lambda: preparing,
@@ -834,7 +814,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
                           traced=programs[-1] if programs else None, share=_rows_share(given),
                           prepare_signature=((prep_micro_aval, prep_admitted_aval)
                                              if prepares_apart else None))
-    return candidate, traced
+    return candidate, _Traced(made, tuple(found))
 
 
 class _Noted(NamedTuple):

@@ -1312,43 +1312,6 @@ def architecture_flow_figure():
     drawn("architecture-flow", label, (760, 468), parts, wide, flows=range(6))
 
 
-def architecture_template_figure():
-    """A kernel template's layers, and an attention forward call through them."""
-    label = ("A template's layers, top deciding: choice derives one config from device facts; the mainloop "
-             "orders the bundle's steps; the toolkit's Family is an issuer and a transport, its bundles "
-             "WGMMA, FED, Mma, MmaFed, RINGS, PAIR and CHUNKS; then structure, hooks and the algebra. An "
-             "attention forward call goes from attention_route through MosaicForward.derived, bundles.of, "
-             "the launch and each consumer's walk.")
-    parts = [
-        ("choice: Template.derived", ["one config from device facts, or none"], "dew", (16, 34, 400, 62), 0),
-        ("mainloop", ["the order of the bundle's steps"], "dew", (16, 104, 400, 62), 1),
-        ("toolkit: Family = Issuer + Transport", ["products, waits, walks, rings, roles;",
-                                                  "WGMMA, FED, Mma, MmaFed, RINGS, PAIR, CHUNKS"], "dew",
-         (16, 174, 400, 81), 2),
-        ("structure", ["block lists, groups, chunks, pages"], "plain", (16, 263, 400, 62), 3),
-        ("hooks", ["score, mask and output callables"], "plain", (16, 333, 400, 62), 4),
-        ("algebra", ["init, step, merge, finish on tiles"], "dew", (16, 403, 400, 62), 5),
-        ("attention_route.attend", ["selector: mosaic, triton, portable"], "plain", (440, 34, 304, 62), 6),
-        ("MosaicForward.derived", ["choice: tiles, stages, consumers"], "plain", (440, 112, 304, 62), 7),
-        ("bundles.of(target)", ["toolkit: WGMMA on an H100"], "plain", (440, 190, 304, 62), 8),
-        ("_launched", ["mainloop: roles and the kernel"], "plain", (440, 268, 304, 62), 9),
-        ("each consumer's walk", ["algebra: plain_step, merge, finish"], "plain", (440, 346, 304, 62), 10),
-    ]
-    layers, call = "LAYERS, TOP DECIDES", "AN ATTENTION FORWARD CALL"
-    recurrence = "The recurrence takes the same path on the same bundles."
-
-    def wide(svg: Figure) -> None:
-        svg.text(16, 22, layers, size=11, weight=600, color="muted")
-        svg.text(440, 22, call, size=11, weight=600, color="muted")
-        for k in range(1, 5):
-            svg.arrow(592, 34 + 78 * k - 16, 592, 34 + 78 * k - 2)
-        svg.text(440, 440, recurrence, size=12, color="muted")
-
-    # The layers are a stack, no arrow between them; the call steps from one to the next.
-    drawn("architecture-template", label, (760, 481), parts, wide, note=[recurrence], flows=range(6, 10),
-          headings={0: layers, 6: call})
-
-
 def architecture_cost_figure():
     """One cost vocabulary, two schedules."""
     label = ("One cost vocabulary, two schedules. Rime's Work counts tensor-core FLOPs, fp32 "
@@ -1918,7 +1881,6 @@ FIGURES = {"mesh": mesh_figure, "training-loop": training_step_figure, "data-pip
            "pretrained-round-trip": pretrained_round_trip_figure, "jepa-step": jepa_step_figure,
            "lm-next-token": lm_next_token_figure, "agent-episode": agent_episode_figure,
            "agent-lanes": agent_lanes_figure, "architecture-flow": architecture_flow_figure,
-           "architecture-template": architecture_template_figure,
            "architecture-cost": architecture_cost_figure,
            "world-loop": world_loop_figure, "world-rssm": world_rssm_figure,
            "world-imagine": world_imagine_figure, "world-shortcut": world_shortcut_figure,

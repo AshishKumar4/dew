@@ -161,8 +161,9 @@ def interrupts_held_but() -> Iterator[Letting]:
         yield let
 
 
-def interrupts_let_within[T](context: contextlib.AbstractContextManager[bool | None],
-                             work: Callable[[], T]) -> T:
+def interrupts_let_within[T](
+        context: contextlib.AbstractContextManager[bool | None] | contextlib.ExitStack[bool | None],
+        work: Callable[[], T]) -> T:
     """`work()` within `context` (a lock, or a setting put back), entered and left with interrupts held, so
     none leaves this thread in a context half set or half put back, or a lock taken for ever; one landing in
     `work` lands as it would around the call: let in, or kept where an enclosing hold keeps it. A call, not a

@@ -35,7 +35,6 @@ class _Pending:
     describe: Callable[["KernelContext"], str]
     op: str
     config: Hashable
-    padded: Callable[[], float | None]
     digest: str | None = None
     source: Callable[[], frozenset[str] | None] = lambda: None
     hooked: bool = False
@@ -102,7 +101,7 @@ def launching(op, arguments: "BoundArguments", config: Hashable) -> Iterator[boo
     hooks = hooked(op, arguments)
     pending = _Pending(
         lambda context: _identity(op, arguments, generation.gpu_target(), context=context),
-        type(op).__name__, config, lambda: op.padded(arguments, config), hooked=hooks,
+        type(op).__name__, config, hooked=hooks,
         source=lambda: op_provenance(op, arguments.arguments))
     with _records.scoped(_TRACING, pending):
         yield hooks
@@ -237,9 +236,8 @@ def launch_digest() -> str | None:
         return None
     if pending.digest is None:
         digest = _digest(pending.signature)
-        launch = Launch(pending.identity, pending.op, pending.config, pending.padded(),
-                        context=pending.context, provenance=pending.provenance,
-                        shared=pending.shared_identity)
+        launch = Launch(pending.identity, pending.op, pending.config, context=pending.context,
+                        provenance=pending.provenance, shared=pending.shared_identity)
         with guarded():
             _LAUNCHES.setdefault(digest, launch)
         pending.digest = digest

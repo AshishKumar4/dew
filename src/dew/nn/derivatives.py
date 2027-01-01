@@ -1113,7 +1113,7 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     (a custom derivative's `nondiff_argnums`, arrays among them, which its rule takes as constants) bound in,
     so a constant still splits where it is known; a call of no array, `function` itself. A rule `saving`
     residuals is marked so (`marked`). A value of its arguments (`_BoundSpan`), not a closure: a lowering
-    keyed by a hook of it holds, and a worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
+    keyed by a hook of it holds, and a worker process takes it (`dew.nn.kernels.lowering_workers`)."""
     return _BoundSpan(kind, function, _static_places(static), saving)
 
 
@@ -1708,8 +1708,8 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
     """A marked span's program, its outputs' structure and its known zeros (`returned`, which `trace()` fills
     as it traces): held at `key` (`_SPANS`) with the facts its trace read while each answers alike, those
     read again wherever it is taken (`_cache.holding`, as every held trace of Dew's), its trace's
-    routes and launches reported again there (`Recorded.replay`: a held SwiGLU span's route and Pallas launch
-    reach the kernel report and the tuner, row 11002); traced afresh, as it is, where no key holds it
+    routes and launches reported again there (`Recorded.replay`: a held span's route and its Pallas launch
+    reach the kernel report, row 11002); traced afresh, as it is, where no key holds it
     (`_span_key`), and recorded afresh at each call where its program may not be held (`_holdable`, held as
     None)."""
     if key is None:
@@ -1756,8 +1756,8 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     enclosing trace among its reads) or within a launch's trace, whose span is traced at every call."""
     unestablished, library_fn, stated, options, refusals, *_ = _span_key_deps()
     if refusals.launch_tracing() or any(variable.get() is not None for variable in _cache.UNHELD):
-        # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds
-        # (`tuning.lowered_once`); keyed here, its pending launch would miss at every launch and pin its
+        # Within a launch's trace (a Pallas kernel's body): the launch's own, which its held trace holds;
+        # keyed here, its pending launch would miss at every launch and pin its
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
         # launch's body, this span within it among its steps (a norm's activation glue recursed without end).
         return None

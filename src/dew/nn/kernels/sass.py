@@ -203,7 +203,7 @@ def moved_against(listing: str, registers: int) -> tuple[str, ...]:
     of its kernel launches with: an allocation (USETMAXREG's ALLOC or TRY_ALLOC, PTX's `setmaxnreg.inc`) to
     fewer, or a deallocation (`.dec`) to more, which PTX leaves undefined (ISA 9.7.21.5): a warp whose raise
     asks below its count may spin in its try for registers no warp gives back. Each warp of a template's
-    kernel moves once, from the entry (`handoffs.Schedule.run`), so its launch's count is each move's
+    kernel moves once, from the entry, so its launch's count is each move's
     start."""
     moves = ((kind, int(count, 0)) for kind, count in _RECONFIGURED.findall(listing))
     return tuple(f"a setmaxnreg.{'dec' if kind == 'DEALLOC' else 'inc'} to {count} registers from the "

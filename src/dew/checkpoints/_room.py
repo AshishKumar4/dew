@@ -405,16 +405,15 @@ def deletion_settled(checkpoints: Checkpoints) -> None:
         checkpoints._deleting = None
 
 
-def maintained(checkpoints: Checkpoints, phase: str, failed: Exception, *, seam: bool = True,
+def maintained(checkpoints: Checkpoints, phase: str, failed: Exception, *,
                program: bool = False) -> None:
     """A failure of the checkpoints' upkeep of their directory (`phase`: a failed save's clearing, a step
     deleted for room, a projection's cut or its deletion, the run's retention planned anew), which every
     process met alike past the upkeep's agreement: one of its storage (`agreed_fault`) said, the run going on,
     the upkeep tried again at a later save; any other raised on every process, the program's own code's
-    (`program`) whatever it raised, and, where the upkeep is no storage seam (`seam`, `faulted`), any that
-    names no `OSError` (row 21655: a clearing or a deletion that failed on a filesystem as broken as the save
-    found it ended the run)."""
-    fault = agreed_fault(checkpoints, failed, 0, seam, program=program)
+    (`program`) whatever it raised (row 21655: a clearing or a deletion that failed on a filesystem as broken
+    as the save found it ended the run)."""
+    fault = agreed_fault(checkpoints, failed, 0, program=program)
     assert fault is not None, "an upkeep's failure is a fault every process heard"
     _log.warning("%s in %s failed %s, and the run goes on", phase, checkpoints.directory, fault.said())
 

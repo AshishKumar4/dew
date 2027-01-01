@@ -86,7 +86,6 @@ class _Launch(tuning.Relieved[Tiles]):
     blocks, and its tiles (`_picks`)."""
 
     config_cls: ClassVar[type[Tiles]] = Tiles
-    calibration_family: ClassVar[str | None] = "recurrence"
 
     def relief(self, ba, config: Tiles) -> tuple[Tiles, ...]:
         del ba
@@ -467,8 +466,6 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
 @dataclasses.dataclass(frozen=True)
 class ChunkLocalCumsum(_Launch):
     """`recurrence.cumulated`'s launch (tuning.KernelOp), fla's `chunk_local_cumsum`."""
-
-    revision: int = 3
 
     NAME = "cumulated"
     KEYS, VALUES = None, None

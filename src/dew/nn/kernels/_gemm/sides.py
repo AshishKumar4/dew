@@ -227,7 +227,7 @@ def gradient_side(axes: Sequence[str | None]) -> GradientSideDescriptor:
 
 def gradient_sides(sides: tuple[Side, ...]) -> tuple[tuple, tuple]:
     """A kernel gradient's epilogue's side operands (`gemm.gemm_t`'s `Hook` sides, each on some of
-    `GRADIENT_AXES` in their order, a dimension each, as `mosaic_tgmm.tgmm` reads its tile's): their arrays
+    `GRADIENT_AXES` in their order, a dimension each, as the launch reads its tile's): their arrays
     and axes; refused (`ValueError`) on any other axes."""
     for side in sides:
         axes = tuple(side.axes)

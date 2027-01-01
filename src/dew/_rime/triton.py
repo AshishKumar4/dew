@@ -17,7 +17,7 @@ from dew.nn import programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import kernel_names, targets
 
-_FORMS = {**dict.fromkeys(op_work.APPROXIMATED, facts.Work(exponentials=1)),
+_FORMS = {**dict.fromkeys(op_work.SPECIAL_FUNCTIONS, facts.Work(exponentials=1)),
           correctly_rounded_divide_p: facts.IEEE_DIVISION}
 
 
@@ -33,7 +33,7 @@ def _words(var, threads: int) -> int:
 def _tile(body: jcore.Jaxpr, target: targets.GpuTarget, threads: int,
           refs: Mapping[core.Atom, int]) -> tuple[facts.Work, int] | None:
     """One program's arithmetic and peak live words. Static scans issue their body once per
-    iteration. A data-dependent trip count or branch gives the sweep no analytical rank."""
+    iteration. A data-dependent trip count or branch has no analytical price."""
     flat, _, _ = programs.flattened(body)
     live = {var for var in flat.outvars if programs.computed(var)}
     words = peak = sum(_words(var, threads) for var in live)

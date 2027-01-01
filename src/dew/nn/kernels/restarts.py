@@ -350,8 +350,7 @@ kept, and which devices a process sees, which a call's own placement states."""
 def _context() -> list:
     """What a trace here reads of its thread (`options.trace_context`), as every process states it: every
     setting of JAX's but `_APART`, those it keys no trace on among them (a lowering reads some); the states
-    JAX and Dew key a trace on, each by its name (`_cache.Carried.traced`), but the count of picks changed,
-    which no other process shares (`tuning.picks_held` says which are held); a judge's; the mesh; the
+    JAX and Dew key a trace on, each by its name (`_cache.Carried.traced`); a judge's; the mesh; the
     parameters' placement; and every context variable set, by its name. Those read only as facts are no
     part of it (`trace_context`'s `facts_apart`, `_cache.fact_contexts`): a record holds the facts its trace
     read for the next process to ask again (`facts_told`), so a program reading none of a server's
@@ -360,7 +359,7 @@ def _context() -> list:
 
     _, mesh, placement, variables, *rest = trace_context(facts_apart=True)
     settings = {name: value for name, value in jax.config.values.items() if name not in _APART}
-    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES, *_cache.fact_contexts()), mesh,
+    return [settings, _cache.carried().traced(*_cache.fact_contexts()), mesh,
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 
@@ -407,15 +406,15 @@ def _static(program: "OuterProgram", args: tuple, kwargs: dict, *, here: bool) -
                           f"a call of {program.called}", installed=True, own=False, here=here)
 
 
-def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool) -> "Restart":
+def place(program: "OuterProgram", args: tuple, kwargs: dict) -> "Restart":
     """Where a call of `program` is kept for the next process, under what its trace is keyed by here
     (`OuterProgram.key_of`) and the code that traces it: Dew's whole package and the releases it runs on. A
     call on this process's own devices is one with another process's on its own, as each process of a run may
     serve by itself. Unnamed (`Restart.key`), and lowered as it is traced, where a value of the call's is the
     user's own code, or one no statement names; for one that a mesh over several places and nothing of its
     own does, which names no process it runs on; and where JAX reads a program's executables over several
-    processes unagreed. Named and kept nowhere (`Restart.kept`) where JAX keeps no executables here either,
-    in a run that `measured` the launches of its traces, and for another target than this process's own
+    processes unagreed. Named and kept nowhere (`Restart.kept`) where JAX keeps no executables here either
+    and for another target than this process's own
     (`generation.assumption`: a build compiled ahead for it), which lowers through the export that target's
     process lowers, so the program a file hands it is the very module it looks for."""
     from .options import compiler_policy, unlaid
@@ -454,7 +453,7 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         _log.info("%s is traced again by each process: %s", program.called, str(unstated))
         return restart
     return dataclasses.replace(
-        restart, kept=None if measured or generation.assumption() is not None else kept_here(),
+        restart, kept=None if generation.assumption() is not None else kept_here(),
         key=_records.digest([call, _code.whole_digest(), releases, generation.target_key(own),
                              " ".join(generation.target_flags(device=own))]))
 

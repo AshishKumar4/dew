@@ -264,8 +264,8 @@ def recurrence_output(x):
 
 def recomputed_memory() -> bool:
     """Whether the layers traced here recompute the delta rule's memory in their backward (`RECOMPUTED`): the
-    port's rule and the portable math's walk keep it or form it again by it (`recurrence_chunk._blocked_rule`,
-    `_walk_once`)."""
+    port's rule and the portable math's walk keep it or form it again by it
+    (`recurrence_chunk._blocked_rule`)."""
     return Residual.DELTA_MEMORY in (RECOMPUTED.value or ())
 
 

@@ -1438,8 +1438,8 @@ def cumulative(primitive: jcore.Primitive) -> bool:
 
 def manual_spec(shape: Sequence[int], dtype, manual: jax_core.ManualAxisType,
                 held: jax.sharding.AbstractMesh, *, weak_type: bool) -> jax.ShapeDtypeStruct:
-    """An operand's spec of `shape`, `dtype` and `weak_type`, which a kernel's name reads
-    (`tuning.lowered_once`), as a map's body types it: of the manual axis type `manual`
+    """An operand's spec of `shape`, `dtype` and `weak_type`, which a kernel's name reads,
+    as a map's body types it: of the manual axis type `manual`
     (the manual axes of the map's mesh `held` it varies over, is reduced or unreduced along, which its type
     names); the plain spec where it is of none. The one construction of an operand a certification types as
     its call's map did (`report.lowered_launch`; `tuning.KernelOp.lowering`, `lowering_workers._Array`)."""
@@ -1494,7 +1494,7 @@ def meshless[T](work: Callable[[], T], mesh: jax.sharding.Mesh | None = None, *,
     set on it takes it (`jax.set_mesh`: its jits record it as theirs). `jax.set_mesh` does the mesh's swaps
     but refuses to run under a trace. Each of `within` makes a block that `work` runs in too, made and entered
     in its order once the meshes are swapped (a GPU target named against the facts of no mesh,
-    `generation.unplaced`'s; a placement's abstract mesh and assumed target, `tuning_run`'s).
+    `generation.unplaced`'s; a placement's abstract mesh and assumed target).
 
     A call, not a block: the meshes and axes are swapped and `within` entered with interrupts held, and all
     of it put back with them held (`dew._interrupts.interrupts_let_within`), so none leaves this thread
