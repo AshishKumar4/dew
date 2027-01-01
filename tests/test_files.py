@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from process_support import an_interrupt_at
+from tool_support import descriptors
 
 from dew._files import replaced, staged, swapped, write_atomically, written_once
 
@@ -178,10 +179,10 @@ def test_an_interrupt_at_each_point_of_an_atomic_write_leaves_no_descriptor_and_
     landing = 0
     while True:
         target.write_text("old")
-        opened = set(os.listdir("/proc/self/fd"))
+        opened = descriptors()
         with an_interrupt_at(landing, *functions) as calls, contextlib.suppress(KeyboardInterrupt):
             _files.write_atomically(target, "new")
-        assert set(os.listdir("/proc/self/fd")) <= opened, landing
+        assert not descriptors() - opened, landing
         assert [path.name for path in tmp_path.iterdir()] == [target.name], landing
         assert target.read_text() in ("old", "new"), landing
         if calls[0] <= landing:

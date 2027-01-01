@@ -159,8 +159,9 @@ def test_a_corpus_in_memory_starts_a_loading_worker_only_where_one_has_room_for_
 
     import numpy as np
 
-    from dew.data import DataPartition, Loading, Memory
+    from dew.data import Loading, Memory
     from dew.data.compile import compile
+    from dew.data.dataset import DataPartition
 
     rows = [{"x": np.full(2**20, index, np.uint8)} for index in range(64)]
     # Half a host's memory is its workers' budget (`Loading.resolved`).

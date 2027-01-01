@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from test_process_support import gone_within
+from tool_support import descriptors
 
 from dew._cleanup import attempted, end_group, owned_group, start, stop
 
@@ -118,7 +119,7 @@ def test_a_start_interrupted_before_its_command_runs_leaves_nothing_behind(tmp_p
 
     previous = signal.signal(signal.SIGALRM, interrupt)
     interrupted, survivors = 0, []
-    descriptors, held = len(os.listdir("/proc/self/fd")), lifelines()
+    opened, held = descriptors(), lifelines()
     try:
         for step in range(40):
             recorded = tmp_path / f"{step}.pid"
@@ -147,7 +148,7 @@ def test_a_start_interrupted_before_its_command_runs_leaves_nothing_behind(tmp_p
     while lifelines() > held and time.monotonic() < deadline:
         time.sleep(0.1)
     assert interrupted and not survivors
-    assert (len(os.listdir("/proc/self/fd")), lifelines()) == (descriptors, held)
+    assert (descriptors() - opened, lifelines()) == (set(), held)
 
 
 class Own(Exception):

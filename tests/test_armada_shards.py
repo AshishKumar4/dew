@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 import pytest
 from armada_support import TASK, cached, dealt, graded_exit, interpreter, loaded, task_argv, written
-from tool_support import load
+from tool_support import descriptors, load
 
 from dew.parity_stages import looks, staged_units
 
@@ -2170,7 +2170,7 @@ def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> N
             os.close(ctrl_w)
     assert meta.get("launch_failed") is True and meta.get("returncode") is None
 
-    before_fds = set(os.listdir("/proc/self/fd"))
+    before = descriptors()
     with monkeypatch.context() as mp:
         mp.setattr(
             shard_task.subprocess, "Popen",
@@ -2178,7 +2178,7 @@ def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> N
         )
         with pytest.raises(OSError):
             shard_task.ran(["true"], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0)
-    assert set(os.listdir("/proc/self/fd")) == before_fds
+    assert not descriptors() - before
 
     start_fail_dir = tmp_path / "reader-start-fail"
     start_fail_dir.mkdir()
@@ -2216,7 +2216,7 @@ def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> N
         with pytest.raises(RuntimeError):
             shard_task.ran(["true"], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0)
     assert not wrapper_pids
-    assert set(os.listdir("/proc/self/fd")) == before_fds
+    assert not descriptors() - before
 
     with monkeypatch.context() as mp:
         mp.setattr(shard_task.subprocess, "Popen", track_popen)
@@ -2230,7 +2230,7 @@ def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> N
     # `proc.stdout` pipe cannot be hidden by early GC.
     assert len(wrapper_pids) == 1 and _reaped(Path(f"/proc/{wrapper_pids[0]}/stat"))
     assert descendant_stat is not None and _reaped(descendant_stat)
-    assert set(os.listdir("/proc/self/fd")) == before_fds
+    assert not descriptors() - before
     assert isinstance(exc_info.value, RuntimeError)
 
 

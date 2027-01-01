@@ -1,6 +1,7 @@
 """Source-file loading for tools exercised by several test suites, git in a test's scratch repository, and a
 node session's side of a measurement window."""
 
+import contextlib
 import functools
 import os
 import runpy
@@ -23,6 +24,17 @@ def load(name: str, directory: str = "tools") -> ModuleType:
     """The repository's `directory/name.py` as the module `name_under_test`,
     registered before it runs so its dataclasses resolve their module (`reference_source.loaded`)."""
     return loaded(f"{name}_under_test", REPO_ROOT / directory / f"{name}.py")
+
+
+def descriptors() -> set[tuple[str, str]]:
+    """This process's open descriptors, each beside what it is open on. What a call left open is what these
+    hold past those before it: a count, or the numbers alone, also fall as the garbage of an earlier test
+    closes (row 21865), and hide a leak at a number that closing freed."""
+    found = set()
+    for number in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(FileNotFoundError):  # The listing's own, closed since.
+            found.add((number, os.readlink(f"/proc/self/fd/{number}")))
+    return found
 
 
 @functools.cache
