@@ -25,7 +25,7 @@ import math
 import re
 import types
 import typing
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from numbers import Real
 
 type JSON = None | bool | int | float | str | list['JSON'] | dict[str, 'JSON']
@@ -188,7 +188,7 @@ def optional[Given, Value](read: Callable[[Given, str], Value]
     return lambda value, key: None if value is None else read(value, key)
 
 
-def digest(value: object) -> str:
+def digest(value: JSON | Mapping | Sequence) -> str:
     """The sha256 of `value` as JSON, its mappings' keys in order: one value's alike in every process."""
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
