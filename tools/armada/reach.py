@@ -80,9 +80,9 @@ def reached(python: str, rows: list[tuple[str, str]], kept: Container[tuple[str,
     finally:
         os.chdir(here)
         ci.digests.built_input.cache_clear()
-    top = f"{ci.followed.CODE}{ci.followed.TOP}"
+    top, bound = f"{ci.followed.CODE}{ci.followed.TOP}", f"{ci.followed.CODE}{ci.followed.BIND}"
     deep = unread | {each[0] for each, items in moved.items()
-                     if not items or any(not item.endswith(top) for item in items)}
+                     if not items or any(not (item.endswith(top) or bound in item) for item in items)}
     module = {each[0] for each in moved} - deep
     unknown = {name for name, group in rows if last.get((name, group)) == []} - deep - module
     return {"files": sorted(deep), "module": sorted(module), "unknown": sorted(unknown)}

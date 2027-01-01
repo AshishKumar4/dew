@@ -1745,7 +1745,8 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
             raise ci.run_keys.Unread("dropped")
         return read(python, row_name, *rest, **named)
 
-    for tree, reading in ((DRAWS + "OTHER = True\n", read), (DRAWS, dropping)):  # a line the red draw ran
+    ran = "import os\n\n\n" + DRAWS  # a line the red draw ran: its import, before the draw fails
+    for tree, reading in ((ran, read), (DRAWS, dropping)):
         assert SITE_ROW in kept_rows(ci)
         with monkeypatch.context() as red:
             red.setenv("DEW_TEST_CACHE", "off")

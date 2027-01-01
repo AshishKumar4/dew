@@ -215,14 +215,14 @@ def prepared() -> "Reading":
         return tuple((texts[path], *digests.digested(files[path], path)) for path, _ in some)
 
     for each in _over_processes(made, [(path, "") for path in lacked.values()]):
-        digests.DIGESTS.update({text: digests.Digested(code, units) for text, code, units in each})
+        digests.DIGESTS.update({text: digests.Digested(*made) for text, *made in each})
     for text in digests.DIGESTS.keys() - texts.values():
         del digests.DIGESTS[text]
     if writes:
         keep()
     for path, text in texts.items():
         held = digests.DIGESTS[text]
-        reading.modules[path] = text if held.units is None else held.units
+        reading.modules[path] = text if held.units is None else digests.finished(os.path.abspath(path), text)
         reading.parts[f"{path}{ci.followed.CODE}{ci.followed.WHOLE}"] = held.code
     return reading
 

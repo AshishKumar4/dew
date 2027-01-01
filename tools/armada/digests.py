@@ -10,6 +10,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -212,11 +213,11 @@ def _locked(path: str, stamp: int) -> dict[str, str]:
 def unit(path: str, name: str) -> bytes:
     """The digest of unit `name` of code module `path`, which a run executed (followed.py's `code_unit`):
     a function outside any function, by its qualified name (a method's by its class's), its text whole, the
-    functions and classes nested in it among it; or the module's top level (`followed.TOP`), its text with
-    every such function's body left out but whether it is a generator, which a function value shows without
-    running it: its imports, its constants, its classes' bodies, and its functions' signatures, defaults
-    and decorators, which run as it is imported. Two functions of one name (a property's getter and setter,
-    a definition under each branch) are one unit. Positions and docstrings are none of it, as they are none
+    functions and classes nested in it among it; one name the top level binds (`followed.BIND`), the
+    statements binding it and every name they read in turn (`bindings`); every binding at once
+    (`followed.BOUND`); or the module's top level (`followed.TOP`), what importing it does beyond binding a
+    name (`bindings`). Two functions of one name (a property's getter and setter, a definition under each
+    branch) are one unit. Positions and docstrings are none of it, as they are none
     of the harness's own (`code_digest`), so moving code or rewording it reruns nothing (2026-12-25: a
     function's docstring, reworded, reran 901 test files whose runs only imported its module); a run that
     reads a module's text (a traceback, inspect) reads its file whole, which keys it whole, and one that
@@ -229,11 +230,13 @@ def unit(path: str, name: str) -> bytes:
 
 
 class Digested(NamedTuple):
-    """What one parse of a Python text tells (`digested`): the digest of its code whole (`code_digest`), and
-    each of its units' (`unit`), none where it does not compile."""
+    """What one parse of a Python text tells (`digested`): the digest of its code whole (`code_digest`), each
+    of its units' (`unit`), none where it does not compile, and each name its `from` imports take of a module,
+    which may be a submodule it loads (`submodule`): the import's level, its module and the name."""
 
     code: bytes
     units: dict[str, bytes] | None
+    imports: tuple[tuple[int, str, str], ...] = ()
 
 
 DIGESTS: dict[bytes, Digested] = {}
@@ -252,7 +255,7 @@ def table() -> dict[str, list]:
     (run_keys.py's `digest_table`, `read_tables`): by each text's digest, hex, its code's and its units',
     hex, None where it does not compile."""
     return {text.hex(): [held.code.hex(), None if held.units is None else
-                         {name: digest.hex() for name, digest in held.units.items()}]
+                         {name: digest.hex() for name, digest in held.units.items()}, list(held.imports)]
             for text, held in DIGESTS.items()}
 
 
@@ -260,9 +263,9 @@ def seeded(held: Mapping[str, Sequence]) -> int:
     """DIGESTS given what table `held` (`table`) holds of the texts they lack, each kept by its text's own
     digest, so an entry is read only for the very text it was made of: how many it added."""
     lacked = {text: made for text, made in held.items() if bytes.fromhex(text) not in DIGESTS}
-    for text, (code, units) in lacked.items():
+    for text, (code, units, imports) in lacked.items():
         DIGESTS[bytes.fromhex(text)] = Digested(bytes.fromhex(code), None if units is None else {
-            name: bytes.fromhex(digest) for name, digest in units.items()})
+            name: bytes.fromhex(digest) for name, digest in units.items()}, tuple(map(tuple, imports)))
     return len(lacked)
 
 
@@ -276,9 +279,49 @@ def of_file(path: str) -> tuple[bytes, Digested]:
 
 
 def units(path: str) -> dict[str, bytes] | bytes:
-    """Module `path`'s units' digests (`digested`): its text's digest where it does not compile."""
+    """Module `path`'s units' digests (`digested`): its text's digest where it does not compile. Its top level
+    holds too the modules its `from` imports load beside the one named (`submodules`), which its text alone
+    does not say."""
     text, held = of_file(path)
-    return text if held.units is None else held.units
+    return text if held.units is None else finished(os.path.abspath(path), text)
+
+
+@functools.lru_cache(maxsize=8192)
+def finished(path: str, text: bytes) -> dict[str, bytes]:
+    """Module `path`'s units (`digested`), its top level (`followed.TOP`) and every binding at once
+    (`followed.BOUND`) with the submodules its `from` imports load (`submodule`), read once a text and a
+    place."""
+    held = DIGESTS[text]
+    assert held.units is not None
+    loads = [list(each) for each in held.imports if submodule(path, *each)]
+    top = hashlib.sha256(held.units[followed.TOP] + json.dumps(loads).encode()).digest()
+    return {**held.units, followed.TOP: top,
+            followed.BOUND: hashlib.sha256(top + held.units[followed.BOUND]).digest()}
+
+
+ROOTS = ("src", "tests", "tools/armada", "")
+"""The checkout's directories an absolute import finds a module of the checkout in, as its tasks' sys.path puts
+them (Dew's source, the tests' helpers, the harness's own), before the environment's (`submodule`)."""
+
+
+def submodule(path: str, level: int, module: str, name: str) -> bool:
+    """Whether `from {level dots}{module} import {name}` in module `path` loads module `module.name`: where the
+    module named is a package holding a module or a package `name`, or one that cannot be found, which may. A
+    module file holds none: its names are its bindings."""
+    parts = [part for part in module.split(".") if part]
+    if level:
+        base = Path(path).parent
+        for _ in range(level - 1):
+            base = base.parent
+        places = [base.joinpath(*parts)]
+    else:
+        places = [Path(root, *parts) for root in ROOTS] + [Path(entry or ".", *parts) for entry in sys.path]
+    for place in places:
+        if place.with_suffix(".py").is_file():
+            return False
+        if place.is_dir():
+            return (place / f"{name}.py").is_file() or (place / name).is_dir() or any(place.glob(f"{name}.*.so"))
+    return True
 
 
 def digested(source: bytes, path: str) -> Digested:
@@ -313,9 +356,13 @@ def digested(source: bytes, path: str) -> Digested:
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
-    top = ast.dump(Hollow().visit(tree)) + json.dumps(shapes(code))
+    # What any function of it may bind again or read by name, before their bodies are left out.
+    declared = frozenset(name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names)
+    dynamic = any(isinstance(node, ast.Name) and node.id in followed.DYNAMIC for node in ast.walk(tree))
+    hollow = Hollow().visit(tree)
     units = {name: hashlib.sha256("\n".join(dumps).encode()).digest() for name, dumps in found.items()}
-    return Digested(whole, {**units, followed.TOP: hashlib.sha256(top.encode()).digest()})
+    top, bound, imports = bindings(hollow, shapes(code), declared, dynamic)
+    return Digested(whole, {**units, **bound, followed.TOP: top}, imports)
 
 
 def compiled(source: bytes, path: str) -> tuple[ast.Module, types.CodeType] | str:
@@ -341,6 +388,307 @@ def shapes(module: types.CodeType) -> list[list]:
                 found.append([const.co_qualname, const.co_flags if outer else list(const.co_cellvars)])
                 pending.append(const)
     return sorted(found, key=json.dumps)
+
+
+HOLDING = frozenset({
+    "functools.partial", "functools.cache", "functools.lru_cache", "functools.wraps", "functools.cached_property",
+    "functools.partialmethod", "operator.itemgetter", "operator.attrgetter", "operator.methodcaller",
+    "builtins.staticmethod", "builtins.classmethod", "builtins.property", "typing.TypeVar", "typing.ParamSpec",
+    "typing.TypeVarTuple", "typing.NewType", "typing.cast", "typing.overload", "typing.final", "dataclasses.field",
+    "enum.auto", "contextlib.contextmanager", "contextlib.asynccontextmanager", "abc.abstractmethod",
+    "types.SimpleNamespace", "jax.jit", "jax.custom_vjp", "jax.custom_jvp", "jax.named_call",
+})
+"""The callables whose call as a module is imported holds what it is given and runs none of it, nor changes it
+(a class decorator that gives its class methods, `total_ordering`, is not one): makers, wrappers and function
+decorators, whose operands may be any value (`_Purity.pure`)."""
+ANNOTATION_NAMES = re.compile(r"^(?:\s*(\w+)\s*\.)?\s*(\w+)")
+"""The names a dataclass reads of its module for an annotation given as text (dataclasses' `_is_type`: a
+`ClassVar` or an `InitVar`, and the module it is taken of)."""
+
+
+def _loads(node: ast.AST, annotations: bool) -> set[str]:
+    """The names `node` reads where it runs: its loads, its annotations' where they are evaluated or read, those
+    of an annotation given as text among them, as its evaluation reads them (`typing.get_type_hints`,
+    `inspect.get_annotations(eval_str=True)`), or, text no expression, as a dataclass reads it
+    (`ANNOTATION_NAMES`)."""
+    found, pending = set(), [node]
+    while pending:
+        each = pending.pop()
+        if isinstance(each, ast.Name) and isinstance(each.ctx, ast.Load):
+            found.add(each.id)
+        for field, value in ast.iter_fields(each):
+            if field in ("annotation", "returns"):
+                if not annotations:
+                    continue
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    try:
+                        pending.append(ast.parse(value.value, mode="eval"))
+                    except SyntaxError:
+                        if (named := ANNOTATION_NAMES.match(value.value)) is not None:
+                            found.update(name for name in named.groups() if name)
+            pending.extend(item for item in (value if isinstance(value, list) else [value])
+                           if isinstance(item, ast.AST))
+    return found
+
+
+def _bound(statement: ast.stmt) -> set[str]:
+    """The names `statement` binds at the top level, a compound statement's throughout."""
+    names = set()
+    for node in [statement, *(ast.walk(statement) if not isinstance(
+            statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else ())]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
+        elif isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
+            names.add(node.name.id)
+    return names
+
+
+def _digest(value: object) -> bytes:
+    return hashlib.sha256(json.dumps(value).encode()).digest()
+
+
+OPERATING = (ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Subscript, ast.Slice, ast.IfExp, ast.JoinedStr,
+             ast.FormattedValue, ast.Starred)
+"""The expressions that run their operands' methods (an operator's, `__getitem__`, `__bool__`, `__format__`, an
+unpacking's `__iter__`)."""
+
+
+class _Purity:
+    """Which expressions of a module's top level make a value and do nothing else, by the names its imports give and
+    those it binds itself (`hollow`): a call of `HOLDING`'s on any such operands (one that takes its operands'
+    values, `re.compile`'s, `int`'s, may raise on them, which ends the module's import: the top level's), what
+    `OPERATING` runs on inert ones (`inert`), a set's elements and a mapping's keys inert (each is hashed),
+    a tuple or a list of such values, and a lambda of such defaults. A read of an attribute may run any code (a
+    property, a module's `__getattr__`), and is the top level's. A name the module binds more than once, or any
+    function of it declares `global` (`rebound`), or any name at all where the module reads its namespace by name
+    (`followed.DYNAMIC`), names no import and no builtin: a call of it is the top level's."""
+
+    def __init__(self, hollow: ast.Module, declared: frozenset[str], dynamic: bool) -> None:
+        self.origins: dict[str, str] = {}
+        counts: collections.Counter[str] = collections.Counter()
+        for node in hollow.body:
+            if isinstance(node, ast.Import):
+                self.origins.update({alias.asname or alias.name.partition(".")[0]:
+                                     alias.name if alias.asname else alias.name.partition(".")[0]
+                                     for alias in node.names})
+            elif isinstance(node, ast.ImportFrom):
+                self.origins.update({alias.asname or alias.name: f"{'.' * node.level}{node.module or ''}.{alias.name}"
+                                     for alias in node.names})
+            counts.update(_bound(node))
+        self.defined = set(counts)
+        self.rebound = frozenset({name for name, count in counts.items() if count > 1} | declared)
+        self.dynamic = dynamic
+
+    def dotted(self, node: ast.expr) -> str | None:
+        """The module and the name `node` names, a builtin's under `builtins`; None where the module binds it
+        itself, or may bind it again (`rebound`, `dynamic`)."""
+        if isinstance(node, ast.Name):
+            if self.dynamic or node.id in self.rebound:
+                return None
+            return self.origins.get(node.id) or (None if node.id in self.defined else f"builtins.{node.id}")
+        if isinstance(node, ast.Attribute) and (base := self.dotted(node.value)) is not None:
+            return f"{base}.{node.attr}"
+        return None
+
+    def inert(self, node: ast.AST | None) -> bool:
+        """Whether `node`'s value is a literal's, whose methods are the interpreter's: a constant, a display of
+        such values, what `OPERATING` makes of them, and the name of the module or its file the import system
+        gives it."""
+        if node is None or isinstance(node, (ast.Constant, ast.expr_context, ast.operator, ast.unaryop, ast.boolop,
+                                             ast.cmpop)):
+            return True
+        if isinstance(node, ast.Name):
+            return node.id in ("__name__", "__file__") and node.id not in self.defined
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict, *OPERATING)):
+            return all(self.inert(child) for child in ast.iter_child_nodes(node))
+        return False
+
+    def pure(self, node: ast.AST | None) -> bool:
+        """Whether evaluating `node` as the module is imported makes a value and does nothing else."""
+        if node is None or isinstance(node, (ast.Constant, ast.Name, ast.expr_context)):
+            return True
+        if isinstance(node, ast.Call):
+            called = self.dotted(node.func)
+            operands = [*node.args, *(each.value for each in node.keywords if each.arg is not None)]
+            # A `**` mapping's keys and items are read.
+            return (called in HOLDING and all(self.inert(each.value) for each in node.keywords if each.arg is None)
+                    and all(map(self.pure, operands)))
+        if isinstance(node, ast.Lambda):
+            return all(map(self.pure, [*node.args.defaults, *node.args.kw_defaults]))
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return all(map(self.pure, node.elts))
+        if isinstance(node, ast.Set):
+            return all(map(self.inert, node.elts))
+        if isinstance(node, ast.Dict):
+            # A key is hashed; a `**` mapping's keys and items are read.
+            return all(self.inert(key) and self.pure(value) if key is not None else self.inert(value)
+                       for key, value in zip(node.keys, node.values))
+        return isinstance(node, OPERATING) and self.inert(node)
+
+    def decorator(self, node: ast.expr) -> bool:
+        """Whether decorator `node` holds the function it is given and runs none of it (`HOLDING`)."""
+        return (self.pure(node) and self.dotted(node.func) in HOLDING if isinstance(node, ast.Call)
+                else self.dotted(node) in HOLDING)
+
+
+class _TopLevel:
+    """A module's top level as `bindings` reads it, a statement at a time (`add`)."""
+
+    def __init__(self, hollow: ast.Module, held: list[list], declared: frozenset[str], dynamic: bool) -> None:
+        self.held, self.purity = held, _Purity(hollow, declared, dynamic)
+        self.future = any(isinstance(node, ast.ImportFrom) and node.module == "__future__"
+                          and any(alias.name == "annotations" for alias in node.names) for node in hollow.body)
+        self.binders: dict[str, list[tuple[tuple[int, int], list]]] = collections.defaultdict(list)
+        """Each name's binding statements, each by its place in the module (its statement's, and an import's
+        name's among that statement's), with its effect epoch (`effects` before it)."""
+        self.effects = 0
+        """The statements so far that may do more than bind names (an import, which runs the module it loads, a
+        class, a call, a binding by an impure call or of a name bound again): a binding moved past one is another
+        binding. A name added to an import already there adds none."""
+        self.reads: dict[str, set[str]] = collections.defaultdict(set)
+        self.top: list[tuple[tuple[int, int], list]] = []
+        self.top_reads: set[str] = set()
+        self.loaded: set[str] = set()
+        self.imports: list[tuple[int, str, str]] = []
+        self.whole = False
+
+    def shape(self, name: str) -> list:
+        return [each for each in self.held if each[0].partition(".")[0] == name]
+
+    def evaluated(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> list:
+        """What a function's `def` evaluates as it runs: its defaults, and its annotations where they are."""
+        arguments = node.args
+        named = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+        return [*arguments.defaults, *arguments.kw_defaults, *([] if self.future else [
+            node.returns, *(each.annotation for each in named if each is not None)])]
+
+    def imported(self, node: ast.Import | ast.ImportFrom, index: int) -> bool:
+        """An import's modules loaded, in order, each first time (`top`), and its names taken (`imports`)."""
+        if isinstance(node, ast.Import):
+            targets = [[0, alias.name] for alias in node.names]
+        else:
+            targets = [[node.level, node.module or ""]]
+            self.imports.extend((node.level, node.module or "", alias.name) for alias in node.names)
+        for place, target in enumerate(targets):
+            if f"{target}" not in self.loaded:
+                self.loaded.add(f"{target}")
+                self.top.append(((index, place), ["import", *target]))
+        return all(alias.name != "*" for alias in node.names)
+
+    def alone(self, node: ast.stmt, index: int) -> bool | None:
+        """Whether `node` binds its names and does nothing else; None where it never runs (`TYPE_CHECKING`)."""
+        purity = self.purity
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return self.imported(node, index) and not _bound(node) & purity.rebound
+        if _bound(node) & purity.rebound:
+            return False
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return all(map(purity.decorator, node.decorator_list)) and all(map(purity.pure, self.evaluated(node)))
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.TypeAlias)):
+            targets = node.targets if isinstance(node, ast.Assign) else [
+                node.name if isinstance(node, ast.TypeAlias) else node.target]
+            # Names unpacked only from a display of as many values: unpacking another value may raise (`LOW, HIGH =
+            # limits`, its length another), which ends the module's import.
+            value = getattr(node, "value", None)
+            plain = all(isinstance(each, ast.Name) or (
+                isinstance(each, (ast.Tuple, ast.List)) and all(isinstance(item, ast.Name) for item in each.elts)
+                and isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(each.elts)
+                and not any(isinstance(item, ast.Starred) for item in value.elts)) for each in targets)
+            return plain and (isinstance(node, ast.TypeAlias) or (purity.pure(node.value) and (
+                self.future or not isinstance(node, ast.AnnAssign) or purity.pure(node.annotation))))
+        tested = node.test if isinstance(node, ast.If) and not node.orelse else None
+        if (tested.id if isinstance(tested, ast.Name) else getattr(tested, "attr", None)) == "TYPE_CHECKING":
+            return None
+        return False
+
+    def add(self, node: ast.stmt, index: int) -> None:
+        """Statement `node`, the module's `index`th, read: its names' bindings, or the top level's."""
+        alone = self.alone(node, index)
+        if alone is None:
+            return
+        names, importing = _bound(node), isinstance(node, (ast.Import, ast.ImportFrom))
+        self.whole |= (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+                       or bool(names & {"__getattr__", "__dir__"}))
+        epoch = self.effects
+        self.effects += importing or not alone
+        text = ast.dump(node) + (json.dumps(self.shape(node.name)) if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else "")
+        # A class's annotations are read as it is made (a dataclass's fields), whether evaluated then or not.
+        read = _loads(node, not self.future or isinstance(node, ast.ClassDef))
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and alone:
+            # Each name its own import: another taken beside it from the same module changes none of it.
+            for place, alias in enumerate(node.names):
+                single = (ast.Import(names=[alias]) if isinstance(node, ast.Import) else
+                          ast.ImportFrom(module=node.module, names=[alias], level=node.level))
+                plain = alias.name.partition(".")[0] if isinstance(node, ast.Import) else alias.name
+                self.binders[alias.asname or plain].append(((index, place), [epoch, ast.dump(single)]))
+        else:
+            for name in names:
+                self.binders[name].append(((index, 0), [epoch, text]))
+                self.reads[name] |= read
+        if not alone:
+            # An import's own statement beside the modules it loads (`imported`), each at its place.
+            self.top.append(((index, -1 if importing else 0),
+                             ["statement", text, [self.shape(name) for name in sorted(names)]]))
+            self.top_reads |= read
+
+    def reached(self, start: set[str]) -> tuple[list[str], dict[tuple[int, int], list]]:
+        """The names `start` reads at every depth, itself among them: those the module binds by none of its
+        statements, sorted, and the statements binding the others by their places, so a statement moved past
+        another of them (a name bound again after a default read it) is another reach."""
+        seen, pending = set(), list(start)
+        while pending:
+            name = pending.pop()
+            if name not in seen:
+                seen.add(name)
+                pending.extend(self.reads.get(name, ()))
+        statements = {place: text for name in seen for place, text in self.binders.get(name, ())}
+        return sorted(name for name in seen if name not in self.binders), statements
+
+    def unit(self, name: str) -> bytes:
+        """Name `name`'s binding: what it reaches, its statements in their order."""
+        unbound, statements = self.reached({name})
+        return _digest([unbound, [statements[place] for place in sorted(statements)]])
+
+    def head(self) -> bytes:
+        """The top level: its imports' modules and other statements in their order, with the statements binding
+        what those read, each in its place among them."""
+        unbound, statements = self.reached(self.top_reads)
+        placed = {**{place: ["binding", text] for place, text in statements.items()}, **dict(self.top)}
+        return _digest([unbound, [placed[place] for place in sorted(placed)]])
+
+
+def bindings(hollow: ast.Module, held: list[list], declared: frozenset[str],
+             dynamic: bool) -> tuple[bytes, dict[str, bytes], tuple]:
+    """A module's top level (`hollow`, every outermost function's body left out; `held`, its code's `shapes`;
+    `declared`, the names its functions declare `global`; `dynamic`, whether it reads its namespace by name) as
+    format 4 keys it: what importing it does beyond binding names (`followed.TOP`), each name it binds
+    (`followed.BIND`) and all of them at once (`followed.BOUND`), and each name its `from` imports take
+    (`Digested.imports`). A name bound once is bound alone by an import of it, by a function whose decorators,
+    defaults and evaluated annotations are pure (`_Purity`), or by an assignment or an alias of a pure value: its
+    unit is the statements binding it and, at every depth, those binding each name they read, in their order in
+    the module, each with its effect epoch (the statements before it doing more than binding and importing), so
+    a name read by no run is no run's input, and one moved past a statement that may change it is another unit.
+    The top level holds, in their order, the modules each import loads (the first import of each), every other
+    statement (a class, a call, a compound statement, a binding by an impure call, a binding of a name bound
+    again) and the statements binding what those read; a name bound again, or by a function (`declared`), is
+    the top level's whole. A module that defines its own `__getattr__` or `__dir__`, or imports `*`, has the
+    whole of it in its top level (format 3's)."""
+    module = _TopLevel(hollow, held, declared, dynamic)
+    for index, node in enumerate(hollow.body):
+        module.add(node, index)
+    head = _digest([ast.dump(hollow), held]) if module.whole else module.head()
+    bound = {f"{followed.BIND}{name}": head if name in module.purity.rebound else module.unit(name)
+             for name in {*module.binders, *declared}}
+    # In the order the module binds them, as a read of the whole namespace (its dict, `globals()`) sees it.
+    first = {name: min(place for place, _ in module.binders[name]) for name in module.binders}
+    bound[followed.BOUND] = _digest([(name, bound[name].hex()) for name in sorted(
+        bound, key=lambda name: (first.get(name.removeprefix(followed.BIND), (math.inf, 0)), name))])
+    return head, bound, tuple(module.imports)
 
 
 FIXTURES = Path("tests/fixtures")

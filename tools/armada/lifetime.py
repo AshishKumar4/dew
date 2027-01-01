@@ -16,6 +16,7 @@ on the path."""
 
 import atexit
 import contextlib
+import importlib
 import os
 import runpy
 import subprocess
@@ -109,6 +110,26 @@ def kept(read: str | None) -> None:
         write(owner(), read)
 
 
+module_reads: dict = {}
+"""Each checkout code object's reads of the checkout's modules (`followed.module_reads`), by the code object."""
+
+
+def settled(code, found: list[str]) -> None:
+    """`code`'s reads of the checkout's modules read again as it returned, the imports it made found now
+    (`followed.module_taken`): kept for its later starts, its owner's now."""
+    module_reads[code] = tuple(found)
+    for item in found:
+        write(owner(), item)
+
+
+def read_modules(code, frame) -> tuple[str, ...]:
+    """What `code`, starting in `frame`, reads of the checkout's modules (`followed.started_reads`), read off it
+    once."""
+    if (reads := module_reads.get(code)) is None:
+        reads = module_reads[code] = tuple(followed.started_reads(code, frame, root, TOOL))
+    return reads
+
+
 def started(code, offset):
     """sys.monitoring's PY_START: the checkout's code a run executes, once an owner, and where it reads the
     backend; a multiprocessing child's start, which one it spawns follows (`followed.child_kind`)."""
@@ -127,10 +148,25 @@ def started(code, offset):
         return None
     name = code.co_filename
     if not followed.checkout(name, root):
-        return sys.monitoring.DISABLE
+        # Code outside the checkout (a `-c` program, a library's) that may read a checkout module by name is read
+        # as the checkout's is, at each start; any other is seen once.
+        frame = sys._getframe(1)
+        if not followed.may_read_modules(code, frame, root):
+            return sys.monitoring.DISABLE
+        reads = read_modules(code, frame)
+        for item in reads:
+            write(owner(), item)
+        return None if reads else sys.monitoring.DISABLE
     # A conftest's fixtures and hooks as any module's functions: each file's run that ran one keys it, so no
-    # event of it is turned off after its first owner's (`followed.code_unit`).
-    write(owner(), followed.code_unit(code, root))
+    # event of it is turned off after its first owner's (`followed.code_unit`); with the names of its module a
+    # function reads (`followed.code_units`).
+    for unit in followed.code_units(code, root):
+        write(owner(), unit)
+    # What it reads of the checkout's modules (`followed.module_reads`), read off its code once, and of those it
+    # is given each time.
+    frame = sys._getframe(1)
+    for item in (*read_modules(code, frame), *followed.module_arguments(code, frame, root)):
+        write(owner(), item)
     if code.co_name == "<module>":
         # Each module body sees every reader it calls, however many bodies called it before.
         sys.monitoring.restart_events()
@@ -221,7 +257,7 @@ def boot() -> None:
     for name in (followed.CHILDREN, "DEW_EXECUTED_ROOT", "DEW_EXECUTED_FOLLOWER", "DEW_EXECUTED_SHARE"):
         os.environ.pop(name, None)
     path = Path(os.environ[LOG])
-    log = path.open("a", buffering=1)
+    log = followed.Appended(path)
     atexit.register(closing)
     write(SHARED, f"{ROOT}{os.getpid()}")
     directory = path.with_name(f"{path.name}.children")
@@ -243,6 +279,10 @@ def boot() -> None:
     sys.monitoring.use_tool_id(TOOL, "dew-test-cache")
     sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(TOOL, sys.monitoring.events.PY_START)
+    taken = followed.module_taken(root, TOOL, lambda item: write(owner(), item), settled)
+    sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_RETURN, taken)
+    sys.monitoring.register_callback(TOOL, sys.monitoring.events.CALL, taken)
+    sys.monitoring.set_local_events(TOOL, importlib.import_module.__code__, sys.monitoring.events.PY_RETURN)
     sys.addaudithook(audited)
     run(followed_children)
 
