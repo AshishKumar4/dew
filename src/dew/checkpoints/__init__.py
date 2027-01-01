@@ -70,7 +70,7 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 
 from dew import _coordination, _records
 from dew._cleanup import attempted
-from dew._coordination import Admitted, agreed, agreed_same, agreed_values, from_every_process
+from dew._coordination import Admitted, agreed, agreed_values, from_every_process
 from dew._files import is_uri, write_atomically
 from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
 from dew._records import JSON, duration, json_value, record, share, strings
@@ -144,6 +144,7 @@ from dew.checkpoints._room import (
     cleared,
     deletion_settled,
     fresh_confirmed,
+    held_already,
     landed,
     maintained,
     need,
@@ -1291,14 +1292,13 @@ class Checkpoints:
         name, which Orbax refuses as host-local), and its host tables as held, their own rows recorded.
 
         `state` is a run's `TrainState`, or a mapping of arrays in its place for a state that is not a
-        training run's, such as a simulation's, which has no optimizer, average or loss scale. `boxed` is the
-        axes the model's modules box on their own parameters (`dew.nn.sharding.boxed_axes`), which the state
-        holds unboxed; `variables` places with them. A mapping is written as it is, with `metrics`, `ranking`
-        and `control` as a train state's are, and `restore` reads it back through a mapping template; it takes
-        no data position, share, weights-only split, rung, artifact or training record (`training`, what the
-        objective's loss computes, `Objective.training_record`, which a resume compares). It is written whole
-        at every step, without the store a train state's static collections go to (`FROZEN_STORE`), so large
-        arrays no step changes are better kept out of it.
+        training run's, such as a simulation's, which has no optimizer, average or loss scale. A mapping is
+        written as it is, with `metrics`, `ranking` and `control` as a train state's are, and `restore` reads
+        it back through a mapping template; it takes no data position, share, weights-only split, rung,
+        artifact or training record (`training`, what the objective's loss computes,
+        `Objective.training_record`, which a resume compares). It is written whole at every step, without the
+        store a train state's static collections go to (`FROZEN_STORE`), so large arrays no step changes are
+        better kept out of it.
 
         Sharded arrays go straight to Orbax. Gathering them onto the host first would serialise the whole
         state through one process and defeat the purpose of an async checkpointer. A stream reports its
@@ -1349,8 +1349,7 @@ class Checkpoints:
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
         profile_metadata = _profile_metadata(snapshot.tree, profiles)
         self._metadata = None
-        if profiles is not None:
-            self._profile_snapshots.add(step)
+        self._profile_snapshots.update([step] if profiles is not None else [])
         scores = {**(metrics or {}), **({'checkpoint/weights_only': 1.0} if weights_only else {})}
         rankings = () if ranking is None else (ranking,) if isinstance(ranking, Ranking) else ranking
         rules = self._ranked(rankings, scores)
@@ -1363,18 +1362,9 @@ class Checkpoints:
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
                   **({"frozen_paths": paths} if paths else {})}
-        if _save is not None and step in persistent.all_steps():
-            # A save of a generation the store holds at the step, every item it writes among that step's, is
-            # that save landed: a resume's local copy, chosen as the persistent listing failed, whose
-            # persistent write the store lists once it recovers, saved again as the run's end rolls back to
-            # it (row 21840: Orbax refuses a step it holds, `force` or not). Agreed, its read storage's.
-            with self._storage(seam=True):
-                held_already = agreed_same("a save's generation held", lambda: (
-                    self._custom(step).get("save") == _save and set(payloads) <= self._roles_held(step)))
-            if held_already:
-                self._provisional = step if provisional else None
-                self._lacking.pop(step, None)
-                return
+        if held_already(self, persistent, step, _save, payloads):
+            self._provisional = step if provisional else None
+            return
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = _Save(scores, copy.deepcopy(custom),
