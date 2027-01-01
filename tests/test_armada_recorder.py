@@ -626,14 +626,14 @@ def test_{name}():
 
 def test_a_childs_reads_are_its_input_however_it_ends_and_a_child_short_of_them_keeps_none(
         ci, tmp_path, monkeypatch, cache_worker):
-    """A child program that puts the checkout on its path, then imports from it, reads what it imported as it
-    ends, by return or by an exception (a CLI's `SystemExit(status.STATUS)`); and a child whose log was refused
-    lines it never wrote (a file-size limit it set and never lifted) leaves its file no key, where one that
-    lifted it before it ended keeps its."""
+    """A child program that puts the checkout on its path, then imports from it, reads what it imported as
+    it ends, by return or by an exception (a CLI's `SystemExit(status.STATUS)`); and a child whose log was
+    refused lines it never wrote (a file-size limit it set and never lifted) leaves its file no key, where
+    one that lifted it before it ended keeps its."""
+    lift = "resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))"
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_exits.py": EXITING, "test_short.py": SHORT.format(name="short", lift="pass"),
-        "test_lifted.py": SHORT.format(name="lifted", lift="resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))")},
-        {"status.py": "STATUS = 7\nSPARE = 1\n"})
+        "test_lifted.py": SHORT.format(name="lifted", lift=lift)}, {"status.py": "STATUS = 7\nSPARE = 1\n"})
     assert reused() == [True, False, True]
     (tmp_path / "src/status.py").write_text("STATUS = 7\nSPARE = 2\n")
     assert reused() == [True, False, True], "a name no child read"
