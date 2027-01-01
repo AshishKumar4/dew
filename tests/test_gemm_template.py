@@ -12,7 +12,7 @@ from generation_support import runs
 from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 
-from dew.nn.kernels import gemm, generation, product
+from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel

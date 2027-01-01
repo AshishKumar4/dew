@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from low_precision_support import edge_values
-from reference_error import as_given, assert_as_exact, dot_precisions
+from reference_error import assert_as_exact, dot_precisions
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer

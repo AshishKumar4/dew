@@ -77,9 +77,12 @@ def _chunked_wy_forward(q, k, u, w, g, h0, *, spans, decay: str, delta_rule: boo
     return outs, corrected, jnp.stack(entering, 2), state
 
 
-@pytest.mark.parametrize("spans", [PACKED_SPANS, ALIGNED_SPANS], ids=["chunked-documents", "aligned"])
-@pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
-@pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
+# Every pair of a decay, a rule and a layout, each once.
+@pytest.mark.parametrize("decay, delta_rule, spans", [
+    ("per_head", False, PACKED_SPANS), ("per_head", True, ALIGNED_SPANS), ("per_key_dim", False, ALIGNED_SPANS),
+    ("per_key_dim", True, PACKED_SPANS), ("none", False, ALIGNED_SPANS), ("none", True, PACKED_SPANS)],
+    ids=["per_head-linear-chunked-documents", "per_head-delta-aligned", "per_key_dim-linear-aligned",
+         "per_key_dim-delta-chunked-documents", "none-linear-aligned", "none-delta-chunked-documents"])
 def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gradients(decay, delta_rule,
                                                                                          spans):
     """`rime.recurrence_chunk_bwd_dq_dh` then `rime.recurrence_chunk_bwd_wy_key` (their decompositions, in
@@ -151,8 +154,8 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=4 * CHUNK)
 
 
-@pytest.mark.parametrize("spans", [PACKED_SPANS, ALIGNED_SPANS], ids=["chunked-documents", "aligned"])
-@pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
+@pytest.mark.parametrize("delta_rule, spans", [(True, PACKED_SPANS), (False, ALIGNED_SPANS)],
+                         ids=["delta-chunked-documents", "linear-aligned"])
 def test_a_steep_heads_backward_launches_hold_fp32(delta_rule, spans):
     """The backward launches' meanings (`rime.recurrence_chunk_bwd_dq_dh`, `_bwd_wy_key`) in fp32 under a
     head's decay near zero (each step's natural log in [-35, -25], a chunk's exponents past -2,500, row

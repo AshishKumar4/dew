@@ -2,7 +2,6 @@
 
 import dataclasses
 import functools
-import math
 import re
 from collections.abc import Mapping
 
@@ -39,7 +38,6 @@ from dew.nn.pass_rules import (
     TimeReads,
     evaluation_plan,
     knot_weights,
-    walk,
 )
 from dew.nn.protocols import REFINEMENT
 from dew.registry import from_record, to_record

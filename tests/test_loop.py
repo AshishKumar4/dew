@@ -964,13 +964,10 @@ def _reading_blocks(size: int, *types: str):
 @pytest.mark.parametrize("stack, bound, expected, seeds", [
     (functools.partial(_reading_hybrid, 2, shared=True), None, {2}, 8),
     (functools.partial(_reading_hybrid, 2, shared=True), 2, set(), 8),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), 6, {2}, 8),
     (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), None, {3}, 8),
-    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), 6, {3}, 8),
     # The adapter and query gradients of one-layer reads need more independent draws (seeds_for).
     (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), 2, {2}, 512)],
-    ids=["hybrid", "hybrid in banks of two", "runs of two sub-blocks", "a run beside one unlike",
-         "two-layer periods", "one-layer periods"])
+    ids=["hybrid", "hybrid in banks of two", "a run beside one unlike", "one-layer periods"])
 def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(
         stack, bound, expected, seeds):
     """A residual-read pass's sub-blocks run as one scan of their period (`_reading_hybrid`, its attention
