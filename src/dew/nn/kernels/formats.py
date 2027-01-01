@@ -722,6 +722,27 @@ def _row_scales(operand) -> jax.Array:
     return scales_in_rows(operand.scales, scale_extents(operand)) if operand.tiled else operand.scales
 
 
+def row_count(rows: "jax.Array | MxFp8") -> int:
+    """The rows of a product's operand, plain or `MxFp8` codes."""
+    return rows.codes.shape[0] if isinstance(rows, MxFp8) else rows.shape[0]
+
+
+def rows_in_blocks(rows: "jax.Array | MxFp8") -> "jax.Array | MxFp8":
+    """`rows` padded with zero rows to whole 128-row scale blocks (`product.SCALE_DEPTH`), an `MxFp8`
+    operand's codes with them and its scales with zero E8M0 bytes (`0x00`), as they lie already where
+    they are whole; a block of zero rows where there are none."""
+    count = row_count(rows)
+    extra = -count % formats_of.SCALE_DEPTH if count else formats_of.SCALE_DEPTH
+    if not extra:
+        return rows
+    if not isinstance(rows, MxFp8):
+        return jnp.pad(rows, ((0, extra), (0, 0)))
+    scales = _row_scales(rows)
+    zero = jax.lax.bitcast_convert_type(jnp.zeros((extra, scales.shape[1]), jnp.uint8),
+                                        formats_of.MXFP8.scale)
+    return MxFp8(jnp.pad(rows.codes, ((0, extra), (0, 0))), jnp.concatenate([scales, zero], axis=0))
+
+
 def whole_scale_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
     """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
     `transpose`) lays its scales in whole tiles (`scales_tileable`), which its launch stores as

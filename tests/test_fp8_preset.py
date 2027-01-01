@@ -179,6 +179,71 @@ class _FirstColumns(nn.Module):
         return read
 
 
+@pytest.mark.parametrize("layer", ["dense", "mlp"])
+def test_an_mxfp8_layers_products_over_its_fp32_master_multiply_as_over_its_bf16_copy(layer):
+    """A bf16 layer's MXFP8 products on XLA's route (`mxfp8='xla'`) over its fp32 master, read rounded as its
+    quantization reads it (`dense._promoted_read`): a `Dense`'s product apart and an MLP's one chain multiply,
+    forward and backward, operands of the dtypes they multiply over the layer's bf16 copy, the codes of both
+    decoded in bf16, each value exact in it (row 21883: the master's fp32 decoded the forward's and the input
+    gradient's operands in fp32)."""
+    module = (Dense(WIDTH, use_bias=False, dtype=jnp.bfloat16) if layer == "dense" else
+              GatedMLP(hidden_features=WIDTH, out_features=WIDTH, activation="gelu", dtype=jnp.bfloat16))
+    rows = jnp.asarray(np.random.default_rng(21883).normal(size=(128, WIDTH)), jnp.bfloat16)
+    masters = nn.unbox(module.init(jax.random.key(0), rows))
+
+    def multiplied(params) -> set:
+        def summed(params):
+            return jnp.sum(jnp.asarray(module.apply(params, rows), jnp.float32))
+
+        with (generation.run_precision(RECIPE_NUMERICS["mxfp8"]), projection_role("mlp"),
+              generation.chosen(mxfp8="xla")):
+            graph = jax.make_jaxpr(jax.grad(summed))(params)
+        return {tuple(str(operand.aval.dtype) for operand in equation.invars[:2])
+                for equation in equations(graph, platform="cpu")
+                if equation.primitive.name in ("dot_general", "ragged_dot_general")}
+
+    copied = multiplied(jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), masters))
+    read = multiplied(masters)
+    assert copied and read == copied, (read, copied)
+
+
+def test_a_packed_delta_nets_gates_read_apart_under_nvfp4_step_through_no_copy_of_its_master():
+    """A bf16 gated delta net over fp32 masters, its 32 value heads' input maps packed (`in_proj_all`) and
+    its gates each read apart (`delta_gates='apart'`, `dense.column_product`), under NVFP4: the plan of a
+    step holding narrow copies (`training.narrow.program_reads` of its forward, as a trainer reads its loss)
+    holds none of the packed kernel, whose columns the recipe reads of its master, the whole tensor scale
+    its rounded largest (`projections.kept_columns`), so the step through the copies it holds
+    (`forward_copies`, `forward_variables`) takes its kernels' gradients bit for bit as a step holding
+    none, in fp32 (row 21884: the scale read of the whole narrowed kernel held a bf16 copy of it, which the
+    step then read, its gradient rounded through bf16)."""
+    from dew.nn.linear import GatedDeltaNet
+    from dew.training.narrow import forward_copies, forward_variables, program_reads
+
+    layer = GatedDeltaNet(emb_features=WIDTH, num_k_heads=4, num_v_heads=32, head_k_dim=32, head_v_dim=32,
+                          dtype=jnp.bfloat16)
+    rng = np.random.default_rng(21884)
+    x = jnp.asarray(rng.normal(size=(2, 32, WIDTH)), jnp.bfloat16)
+    cotangent = jnp.asarray(rng.normal(size=(2, 32, WIDTH)), jnp.float32)
+    unpacked = nn.unbox(layer.init(jax.random.key(0), x))["params"]
+    maps = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+    params = {name: leaf for name, leaf in unpacked.items() if name not in maps}
+    params["in_proj_all"] = {"kernel": jnp.concatenate([unpacked[name]["kernel"] for name in maps], axis=-1)}
+
+    def loss(variables):
+        return jnp.sum(jnp.asarray(layer.apply(variables, x), jnp.float32) * cotangent)
+
+    with generation.run_precision(NVFP4), projection_role("mixer"), generation.chosen(delta_gates="apart"):
+        variables = {"params": params}
+        reads = program_reads(jax.make_jaxpr(loss)(variables), variables, ("params",))
+        compute = forward_copies(variables, reads.casts, None)
+        stepped = jax.grad(lambda params: loss(forward_variables({"params": params}, compute)))(params)
+        held = jax.grad(lambda params: loss({"params": params}))(params)
+    for name in ("in_proj_all", "out_proj"):
+        assert stepped[name]["kernel"].dtype == jnp.float32, name
+        np.testing.assert_array_equal(np.asarray(stepped[name]["kernel"]).view(np.uint32),
+                                      np.asarray(held[name]["kernel"]).view(np.uint32), err_msg=name)
+
+
 def _recipe_regions(graph) -> list:
     """The recipe's products a traced program runs: its surrogate spans that quantize, an 8-bit code among
     their values, and not a master's rounding before a recipe reads it (`precision.rounded_operand`, a
