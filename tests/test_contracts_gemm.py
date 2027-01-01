@@ -1441,11 +1441,13 @@ def test_a_combined_grouped_gemm_holds_every_order(kernel, form):
                         plain_fn=plain, taking=BOUND_ORDERS)
 
 
-def test_a_wide_combined_grouped_gemm_sums_its_tangent_in_its_weights_and_initials_width():
+def test_a_wide_combined_grouped_gemm_keeps_its_weights_and_initials_width_forward_and_back():
     """A grouped gemm whose combine is kept wide (`combined.Combined.wide`) under float64 routing weights and
     initial sums its value and its tangent in their accumulator (`combined.combined_dtype`, row 21734): two
     routes of alike products of four, weighed 1 + 2**-40 and -1 after an initial of one, leave the residual a
-    float32 sum loses, forward and along those directions."""
+    float32 sum loses, forward and along those directions; and back, its initial's cotangent is the
+    output's float64 one, and each route's weight's its row's products against that cotangent, at its
+    width (`gemm._accumulated_weights`)."""
     from dew.nn.kernels.combined import Combined
 
     with jax.enable_x64(new_val=True):
@@ -1463,6 +1465,14 @@ def test_a_wide_combined_grouped_gemm_sums_its_tangent_in_its_weights_and_initia
         wanted = np.full((1, 3), 1 + 4 * 2.0**-40, np.float64)
         for each in (out, tangent):
             np.testing.assert_array_equal(np.asarray(each), wanted)
+        # The initial term's cotangent is the output's as it came, float64, never the products' float32
+        # (row 21753): a residual of 2**-40 a float32 cotangent loses.
+        _, pull = jax.vjp(combined, weights, initial)
+        moved = jnp.full((1, 3), 1 + 2.0**-40, jnp.float64)
+        d_weights, d_initial = pull(moved)
+        np.testing.assert_array_equal(np.asarray(d_initial), np.asarray(moved))
+        # Each route's row, four a column, against the cotangent's three columns: 12 + 12 * 2**-40.
+        np.testing.assert_array_equal(np.asarray(d_weights), np.full((1, 2), 12 * (1 + 2.0**-40)))
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])

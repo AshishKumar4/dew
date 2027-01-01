@@ -1581,6 +1581,13 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
     assert not [entry for entry in found if entry[0] == "all-to-all"], found
 
 
+def _expert_scaled(rows, sizes, ids, scales):
+    """A combined exchange's projection (`moe._exchange_combined`'s `project`): each slot's row times its
+    expert's scale."""
+    del sizes
+    return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None].astype(rows.dtype), ()
+
+
 def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_round():
     """`moe._exchange_combined` over eight H100s at a top-2 (more shards than a token's slots), its step
     compiled: no array of rows, forward or back, holds more than a round's (its tokens' `shards * share`,
@@ -1601,11 +1608,8 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
     slots = count * top_k
     share = -(-slots // shards)
 
-    def project(rows, sizes, ids, scales):
-        return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None].astype(rows.dtype), ()
-
     def combined(x, indices, scales, weights):
-        return _exchange_combined(project, x, indices, scales, weights, num_experts=2 * shards,
+        return _exchange_combined(_expert_scaled, x, indices, scales, weights, num_experts=2 * shards,
                                   axes=("expert",), output_dtype=x.dtype, capacity=None)[0]
 
     loss = _squares_summed(jax.shard_map(combined, in_specs=P("expert"), out_specs=P("expert")))
@@ -1630,6 +1634,44 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
     scattered = [name for name, each in hlo_instructions(compiled).items() if each.op == "scatter"
                  and each.element in ("bf16", "f32") and len(each.dims) == 2 and each.dims[-1] == width]
     assert not scattered, scattered
+
+
+class _WideCopies:
+    """A combined exchange's projection (`_expert_scaled`) taking its 16-bit matrices as wide copies
+    (`moe.AcceptsWideCopy`, as GPT-OSS's does)."""
+
+    accepts_wide_copy = True
+    __call__ = staticmethod(_expert_scaled)
+
+
+def test_a_combined_exchanges_routes_weights_move_as_they_are_beside_wide_copies_on_gpus():
+    """`moe._exchange_combined` under a projection taking wide copies of its 16-bit matrices
+    (`_WideCopies`), over bf16 routes' weights and scales, in more rounds than one, its step lowered for
+    eight H100s: the routes' weights move between the devices as they are, never as a matrix's wide copy
+    (`moe._rounds`' `read`), which no collective takes; one update per peer for token rows, one per expert
+    for the slots' places and weights."""
+    from jax.sharding import PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+    from moe_support import exchange_read
+
+    from dew.nn.kernels.lowered import read_operations
+    from dew.nn.moe import _exchange_combined
+
+    shards, count, top_k, width = 8, 32, 2, 24
+
+    def combined(x, indices, scales, weights):
+        return _exchange_combined(_WideCopies(), x, indices, scales, weights, num_experts=2 * shards,
+                                  axes=("expert",), output_dtype=x.dtype, capacity=None)[0]
+
+    loss = _squares_summed(jax.shard_map(combined, in_specs=P("expert"), out_specs=P("expert")))
+    shapes = (jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16),
+              jax.ShapeDtypeStruct((shards * count, top_k), jnp.int32),
+              jax.ShapeDtypeStruct((2 * shards,), jnp.bfloat16),
+              jax.ShapeDtypeStruct((shards * count, top_k), jnp.bfloat16))
+    placed = Expected((("expert", shards),), (P("expert"),) * 4, frozenset())
+    lowered = lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed)
+    exchanges = read_operations(lowered, exchange_read)
+    assert {op[1] for op in exchanges if op[0] == "exchange"} == {shards, 2 * shards}, exchanges
 
 
 def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():

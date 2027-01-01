@@ -44,6 +44,7 @@ import numpy as np
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
+from jax.typing import DTypeLike
 
 from dew import _cache
 from dew._facts import Held
@@ -153,7 +154,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
          gather: jax.Array | Gather | None = None, scatter: jax.Array | combined.Combined | None = None,
          applied: jax.Array | None = None, applied_name: str | None = None, named: tuple = (),
          selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None,
-         stages: tuple[generation.Choice, ...] = ()):
+         stages: tuple[generation.Choice, ...] = (), read_as=None):
     """Multiply each group's rows by its matrix, returning `[rows, width]` in `out_dtype` or a tuple
     in `out_dtypes`. Forward and reverse use the same declared precision (`product.declared`).
     `stages` names the hook stages its launch must run where the call names their kernel fused.
@@ -170,6 +171,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
     `named` marks outputs a remat policy may keep. `beside` adds matrices with separate outputs and
     gradients sharing one input gradient accumulator. `selected` reuses a previously priced route.
     `summed_as` preserves the original accumulation contract across a change in storage dtype.
+    `read_as`, the dtype the reverse reads the outputs' cotangents in, a wide sum's its caller rounds to it
+    (`expert_low_rank.prior_product`'s), as a wide combine's (`combined.read`).
     A `hooks.Parted` prologue reads the column ranges of `lhs` where they lie."""
     lhs, prologue, applied, refused = _packed_call(rhs, lhs, prologue, (applied, applied_name), group_sizes, (
         transpose_rhs, paired, out_dtypes, beside, selected, summed_as, gather))
@@ -184,7 +187,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
             'compute': compute, 'paired': paired, 'interpret_on_cpu': interpret_on_cpu, 'beside': beside,
             'gather': gather, 'scatter': scatter, 'applied': applied, 'applied_name': applied_name,
             'named': named, 'selected': selected, 'summed_as': summed_as, 'gathered': gathered,
-            'stages': stages})
+            'stages': stages, 'read_as': read_as})
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
@@ -238,7 +241,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
 
     retained = applied_name if applied is not None else None
     call = _Call(before, prologue_axes, after, epilogue_axes, dtypes, several, compute, plain,
-                 kept_outputs(named, residuals), retained is not None)
+                 kept_outputs(named, residuals), retained is not None, read_as)
 
     def backward(saved, operands, cotangent, live):
         given = (None,) * residuals + tuple(cotangent) if residuals else cotangent  # none a residual's
@@ -394,6 +397,8 @@ class _Call:
     named: tuple[int, ...] = ()
     """The outputs the forward saves under their names (`gemm`'s `named`), in order: its `saved`."""
     keep_applied: bool = False
+    read_as: DTypeLike | None = None
+    """The dtype its reverse reads the outputs' cotangents in (`gemm`'s `read_as`), theirs where None."""
 
 
 def _shared_tgmm_gather(multiplied: tuple, active_wanted: tuple[int, ...], by_index: dict,
@@ -427,6 +432,11 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     rhs, paired, beside = _matrices_grouped(own_rhs, own_paired, own_beside)
     read_rhs, read_paired, read_beside = _matrices_grouped(
         *_read_matrices(own_rhs, own_paired, own_beside, weight_copies))
+    arrived = cotangent  # as the output took it, a combine's initial term's own (`combined.leaves`)
+    if call.read_as is not None:
+        # Read as the caller's one rounding of the outputs holds them (`gemm`'s `read_as`), stored so.
+        cotangent = jax.tree.map(lambda each: each.astype(call.read_as), cotangent)
+        dtypes = (jnp.dtype(call.read_as),) * len(dtypes)
     cotangent, saved, read = combined.read(cotangent, saved, scatter, epilogue=epilogue, first=first,
                                            named=call.named, out_dtype=dtypes[0])
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
@@ -463,7 +473,16 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *hook_sides.rows(
                         prologue_arrays, prologue_axes, group_sizes, pulled_lhs.shape[0]))
                     if callable(prologue) else tokens if rows_of is None else rows_taken(tokens, rows_of))
-            d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
+            dropped = None
+            if (combined.weighed(scatter, wanted, tabled) and not scatter.deferred and arrived is not None
+                    and jnp.dtype(arrived.dtype) != jnp.dtype(cotangent.dtype)):
+                # The part of a wide combine's own output's cotangent its reading narrowed away, through the
+                # matrices as the input gradient's product is, into the routes' weights' alone.
+                rest, _ = _worked(((arrived - cotangent.astype(arrived.dtype)).astype(cotangent.dtype),),
+                                  narrow[:1], compute)
+                dropped = _input_cotangents(pulled_lhs, rest, read_matrices, group_sizes, None, (), (),
+                                            compute, read_options, wide_rows=True)[0]
+            d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter, dropped)
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
@@ -507,7 +526,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
               *(d_prologue or (None,) * len(prologue_arrays)), *d_sides,
               *gradients[1:], *(() if first is None else (zero_from_primal(first),)),
               *(() if gather is None else jax.tree.leaves(zero_from_primal(gather))),
-              *(() if scatter is None else combined.leaves(scatter, d_weights, cotangent)),
+              *(() if scatter is None else combined.leaves(scatter, d_weights, arrived)),
               # Held still (`stop_gradient`): its derivative is the prologue's, through `lhs` and the sides.
               *(() if applied is None else (None,)),
               *(() if gathered is None else (zero_from_primal(gathered),)),

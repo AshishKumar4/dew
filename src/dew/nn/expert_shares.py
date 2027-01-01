@@ -25,9 +25,9 @@ from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
 
 from .copies import WideCopy
 from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_takes_experts
-from .expert_routes import Gathered, entered_rows, input_operands, with_row_axes
+from .expert_routes import Gathered, _combined_with, _scattered, entered_rows, input_operands, with_row_axes
 from .kernels import formats
-from .kernels.combined import Combined
+from .kernels.combined import Combined, summed_first
 from .precision import rounded_operand, rounded_to, sums_apart, widened
 from .sharding import _newly_manual_axes, automatic_axes, manual_map
 
@@ -254,10 +254,13 @@ def _fp8_laid(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares, s
 
 def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
     """`x`'s rows in at least fp32, a map's operand whose gradient each device holds a share of, summed over
-    the devices before its one rounding; for `Gathered`, keeps token/table operands unmaterialized while
-    recording `token_dtype` and rounding `scales` straight-through so the gathered product fuses scaling."""
-    if not isinstance(x, Gathered):
-        return widened(x)
+    the devices before its one rounding (`widened_rows` of `Gathered` ones)."""
+    return widened_rows(x) if isinstance(x, Gathered) else widened(x)
+
+
+def widened_rows(x: Gathered) -> Gathered:
+    """`_widened`'s `Gathered` rows: its tokens and table kept unmaterialized, the tokens' own dtype recorded
+    (`token_dtype`) and its `scales` rounded straight-through, so the gathered product fuses its scaling."""
     wide_tokens = widened(x.tokens)
     token_dt = jnp.dtype(x.tokens.dtype) if x.token_dtype is None else x.token_dtype
     wide_scales = (None if x.scales is None else
@@ -274,6 +277,22 @@ def summed_shares(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype) -> ja
     if not axes:
         return partial
     return rounded_to(jax.lax.psum(partial, axes), dtype).astype(dtype)
+
+
+def summed_landed(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype,
+                  landing: jax.Array | Combined | None) -> jax.Array:
+    """`summed_shares` of `partial`, the rows' sums each device's share of the depth holds, landed as
+    `landing` says (`expert_routes._scattered`): rows weighed and summed into their tokens (`Combined`) are
+    summed into them on each device first where that moves fewer bytes (`combined.summed_first`), the
+    combine being linear, so the devices add a token's accumulator where they would its routes' rows, its
+    first term after, rounded once to `dtype` (kept so where the combine is wide); any other landing after
+    the rows are added."""
+    if (axes and isinstance(landing, Combined)
+            and (first := summed_first(landing, partial.shape[0], partial.dtype)) is not None):
+        out = jax.lax.psum(_combined_with(partial, first), axes)
+        out = out if landing.initial is None else landing.initial.astype(out.dtype) + out
+        return out if landing.wide else rounded_to(out, dtype).astype(dtype)
+    return _scattered(summed_shares(partial, axes, dtype), landing)
 
 
 def own_bias(bias: jax.Array | None, axes: tuple[str, ...]) -> jax.Array | None:

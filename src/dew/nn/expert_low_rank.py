@@ -38,7 +38,7 @@ from dew.nn.expert_routes import (
 )
 from dew.nn.kernels import formats, gemm
 from dew.nn.kernels._gemm.hooks import ColumnLocal
-from dew.nn.kernels.combined import Combined
+from dew.nn.kernels.combined import Combined, deferred_wide
 from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.kernels.low_rank import plus_prior, prior_hook
 from dew.nn.precision import at_least_fp32
@@ -417,8 +417,16 @@ def _every(bank: Factor) -> Factor:
 
 def _reordered(combined: Combined, order: jax.Array) -> Combined:
     """`combined` over its product's rows read in `order` (a permutation of them): each row's route and
-    weight as before, each token's slots where its rows now lie."""
-    return dataclasses.replace(combined, order=combined.order[order], table=_inverted(order)[combined.table],
+    weight as before, each token's slots where its rows now lie; where its rows lie among the routes in an
+    order of their own (`Combined.places`, a device's own experts' rows), each row's route and each route's
+    row taken through `order`, the routes' own order and table kept."""
+    back = _inverted(order)
+    if combined.places is not None:
+        source, place = combined.places
+        held = place < order.shape[0]
+        return dataclasses.replace(combined, places=(source[order],
+                                                     jnp.where(held, back[jnp.where(held, place, 0)], place)))
+    return dataclasses.replace(combined, order=combined.order[order], table=back[combined.table],
                                scales=combined.scales[order])
 
 
@@ -452,11 +460,17 @@ def _prior_operands(rows: jax.Array, factor: Factor, compute) -> tuple[jax.Array
 
 def prior_product(rows: jax.Array, factor: Factor, counts: jax.Array | None, prior: jax.Array, *,
                   compute, precision) -> jax.Array:
-    """`rows @ factor + prior` in one GEMM store epilogue (`prior_hook`)."""
+    """`rows @ factor + prior` in one GEMM store epilogue (`prior_hook`), stored in `prior`'s dtype: a wide
+    combine's accumulator (`Combined.wide`) kept, its caller's one rounding after every term (the devices'
+    own experts' sums), whose cotangent its reverse reads in `compute`, as a wide combine's (`gemm`'s
+    `read_as`). Rows wider than the product's sums hold (float64 routing weights' rank sums, past the limbs
+    of `_prior_operands`) multiply at their own width."""
+    if jnp.finfo(rows.dtype).bits > jnp.finfo(at_least_fp32(compute)).bits:
+        compute = rows.dtype
     rows_in, factor_in = _prior_operands(rows, factor, compute)
     return jnp.asarray(gemm.gemm(
-        rows_in, factor_in, counts, compute=compute, out_dtype=compute, precision=precision,
-        epilogue=prior_hook(prior)))
+        rows_in, factor_in, counts, compute=compute, out_dtype=prior.dtype, precision=precision,
+        epilogue=prior_hook(prior), read_as=compute))
 
 
 def prior_gated_product(rows: jax.Array, factor: Factor, counts: jax.Array | None, prior: jax.Array,
@@ -524,10 +538,11 @@ def paired_gated_updates(
 
 def wide_combine(scatter: Combined, dtype) -> Combined:
     """`scatter` holding its token combine accumulator in at least fp32 so base, initial, and linear adapter
-    updates sum in one wide accumulator before one final round to `dtype`, a wider initial kept whole."""
+    updates sum in one wide accumulator before one final round to `dtype`, a wider initial kept whole, that
+    rounding its caller's (`combined.deferred_wide`)."""
     init = (None if scatter.initial is None
             else scatter.initial.astype(at_least_fp32(dtype, scatter.initial.dtype)))
-    return dataclasses.replace(scatter, initial=init, wide=True)
+    return deferred_wide(scatter, init)
 
 
 def gated_b_spec(

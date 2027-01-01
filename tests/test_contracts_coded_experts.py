@@ -402,7 +402,8 @@ def _experts(form: str, x, weights, indices, gate, up, down, coded=None, *, down
 @pytest.mark.parametrize('form, held, routed_by', [
     ('nvfp4', 'dense', 'global'), ('nvfp4', 'packed', 'global'), ('nvfp4', 'launched', 'global'),
     ('fp8_128', 'dense', 'global'), ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
-    ('mxfp8', 'launched', 'global'), ('mxfp8', 'launched', 'global, each projection named'), *(
+    ('mxfp8', 'launched', 'global'), ('mxfp8', 'launched', 'global, each projection named'),
+    ('mxfp8', 'release', 'global'), ('nvfp4', 'release', 'global'), *(
         pytest.param(form, held, 'exchange', marks=pytest.mark.mesh(devices=2))
         for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched'))),
     *(pytest.param('mxfp8', 'launched', routed, marks=pytest.mark.mesh(devices=2))
@@ -422,7 +423,9 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
     its rows' codes (`coded_launches.CODED`), here as those launches' own meaning. A packed layer's input and
     routing weights take their gradients either way, each token's routes summed wide and rounded once. Its
-    format named for each of its projections alike is its one format, launched and split alike."""
+    format named for each of its projections alike is its one format, launched and split alike. Over an FP8
+    release's banks, whose steps no such row's blocks are (`coded_rows.codes_take`), its rows multiply the
+    release's values, as a dense bank's do."""
     # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
     experts, width, inner, chosen = 8, 256, 256, 6
     # Rows no batch axis divides, or that the expert axis alone does beside fsdp.
@@ -444,14 +447,19 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     def draw(seed):
         x, *kernels, moved = drawn(seed)
         pack = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of}.get(form)
-        banks = kernels if held == 'dense' else [pack(each) for each in kernels]
-        values = kernels if held == 'dense' else [packed_values(bank) for bank in banks]
+        if held == 'release':
+            rng = np.random.default_rng([0xF8, seed])
+            banks = [_scaled_bank(rng, *kernel.shape[1:], experts) for kernel in kernels]
+            values = [_values(bank, jnp.bfloat16).astype(jnp.bfloat16) for bank in banks]
+        else:
+            banks = kernels if held == 'dense' else [pack(each) for each in kernels]
+            values = kernels if held == 'dense' else [packed_values(bank) for bank in banks]
         x, coded = _rounded_values(x, tokens) if form == 'nvfp4' else (x[:tokens], None)
         return x, routed, banks, [*values, coded], moved
 
     def pulled(fn):
         def run(x, routed, banks, values, moved):
-            if held == 'dense':
+            if held in ('dense', 'release'):
                 return fn(x, routed, banks, values)
             out, pull = jax.vjp(lambda x, routed: fn(x, routed, banks, values), x, routed)
             return out, *pull(moved)
@@ -476,7 +484,7 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
           nn.logical_axis_rules(DEFAULT_RULES),
           generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext()):
         assert _rows_coded(jax.make_jaxpr(dew)(*draw(0)[:-1])) == (2 if held == 'launched' else 0)
-        if held != 'dense' and routed_by == 'global':
+        if held in ('packed', 'launched') and routed_by == 'global':
             # Read through each token's own rows, its routes' cotangents land by no scatter: read off the
             # lowered program, which holds the bodies a trace's primitives keep to themselves.
             read = read_operations(jax.jit(pulled(dew)).lower(*draw(0)), exchange_read)
@@ -915,6 +923,13 @@ def _fp8_bank(rng, depth: int, width: int, count: int | None = None):
     return held[0] if count is None else jax.tree.map(lambda *planes: np.stack(planes), *held)
 
 
+def _scaled_bank(rng, depth: int, width: int, count: int) -> formats.Fp8Bank:
+    """`_fp8_bank`'s `count` matrices, each column's scales over its largest, so no product overflows bf16."""
+    bank = _fp8_bank(rng, depth, width, count)
+    largest = np.abs(bank.scales).max(axis=-2, keepdims=True)
+    return dataclasses.replace(bank, scales=bank.scales / largest / 448)
+
+
 def _values(bank, dtype) -> jax.Array:
     """An `Fp8Bank`'s weights in at least fp32: each code times its 128-deep block's scale at its column."""
     wide = jnp.promote_types(dtype, jnp.float32)
@@ -955,9 +970,7 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
         rng = np.random.default_rng([0xF8C0, seed])
         rows, moved = (jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16) for _ in range(2))
         # Each bank's columns of one size, so no product overflows bf16.
-        banks = {name: _fp8_bank(rng, *sizes, experts) for name, sizes in names.items()}
-        banks = {name: dataclasses.replace(bank, scales=bank.scales / np.abs(bank.scales).max(
-            axis=-2, keepdims=True) / 448) for name, bank in banks.items()}
+        banks = {name: _scaled_bank(rng, *sizes, experts) for name, sizes in names.items()}
         if rounds != 'every':
             # The down projections stored as their values, which the load holds as they are.
             banks['down_proj'] = _values(banks['down_proj'], jnp.bfloat16).astype(jnp.bfloat16)
@@ -986,6 +999,124 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
         assert_as_exact(run, jax.jit(pulled(stated)), draw,
                         f'{form} rows, {rounds} rounded, banks of {width} and {inner}, {devices} devices '
                         f'on {axis}', seeds=16)
+
+
+def _expert_banks(banks: dict) -> dict:
+    """An expert layer's banks under the collection its call reads a release's codes from."""
+    return {QUANTIZATION: {name: {'kernel': bank} for name, bank in banks.items()}}
+
+
+def _split_down_mesh():
+    """Two devices of an Explicit expert axis, and each leaf of an FP8 release's bank placed on them: a down
+    bank's split by its experts (past a scanned stack's layers), any other held whole."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2,), ('expert',), devices=jax.devices()[:2], axis_types=(AxisType.Explicit,))
+
+    def placed(name: str, bank, stacked: bool = False):
+        spec = P(*(None,) * stacked, 'expert') if name == 'down_proj' else P()
+        return jax.tree.map(lambda plane: jax.device_put(jnp.asarray(plane), NamedSharding(mesh, spec)), bank)
+
+    return mesh, placed
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_scanned_expert_layer_over_fp8_codes_held_whole_beside_split_ones_computes_as_one_device_does():
+    """A scanned run's expert layer over an FP8 release's stacked codes (`BANKED_EXPERTS`, each bank read at
+    its layer in place, `Layered`) on an Explicit expert axis, its gate and up stacks held whole on both
+    devices and its down stack split by its experts: each device's read slices the whole stacks to its own
+    experts and keeps the split one in place, and the launches read every bank whole (`at_layer`), where they
+    read one stack's layer of banks a slice had left whole (row 21751); the layer computes as one device
+    does, to the exchange's rounding of each device's sums for their trip."""
+    from dew.nn.expert_parameters import BANKED_EXPERTS, at_iteration
+
+    experts, width, inner, tokens, layers = 4, 256, 256, 15, 2
+    rng = np.random.default_rng(21751)
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
+                      dtype=jnp.bfloat16)
+    indices = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    routed = jnp.asarray(rng.dirichlet(np.ones(2), tokens), jnp.float32)
+    x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
+    names = {'gate_proj': (width, inner), 'up_proj': (width, inner), 'down_proj': (inner, width)}
+    banks = {name: jax.tree.map(lambda plane: plane.reshape(layers, experts, *plane.shape[1:]),
+                                _scaled_bank(rng, *sizes, layers * experts)) for name, sizes in names.items()}
+
+    def held(banks) -> dict:
+        return at_iteration({BANKED_EXPERTS: {name: {'kernel': bank} for name, bank in banks.items()}},
+                            jnp.int32(1))
+
+    run = jax.jit(lambda variables, x: layer.apply(variables, x, routed, indices))
+    whole = run(held(banks), x)
+    mesh, placed = _split_down_mesh()
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = run(held({name: placed(name, bank, stacked=True) for name, bank in banks.items()}),
+                    placed('tokens', x))
+    assert_rows_near(np.asarray(split, np.float32), np.asarray(whole, np.float32), 'tokens', scaled=2.0**-6)
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_fp8_banks_scales_a_dispatch_gathers_keep_their_float32_bits():
+    """A global dispatch's expert layer over an FP8 release's codes, its tokens and each bank's depth split
+    over an Explicit fsdp axis, a route a token: each device gathers every bank whole, each plane in its own
+    dtype, the codes' fp32 scales unrounded, where it gathered them as a bank's in the layer's bfloat16 (row
+    21752), and the layer computes what one device does. Each scale lies just below a bfloat16 midpoint
+    (`1 + 2**-8 - 2**-16` times a power of two), which bfloat16 rounds by nearly 2**-8, two of the output's
+    steps through the gate and the up products."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    experts, width, inner, tokens = 4, 256, 256, 16
+    rng = np.random.default_rng(21752)
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
+                      dtype=jnp.bfloat16, dispatch='global')
+    indices = jnp.asarray(rng.integers(0, experts, (tokens, 1)), jnp.int32)
+    routed = jnp.ones((tokens, 1), jnp.float32)
+    x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
+
+    def midway(bank: formats.Fp8Bank) -> formats.Fp8Bank:
+        powers = np.exp2(np.round(np.log2(np.asarray(bank.scales))))
+        return dataclasses.replace(bank, scales=(powers * (1 + 2.0**-8 - 2.0**-16)).astype(np.float32))
+
+    names = {'gate_proj': (width, inner), 'up_proj': (width, inner), 'down_proj': (inner, width)}
+    banks = {name: midway(_scaled_bank(rng, *sizes, experts)) for name, sizes in names.items()}
+    run = jax.jit(lambda banks, x, routed, indices: layer.apply(_expert_banks(banks), x, routed, indices))
+    whole = np.asarray(run(banks, x, routed, indices), np.float64)
+    mesh = jax.make_mesh((2,), ('fsdp',), devices=jax.devices()[:2], axis_types=(AxisType.Explicit,))
+
+    def put(value, *spec):
+        return jax.device_put(jnp.asarray(value), NamedSharding(mesh, P(*spec)))
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        held = {name: formats.Fp8Bank(put(bank.codes, None, None, 'fsdp'), put(bank.scales, None, 'fsdp'))
+                for name, bank in banks.items()}
+        split = np.asarray(run(held, put(x, 'fsdp'), put(routed, 'fsdp'), put(indices, 'fsdp')), np.float64)
+    largest = np.max(np.abs(whole))
+    assert largest > 0
+    assert_rows_near(split / largest, whole / largest, 'tokens', scaled=2.0**-12)
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_fp8_bank_whose_scales_describe_one_expert_beside_split_codes_is_refused():
+    """An FP8 release's bank of two experts whose scales, held whole on both devices of an Explicit expert
+    axis, are one expert's `[1, steps, width]` beside codes the axis splits: its dispatch admits the bank
+    whole before either device reads its share (`expert_parameters.admitted_banks`), where each device's
+    read of the scales at its own expert, clamped to the one, passed as its share's (row 21755)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    rng = np.random.default_rng(21755)
+    layer = ExpertMLP(num_experts=2, hidden_features=256, out_features=256, input_format='fp8_128',
+                      dtype=jnp.bfloat16)
+    banks = {name: _scaled_bank(rng, 256, 256, 2) for name in ('gate_proj', 'up_proj', 'down_proj')}
+    x = jnp.asarray(rng.standard_normal((7, 256)), jnp.bfloat16)
+    indices, routed = jnp.zeros((7, 1), jnp.int32), jnp.ones((7, 1), jnp.float32)
+    run = jax.jit(lambda banks, x: layer.apply(_expert_banks(banks), x, routed, indices))
+    mesh = jax.make_mesh((2,), ('expert',), devices=jax.devices()[:2], axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        placed = {name: formats.Fp8Bank(
+            jax.device_put(jnp.asarray(bank.codes), NamedSharding(mesh, P('expert'))),
+            jax.device_put(jnp.asarray(bank.scales[:1]), NamedSharding(mesh, P())))
+            for name, bank in banks.items()}
+        with pytest.raises(ValueError):
+            run(placed, jax.device_put(x, NamedSharding(mesh, P())))
 
 
 @SIZES
