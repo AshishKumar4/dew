@@ -41,7 +41,7 @@ from dew.nn.dense import (
     Dense,
     _biased,
     _plain_dense,
-    _promoted,
+    _promoted_read,
     _rounds_once,
     column_product,
     intercepting,
@@ -332,23 +332,25 @@ def _concatenation(projections: Sequence[nn.Module], x: jax.Array):
 
 @dataclasses.dataclass(frozen=True)
 class Prepared:
-    """Projections' operands as each one's own call casts them (`dense._promoted`): each one's input, kernel
-    and bias as promoted, and each bias as stored (`dense._biased`'s `stored`: its rounding reads it)."""
+    """Projections' operands as each one's own call casts them (`dense._promoted_read`): each one's input,
+    kernel and bias as promoted, each bias as stored (`dense._biased`'s `stored`: its rounding reads it), and
+    each kernel's master the run's recipe reads in its place (None where it reads the promoted kernel)."""
 
     inputs: tuple[jax.Array, ...]
     kernels: tuple[jax.Array, ...]
     biases: tuple[jax.Array | None, ...]
     stored: tuple[jax.Array | None, ...]
+    masters: tuple[jax.Array | None, ...]
 
 
 def prepared(x: jax.Array, leaves: Leaves) -> Prepared:
     """The projection operands over `x` (`Prepared`) from their held `leaves` (`_leaves`), each kernel and
-    bias cast as its own call casts it (`dense._promoted`)."""
+    bias cast as its own call casts it (`dense._promoted_read`)."""
     matrices, stored = leaves.operands()
-    promoted = [_promoted(projection, x, kernel, bias)
+    promoted = [_promoted_read(projection, x, kernel, bias)
                 for projection, kernel, bias in zip(leaves.layers, matrices, stored, strict=True)]
-    inputs, kernels, biases = (tuple(each) for each in zip(*promoted, strict=True))
-    return Prepared(inputs, kernels, biases, stored)
+    inputs, kernels, biases, masters = (tuple(each) for each in zip(*promoted, strict=True))
+    return Prepared(inputs, kernels, biases, stored, masters)
 
 
 def _projection(projection: nn.Module, x: jax.Array):
@@ -991,6 +993,11 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
         widened, = rules
     operands = prepared(x, leaves)
     inputs, kernels = operands.inputs[0], operands.kernels
+    # Each kernel's master where the run's recipe takes the join and reads one (`dense._promoted_read`),
+    # arranged as the kernels are, a kernel whose copy the step holds read as promoted beside them.
+    read = recipe_joins([kernel.shape for kernel in kernels]) and any(m is not None for m in operands.masters)
+    masters = (tuple(kernel if master is None else master
+                     for kernel, master in zip(kernels, operands.masters, strict=True)) if read else ())
 
     def flat(biases: tuple) -> jax.Array | None:
         return None if biases[0] is None else arranged(biases)
@@ -1005,14 +1012,20 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
     if shards is None:
         # The partitioner's product, its kernels gathered whole before it where the step keeps them.
         kernels = held_whole(inputs, kernels, paths)
+        masters = held_whole(inputs, masters, paths) if masters else ()
+    elif masters:
+        # The masters enter the map beside the kernels, each placed as its kernel.
+        shards = (shards[0], {**shards[1], **{at + len(kernels): spec for at, spec in shards[1].items()}})
+
     def taken(product):
         # One matrix product of the kernels arranged, as a Dense takes its own (`dense._biased`), each one's
         # columns, as wide as the product holds them, a recipe's to quantize as its own
         # (`projections.joined_columns`).
         def joined(inputs, *held):
-            with joined_columns([kernel.shape[-1] for kernel in held]):
-                return product(inputs, arranged(held))
-        return _mapped(joined, inputs, kernels, shards)
+            promoted, read = held[:len(kernels)], held[len(kernels):]
+            with joined_columns([kernel.shape[-1] for kernel in promoted]):
+                return product(inputs, arranged(promoted), master=arranged(read) if read else None)
+        return _mapped(joined, inputs, (*kernels, *masters), shards)
 
     return _biased(first, inputs, kernels[0], dimensions, flat(operands.biases), lambda bias: bias,
                    flat(operands.stored), taken=taken)
