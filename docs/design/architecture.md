@@ -2,13 +2,13 @@
 
 Design record. Besides explaining how Dew works, this page owns the cross-cutting code boundaries, in its [shared contracts](#shared-contracts). [Training](training.md), [data](data.md) and [post-training](post-training.md) own their topic contracts, [algebraic optimization](algebra.md) and [kernel templates](kernel-templates.md) the two engines described here, and [testing](testing.md) behavioral qualification. The [roadmap](../roadmap.md) lists work still to complete or qualify.
 
-This page follows one training run through Dew: the model and data you write, the step Dew builds from it, the point where that step is compiled, the kernel each operation runs, and how those kernels become machine code and run. Most of it is about the two parts that are Dew's own: the algebra engine, which derives a kernel's math in its cheapest equal form, and the kernels, which Dew's templates and [Rime](https://rime.dewml.dev) generate from the device's facts. Rime is a GPU tensor compiler in Rust. Dew runs its e-graph, its price model and a growing set of its kernels.
+This page follows one training run through Dew: the model and data you write, the step Dew builds from it, the point where that step is compiled, the kernel each operation runs, and how those kernels become machine code and run. Most of it is about the two parts that are Dew's own: the algebra engine, which derives a kernel's math in its cheapest equal form, and the kernels, which [Rime](https://rime.dewml.dev) generates from the device's facts. Rime is a GPU tensor compiler in Rust. Dew runs its e-graph, its price model and its kernels.
 
 This page describes Dew's code as it stands. Parts the specs plan and the code does not have yet say so where they come up, and where the code and the specs disagree, the page follows the code and says so.
 
-![One training run, top to bottom. Teal marks the templates, this page's subject; the trainer and the run config are Dew's too.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/architecture-flow.svg)
+![One training run, top to bottom. Teal marks the kernels, this page's subject; the trainer and the run config are Dew's too.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/architecture-flow.svg)
 
-*Figure 1. One training run, top to bottom. Teal marks the templates, this page's subject; the trainer and the run config are Dew's too.*
+*Figure 1. One training run, top to bottom. Teal marks the kernels, this page's subject; the trainer and the run config are Dew's too.*
 
 ## The user's view
 
@@ -61,7 +61,7 @@ A model is any Flax module. An objective connects it to the trainer: `init` make
 
 The same run can come from a config. A `RunConfig` records the model by its import path and fields, the objective, the optimizer and the trainer's settings, in a `run.json` or a Python file whose `run()` returns it. `dew train run.json` runs it as recorded; a run changes in its file or its record (`RunConfig.override` sets a field by its dotted path). The command holds the XLA flags the run needs, re-executing the process if they change; `RunConfig.run` turns on the persistent compilation cache, builds the model and the objective around it, and constructs the same `Trainer`. Both paths then meet in `Trainer.fit`, and from there the step is compiled at the same point.
 
-Which kernels run depends on the model, not on the path. Dew picks its templates inside its own layers: `dew.nn.dense.Dense` and `DenseGeneral` send their product to the GEMM template (`nn/dense.py`), and Dew's attention, mixer and recurrence modules send theirs to the attention and recurrence templates. Nothing intercepts Flax's own ops, so a plain `flax.linen.Dense`, like the quickstart's, runs through XLA. A plain Flax model with any data gets the trainer and XLA; a model built from `dew.nn` layers gets the template kernels too.
+Which kernels run depends on the model, not on the path. Dew picks its native kernels inside its own layers: `dew.nn.dense.Dense` and `DenseGeneral` send their product to the GEMM kernels (`nn/dense.py`), and Dew's attention, mixer and recurrence modules send theirs to the attention and recurrence kernels. Nothing intercepts Flax's own ops, so a plain `flax.linen.Dense`, like the quickstart's, runs through XLA. A plain Flax model with any data gets the trainer and XLA; a model built from `dew.nn` layers gets the native kernels too.
 
 Nothing in the user's code refers to kernels or the algebra engine. A model built from Dew's layers asks for attention, a projection or a norm through them, and which kernel runs, and in what algebraic form, is decided below that line. The few user-facing options that reach it are a run's precision (`trainer.precision` in its config: fast or accurate numerics) and its kernel choices (`diagnostics.kernels`, the selectors' own by default).
 
@@ -79,38 +79,25 @@ The order of events for a training step is:
 
 1. The program's `jax.jit` traces the step. Autodiff runs during tracing, so the traced program already holds the backward pass.
 2. The jit lowers to StableHLO. Each of Dew's kernels appears there as a custom call.
-3. The planner compiles candidate steps: one per split and rematerialization rung, each lowered and compiled under the step's XLA options (`step_compiler_options`). It keeps one that fits in memory. Compiling goes through `compiling.compiled`, which reads each Mosaic kernel's binary from the executable and relowers once on a spill.
+3. The planner compiles candidate steps: one per split and rematerialization rung, each lowered and compiled under the step's XLA options (`step_compiler_options`). It keeps one that fits in memory. Compiling goes through `compiling.compiled`, which reads each Triton kernel's binary from the executable and relowers once on a spill.
 4. The persistent compilation cache, on by default, saves XLA's work across runs. It also keeps each program a server, scorer or generation task traced, as JAX exports it (`jax.export`), with the facts its trace read (`dew.nn.kernels.restarts`), so one that restarts traces nothing it ran before. A training run keeps its step there too, compiled (`dew.training.kept_steps`): started again or resumed, it runs that step and traces none. Its other programs still trace on every start, and read their executables from the cache. A step compiled ahead of a run (`compile_ahead`) is taken the same way where its key matches, and traced and checked against the run's own program where it does not.
 
 ## Kernel routing
 
-When one of Dew's layers calls an operation, a selector decides which kernel runs, while the program traces, from static facts alone: each operation is an `Op`, a list of kernels in order, and a kernel takes a call only if all of its requirements hold. Nothing is timed or ranked at runtime. An op's order can hold Dew's template, a Rime kernel, a vendor's kernel and XLA. Where Rime has a kernel for an op, its planner says from the call's shape and dtypes whether it takes the call, and the op's template or XLA takes the rest. Which kernel takes which call, on which device, and what each route is held to are [kernel-templates.md](kernel-templates.md)'s to say, with its coverage tables (Appendices A to C); this page keeps no list of them.
+When one of Dew's layers calls an operation, a selector decides which kernel runs, while the program traces, from static facts alone: each operation is an `Op`, a list of kernels in order, and a kernel takes a call only if all of its requirements hold. Nothing is timed or ranked at runtime. An op's order can hold a Rime kernel, a Pallas kernel of Dew's, a vendor's kernel and XLA. Where Rime has a kernel for an op, its planner says from the call's shape and dtypes whether it takes the call, and the next kernel in the order takes the rest. Which kernel takes which call, on which device, and what each route is held to are [kernel-templates.md](kernel-templates.md)'s to say, with its coverage tables (Appendices A to C); this page keeps no list of them.
 
 *Where it lives: `dew.nn.kernels.selection` (`Op`, `Kernel`, `select`), `dew.nn.kernels.generation` (`architecture`, `route`, `chosen`), `dew.nn.attention_kernels` (`ATTENTION`, `DECLARED`), `dew.nn.attention_rime`, `grouped_matmul.GROUPED`, `recurrence_chunk` (`GATED_DELTA`, `SCAN`, `SELECTIVE`), `norm_swiglu`.*
 
-## The template engine
+## Native kernels
 
-A template is one algorithm, written once, that generates the kernel for the device it runs on. Dew has three: attention, linear recurrence and GEMM. The spec's long-term goal is a whole forward and backward pass as one persistent kernel generated from the device's facts. That fixes two things about the templates: each derives its one kernel from facts, with no lookup tables and no sweeps, and each keeps its operands, outputs and resources explicit, so a later scheduler can place them.
+Dew's native GPU kernels come in three families, attention, linear recurrence and GEMM, with row maps beside them for norms, gates and routed sums. Rime generates them. Each family is one algorithm that derives its configuration from the device's facts and the call's shape, with no lookup tables and no sweeps. What each family covers, where its facts come from and what a kernel is held to are [kernel-templates.md](kernel-templates.md)'s.
 
-![A template's layers. By design a lower layer holds no decision an upper one owns: a mainloop never masks, applies a hook, narrows a dtype or does softmax math, and the algebra never issues a product or knows its GPU. The recurrence mainloop does not meet that yet: it still splits products, casts and adds the skip term itself.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/architecture-template.svg)
+Dew states an operation to Rime in two parts:
 
-*Figure 2. A template's layers. By design a lower layer holds no decision an upper one owns: a mainloop never masks, applies a hook, narrows a dtype or does softmax math, and the algebra never issues a product or knows its GPU. The recurrence mainloop does not meet that yet: it still splits products, casts and adds the skip term itself.*
+- **A composite.** `dew._rime.composites` writes the operation as a `rime.*` StableHLO composite: its operands, attributes that say what to compute, and a body that is the same computation in plain JAX.
+- **Its hooks.** A bias, a gate, an activation or a quantizer reaches the kernel as an element program (`dew._rime.hooks`), traced from the plain JAX function the layer holds. A hook no program can say keeps its call on XLA, and the route says why.
 
-### The algebra interface
-
-The math of a template lives once, as named pure functions on tile values. For attention, the state carried along the keys is a `Partial`: the running maximum, the running denominator and the accumulator. `empty` gives the identity state, `plain_step` folds in one tile of scores and values, `merge` combines two partial states from a split walk, and `finish` returns the output, the maximum and the denominator. The spec calls these four `init`, `step`, `merge` and `finish`, and that is the shape the derived forms take ([derived forms](#derived-forms)). Rounding points are algebra too: where values narrow to the operand dtype, and the dtype of every saved residual. The hand-written recurrence algebra has no such protocol yet. Its tile functions (`intra`, `carried`) take an `issue` callable that the mainloop supplies.
-
-### Mainloops, toolkit and bundles
-
-Everything that differs by GPU architecture lives once, in the shared Mosaic toolkit, as one `Family` per instruction family. A family is an `Issuer` composed with a `Transport`. The issuer owns the matrix instructions, their waits, where accumulators live and the register facts. The transport owns loading and the pipeline: the roles and their register budgets, the walk that streams each operand's blocks through rings, persistent loops, loads, stores and the fix-up of split tiles. A mainloop holds only the order of its bundle's steps around the algebra. A template has one mainloop for every family whose overlap structure is the same, and a separate thin one only where it differs.
-
-The bundles are `templates/bundles.py`'s, each naming the roles, the loads and the accumulator home it composes for one family and overlap structure. Which families a template's program runs on is read from their capabilities, never from a list kept here; the one-template, thin-mainloop rule they serve is [kernel-templates.md](kernel-templates.md)'s.
-
-### Configs from device facts
-
-Each template is a `Template`, Dew's launch protocol: its `derived(call, target)` returns the one config for the call from the device's facts, or None, and None refuses the call with its reason. What is legal, where the facts come from and how a compiled kernel is held to its derived config are [kernel-templates.md](kernel-templates.md)'s.
-
-*Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Transport`, `Family`, `kernel`, `dependent`), `templates/issuer.py` (`Issuer`, `Product`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `dew._rime.facts`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
+*Where it lives: `dew._rime.composites`, `dew._rime.hooks`, `dew._rime.facts`, `dew.nn.kernels.generation` (`GpuTarget`, `Architecture`).*
 
 ## Recurrence chunk forms
 
@@ -120,21 +107,15 @@ A recurrence's portable chunk algebra is the compact WY form written from its to
 
 ## Lowering to machine code
 
-A Dew template kernel goes through these stages, top to bottom:
+Most native kernels are Rime's. On an NVIDIA GPU under Linux x86-64, XLA hands each composite to the compiler library in the `rime` wheel (`librime_xla.so`), which plans it, emits its PTX and launches it as a native kernel of the executable. On a CPU, a TPU or a call Rime declines, XLA compiles the composite's body instead, so a program gives the same result on every platform.
 
-1. **Pallas.** The template builds its kernel with `mosaic.kernel`, which calls JAX's `plgpu.kernel` under warpgroup lowering semantics, with the minimum resident blocks per multiprocessor and a kernel name the report can find. The body is wrapped for dependent launch ([runtime](#runtime)).
-2. **Mosaic GPU.** Pallas lowers the kernel to the Mosaic GPU MLIR dialect. A kernel that uses the grid-dependency primitives carries the PDL effect, and the launch is marked for it. The serialized module and its hash go into the program as a custom call, `mosaic_gpu_v2`.
-3. **Dew's JAX.** Dew runs JAX from its fork (AshishKumar4/jax), published on pypi.dewml.dev, with Dew's builds of jaxlib and of its CUDA and PJRT plugins, for the platforms [installation](../installation.md#dews-jax-build) lists. `pyproject.toml` and `constraints.txt` pin them, and the fork's release branch holds its fixes, one commit a family, each kept until upstream JAX carries it. Most are Mosaic GPU fixes the templates need: barriers at explicit parity, TF32 mma.sync, scoped atomics and fences and `griddepcontrol` through NVVM, the pre-Hopper pipeline's barrier placement, minimum blocks per multiprocessor, WGMMA descriptors formed at their instructions, TMA coordinates ptxas cannot fold, the MMA accumulator relaid out as the next product's operand on sm80.
-4. **PTX, then ptxas, in the PJRT plugin.** The PJRT plugin (`xla_cuda_plugin.so`) links the Mosaic GPU custom call. When XLA builds the executable, the call's instantiate stage runs the Mosaic passes down to NVVM and PTX, then compiles the PTX with ptxas through XLA's compilation provider: in process where the build has the ptxas library, otherwise as the ptxas binary. The fork's patch that turns nvJitLink off sits in Dew's PJRT plugin, so this compile is whole-program and ptxas honours `setmaxnreg`, where a relocatable compile ignored it. The result is cached per kernel hash.
-5. **The cubin in XLA's executable.** The custom call keeps the cubin. It loads it with `cuModuleLoadData` before the first execution and launches it with `cuLaunchKernelEx`, with the cluster shape and programmatic stream serialization as launch attributes.
+The other kernel paths are shorter. A Pallas-Triton kernel goes through XLA's Triton to a cubin inside the PJRT plugin; Dew routes to it where it measures faster. FlashAttention 2 and 3 are compiled ahead of time into Dew-built wheels and called through `jax.ffi.ffi_call`. cuBLAS and cuDNN are reached through XLA and JAX.
 
-Dew then reads the cubin back. The kernel report walks the compiled executable's thunks and parses each Mosaic launch's ELF `.nv.info` section for its register count and stack frame. This is how a spill is caught and a config refused, on the compile path, before the step ever runs. The same lowering can target a GPU that is not attached: `generation.gpu_mesh` lowers Mosaic kernels for a named sm target through an abstract device, which the compile-only gate and ahead-of-time compiles use.
+Dew reads a compiled program's cubins back. The kernel report walks the executable's thunks and parses each Triton launch's ELF `.nv.info` section for its register count and stack frame. This is how a spill is caught and a config refused, on the compile path, before the step ever runs. The same lowering can target a GPU that is not attached: `generation.gpu_mesh` lowers for a named sm target through an abstract device, which the compile-only gate and ahead-of-time compiles use.
 
-A Rime kernel takes another route. Dew writes the operation as a `rime.*` StableHLO composite (`dew._rime.composites`), whose body is the same computation in plain JAX. On an NVIDIA GPU under Linux x86-64, XLA hands each composite to the compiler library in the `rime` wheel (`librime_xla.so`), which emits its PTX and launches it as a native kernel of the executable. On a CPU, a TPU or a call Rime declines, XLA compiles the composite's body instead, so a program gives the same result on every platform.
+Dew runs JAX from its fork (AshishKumar4/jax), published on pypi.dewml.dev, with Dew's builds of jaxlib and of its CUDA and PJRT plugins, for the platforms [installation](../installation.md#dews-jax-build) lists. `pyproject.toml` and `constraints.txt` pin them, and the fork's release branch holds its fixes, one commit a family, each kept until upstream JAX carries it.
 
-The other kernel paths are shorter. A Pallas-Triton kernel goes through XLA's Triton to a cubin inside the PJRT plugin; Dew routes to it where it measures faster. FlashAttention 2 and 3 and CUTLASS's grouped GEMMs are compiled ahead of time into Dew-built wheels and called through `jax.ffi.ffi_call`. cuBLAS and cuDNN are reached through XLA and JAX.
-
-*Where it lives: `templates/mosaic.py` (`kernel`, `compiler_params`), `report.py` (`compiled`, `binaries`), `pyproject.toml` and `constraints.txt` (the pins), the fork's release branch (its fixes); in the fork, `jaxlib/mosaic/gpu/custom_call.cc` and `target.cc`, and `jax_plugins/cuda/BUILD.bazel`.*
+*Where it lives: `dew._rime.composites`, `dew.nn.kernels.report` (`kept`), `dew.nn.kernels.assembled` (`binaries`), `pyproject.toml` and `constraints.txt` (the pins), the fork's release branch (its fixes).*
 
 ## Runtime
 
@@ -142,13 +123,13 @@ A resident training step, the default, is one XLA executable. Kernels are custom
 
 ### Dependent launches
 
-On sm90 and later (sm90, sm100, sm103, sm120), every Mosaic launch is a programmatic dependent launch. `mosaic.dependent` wraps the kernel body so that it calls `griddepcontrol.wait` before touching any memory, so it is ordered against the launch before it exactly as without the feature. Once its work is done, it calls `griddepcontrol.launch_dependents`, which lets the next launch start its setup while this launch's last programs finish; whether they overlap is up to CUDA's scheduler and the free resources. The trigger sits at the end of the work, not at entry. On an H100's recurrence launches, a trigger at entry let the next launch's programs take multiprocessors this launch's later waves needed, and measured 0.6 to 1.0% slower than no dependent launch at all. CUTLASS triggers after its mainloop for the same reason. There is no switch. The wrapper passes the body through unchanged on sm80 to sm89, on TPUs and when interpreted. Triton and XLA launches do not overlap this way.
+Rime can emit a kernel as a programmatic dependent launch on sm90 and later: it waits with `griddepcontrol.wait` before touching any memory and lets the next launch start its setup once its own work is done. Every composite states this as `uses_pdl`. No launch of Dew's asks for it today, so each launch starts after the one before it ends.
 
 ### Profiling
 
-`dew profile run.json` runs a run's step for 20 warmup steps, captures 10 with XProf (through `dew.Profiler` over `jax.profiler`) and writes a `ProfileReport` beside XProf's own reports. Every run also captures its own window during training (`TrainerConfig.run_profile`: two steps traced once ten have run past its first compile, where the process can take a capture); `TrainerConfig.profile` names another window in its place, and `run_profile=None` takes none. Region markers for the step, evaluation, compile and logging cost nothing without a capture. The kernel report records the route each operation took, every algebra rewrite and each Mosaic kernel's registers and spills.
+`dew profile run.json` runs a run's step for 20 warmup steps, captures 10 with XProf (through `dew.Profiler` over `jax.profiler`) and writes a `ProfileReport` beside XProf's own reports. Every run also captures its own window during training (`TrainerConfig.run_profile`: two steps traced once ten have run past its first compile, where the process can take a capture); `TrainerConfig.profile` names another window in its place, and `run_profile=None` takes none. Region markers for the step, evaluation, compile and logging cost nothing without a capture. The kernel report records the route each operation took, and each Triton kernel's registers and spills.
 
-*Where it lives: `templates/mosaic.dependent`, `generation.Architecture.dependent_launch`, `dew._devices` (the import-time flags), `dew.telemetry.profile`, `dew.training.profiling`, `dew._cli.main.Profile`.*
+*Where it lives: `dew._devices` (the import-time flags), `dew.telemetry.profile`, `dew.training.profiling`, `dew._cli.main.Profile`.*
 
 ## Accuracy
 

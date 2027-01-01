@@ -98,8 +98,7 @@ def _resolve_primitive(name: str):
 
 OPERATIONS = frozenset(_resolve_primitive(name) for name in _rime.facts_operation_prim_names())
 REDUCTIONS = frozenset(_resolve_primitive(name) for name in _rime.facts_reduction_prim_names())
-APPROXIMATED = frozenset(_resolve_primitive(name) for name in _rime.facts_special_prim_names())
-SPECIAL_FUNCTIONS = APPROXIMATED
+SPECIAL_FUNCTIONS = frozenset(_resolve_primitive(name) for name in _rime.facts_special_prim_names())
 _FORM_PRIMITIVES = tuple((name, _resolve_primitive(name)) for name in _rime.facts_form_prim_names())
 
 APPROXIMATE_FORMS: Mapping = {
@@ -236,7 +235,6 @@ def operation_work(
 
 __all__ = [
     "ACCURATE_FORMS",
-    "APPROXIMATED",
     "APPROXIMATE_FORMS",
     "ELEMENTWISE",
     "IEEE_DIVISION",

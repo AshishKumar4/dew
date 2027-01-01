@@ -1618,21 +1618,6 @@ def lowering_generation() -> str | None:
     return _generation(device) if device.platform in ('gpu', 'cuda', 'rocm') else None
 
 
-def lowering_platform() -> str | None:
-    """The platform JAX lowers a call's code for, as `lax.platform_dependent` names it: within a
-    non-interpreted `assumed`, its generation's (`cuda` for an `smXY`, `tpu` for a TPU's); else the placed
-    platform's (`placed_platform`), a GPU's its device's (`placed_device`, concrete or a compile-only mesh's
-    abstract one: `programs.lowering_platform`). None where those facts do not name it (an abstract GPU
-    device stating no compute capability)."""
-    from dew.nn import programs
-
-    if (platform := backend()) != 'gpu':
-        return platform
-    if (found := assumption()) is not None and not found.interpreted:
-        return RIME_PLATFORMS[0] if found.rime else 'cuda'
-    return LOWERED_FOR.get() or programs.lowering_platform(placed_device())
-
-
 def cuda_at_least(major: int, minor: int) -> bool:
     """Whether this lowering targets CUDA at or above the required compute capability."""
     cc = lowering_capability()
