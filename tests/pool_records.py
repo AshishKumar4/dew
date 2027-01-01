@@ -3,7 +3,6 @@ same records in one global order, read elastically, mounted at each process's ow
 HTTP from the pool's server."""
 
 import dataclasses
-from pathlib import Path
 
 import numpy as np
 
@@ -67,29 +66,6 @@ def elastic_loader(records: int, workers: int):
                    loading=Loading(workers=workers, threads=2, read_buffer=8, worker_buffer=2)).train
 
 
-@dataclasses.dataclass(frozen=True)
-class Pictured:
-    """A record of its id read back as the image `Indexed` holds for it."""
-
-    identity = "pictured@1"
-
-    def __call__(self, row):
-        return {"image": np.full((RES, RES, 3), row["id"], np.uint8)}
-
-
-def mounted_loader(workers: int, mounts: str, process: int):
-    """`elastic_loader`'s records read from one file of their ids, which each process mounts at its own
-    path (`mounts`/process<i>/records.jsonl), into one global order: a position the processes save at
-    one place in it, its sources described apart."""
-    from dew.data import Files
-    from dew.data.compile import compile
-    from dew.data.pipeline import Pipeline
-
-    records = Files(str(Path(mounts) / f"process{process}" / "records.jsonl"))
-    return compile(Pipeline(records).map(Pictured()).shuffle(0).repeat().batch(BATCH), seed=0, read="memory",
-                   loading=Loading(workers=workers, threads=2, read_buffer=8, worker_buffer=2)).train
-
-
 def served_image(index: int) -> bytes:
     """The bytes a pool's server answers record `index`'s url with: its image, as `elastic_loader`'s
     records hold it."""
@@ -106,27 +82,23 @@ class Pixels:
         return {"image": np.frombuffer(row["bytes"], np.uint8).reshape(RES, RES, 3)}
 
 
-def online_pipeline(records: int, address: str, *, shared: bool, epochs: int | None = None):
-    """`elastic_loader`'s records fetched over HTTP from the pool's server at `address`, a url each, in
-    either order a fetch is read in: the catalog shuffled and each process fetching its own share of it
-    (`shared`), or every process fetching the catalog as a memory read does and shuffling what it kept,
-    one global order; `epochs` passes of it, or passes without end."""
+def online_pipeline(records: int, address: str):
+    """`elastic_loader`'s records fetched over HTTP from the pool's server at `address`, a url each: every
+    process fetches the catalog as a memory read does and shuffles what it kept, one global order, read
+    without end."""
     from dew.data import Memory
     from dew.data.pipeline import Pipeline
     from dew.data.sources.urls import Fetch
 
     catalog = Pipeline(Memory([{"url": f"http://{address}/{index}"} for index in range(records)]))
-    fetched = (Fetch(output="bytes"), Pixels())
-    if shared:
-        return catalog.shuffle(0).repeat(epochs).filter_map(*fetched)
-    return catalog.filter_map(*fetched).shuffle(0).repeat(epochs)
+    return catalog.filter_map(Fetch(output="bytes"), Pixels()).shuffle(0).repeat()
 
 
-def online_loader(records: int, workers: int, address: str, *, shared: bool):
+def online_loader(records: int, workers: int, address: str):
     """`elastic_loader` over records fetched from the pool's server (`online_pipeline`)."""
     from dew.data.compile import compile
 
-    return compile(online_pipeline(records, address, shared=shared).batch(BATCH), seed=0,
+    return compile(online_pipeline(records, address).batch(BATCH), seed=0,
                    loading=Loading(workers=workers, threads=2, read_buffer=8, worker_buffer=2)).train
 
 

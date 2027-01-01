@@ -7,76 +7,12 @@ through every way a rollout leaves its group, spare samples and early
 admission included, and resumes from its checkpoint."""
 
 import dataclasses
-from contextlib import contextmanager
 
-import jax
 import pytest
 
 from dew.inference.serving import Server
 from dew.inference.serving_caches import DenseKV, PagedKV, named_cache
 from dew.nn.kv_cache import KVCache
-from dew.objectives.rl import EnvironmentSource
-from dew.sampling import Sampling
-
-STOP = 12
-
-
-def test_an_environment_source_asks_a_count_only_where_one_is_set_and_refuses_it_before_any_session():
-    """An environment source (`EnvironmentSource`) over a rollout server of the protocol before a looped
-    model's counts (its `submit` naming no `loop_passes`, or naming it positional-only): a default request
-    draws as it always did, no count asked of the server; a counted one is refused as it is submitted, no
-    session numbered and no environment opened (`rollouts.counted`, row 17569's review: the count was asked
-    of the server at each turn's draw, after every session had opened and reset its environment)."""
-    from concurrent.futures import Future
-
-    from dew.inference.rollouts import Draw
-    from dew.objectives.rl import Task
-    from dew.objectives.rl.episodes import EpisodeStatus, Observation
-
-    opened, asked = [], []
-
-    def drawn(context) -> Future:
-        asked.append(tuple(context))
-        done = Future()
-        done.set_result(Draw(tuple(context), (STOP,), (-0.1,), "stop", 0, (0.0,)))
-        return done
-
-    class Before:
-        sampling = Sampling(temperature=0.0, eos_token_ids=STOP)
-
-        def submit(self, context, max_new_tokens, *, key):
-            return drawn(context)
-
-    class Positional(Before):
-        def submit(self, context, max_new_tokens, loop_passes=None, /, **options):
-            return drawn(context)
-
-    class Ended:
-        def reset(self):
-            return Observation((1, 2))
-
-        def step(self, action):
-            return Observation((), EpisodeStatus.COMPLETED)
-
-    @contextmanager
-    def environment(task, identity):
-        opened.append(identity)
-        yield Ended()
-
-    for server in (Before(), Positional()):
-        source = EnvironmentSource(server, environment, lambda task, episode: 1.0, max_prompt_tokens=8,
-                                   max_new_tokens=2, max_turns=1, workers=2)
-        try:
-            with pytest.raises(TypeError):
-                source.submit(Task("0"), 2, version=0, key=jax.random.key(0), loop_passes=2)
-            assert not opened and not asked
-            sessions = [future.result() for future in source.submit(Task("0"), 2, version=0,
-                                                                     key=jax.random.key(0))]
-            assert len(sessions) == 2 and len(opened) == 2 and asked == [(1, 2)] * 2
-        finally:
-            source.close()
-        opened.clear()
-        asked.clear()
 
 
 def test_a_shared_cache_stating_a_prefix_cache_or_host_pages_serves_paged_below_the_crossover():

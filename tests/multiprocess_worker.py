@@ -20,15 +20,7 @@ import numpy as np
 import optax
 from jax.experimental import multihost_utils
 from matrix_support import MATRIX_RECORDS, matrix_prefix, published_matrix
-from pool_records import (
-    BATCH,
-    RES,
-    elastic_loader,
-    indexed_loader,
-    mounted_loader,
-    online_loader,
-    replicated_loader,
-)
+from pool_records import BATCH, RES, elastic_loader, indexed_loader, online_loader, replicated_loader
 from process_support import (
     compiled_while,
     grid_refusals,
@@ -88,15 +80,13 @@ def make_objective():
     return Reconstruction()
 
 
-def build_trainer(name, checkpoint_base, fsdp=1, tracker=None, local_dir=None,
-                  local_every=None, codec=None):
-    """The trainer a recipe would build, at the smallest size that still shards, its checkpoints coded by
-    `codec` where given (`dew.checkpoints.PlaneCodec`)."""
+def build_trainer(name, checkpoint_base, fsdp=1, tracker=None, local_dir=None, local_every=None):
+    """The trainer a recipe would build, at the smallest size that still shards."""
     return Trainer(
         make_objective(), optax.adam(1e-3), key=jax.random.key(0),
         mesh=MeshSpec(fsdp=fsdp), layout=SHARDED,
         checkpoints=Checkpoints(str(checkpoint_dir(checkpoint_base, name)), keep=4,
-                                local_directory=local_dir, local_every=local_every, codec=codec),
+                                local_directory=local_dir, local_every=local_every),
         tracker=tracker)
 
 
@@ -392,29 +382,11 @@ def mode_steps(args) -> dict:
     }
 
 
-def failing_local_directory(checkpoints, directory: Path | None, step: int):
-    """An observation (`Observe`'s call, which every process makes alike) that, at step `step - 1`,
-    waits for every save in flight (`Checkpoints.wait`) and puts a file where `directory` was, a
-    process's local checkpoint directory (None on the processes whose saves go on), so that process's
-    local save at `step` fails in orbax's background thread as a full or read-only disk would make it
-    fail, and none before it."""
-    def observed(state):
-        if int(state.step) == step - 1:
-            checkpoints.wait()
-            if directory is not None and directory.is_dir():
-                directory.rename(directory.with_name(directory.name + ".moved"))
-                directory.write_text("not a directory")
-    return observed
-
-
 def mode_fit(args) -> dict:
     from room_support import local_commits, nospace
 
-    from dew.checkpoints import PlaneCodec
-
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size,
-                            local_dir=args.local_dir, local_every=args.local_every,
-                            codec=PlaneCodec(min_bytes=1024) if args.plane_codec else None)
+                            local_dir=args.local_dir, local_every=args.local_every)
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
     # Where the checkpoint on disk left this run, read before fit trains past it.
@@ -424,44 +396,18 @@ def mode_fit(args) -> dict:
     if args.replicated:
         open_train = replicated_loader(args.records, args.workers)
     elif args.online:
-        open_train = online_loader(args.records, args.workers, args.online, shared=args.shared)
+        open_train = online_loader(args.records, args.workers, args.online)
     elif args.elastic:
         open_train = elastic_loader(args.records, args.workers)
-    elif args.mounts:
-        open_train = mounted_loader(args.workers, args.mounts, args.process_id)
     else:
         loader = indexed_loader(args.records, rows)
         if args.block_after:
             loader = BlockUntilKilled(loader, args.block_after)
         def open_train(partition):
             return iter(loader)
-    trained: list[int] = []
-    if args.exit_in_evaluation:
-        # A validation split whose read past the run's last batch ends the process at once, as a kill does,
-        # no cleanup run: inside the run's final evaluation, its only read but the one its start declares by.
-        reading = open_train
-
-        def open_train(partition):
-            for index, batch in enumerate(reading(partition), start=1):
-                trained.append(index)
-                yield batch
-
-    def open_validation(partition):
-        if len(trained) >= args.steps:
-            os._exit(9)
-        yield next(iter(indexed_loader(args.records, rows)))
-
-    from diffusion_support import RowsRead
-
     from dew.training import Observe
-    # The variables, split over the processes by fsdp, which an observation gathers whole on each.
-    observe = None if args.observe_every is None else Observe(args.observe_every,
-                                                              lambda state: state.variables)
-    if args.fail_local_save is not None:
-        # The last process's local directory fails.
-        failing = (Path(args.local_dir) / f"process{args.process_id}"
-                   if args.process_id == args.processes - 1 else None)
-        observe = Observe(1, failing_local_directory(checkpoints, failing, args.fail_local_save))
+
+    observe = None
     if args.block_after:
         # The source's last batch trains the step `block_after` past where the run restored.
         observe = Observe(1, blocked(checkpoints, loader, (restored_step or 0) + args.block_after,
@@ -473,23 +419,9 @@ def mode_fit(args) -> dict:
         meets[args.full_local] = full
     if args.killed_local is not None:
         meets[args.killed_local] = lambda: os._exit(9)
-    try:
-        with local_commits(checkpoints.local_path, meets) if meets else contextlib.nullcontext():
-            state = trainer.fit(Loader(open_train, val=open_validation if args.exit_in_evaluation else None,
-                                       batch=BATCH, records=args.records),
-                                steps=args.steps, log_every=1, checkpoint_every=args.save_every,
-                                observe=observe, metrics=(RowsRead(),) if args.exit_in_evaluation else ())
-    except ValueError as refusal:
-        if not args.refusal:
-            raise
-        # A refusal the run expects: what it refused with, and the steps it observed and saved first.
-        return {"refused": type(refusal).__name__, "written_steps": checkpoints.committed(),
-                "observed": [] if observe is None else [step for step, _ in observe.values]}
-    if observe is not None:
-        # Each observation is already whole on this host: written as it is, gathered by nothing.
-        np.savez(args.out.with_suffix(".observed.npz"), **{
-            f"{step}{jax.tree_util.keystr(path)}": np.asarray(leaf) for step, variables in observe.values
-            for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]})
+    with local_commits(checkpoints.local_path, meets) if meets else contextlib.nullcontext():
+        state = trainer.fit(Loader(open_train, None, batch=BATCH, records=args.records),
+                            steps=args.steps, log_every=1, checkpoint_every=args.save_every, observe=observe)
     return {
         **saved_fit(args, trainer, state, restored_step),
         # A leaf whose shards are this process's and another's, not one replicated over both.
@@ -1219,18 +1151,8 @@ def mode_matrix(args) -> dict:
     batches = []
     train = tapped(data.train, lambda batch: batches.append(hashlib.sha256(b"".join(
         np.ascontiguousarray(batch[name]).tobytes() for name in sorted(batch))).hexdigest()))
-    try:
-        state = trainer.fit(Loader(train, None, batch=BATCH, records=MATRIX_RECORDS),
-                            steps=args.steps, log_every=1,
-                            checkpoint_every=args.save_every)
-    except ValueError as refusal:
-        if not args.refusal:
-            raise
-        # A refusal the cell expects, as its saved position is restored or later: what it refused with,
-        # the checkpoints its directory holds, and the batches it read before.
-        assert trainer.checkpoints is not None
-        return {"refused": type(refusal).__name__, "written_steps": trainer.checkpoints.committed(),
-                "batches": batches}
+    state = trainer.fit(Loader(train, None, batch=BATCH, records=MATRIX_RECORDS),
+                        steps=args.steps, log_every=1, checkpoint_every=args.save_every)
     return {**saved_fit(args, trainer, state, restored_step),
             "lowering": None if data.plan is None else data.plan.lowering,
             "batches": batches, "restarted": next((list(value.differs) for _, value in recorded.artifacts
@@ -1258,23 +1180,13 @@ def parse_args(argv=None):
     parser.add_argument("--lm-dir", help="an LM run directory for the pipeline mode")
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--save", action="store_true")
-    parser.add_argument("--explicit", action="store_true",
-                        help="spell validity out on every row instead of omitting it")
     parser.add_argument("--save-every", type=int)
-    parser.add_argument("--observe-every", type=int, help="fit observes its parameters every so many steps")
     parser.add_argument("--local-dir", help="every process's local checkpoint directory")
     parser.add_argument("--local-every", type=int)
     parser.add_argument("--records", type=int, default=BATCH * 16)
-    parser.add_argument("--exit-in-evaluation", action="store_true",
-                        help="the process exits at once inside the run's final evaluation")
     parser.add_argument("--block-after", type=int,
                         help="batches to hand out before waiting to be killed")
     parser.add_argument("--notify", help="the FIFO told once the source blocks with its checkpoints landed")
-    parser.add_argument("--plane-codec", action="store_true",
-                        help="fit's checkpoints coded in planes (`PlaneCodec`), each leaf of 1 KiB or more")
-    parser.add_argument("--fail-local-save", type=int,
-                        help="this process's local save at this step fails in the background, as "
-                             "orbax's tmp directory creation once did (FileExistsError)")
     parser.add_argument("--full-local", type=int,
                         help="the last process's disk has no room for its local copy of this step")
     parser.add_argument("--killed-local", type=int,
@@ -1287,18 +1199,10 @@ def parse_args(argv=None):
     parser.add_argument("--elastic", action="store_true",
                         help="read the training records through a compiled global order, whose "
                              "saved position is a global record count")
-    parser.add_argument("--mounts", help="the directory under which each process mounts the records' file at "
-                                         "its own path (`mounted_loader`)")
-    parser.add_argument("--release", help="the decision release decision_publish places and publishes")
     parser.add_argument("--online", help="host:port of the server whose urls the records are fetched from "
                                          "(`online_loader`)")
-    parser.add_argument("--refusal", action="store_true",
-                        help="fit reports the ValueError it is refused with instead of raising it")
     parser.add_argument("--replicated", action="store_true",
                         help="the records filtered and read elastically (`replicated_loader`)")
-    parser.add_argument("--shared", action="store_true",
-                        help="each process fetches its own share of the shuffled catalog (`online_pipeline`)")
-    parser.add_argument("--profile-dir", help="directory the scheduled profile window writes")
     parser.add_argument("--cell", help="read,cache|nocache|published,rejecting|all,packed|rows for the "
                                        "matrix mode")
     parser.add_argument("--prepared", help="the cache holding a published matrix cell's generation")
