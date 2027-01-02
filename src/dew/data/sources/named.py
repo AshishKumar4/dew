@@ -43,9 +43,9 @@ def source(
         else:
             files = Files(url, format=format)
             committed = files.committed
-            metadata = None if committed is None else committed.get("metadata")
             # A committed token export reads as its token store, unless a format names its files.
-            tokens = format is None and isinstance(metadata, Mapping) and metadata.get("token_store") is True
+            tokens = (format is None and committed is not None
+                      and committed.metadata.get("token_store") is True)
             resolved = TokenFiles(url) if tokens else files
     elif isinstance(value, (DataFrame, Mapping, Sequence)):
         resolved = Memory(value)

@@ -129,7 +129,8 @@ class Writer(Protocol):
     `filesystem`, Arrow's over the export's storage. The export then lists what it wrote and commits
     its manifest and `_SUCCESS` after them (`commit_export`), the one publisher every export shares,
     so a reader finds the whole export or, where the writer stopped, none. `Files` reads the files
-    in the order of their paths."""
+    in the order of their paths, a record shard's records as the payloads they hold: the manifest
+    names no codec of Dew's for a file Dew did not write."""
 
     format: Format
 
