@@ -152,13 +152,13 @@ def test_a_towers_declared_config_reads_every_release_as_its_translation_does():
     assert {"mimo", "llama4", "moonvit", "qwen3_5", "siglip"} <= read
 
 
-def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
-    """Each family transformers has a config class of reads a config with any one of its class's defaults left
-    out as the whole one, or refuses it, never as another model: at the class's own sizes, at twice its width,
-    and at twice its width and heads, where a default read as one derived from them shows."""
+def test_a_config_that_omits_a_field_reads_as_its_class_completes_it():
+    """A config with any one field left out reads as its transformers config class fills that field, or is
+    refused, never as another model: every family transformers has a class of, at the class's own sizes, at
+    twice its width, and at twice its width and heads, where a default read as a share of them shows."""
     import json
 
-    from huggingface_hub.errors import StrictDataclassClassValidationError
+    from huggingface_hub.errors import StrictDataclassError
     from transformers import CONFIG_MAPPING
 
     from dew.interop.decoder_parts import translate_family_config
@@ -171,6 +171,14 @@ def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
         except (ValueError, KeyError, TypeError) as error:
             return repr(error)
 
+    def completed(model_type, config):
+        """`config` as its class completes it, or why it takes no such config."""
+        fields = {key: value for key, value in config.items() if key != "model_type"}
+        try:
+            return json.loads(json.dumps(CONFIG_MAPPING[model_type](**fields).to_dict()))
+        except (StrictDataclassError, ValueError) as error:
+            return repr(error)
+
     compared, apart = set(), {}
     for model_type, family in families().items():
         if model_type not in CONFIG_MAPPING:
@@ -180,19 +188,22 @@ def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
         wide, heads = ({name: 2 * getattr(default, name)} if hasattr(default, name) else {}
                        for name in ("hidden_size", "num_attention_heads"))
         for sizes in ({}, wide, {**wide, **heads}):
-            try:
-                whole = json.loads(json.dumps(CONFIG_MAPPING[model_type](**sizes).to_dict()))
-            except StrictDataclassClassValidationError:
-                continue  # A class whose defaults allow no such sizes.
-            if isinstance(expected := read(whole, family), str):
+            whole = completed(model_type, sizes)
+            if isinstance(whole, str) or isinstance(read(whole, family), str):
                 continue
             compared.add(model_type)
             for omitted in {*whole} - {"model_type"}:
-                held = read({key: value for key, value in whole.items() if key != omitted}, family)
-                if not isinstance(held, str) and held != expected:
-                    apart[model_type, omitted] = {key: (expected.get(key), held.get(key)) for key in
-                                                  {*expected, *held} if expected.get(key) != held.get(key)}
-    assert {"gemma", "gptj", "deepseek_v3", "qwen3"} <= compared and not apart, apart
+                rest = {key: value for key, value in whole.items() if key != omitted}
+                filled, held = completed(model_type, rest), read(rest, family)
+                if isinstance(held, str) or isinstance(filled, str):
+                    continue
+                if held == (meant := read(filled, family)):
+                    continue
+                apart[model_type, omitted] = meant if isinstance(meant, str) else {
+                    key: (meant.get(key), held.get(key)) for key in {*meant, *held}
+                    if meant.get(key) != held.get(key)}
+    assert {"gemma", "gptj", "deepseek_v3", "qwen3"} <= compared and not apart, "\n".join(
+        f"{key}: {value!r:.300}" for key, value in apart.items())
 
 
 def test_a_wrappers_untyped_section_reads_as_the_type_its_config_class_gives_it():
