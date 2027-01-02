@@ -2316,7 +2316,7 @@ def arch_system_overview_figure():
          (("OuterProgram", "the one compile seam"), ("FitSearch", "a rung that fits memory"),
                                 ("compile cache", "kept across restarts"))),
         ("RIME BUILDS", True,
-         (("Stage 5", "librime_xla.so in XLA:GPU"), ("Stage 6", "rime_cuda, one CUDA graph"),
+         (("Stage 5", "librime_xla.so in XLA:GPU"), ("Stage 6", "rime_cuda, one graph"),
                                ("CPU, TPU", "XLA, the same math"))),
         ("IT RUNS", False, (("training step", "one executable"), ("PlaneCodec", "lossless checkpoints"),
                             ("Server", "continuous batches"))),
@@ -2366,11 +2366,11 @@ def arch_compile_ladder_figure():
              "is short, the search jumps to the first rung forecast to cover the shortfall. The compiled "
              "binaries are read for spills, and a config that spills is refused and lowered again. What "
              "passes is cached, and a restart starts from the cache.")
-    boxes = (("jax.jit", ["traces the Transaction,", "forward and backward"], False),
+    boxes = (("jax.jit", ["traces forward", "and backward"], False),
              ("FitSearch", ["takes a rung: splits,", "remat, in_backward"], True),
              ("XLA compile", ["reports the memory", "the step needs"], False),
              ("read the ELF", ["registers and stack", "of every kernel"], True),
-             ("cached", ["by computation, device", "and jaxlib build"], False))
+             ("cached", ["by computation,", "device and jaxlib"], False))
     for narrow in (False, True):
         svg = Figure(*((360, 560) if narrow else (760, 268)), seconds=11, label=label)
         each, high = (236, 78) if narrow else (128, 84)
