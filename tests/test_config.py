@@ -247,10 +247,31 @@ def test_a_resumed_sweep_goes_on_by_the_search_and_the_order_it_started(tmp_path
     assert swept("older.json", space, 3, RandomSearch(1)) == swept("drawn.json", space, 3, RandomSearch(1))
 
 
+def turning(space, finished, *, start):
+    """A search drawing each field's values in turn from the one at `start`."""
+    return {path: values[(start + len(finished)) % len(values)] for path, values in space.items()}
+
+
+def staying(space, finished, *, start):
+    """A search drawing each field's value at `start`, every trial alike."""
+    return {path: values[start] for path, values in space.items()}
+
+
+class Turning:
+    """`turning` as an object that holds where it starts."""
+
+    def __init__(self, start):
+        self.start = start
+
+    def __call__(self, space, finished):
+        return turning(space, finished, start=self.start)
+
+
 def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
     """A caller's own search is the one that started the sweep only where its code and all it was given are:
-    a partial's function and arguments, a callable object's state. A value is the one the sweep drew only in
-    its own type: the sweep's 1 is neither the 1.0 nor the True a rerun asks."""
+    a partial's function and arguments, a callable object's state. One whose class a function made, which no
+    later process can tell from another, goes on. A value is the one the sweep drew only in its own type: the
+    sweep's 1 is neither the 1.0 nor the True a rerun asks."""
     import functools
 
     from recording import RecordingTracker
@@ -259,18 +280,8 @@ def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
 
     run = RunConfig(trainer=TrainerConfig(name="swept", checkpoint_dir=str(tmp_path)))
 
-    def turning(space, finished, *, start):
-        return {path: values[(start + len(finished)) % len(values)] for path, values in space.items()}
-
-    def staying(space, finished, *, start):
-        return {path: values[start] for path, values in space.items()}
-
-    class Held:
-        def __init__(self, start):
-            self.start = start
-
-        def __call__(self, space, finished):
-            return turning(space, finished, start=self.start)
+    class Made(Turning):
+        pass
 
     def swept(name, values, trials, search):
         return [trial.overrides["optim.lr"] for trial in run.sweep(
@@ -280,7 +291,8 @@ def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
     values, bound = [0.01, 0.02, 0.03], functools.partial
     for name, started, others in (("bound", bound(turning, start=1), (bound(turning, start=2),
                                                                      bound(staying, start=1))),
-                                  ("held", Held(1), (Held(2),))):
+                                  ("held", Turning(1), (Turning(2),)),
+                                  ("made", Made(1), ())):
         assert swept(name, values, 1, started) == [0.02]
         for other in others:
             with pytest.raises(ValueError):
