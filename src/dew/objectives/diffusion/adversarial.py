@@ -82,6 +82,22 @@ class SpectralConv(nn.Module):
         return convolution(x, (kernel / sigma).astype(x.dtype), pad) + bias
 
 
+def patch_grid(shape: tuple[int, ...], tokens: int) -> tuple[int, int]:
+    """The rows and columns of square patches a teacher lays `tokens` tokens of an image batch `shape`
+    `[B, H, W, C]` in, row by row (a DiT's patchify): the patch side whose grid over `H` and `W` holds
+    `tokens` patches, as `SimpleDiT.image_lengths` counts them. Refused where no such grid holds them (not
+    one image's patches, or patches of another shape)."""
+    if len(shape) != 4:
+        raise ValueError(f"LADD's 2D heads read an image batch [B, H, W, C], not {shape}")
+    height, width = shape[1:3]
+    area, held = divmod(height * width, tokens)
+    side = math.isqrt(area)
+    if held or side * side != area or height % side or width % side:
+        raise ValueError(f"LADD's 2D heads read {tokens} tokens as no grid of square patches over a "
+                         f"{height}x{width} image")
+    return height // side, width // side
+
+
 class BatchNormLocal(nn.Module):
     """StyleGAN-T's `BatchNormLocal`: each channel normalized over the
     positions and the samples of groups of `virtual_batch`, with an affine
@@ -276,11 +292,8 @@ class AdversarialDistillationObjective(FlowDistillationObjective):
         grids = []
         for name in self.feature_layers:
             tokens = jnp.asarray(kept[name]["__call__"][0])
-            side = math.isqrt(tokens.shape[1])
-            if side * side != tokens.shape[1]:
-                raise ValueError(f"LADD's 2D heads read a square token grid, not {tokens.shape[1]} tokens")
-            grids.append(tokens.reshape(tokens.shape[0], side, side, tokens.shape[-1]).astype(
-                at_least_fp32(tokens.dtype)))
+            grids.append(tokens.reshape(tokens.shape[0], *patch_grid(x.shape, tokens.shape[1]),
+                                        tokens.shape[-1]).astype(at_least_fp32(tokens.dtype)))
         return grids
 
     def loss(self, variables, batch, step: Step):

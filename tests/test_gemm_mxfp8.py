@@ -306,6 +306,29 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes, preset):
         np.testing.assert_array_equal(np.asarray(seen), np.asarray(theirs))
 
 
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_a_gated_expert_chain_lands_its_rows_where_its_scatter_says(preset):
+    """`projections.recipe_chain`'s `scatter`, a permutation of its rows, on a call no mesh splits: each
+    row lands at its entry's row, value and gradients bitwise the chain's own rows placed there, where it
+    returned them in expert order."""
+    sizes = jnp.asarray((100, 156), jnp.int32)
+    (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
+    scatter = jnp.asarray(np.random.default_rng(30).permutation(rows.shape[0]), jnp.int32)
+
+    def chained(rows, gate, up, down, scatter=None):
+        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
+                                        group_sizes=sizes, scatter=scatter)
+
+    def landed(rows, gate, up, down):
+        return jnp.zeros_like(chained(rows, gate, up, down)).at[scatter].set(chained(rows, gate, up, down))
+
+    with generation.run_precision(preset), projection_role("experts"):
+        ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent)
+               for form in (lambda *operands: chained(*operands, scatter=scatter), landed)]
+    for mine, theirs in zip(*ran, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
+
+
 def _wide_concatenations(lowered) -> list:
     """A lowered program's concatenations of 16-bit or wider floats a run makes (`reached_operations`: none of
     a Rime launch's decomposition, which its launch runs in place of; each one's operands' shapes and types):
@@ -425,3 +448,31 @@ def gated_quantizations(program) -> int:
     quantizations = (eqn.params for eqn in programs.equations(program.jaxpr)
                      if eqn.params.get("name") == "rime.block_quantize")
     return sum(any(key == "prologue" for key, _, _ in params["attributes"]) for params in quantizations)
+
+
+def test_a_hook_over_its_tiles_natural_places_reads_a_whole_side_as_it_lies():
+    """An epilogue program adding a side that lies whole on its tile's rows and columns, applied over the
+    tile's natural places (`hooks.apply`'s integer extents): the same values as over their index arrays, and
+    no gather in its program, where the side was read back through an index array the size of the tile
+    (about 2 GiB of them at a training step's grouped-gradient tiles)."""
+    from dew._rime import hooks
+    from dew.nn.programs import equations
+
+    rows, columns = 64, 96
+    lane, side = (jnp.asarray(np.random.default_rng(seed).standard_normal((rows, columns)), jnp.float32)
+                  for seed in (31, 32))
+    program = hooks.program(lambda tile, other: tile + other, 1,
+                            [(jax.ShapeDtypeStruct(hooks.TILE, jnp.float32), ("rows", "columns"))],
+                            ("rows", "columns"), jnp.float32, [jnp.float32])
+
+    def natural(lane, side):
+        return hooks.apply(program.text, [lane], [side], rows=rows, cols=columns)[0]
+
+    def indexed(lane, side):
+        return hooks.apply(program.text, [lane], [side], rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
+                           cols=jnp.arange(columns, dtype=jnp.int32)[None, :])[0]
+
+    np.testing.assert_array_equal(np.asarray(jax.jit(natural)(lane, side)),
+                                  np.asarray(jax.jit(indexed)(lane, side)))
+    traced = jax.make_jaxpr(natural)(lane, side).jaxpr
+    assert not [equation for equation in equations(traced) if equation.primitive is jax.lax.gather_p]

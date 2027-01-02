@@ -659,12 +659,12 @@ def _flat_mixer(weights: jax.Array, per: int, wide, device_rows: int) -> Callabl
 
 def _knots_mixed(weights: jax.Array, table: jax.Array, device_rows: int) -> jax.Array:
     """`[R_a, r]` weights' mixes `[R_a, k]` of a `[r, k]` table's rows, for a read of `device_rows` rows a
-    device (`_source_rows`): its product at `EXACT_FLOAT32` (matching recomputed `knot_mix` in the XLA
-    pullback bit-for-bit and never narrowing under a 16-bit matmul preset), or a decode step's few rows' own
+    device (`_source_rows`): its product at the knot tables' precision (`knot_precision`, their adjoints':
+    TF32 under the fast forms, never a 16-bit preset's narrowing), or a decode step's few rows' own
     arithmetic, as `xla_products.small_product` decides."""
     from dew.nn.kernels.xla_products import small_product
 
-    return small_product("...r,rk->...k", weights, table, precision=EXACT_FLOAT32, tokens=device_rows)
+    return small_product("...r,rk->...k", weights, table, precision=knot_precision(), tokens=device_rows)
 
 
 def _source_rows(sources) -> int:

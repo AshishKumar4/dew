@@ -2009,9 +2009,9 @@ _LOCAL_KERNELS: weakref.WeakValueDictionary[TraceContext, KernelContext] = weakr
 def kernel_context() -> KernelContext:
     """The state a launch's kernels are traced in, as their names key it (`launch_names.named`), whether a
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
-    kernel's body but its hooks', whose traced programs their names hold (`launch_names.called_name`), and
-    under no route choices, pins or outer settings (`generation.chosen`, `tuning.pinned`), which choose a
-    program's launches and their configs, each a part of its kernels' names, never a launch's body;
+    kernel's body, and under no route choices, pins or outer settings (`generation.chosen`, `tuning.pinned`),
+    which choose a program's launches and their configs, each a part of its kernels' names, never a launch's
+    body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
     block), which a trace records its launches into, the program the same under any of them; and certified
     on no device, for no run's devices, read for no binaries (`refusals.certifying`, `refusals.targeting`,

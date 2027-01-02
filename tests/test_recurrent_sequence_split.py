@@ -149,3 +149,18 @@ def test_a_mamba_layer_split_over_the_sequence_and_its_heads_runs_its_rows_as_wh
     assert_split_as_whole(module, variables, row, SEEDS[row],
                           f"{name} split over the sequence and its heads, {row}", width=WIDTH, shards=2,
                           tensor=2)
+
+
+@pytest.mark.mesh
+def test_a_mamba2_conv_reaching_past_its_shard_reads_the_tokens_of_every_earlier_one():
+    """A Mamba-2 whose conv reads 7 tokens behind each over rows of 16, every slot real, split four ways
+    (4 tokens a shard): each shard's first tokens read the ones before them across the earlier shards, as
+    on one device (`assert_as_on_one_device`), where the split was refused."""
+    from dew.nn.inputs import AttentionMetadata
+
+    module = Mamba2(emb_features=WIDTH, num_heads=4, head_dim=8, state_size=8, n_groups=2, chunk_size=4,
+                    conv_kernel=8, dtype=jnp.float32)
+    hidden = jnp.zeros((1, 16, WIDTH), jnp.float32)
+    variables = jax.tree.map(np.asarray, module.init(jax.random.key(7), hidden))
+    assert_as_on_one_device(module, variables, MixerCall(AttentionMetadata()), (8, 16, WIDTH), 16,
+                            "mamba2 over shards shorter than its conv's reach", shards=4)

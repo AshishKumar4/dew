@@ -33,7 +33,7 @@ class RoutedCase:
     placed: bool
     whole: bool
     dtypes: frozenset[jnp.dtype]
-    sum_tokens: int | None = None
+    unweighted_tokens: int | None = None
     matching_dtypes: bool = False
     launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
@@ -59,21 +59,21 @@ truth's), handed to XLA's sums even where the launches are named."""
 
 
 def _preferred(case: RoutedCase) -> str:
-    """Compare scheduled SM-wave tokens against actual tokens: Rime's `gather_sum`
-    takes one CTA a token on sm80+ at any width (unweighted or weighted, with or
-    without `initial`). Weight-gradient dots (`against` set, `sum_tokens is None`)
-    stay on XLA by default on XLA lowering while Rime's own compiler selects
-    `rime.gather_row` for all planned shapes."""
-    if not case.placed or not case.whole or not case.matching_dtypes:
+    """Compare scheduled SM-wave tokens against actual tokens for an unweighted sum: Rime's `gather_sum` takes
+    one CTA a token on sm80+ at any width, and its pull matched XLA's fused reduction (B200). A weighted sum
+    or one from an `initial` (a mixture's combine onto its residual) stays on XLA under XLA's lowering, which
+    fuses the weights, the sum and the residual into the rows' producer: Rime's launch reads the rows written
+    apart first (B300: 529 us native against 407 us fused a layer, about 10 ms a step). Weight-gradient dots
+    (`against` set) stay on XLA too, while Rime's own compiler selects `rime.gather_row` for every shape. What
+    Rime's launches take of a call (its placement, dtypes and planner) is `ROUTED_SUPPORTS`', which the
+    selector asks of the kernel preferred, its refusal reported on the route."""
+    if not case.placed:
         return 'xla'
     if not generation.xla_lowers():
-        return 'rime' if _rime_rows.rime_planned(case, _rime_rows.launch_declined) else 'xla'
-    if case.sum_tokens is None:
-        return 'xla'
+        return 'rime'
     target = generation.gpu_target()
-    tokens = case.sum_tokens
-    if (not target.multiprocessors or not tokens
-            or not _rime_rows.rime_planned(case, _rime_rows.launch_declined)):
+    tokens = case.unweighted_tokens
+    if not tokens or not target.multiprocessors:
         return 'xla'
     scheduled = -(-tokens // target.multiprocessors) * target.multiprocessors
     return 'rime' if scheduled <= generation.PARITY * tokens else 'xla'
@@ -97,7 +97,7 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
     if output is not None:
         dtypes.add(jnp.dtype(output))
     out_dt = rows_dt if output is None else jnp.dtype(output)
-    sum_tokens = table.shape[0] if against is None else None
+    unweighted_tokens = table.shape[0] if weights is None and initial is None and against is None else None
     # Rime's launches read a dot's `against` as its rows and a sum's initial as its output.
     if against is not None:
         matching = jnp.dtype(against.dtype) == rows_dt
@@ -106,7 +106,7 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
         matching = initial is None or jnp.dtype(initial.dtype) == out_dt
         launch = rime_common.launch(gather_sum, rows, table, weights, initial=initial, dtype=output)
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, table, *extras),
-                      frozenset(dtypes), sum_tokens, matching_dtypes=matching, launch=launch)
+                      frozenset(dtypes), unweighted_tokens, matching_dtypes=matching, launch=launch)
     return select(ROUTED, case).kernel
 
 

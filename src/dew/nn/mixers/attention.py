@@ -740,11 +740,14 @@ class CausalSelfAttention(nn.Module):
 
     def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int, *, shared: bool = False
                    ) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook]]:
-        """Build query/key rotation prologues, folding per-head RMSNorm where `RMSNorm.rows` supports it; keys
-        a loop's passes share (`shared`) normed before it, their prologue their rotation alone, which a later
-        pass's runs over both passes' keys (`pass_keys.passed`)."""
+        """Build query/key rotation prologues, folding per-head RMSNorm where `RMSNorm.rows` supports it and
+        no run or norm names the norm's kernel (`dew.kernels.use(rms_norm=...)`, a norm's `implementation`:
+        each norm then runs its own call, its prologue the rotation alone, as `_step_normed`'s); keys a loop's
+        passes share (`shared`) normed before it, their prologue their rotation alone, which a later pass's
+        runs over both passes' keys (`pass_keys.passed`)."""
         width = self.ctx.head_dim
         ratio = None if self.ctx.attention_scale is None else self.ctx.attention_scale * math.sqrt(width)
+        named = generation.kernel_named(generation.Choice.RMS_NORM) not in (None, 'auto')
         hooks = []
         for heads, norm, axes, scale in ((query, 'q_norm', HEADS, ratio), (key, 'k_norm', KV_HEADS, None)):
             rows = weight = None
@@ -752,6 +755,8 @@ class CausalSelfAttention(nn.Module):
                 module = getattr(self, norm)
                 weight = module.weight(width)
                 rows = None if shared and axes == KV_HEADS else module.rows(heads.dtype, weight, axes)
+                if rows is not None and (named or rows.implementation != 'auto'):
+                    rows = None
                 if rows is None:
                     heads, weight = constrain(module(heads, axes=axes), axes), None
             hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, tokens, norm=rows, weight=weight,
@@ -2264,7 +2269,7 @@ class CausalSelfAttention(nn.Module):
         """Whether this causal local/chunked call runs `local_attention` without materializing `[S, S]`."""
         if (self.ctx.sliding_window is None and self.ctx.attention_chunk is None) or not self.ctx.causal:
             return False
-        if self.alibi or self.relative_bias is not None or self.projected_sinks or decode or self._sows:
+        if self.alibi or self.relative_bias is not None or decode or self._sows:
             return False
         return metadata is None or (not self._unhonoured(metadata, "local") and all(
             getattr(metadata, name) is None for name in self._group_fields()))

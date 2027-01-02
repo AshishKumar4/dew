@@ -162,7 +162,10 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
         # FP8 codes are each exact in bfloat16: the product is theirs there, summed in the preferred type
         # (the FP8 contract's reference arm, testing.md, FP8 products). XLA's GPU compiler rewrites no
         # ragged dot of widened FP8 codes into its narrower-summing FP8 GEMM (sm90's lowering of this
-        # product holds no F8 GEMM, row 1625).
+        # product holds no F8 GEMM, row 1625). A product declared with an algorithm takes its codes to XLA
+        # as they are, under it.
+        if (algorithm := stated_algorithm(precision)) is not None:
+            return tokens, kernel, algorithm
         return tokens.astype(jnp.bfloat16), kernel.astype(jnp.bfloat16), jax.lax.Precision.DEFAULT
     if all(jnp.finfo(operand.dtype).bits == 16 for operand in (tokens, kernel)):
         # The algorithm the product is declared with, the call's or the run's (an omitted precision under a

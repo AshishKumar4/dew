@@ -1008,8 +1008,9 @@ def test_an_exchanges_slot_sums_hold_every_order(kernel):
             argnums=(0, 1))(oob_rows, oob_ag)
         np.testing.assert_array_equal(np.asarray(dr_dot, np.float32), np.zeros((2, 2), np.float32))
         np.testing.assert_array_equal(np.asarray(da_dot, np.float32), np.zeros((1, 2), np.float32))
-        # On `sm103`, unweighted, weighted, and initial `gather_sum` route to Rime once tokens fill an SM
-        # wave, while tiny counts and `against` weight-gradient dots stay on XLA by default.
+        # On `sm103`, an unweighted `gather_sum` routes to Rime once its tokens fill an SM wave; a weighted
+        # one or one from an `initial` stays on XLA, which fuses the weights, the sum and the residual into
+        # the rows' producer, as tiny counts and `against` weight-gradient dots do by default.
         with generation.assumed("sm103"):
             r_s = jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16)
             t_big = jax.ShapeDtypeStruct((1024, 2), jnp.int32)
@@ -1019,8 +1020,8 @@ def test_an_exchanges_slot_sums_hold_every_order(kernel):
             against_big = jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16)
             assert routed.routed_kernel(r_s, t_big, output=jnp.bfloat16) == "rime"
             assert routed.routed_kernel(r_s, t_tiny, output=jnp.bfloat16) == "xla"
-            assert routed.routed_kernel(r_s, t_big, w_big, output=jnp.bfloat16) == "rime"
-            assert routed.routed_kernel(r_s, t_big, w_big, initial=init_big, output=jnp.bfloat16) == "rime"
+            assert routed.routed_kernel(r_s, t_big, w_big, output=jnp.bfloat16) == "xla"
+            assert routed.routed_kernel(r_s, t_big, w_big, initial=init_big, output=jnp.bfloat16) == "xla"
             assert routed.routed_kernel(
                 r_s, t_tiny, jax.ShapeDtypeStruct((1, 2), jnp.float32), output=jnp.bfloat16) == "xla"
             assert routed.routed_kernel(r_s, t_big, against=against_big, output=jnp.float32) == "xla"

@@ -93,10 +93,11 @@ def guided() -> DiffusionRunConfig:
         text=TextCondition(encoder="diffusion_text", checkpoint=flux_pipeline()))
 
 
-def with_teacher(kind):
+def with_teacher(kind, **fields):
     """A distilled diffusion kind over the recipe's model, inputs and data, its teacher the recipe's own
     objective at initialization, and the first batch it trains on: guidance distillation's over a
-    guidance-embedded denoiser (`guided`), the one owner of that case (row 10115)."""
+    guidance-embedded denoiser (`guided`), the one owner of that case (row 10115); `fields` its own
+    settings past the recipe's."""
     config = guided() if kind == "guidance_distillation" else diffusion(guidance=None, ema_decay=None)
     base = config.build()
     drawn = nn.unbox(base.init(jax.random.key(0)))
@@ -105,13 +106,13 @@ def with_teacher(kind):
     built = {
         "ladd": lambda: AdversarialDistillationObjective(
             *shared, feature_layers=("dit_block_0",), cmap_dim=4, kernel_size=(1, 1),
-            variables={TEACHER: teacher}, steps=2),
+            variables={TEACHER: teacher}, steps=2, **fields),
         # sCM differentiates the student in time, which needs smooth time features.
         "rcm": lambda: ConsistencyDistillationObjective(
             base.model.clone(time_scale=SMOOTH_TIME_SCALE), *shared[1:], variables={TEACHER: teacher},
-            steps=2),
+            steps=2, **fields),
         "guidance_distillation": lambda: GuidanceDistillationObjective(
-            *shared, variables={TEACHER: drawn}, steps=2),
+            *shared, variables={TEACHER: drawn}, steps=2, **fields),
     }[kind]()
     return built, first(config.data, built)
 

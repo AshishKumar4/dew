@@ -593,6 +593,39 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
         jax.jit(differenced.clone(attention_dropout_rate=0.1).init)(jax.random.key(0), tokens)
 
 
+
+
+
+def test_a_loops_differential_attention_reaches_an_attention_beside_a_mamba_in_a_parallel_layer():
+    """A residual-read loop differencing its attention (`ResidualReads.differential_attention`) over
+    Falcon-H1's parallel layers, an attention beside a Mamba-2, each scaled in and out: its strength holds the
+    attention branch's heads, its logits the loop's without it until its reads move, then not, where the
+    loop refused a block whose softmax attention sat in a parallel branch."""
+    from dew.nn.mixers.attention import AttentionMixer
+    from dew.nn.mixers.mamba2 import Mamba2Mixer
+    from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
+
+    tokens = ids()
+    reads = ResidualReads(1, TimeReads(3))
+    mixer = ParallelMixer(branches=(
+        ParallelBranch("mamba", Mamba2Mixer(num_heads=4, head_dim=8, state_size=8, n_groups=1, chunk_size=4),
+                       1.3, 0.7),
+        ParallelBranch("attention", AttentionMixer(), 0.8, 0.6)))
+
+    def model(rule):
+        return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                    "mixer": mixer, "loop": Loop(2, step_norm=False, rule=rule)})
+
+    plain, differenced = model(reads), model(dataclasses.replace(reads, differential_attention=True))
+    variables = jax.jit(differenced.init)(jax.random.key(0), tokens)
+    strength = [leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(variables["params"])
+                if "differential_strength" in jax.tree_util.keystr(path)]
+    assert strength and all(shape == (TINY_DECODER["emb_features"], 4) for shape in strength), strength
+    held = {**variables, "params": _dropped(variables["params"], ("differential_",))}
+    np.testing.assert_array_equal(differenced.apply(variables, tokens), plain.apply(held, tokens))
+    moved = moved_reads(variables, 3)
+    unmoved = {**moved, "params": _dropped(moved["params"], ("differential_",))}
+    assert np.any(np.asarray(differenced.apply(moved, tokens)) != np.asarray(plain.apply(unmoved, tokens)))
 DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 

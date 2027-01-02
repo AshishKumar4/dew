@@ -11,8 +11,6 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.nn.kernels.hooks import Prepared
-
 _PLAIN_KEYS = ("transpose_rhs", "interpret_on_cpu", "precision", "dense")
 
 
@@ -160,11 +158,6 @@ class StatedEpilogue:
         return self.fn(*args)
 
 
-def given_hook(hook: Callable | None) -> Callable | None:
-    """The hook a launch was given, as it takes it (a prepared hook's source, `Prepared`)."""
-    return hook.source if isinstance(hook, Prepared) else hook
-
-
 class LogicalTraced:
     """Nominal base for internal hooks carrying an explicit logical-domain trace adapter
     (`_FoldedLogicalHook`): returns `(fn, tile, side_tiles)` so Rime traces the hook at its original
@@ -177,9 +170,9 @@ class LogicalTraced:
 
 
 def logical_tracer(hook: Callable) -> LogicalTraced | None:
-    """Return `hook`'s `LogicalTraced` owner through Dew's typed hook wrappers (`Prepared`,
-    `StatedEpilogue`, `ColumnLocal`), never stripping arbitrary user callables."""
-    cur: object = given_hook(hook)
+    """Return `hook`'s `LogicalTraced` owner through Dew's typed hook wrappers (`StatedEpilogue`,
+    `ColumnLocal`), never stripping arbitrary user callables."""
+    cur: object = hook
     while True:
         if isinstance(cur, LogicalTraced):
             return cur
@@ -202,11 +195,10 @@ class Formed(Protocol):
 
 
 def stated_forms(hook) -> tuple | None:
-    """How `hook`'s several outputs store (`Formed.out_forms`) as a launch holds it, through the form every
-    launch takes it in (`given_hook`) and its declared locality (`ColumnLocal`'s hook's), which its launch's
-    stores and XLA's whole program (`gemm_xla`) both read; None where it states none."""
-    given = given_hook(hook)
-    given = given.hook if isinstance(given, ColumnLocal) else given
+    """How `hook`'s several outputs store (`Formed.out_forms`) through its declared locality (`ColumnLocal`'s
+    hook's), which its launch's stores and XLA's whole program (`gemm_xla`) both read; None where it states
+    none."""
+    given = hook.hook if isinstance(hook, ColumnLocal) else hook
     return given.out_forms if isinstance(given, Formed) else None
 
 
@@ -319,21 +311,15 @@ class ScaledRows:
 def local_unit(hook) -> int | None:
     """The columns `hook` computes its own slices of in whole multiples of (`ColumnLocal.unit`: declared, or
     proven via `locality.local_basis`), None where it is not
-    local, as a launch holds it: through the form every launch takes it in (`Prepared`'s source; the
-    algebra's rewrite computes its function) and its side tiles' dimensions of one given back
-    with their logical singleton dimensions. A launch may read it out a chunk of whole units at a time."""
+    local, as a launch holds it: its side tiles' dimensions of one given back with their logical singleton
+    dimensions. A launch may read it out a chunk of whole units at a time."""
     from .quantized import QuantizedRows
 
-    while not isinstance(hook, ColumnLocal):
-        if isinstance(hook, Prepared):
-            hook = hook.source
-        elif isinstance(hook, QuantizedRows):
-            # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
-            # activation is none or declared column-local.
-            return 1 if hook.activation is None or column_local(hook.activation) else None
-        else:
-            return None
-    return hook.unit
+    if isinstance(hook, QuantizedRows):
+        # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its activation is
+        # none or declared column-local.
+        return 1 if hook.activation is None or column_local(hook.activation) else None
+    return hook.unit if isinstance(hook, ColumnLocal) else None
 
 
 def column_local(hook) -> bool:

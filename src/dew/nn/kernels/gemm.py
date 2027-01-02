@@ -125,7 +125,7 @@ from dew.nn.kernels.grouped_rows import (
     rows_taken_oob,
     scattered,
 )
-from dew.nn.kernels.hooks import NO_HOOK, Hook, Prepared, Side
+from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import (
     DECLARED,
     MXFP8 as MXFP8_BLOCKS,
@@ -2365,10 +2365,10 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
 
 
 def _meaning_of(prologue: Callable) -> Callable:
-    """The function `prologue` is however a launch wraps it (`Prepared`, `ColumnLocal`): the
-    prologue as written, which a reverse pass differentiates whole."""
-    while isinstance(prologue, Prepared | ColumnLocal):
-        prologue = prologue.source if isinstance(prologue, Prepared) else prologue.hook
+    """The function `prologue` is however a launch wraps it (`ColumnLocal`): the prologue as written, which a
+    reverse pass differentiates whole."""
+    while isinstance(prologue, ColumnLocal):
+        prologue = prologue.hook
     return prologue
 
 

@@ -751,8 +751,12 @@ def info(text: str):
     return _rime.hook_program_info(text)
 
 
-def _side(value: jax.Array, placement, entry: int, rows, cols, groups) -> jax.Array:
-    """Read one side at the program's coordinates, including the two dimensions of a packed member."""
+def _side(value: jax.Array, placement, entry: int, rows, cols, groups,
+          natural: tuple[int, int] | None = None) -> jax.Array:
+    """Read one side at the program's coordinates, including the two dimensions of a packed member. Over a
+    `natural` tile (`apply`'s integer extents, its coordinates each axis in order), a side lying whole on it,
+    each axis a row's or a column's own or none (broadcast), is the tile as it is stored, shaped: no index
+    array the size of the tile reads it back in the order it already lies in."""
     dtype, grouped, row, col = placement
     if grouped and groups is None:
         # Per-group callback tile (e.g. `LogicalProgram` under `gradient_epilogue`'s `vmap`): a group-only
@@ -761,6 +765,13 @@ def _side(value: jax.Array, placement, entry: int, rows, cols, groups) -> jax.Ar
         if row[0] == "broadcast" and col[0] == "broadcast":
             row = ("block", 1, 0, 1)
         grouped = False
+    side = value.astype(_SIDE_TYPES.get(dtype, jnp.float32))
+    own = [(extent, axis[0] != "broadcast")
+           for extent, axis in zip(natural or (), (row, col), strict=False)]
+    if (natural is not None and not grouped
+            and all(axis[0] == "broadcast" or axis[:2] == ("block", 1) for axis in (row, col))
+            and side.shape == tuple(extent for extent, read in own if read)):
+        return side.reshape(tuple(extent if read else 1 for extent, read in own))
     indices = [groups] if grouped else []
     for index, (kind, span, at, count) in ((rows, row), (cols, col)):
         if kind == "broadcast":
@@ -778,7 +789,6 @@ def _side(value: jax.Array, placement, entry: int, rows, cols, groups) -> jax.Ar
             indices.append(index + offset * (value.shape[len(indices)] // count))
         else:
             raise ValueError(f"unknown Rime hook axis {kind!r}")
-    side = value.astype(_SIDE_TYPES.get(dtype, jnp.float32))
     return side[tuple(indices)] if indices else side
 
 
@@ -813,11 +823,18 @@ def extent(text: str, sides: Sequence[jax.Array]) -> tuple[int, int]:
     raise ValueError("a row map needs sides spanning its rows and columns")
 
 
-def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, rows: jax.Array,
-          cols: jax.Array, groups: jax.Array | None = None) -> list[jax.Array]:
-    """Evaluate Rime's typed nodes in JAX. A summed output stores each run's sum with rows last."""
+def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, rows: int | jax.Array,
+          cols: int | jax.Array, groups: jax.Array | None = None) -> list[jax.Array]:
+    """Evaluate Rime's typed nodes in JAX. An integer extent of `rows` or `cols` walks its axis in order (a
+    tile's natural coordinates, whose sides lying whole on it read as they are stored, `_side`); an array
+    gives each place's own index. A summed output stores each run's sum with rows last."""
     program = info(text)
     places = program["sides"]
+    natural = (rows, cols) if isinstance(rows, int) and isinstance(cols, int) else None
+    if isinstance(rows, int):
+        rows = jnp.arange(rows, dtype=jnp.int32)[:, None]
+    if isinstance(cols, int):
+        cols = jnp.arange(cols, dtype=jnp.int32)[None, :]
     coordinates = {"row": rows, "col": cols, "group": groups}
     values: list[jax.Array] = []
     for op, args, tag_name in program["nodes"]:
@@ -826,7 +843,8 @@ def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, 
             made = lanes[lane].astype(jnp.uint32 if lane in program["unsigned"] else jnp.float32)
         elif op in ("side", "entry"):
             side = args[0]
-            made = _side(sides[side], places[side], args[1] if op == "entry" else 0, rows, cols, groups)
+            made = _side(sides[side], places[side], args[1] if op == "entry" else 0, rows, cols, groups,
+                         natural)
         elif tag_name is not None:
             # The native node carries a tag only for a round's dtype or a coordinate's axis.
             if op == "round":

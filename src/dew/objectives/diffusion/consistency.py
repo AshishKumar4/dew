@@ -153,16 +153,25 @@ def backward_simulation(student: Callable[[jax.Array, jax.Array], jax.Array], x_
     run; the other steps leave the state and the time unchanged, so a traced
     step count can run over a fixed number of draws. `trained`, given, is the
     student for that last prediction, the one call a gradient flows through.
+    No `times` (a one-step sample's) walk nothing: the sample is that prediction from `x_T`.
     """
-    current = jnp.full(x_T.shape[:1], math.pi / 2, jnp.float32)
-    x = x_T
-    live = jnp.ones((len(times),), bool) if live is None else live
-    for following, noise, active in zip(times, noises, live, strict=True):
-        following = jnp.where(active, jnp.minimum(following, current), current)
-        clean = jax.lax.stop_gradient(student(x, current))
-        renoised = trigflow_corrupted(clean, noise, following)
-        x = jnp.where(active, renoised, x)
-        current = following
+    times, noises = jnp.asarray(times), jnp.asarray(noises)
+    live = jnp.ones((len(times),), bool) if live is None else jnp.asarray(live)
+
+    def walked(carried: tuple[jax.Array, jax.Array], drawn) -> tuple[tuple[jax.Array, jax.Array], None]:
+        # A step that runs (`live`) calls the student once; one that does not calls nothing.
+        time, noise, runs = drawn
+
+        def ran(carried):
+            x, current = carried
+            following = jnp.minimum(time, current)
+            clean = jax.lax.stop_gradient(student(x, current))
+            return trigflow_corrupted(clean, noise, following).astype(x.dtype), following
+
+        return jax.lax.cond(runs, ran, lambda carried: carried, carried), None
+
+    (x, current), _ = jax.lax.scan(walked, (x_T, jnp.full(x_T.shape[:1], math.pi / 2, jnp.float32)),
+                                   (times, noises, live))
     return (student if trained is None else trained)(x, current)
 
 
@@ -435,9 +444,8 @@ class ConsistencyDistillationObjective(FlowDistillationObjective):
                                                  teacher_F, ratio, self.consistency_weight,
                                                  trained=lambda x, t: trig_prediction(observed, x, t)[1])
             if self.dmd_weight > 0:
-                distribution = self._distribution_matching(params, student_params, given, blank, draws,
+                total = total + self._matched_after_warmup(warm, params, student_params, given, blank, draws,
                                                            effective, recorded, scored)
-                total = total + jnp.where(warm, 0.0, distribution)
             return total, self._phase_sown(recorded, scored)
 
         def critic_losses(params):
@@ -468,6 +476,36 @@ class ConsistencyDistillationObjective(FlowDistillationObjective):
             return None
         fake = {FAKE_SCORE: scored[0]} if self.dmd_weight > 0 and scored else {}
         return {**(recorded[0] if recorded else {}), **fake}
+
+    def _matched_after_warmup(self, warm: jax.Array, params, student_params, given, blank, draws: _Draws,
+                              iteration, recorded: list[Variables] | None,
+                              scored: list[Variables] | None) -> jax.Array:
+        """DMD2's per-row loss (`_distribution_matching`), zero while the consistency loss warms up
+        (`tangent_warmup`, `warm`), where its simulation and its critics run not at all: what it sows into
+        `recorded` and `scored` where those record a first call is an output of the branch, zeros in the
+        warmup, laid out as the branch lays it."""
+        records = recorded if recorded is not None and not recorded else None
+        scores = scored if scored is not None and not scored else None
+
+        def matched(_):
+            held = None if records is None else []
+            sown = None if scores is None else []
+            loss = self._distribution_matching(params, student_params, given, blank, draws, iteration, held,
+                                               sown)
+            return loss, held[0] if held else {}, sown[0] if sown else {}
+
+        if not self.tangent_warmup:
+            loss, held, sown = matched(None)
+        else:
+            shapes = jax.eval_shape(matched, None)
+            loss, held, sown = jax.lax.cond(
+                warm, lambda _: jax.tree.map(lambda shape: jnp.zeros(shape.shape, shape.dtype), shapes),
+                matched, None)
+        if records is not None:
+            records.append(held)
+        if scores is not None:
+            scores.append(sown)
+        return loss
 
     def _distribution_matching(self, params, student_params, given, blank, draws: _Draws, iteration,
                                recorded: list[Variables] | None = None,

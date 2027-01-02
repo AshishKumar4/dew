@@ -16,7 +16,6 @@ from dew._devices import deterministic_ops_requested
 from dew.nn.sharding import concatenated, rows_taken
 
 from .common import (
-    SCHEMA,
     AttrInput,
     CompositeOut,
     Work,
@@ -29,15 +28,6 @@ from .common import (
     _take_optional,
     zero_work,
 )
-
-ROUTED_PROLOGUE_A: bool = any(
-    attr["name"] == "routed_prologue_a" for attr in SCHEMA["composites"]["rime.grouped_gmm"]["attrs"])
-"""Whether the installed Rime wheel supports `routed_prologue_a` on `rime.grouped_gmm`, indexing
-`prologue_a` side operands by routed slot `[0, M_out)` rather than source row `[0, M_src)`."""
-
-K_PARTS: bool = any(
-    attr["name"] == "k_parts" for attr in SCHEMA["composites"]["rime.grouped_gmm"]["attrs"])
-"""Whether the installed Rime wheel supports `k_parts=2` on `rime.grouped_gmm`."""
 
 
 def _lanes(acc: jax.Array, epilogue: str) -> list[jax.Array]:
@@ -281,9 +271,7 @@ def _epilogue_lanes(lanes: list[jax.Array] | tuple[jax.Array, ...], program: str
     """The output and further outputs of an epilogue program at each element of `lanes`."""
     from dew._rime import hooks
 
-    rows = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None]
-    cols = jnp.arange(lanes[0].shape[1], dtype=jnp.int32)[None, :]
-    made = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
+    made = hooks.apply(program, lanes, sides, rows=lanes[0].shape[0], cols=lanes[0].shape[1], groups=groups)
     return tuple(value.astype(dtype) for value, dtype in zip(made, hooks.output_dtypes(program), strict=True))
 
 
@@ -676,9 +664,7 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
 
         # The epilogue program at each element of `[G, N, K]`, its sides the operands after every other.
         _, rows_n, cols_k = dw.shape
-        (dw,) = hooks.apply(hook, [dw], view.sides,
-                            rows=jnp.arange(rows_n, dtype=jnp.int32)[None, :, None],
-                            cols=jnp.arange(cols_k, dtype=jnp.int32)[None, None, :],
+        (dw,) = hooks.apply(hook, [dw], view.sides, rows=rows_n, cols=cols_k,
                             groups=jnp.arange(groups, dtype=jnp.int32)[:, None, None])
     return dw.astype(out_dt)
 

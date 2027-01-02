@@ -8,9 +8,7 @@ import dataclasses
 import functools
 import hashlib
 import json
-import logging
-import operator
-from collections.abc import Callable, Hashable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator
 from typing import TYPE_CHECKING, overload
 
 from dew import _cache, _records
@@ -20,12 +18,8 @@ from dew.nn.kernels.kernel_names import kernel_of, launch_name
 from dew.nn.kernels.refusals import _LAUNCHES, _TRACING, Launch, _digest, _identity, guarded
 
 if TYPE_CHECKING:
-    from jax.extend import core as jax_core
-
     from dew.nn.kernels.options import KernelContext, PriceContext
     from dew.nn.kernels.tuning import BoundArguments
-
-_log = logging.getLogger("dew.kernels")
 
 
 @dataclasses.dataclass
@@ -37,8 +31,6 @@ class _Pending:
     config: Hashable
     digest: str | None = None
     source: Callable[[], frozenset[str] | None] = lambda: None
-    hooked: bool = False
-    provisional: set[str] = dataclasses.field(default_factory=set)
     entered: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
 
     @functools.cached_property
@@ -73,86 +65,15 @@ class _Pending:
         return self.caller.portable
 
 
-def hooked(op, ba: "BoundArguments") -> bool:
-    """Whether a hook field of the op or its arguments reaches a function, including through a
-    tuple, frozen mapping or dataclass."""
-    seen = set()
-
-    def reaches(value) -> bool:
-        if id(value) in seen:
-            return False
-        seen.add(id(value))
-        if callable(value) and not isinstance(value, type):
-            return True
-        if isinstance(value, (tuple, frozenset, list)):
-            return any(map(reaches, value))
-        if isinstance(value, Mapping):
-            return any(map(reaches, value.values()))
-        return (dataclasses.is_dataclass(value) and not isinstance(value, type)
-                and any(reaches(getattr(value, field.name, None)) for field in dataclasses.fields(value)))
-
-    return any(reaches(ba.arguments.get(name)) or reaches(getattr(op, name, None)) for name in op.HOOKS)
-
-
 @contextlib.contextmanager
-def launching(op, arguments: "BoundArguments", config: Hashable) -> Iterator[bool]:
-    """Within the block, the kernels a template's launch traces carry its digest in their names (`named`),
-    portable where the caller is, and their binaries name the launch (`Binary.launched`, `traced`)."""
-    hooks = hooked(op, arguments)
+def launching(op, arguments: "BoundArguments", config: Hashable) -> Iterator[None]:
+    """Within the block, the kernels a launch traces carry its digest in their names (`named`), portable
+    where the caller is, and their binaries name the launch (`Binary.launched`, `traced`)."""
     pending = _Pending(
         lambda context: _identity(op, arguments, generation.gpu_target(), context=context),
-        type(op).__name__, config, hooked=hooks,
-        source=lambda: op_provenance(op, arguments.arguments))
+        type(op).__name__, config, source=lambda: op_provenance(op))
     with _records.scoped(_TRACING, pending):
-        yield hooks
-
-
-def called_name(name: str, equation) -> str:
-    """Finish a hooked kernel's provisional name with the body Pallas actually traced. This also
-    covers staged hooks and their pullbacks, which need not call the original Python function."""
-    pending = _TRACING.get()
-    if pending is None or name not in pending.provisional:
-        return name
-    kernel, digest, index = kernel_of(name)
-    if digest is None:
-        return name
-    body = equation.params["jaxpr"]
-    program, portable = kept_lowerings.hooked_program(body)
-    final = _digest(f"{digest}|{program!r}")
-    took = launch_name(kernel, final, index)
-    if not portable:
-        _log.debug("kernel %s calls a hook of a local program: kept by none", took)
-    with guarded():
-        if pending.context is not None:
-            first = kernel_names.stated(name)
-            # An identity-only parameter cannot be kept across processes. Keep its canonical label
-            # but let JAX lower it in the context where it was traced.
-            held = None if first is None or not portable else (
-                hashlib.sha256(f"{first[0]}|{program!r}".encode()).hexdigest(), first[1])
-            kernel_names.state(took, held, pending.context)
-        _LAUNCHES.setdefault(final, _LAUNCHES[digest])
-    return took
-
-
-def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
-    """Finish kernel names after tracing a launch and before either lowering or replaying it."""
-    from dew.nn import programs
-
-    pending = _TRACING.get()
-    if pending is None or not pending.provisional:
-        return jaxpr
-
-    def kernel(eqn):
-        if eqn.primitive not in programs.NATIVE_KERNELS:
-            return None
-        name = eqn.params.get("name")
-        if not isinstance(name, str) or name not in pending.provisional:
-            return None
-        final = called_name(name, eqn)
-        params = {**eqn.params, "name": final}
-        return eqn.replace(params=params)
-
-    return rewrite_calls(jaxpr, kernel)
+        yield
 
 
 @overload
@@ -173,8 +94,6 @@ def named(name: str | None) -> str | None:
     kernel = name or "kernel"
     took = launch_name(kernel, digest)
     with guarded():
-        if pending.hooked:
-            pending.provisional.add(took)
         if pending.context is not None:
             stated = hashlib.sha256(f"{kernel}|{pending.signature}".encode()).hexdigest(), pending.provenance
             kernel_names.state(took, stated, pending.context)
@@ -206,27 +125,6 @@ def kernel_identity(name: str) -> str | None:
 
 
 _cache.lowering_store(functools.partial(kept_lowerings.install, identity=kernel_identity))
-
-
-def rewrite_calls(jaxpr: "jax_core.Jaxpr", rewrite: Callable) -> "jax_core.Jaxpr":
-    """`jaxpr`, each equation `rewrite` answers (its rewrite) replaced by that answer, and every program a
-    call or loop runs rewritten alike (`programs.with_bodies`), a kernel's body (`programs.opaque`) none;
-    each program and call rebuilt only where an equation within it is, so the rest stay the trace's own."""
-    from dew.nn import programs
-
-    def equation(eqn):
-        eqn = rewrite(eqn) or eqn
-        if programs.opaque(eqn):
-            return eqn
-        params = programs.with_bodies(eqn.params, program)
-        same = all(params[name] is value for name, value in eqn.params.items())
-        return eqn if same else programs.with_bodies_of(eqn, params)
-
-    def program(inner):
-        eqns = [equation(eqn) for eqn in inner.eqns]
-        return inner if all(map(operator.is_, eqns, inner.eqns)) else programs.with_equations(inner, eqns)
-
-    return program(jaxpr)
 
 
 def launch_digest() -> str | None:

@@ -616,7 +616,9 @@ def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None
     if memory is not None:
         positive_memory(memory)
     held = DEW_SHARE if share is None else share
-    stated = built_target(generation, multiprocessors).multiprocessors
+    # The part's own count where the build names its kind and states none (an H100 PCIe's 114), the one
+    # key its topology caches under however a caller spells it.
+    stated = built_target(generation, multiprocessors, device_kind=device_kind).multiprocessors
     if count % hosts:
         raise ValueError(f"{count} GPUs are no whole count on each of {hosts} hosts")
     devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind, hosts,

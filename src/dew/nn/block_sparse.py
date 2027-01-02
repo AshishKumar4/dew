@@ -5,7 +5,7 @@ A selection is each query's key blocks `[B, R, Q, S]` (-1 where it selects none;
 query head's), from a scoring pass the model runs in XLA, selecting through
 `dew.nn.sparse_selection.top_k_selection`: MoBA's gate over chunk-mean keys (`moba_selection`), NSA's
 compressed branch's weights (`nsa_selection`), MiniMax's learned indexer max-pooled to blocks
-(MSA's index branch `MsaIndexer`, its selection `msa_selection`, MiniMax M3's at its forced first and local
+(MSA's index branch `MsaIndexer`, its selection `msa_selected`, MiniMax M3's at its forced first and local
 blocks, and its loss `msa_query_kls`), InfLLM-V2's two-window pooling
 (`infllm_selection`; its attention, dense below 8192 keys, `infllm_attention`) or a caller's block mask
 (`masked_selection`). `dew.nn.sparse_selection.selected_attention` runs it, each selected block one of the
@@ -190,7 +190,7 @@ class MsaIndexer(nn.Module):
     group (`wq`, `groups` heads of `width`) and one index key head every group shares (`wk`), both of the
     detached hidden states, so the main loss trains neither (its own, `msa_query_kls`, trains these alone).
     Its scores `[B, G, N, N]` (fp32) are each query's scaled products with every key, -inf past it (eq. 6's
-    `j <= i`); `msa_selection` max-pools them onto blocks and takes each group's top blocks."""
+    `j <= i`); `msa_candidates` max-pools them onto blocks, of which `msa_selected` takes each group's top."""
 
     groups: int
     width: int
@@ -212,7 +212,7 @@ class MsaIndexer(nn.Module):
 
 def msa_candidates(index_scores: jax.Array, *, block: int = 128, initial: int = 0, local: int = 1
                    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """MSA's blocks as its selection ranks them (`msa_selection`): index scores `[B, G, Q, K]` max-pooled
+    """MSA's blocks as its selection ranks them (`msa_selected`): index scores `[B, G, Q, K]` max-pooled
     onto blocks of `block` (eq. 6), `[B, G, Q, Kb]`; the earlier blocks each query reaches by a finite
     score, which it takes by their scores, `[B, G, Q, Kb]`; and the blocks it forces, `[Q, Kb]` (the first
     `initial` and the `local` ending at its own, each once, those it reaches alone: up to its own), ranked
@@ -228,23 +228,14 @@ def msa_candidates(index_scores: jax.Array, *, block: int = 128, initial: int = 
     return pooled, keep & ~forced, forced
 
 
-def msa_selection(index_scores: jax.Array, *, block: int = 128, top_k: int = 16, initial: int = 0,
-                  local: int = 1) -> jax.Array:
-    """MSA's selection (arXiv 2606.13392 eq. 7, §A row 59) and MiniMax M3's (§A row 37a): index scores
-    `[B, G, Q, K]` (-inf past each query) max-pooled onto blocks of `block` (eq. 6), each group's `top_k`
-    blocks a query, the first `initial` and the `local` ending at the query's own forced among them (those
-    it reaches): `[B, G, Q, top_k]` whatever its blocks, -1 a slot past the blocks the query sees. MSA
-    forces its own block alone (blocks of 128, the top 16); M3 the first block and the two ending at its own,
-    its top 16 counting them, a single index head every group shares (`G` 1; the M3 index kernels of
-    github.com/dphnAI/sonar, models/minimax_m3/common/ops/index_topk.py: a page's score its tokens' maximum,
-    the forced pages prioritized within `topk`)."""
-    assert top_k >= 1, "a selection takes a block"
-    return msa_selected(*msa_candidates(index_scores, block=block, initial=initial, local=local), top_k=top_k)
-
-
 def msa_selected(pooled: jax.Array, keep: jax.Array, forced: jax.Array, *, top_k: int) -> jax.Array:
-    """`msa_selection` of its candidates (`msa_candidates`): each query's forced blocks first, then the
-    `top_k` of the rest by their pooled scores, `[B, G, Q, top_k]`, -1 past those it holds."""
+    """MSA's selection (arXiv 2606.13392 eq. 7, §A row 59) and MiniMax M3's (§A row 37a) of its candidates
+    (`msa_candidates`): each query's forced blocks first, then the `top_k` of the rest by their pooled
+    scores, `[B, G, Q, top_k]` whatever its blocks, -1 past those it holds. MSA forces its own block alone
+    (blocks of 128, the top 16); M3 the first block and the two ending at its own, its top 16 counting them,
+    a single index head every group shares (`G` 1; the M3 index kernels of github.com/dphnAI/sonar,
+    models/minimax_m3/common/ops/index_topk.py: a page's score its tokens' maximum, the forced pages
+    prioritized within `topk`)."""
     blocks = pooled.shape[-1]
     # Ranked ahead of every other visible block within the one `top_k`, as M3's index kernels prioritize
     # them: the forced first (lower blocks first), then the rest's top by score (`top_k_selection`), the
@@ -656,7 +647,7 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     def _msa(self, query, key, value, masking, append, hidden):
         """MSA's attention (arXiv 2606.13392 §3): its index branch over the layer's input (`MsaIndexer`, an
         index query head a key head's group beside one shared index key head, the input detached), each
-        group's `top_k` blocks of `block` its own forced (`msa_selection`), through the template's indexed
+        group's `top_k` blocks of `block` its own forced (`msa_selected`), through the template's indexed
         form (`selected_attention`). Its selection is sown (`SELECTIONS`, `mla.sow_selection`'s record), and
         where an objective trains an indexer its loss per query (`msa_query_kls`, `INDEXER_COLLECTION`),
         which trains the index branch alone. Over the call's own tokens, a row one document: a right-padded

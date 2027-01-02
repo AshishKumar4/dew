@@ -12,7 +12,7 @@ import functools
 import logging
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import rime as _rime
 
@@ -64,7 +64,6 @@ resolve_generation = _rime.facts_resolve_generation
 catalog_targets = _rime.facts_catalog_targets
 catalog_skus = _rime.facts_catalog_skus
 target_by_sku = _rime.facts_target_by_sku
-select_candidates = _rime.facts_select_candidates
 refine_finalists_with_oracle = _rime.facts_refine_finalists_with_oracle
 extract_residual_features = _rime.facts_extract_residual_features
 
@@ -307,37 +306,6 @@ def normalize_measured_to_catalog(
         return measured_seconds
     catalog_s = measured_seconds / mult + n_launches * float(profile.spec_launch_gap_seconds)
     return catalog_s if math.isfinite(catalog_s) and catalog_s > 0.0 else measured_seconds
-
-
-class EmittedLaunch(NamedTuple):
-    """The grid and per-program resources Rime prices for one native launch."""
-
-    name: str
-    work: Work
-    programs: int
-    resident: int
-    warps: float
-    live: tuple[int, ...] = ()
-    shared_bytes_cta: int | None = None
-
-
-class NativeQuote(NamedTuple):
-    """Rime's analytical quote of a sequence of emitted native launches on a GPU target
-    (`facts_quote_emitted`): their seconds, each launch's residual feature inputs, and their seconds by kernel
-    name."""
-
-    seconds: float
-    launches: tuple[LaunchFeatureDict, ...]
-    by_kernel: Mapping[str, float]
-
-
-def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> NativeQuote:
-    """Each `EmittedLaunch` priced on `target` once by Rime (`facts_quote_emitted`): their native seconds,
-    canonical residual feature inputs and seconds by kernel (row 18914)."""
-    quoted = _rime.facts_quote_emitted(launches, target, by_kernel=True)
-    if TYPE_CHECKING:  # the key it was asked for, which Rime's stub types as one that may be missing
-        assert "by_kernel" in quoted
-    return NativeQuote(quoted["total"], tuple(quoted["launch_inputs"]), quoted["by_kernel"])
 
 
 @functools.cache

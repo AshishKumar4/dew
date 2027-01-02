@@ -33,6 +33,23 @@ def test_step_sizes_are_powers_of_two_and_levels_lie_on_their_grid():
     assert (tau >= 0).all() and (tau <= 1 - d).all()
 
 
+def test_generation_past_the_trained_context_reads_the_frames_within_it():
+    """A forecast longer than the dynamics' trained context (`Dynamics.frames`, 4 here) reads each frame's
+    last 3 predecessors, where the sequence grew past the learned time table's rows and the forward
+    failed; a frame within the context reads what it did."""
+    from dew.objectives.world_model import WorldModelObjective
+
+    tokenizer, variables, dynamics = _tiny_models()
+    objective = WorldModelObjective(dynamics, tokenizer, variables)
+    trained = objective.init(jax.random.key(5))
+    context = jax.random.normal(jax.random.key(6), (2, 3, 4, 4))
+    key = jax.random.key(7)
+    forecast = objective.generate(trained, context, 3, key, steps=2)
+    assert forecast.shape == (2, 3, 4, 4) and bool(jnp.all(jnp.isfinite(forecast)))
+    np.testing.assert_array_equal(np.asarray(forecast[:, 0]),
+                                  np.asarray(objective.generate(trained, context, 1, key, steps=2)[:, 0]))
+
+
 def _tiny_models():
     """A tokenizer and a dynamics model at the tests' scale, the tokenizer's tree drawn."""
     from dew.objectives.world_model import CausalTokenizer

@@ -106,8 +106,9 @@ RIME_CONV = _rime_rows.rime_kernel(SUPPORTS, _rime_conv_declined, "short conv")
 CONV: Op[ConvCase] = Op(
     Choice.SHORT_CONV,
     (RIME_CONV, Kernel('xla', (), generic=True, portable=True)),
-    lambda case: 'rime' if generation.backend() == 'gpu' and RIME_CONV.refused(case) is None else 'xla')
-"""The conv selector: Rime's kernels on a GPU where its requirements hold, else XLA's conv."""
+    lambda case: 'rime' if generation.backend() == 'gpu' else 'xla')
+"""The conv selector: Rime's kernels on a GPU, else XLA's conv; a GPU call Rime's requirements refuse takes
+XLA's, its refusal reported on the route (`selection._automatic`)."""
 
 
 def preactivation(window, taps, bias):

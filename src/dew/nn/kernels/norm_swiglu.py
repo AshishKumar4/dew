@@ -59,12 +59,12 @@ DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16
 
 
 def _routed[C](op: Op[C], case: C, implementation: str) -> generation.Route:
-    """The route `op` runs `case` by, reported as the target's (`selection.select`): the kernel a per-call
-    `implementation` names, as the call's preference, a refused one handing the call to XLA with its
-    refusal; for 'auto', the one `chosen` names, else the target's preference."""
+    """The route `op` runs `case` by, reported as the target's (`selection.select`): the kernel a block
+    names for the op (`dew.kernels.use`, `chosen`), else the one a per-call `implementation` names, each a
+    named kernel, which raises `KernelRefused` where it does not take the call (`dew.kernels`); for 'auto'
+    and no block, the target's preference."""
     named(op, implementation)
-    preference = {'auto': (), 'xla': ('xla',)}.get(implementation, (implementation, 'xla'))
-    return select(op, case, preference=preference)
+    return select(op, case, forced(op.choice) or (None if implementation == 'auto' else implementation))
 
 
 def _selected[C](op: Op[C], case: C, implementation: str) -> str:

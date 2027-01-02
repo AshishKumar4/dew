@@ -70,30 +70,28 @@ class MultiBlockMask:
 
         The block area is the one in the `scale` range, a fraction of the
         grid's tokens, that allows the most block shapes with an aspect ratio
-        in `aspect`; a tie goes to the area nearest the middle of the range.
-        The context gets the tokens left after `num_targets` blocks. A
-        configuration with no valid block, or with no tokens left for the
+        in `aspect` among those whose `num_targets` blocks leave the context
+        a token; a tie goes to the area nearest the middle of the range. The
+        context gets the tokens left after the blocks. A configuration with no
+        valid block, or whose every valid block leaves no token for the
         context, raises ValueError.
         """
         S = grid[0] * grid[1]
-        candidates = [
-            (area, _factorizations(area, grid, aspect))
-            for area in range(max(1, math.ceil(scale[0] * S)), math.floor(scale[1] * S) + 1)
-        ]
-        candidates = [(area, shapes) for area, shapes in candidates if shapes]
+        areas = range(max(1, math.ceil(scale[0] * S)), math.floor(scale[1] * S) + 1)
+        candidates = [(area, shapes) for area in areas if (shapes := _factorizations(area, grid, aspect))]
         if not candidates:
             raise ValueError(
                 f"No block of scale {scale} on a {grid} grid has an aspect ratio in "
                 f"{aspect}; widen one of the ranges or use a finer patch grid.")
+        feasible = [(area, shapes) for area, shapes in candidates if num_targets * area < S]
+        if not feasible:
+            raise ValueError(
+                f"{num_targets} target blocks of {candidates[0][0]} tokens or more leave no context on a "
+                f"{grid} grid ({S} tokens).")
 
         midpoint = 0.5 * (scale[0] + scale[1]) * S
-        area, shapes = min(candidates, key=lambda c: (-len(c[1]), abs(c[0] - midpoint)))
-
+        area, shapes = min(feasible, key=lambda c: (-len(c[1]), abs(c[0] - midpoint)))
         num_context = S - num_targets * area
-        if num_context <= 0:
-            raise ValueError(
-                f"{num_targets} target blocks of {area} tokens leave no context on a "
-                f"{grid} grid ({S} tokens).")
 
         return cls(
             grid=grid,

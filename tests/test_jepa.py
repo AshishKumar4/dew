@@ -61,6 +61,16 @@ SEEDS = {'image token index': 8, 'video token index': 8, 'image predictor': 16, 
 # --- masking ---------------------------------------------------------------
 
 
+def test_a_mask_grid_takes_the_most_shaped_target_area_that_leaves_a_context():
+    """Six targets on an 8x8 grid, scale (0.125, 0.25), aspect (0.5, 2): the area of 12 tokens, two shapes
+    at the range's midpoint, leaves no context (72 of 64 tokens), so the grid takes the area of 8 (2x4,
+    4x2), which leaves 16 tokens, rather than refusing a configuration a feasible area serves."""
+    mask = MultiBlockMask.for_grid((8, 8), num_targets=6, scale=(0.125, 0.25), aspect=(0.5, 2.0))
+    assert (mask.block_area, mask.num_context, set(mask.block_shapes)) == (8, 16, {(2, 4), (4, 2)})
+    with pytest.raises(ValueError):
+        MultiBlockMask.for_grid((8, 8), num_targets=8, scale=(0.125, 0.25), aspect=(0.5, 2.0))
+
+
 # --- the encoders and the predictor ----------------------------------------
 
 

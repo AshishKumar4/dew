@@ -607,28 +607,32 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
                        held=None if held is None or conv_state is None else (conv_state.value, held.value),
                        wide=jnp.promote_types(at_least_fp32(mixed.dtype), state_dtype or mixed.dtype),
                        parts=parts, dtype=dtype, named=named, sides=sides, between=mapped)
+    # A token kernel resets a row's history and state at its call's first token alone (`FusedToken`): a call
+    # of several whose documents may start past it takes each token's own step.
+    later_starts = coordinates.starts is not None and mixed.shape[1] > 1
     if decode and is_staged():
         # A staged call (`kv_cache.staged`, row 17289): a decode token's conv and scan at a time from the
-        # cache's, its output and the history and state after each token from that one pass; where its token
-        # kernel takes them whole (`token`), the history and state after the last alone, written once, and
-        # the call's tokens kept (`FusedSteps`), which a commit folds a row's accepted ones from.
+        # cache's, its output and the history and state after each token from that one pass, each token
+        # starting a document from none (`starts`); where its token kernel takes them whole (`token`), the
+        # history and state after the last alone, written once, and the call's tokens kept (`FusedSteps`),
+        # which a commit folds a row's accepted ones from.
         assert conv_state is not None and held is not None
-        if token is not None:
-            fused = token(sides, coordinates.valid, None)
+        if token is not None and not later_starts:
+            fused = token(sides, coordinates.valid, coordinates.starts)
             out, history, final = fused(mixed, conv_state.value, held.value, last=True)
             kept_steps(FusedSteps(fused, mixed), {
                 'conv_state': (conv_state, history.astype(conv_state.value.dtype)),
                 state: (held, final.astype(held.value.dtype))})
             return recurrence_output(out) if named else out
-        out, history, final = _staged_run(mixed, taps, bias, scan, mapped, coordinates.valid, sides,
-                                          conv_state.value, held.value, parts=parts, dtype=dtype,
-                                          state_spec=state_spec)
+        out, history, final = _staged_run(mixed, taps, bias, scan, mapped, coordinates.valid,
+                                          coordinates.starts, sides, conv_state.value, held.value,
+                                          parts=parts, dtype=dtype, state_spec=state_spec)
         kept(conv_state, history, 'conv_state')
         kept(held, final, state)
         return recurrence_output(out) if named else out
     if decode:
         assert conv_state is not None and held is not None
-        if token is not None:
+        if token is not None and not later_starts:
             out, history, final = token(sides, coordinates.valid, coordinates.starts)(
                 mixed, conv_state.value, held.value)
             # The history and the state kept in the cache's dtypes, as they always were.
@@ -651,16 +655,18 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     return recurrence_output(out) if named else out
 
 
-def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *, parts, dtype,
+def _staged_run(mixed, taps, bias, scan, mapped, valid, starts, sides, history, state, *, parts, dtype,
                 state_spec: P | None = None):
     """A staged call's `held_scan` (`kv_cache.staged`) where no token kernel takes its tokens whole: each
     token's conv and scan as a decode token's, from the cache's `history` and `state`, in one pass over the
-    call's few tokens: its output `[B, S, ...]`, and the conv history and the state after each token, a
-    leading axis of them in the cache's dtypes, a padding token leaving both as they were."""
+    call's few tokens, a token that starts a document (`starts`, `Coordinates.starts`) from none
+    (`restarted`): its output `[B, S, ...]`, and the conv history and the state after each token, a leading
+    axis of them in the cache's dtypes, a padding token leaving both as they were."""
 
     def one(carry, given):
         history, state = carry
-        x, real, side = given
+        x, real, start, side = given
+        history, state = restarted(history, start), restarted(state, start)
         x, real = x[:, None], None if real is None else real[:, None]
         side = jax.tree.map(lambda leaf: leaf[:, None], side)
         convolved, moved = held_conv1d(x, taps, real, history.astype(x.dtype), bias=bias, parts=parts,
@@ -673,7 +679,8 @@ def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *
         moved, final = moved.astype(history.dtype), final.astype(state.dtype)
         return (moved, final), (out[:, 0], moved, final)
 
-    tokens = (jnp.moveaxis(mixed, 1, 0), None if valid is None else jnp.moveaxis(valid, 1, 0),
+    tokens = (jnp.moveaxis(mixed, 1, 0), *(None if per_token is None else jnp.moveaxis(per_token, 1, 0)
+                                           for per_token in (valid, starts)),
               jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), sides))
     # Place the carry once on entry. A replicated cache then needs one
     # gather of the staged values, outside the token loop.
@@ -684,6 +691,15 @@ def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *
         stacked = with_partitions(placement.spec, (None, *placement.spec.partitions))
         finals = resharded_as(stacked, finals)
     return jnp.moveaxis(out, 0, 1), histories, finals
+
+
+def restarted(carried: jax.Array, start: jax.Array | None) -> jax.Array:
+    """A row's carried conv history or memory `[B, ...]`, none (zeros) where its token starts a document
+    (`start` `[B]`, `Coordinates.starts`): the document reads nothing of the one before it."""
+    if start is None:
+        return carried
+    return jnp.where(jnp.asarray(start, bool).reshape(-1, *(1,) * (carried.ndim - 1)),
+                     jnp.zeros((), carried.dtype), carried)
 
 
 class Walked(NamedTuple):
@@ -1084,19 +1100,17 @@ def sequence_conv(mixed, taps, bias, segments, valid, *, parts=None, dtype=None)
     """This shard's slice of `mixed` `[B, S, D]` convolved causally, inside a `shard_map` that holds the
     sequence axis manual (`over_sequence`): each real token's conv reads the `K-1` real tokens before it in
     its document, wherever they lie, from earlier shards too, and a segment change resets it wherever it
-    falls. With `valid` the halo is gathered from every earlier shard (`sequence_halo`), so a shard of
-    fewer real tokens than the conv reads passes on the ones before it; without, every slot is real and
-    the previous shard's last `K-1` tokens and segments come by one `ppermute` (zeros on the first).
-    `parts` and `dtype` are `causal_conv1d`'s."""
+    falls. With `valid`, or shards shorter than the `K-1` tokens it reads (every slot then real), the halo
+    is gathered from every earlier shard (`sequence_halo`), so a shard of fewer real tokens than the conv
+    reads passes on the ones before it; else every slot is real and the previous shard's last `K-1`
+    tokens and segments come by one `ppermute` (zeros on the first). `parts` and `dtype` are
+    `causal_conv1d`'s."""
     width = taps.shape[-1] - 1
     length = mixed.shape[1]
-    if length < width:
-        raise LayoutRefused(
-            f"each sequence shard holds {length} tokens, fewer than the {width} the "
-            f"conv reads behind its first; use fewer sequence shards or longer sequences")
-    if valid is not None:
-        halo = sequence_halo(mixed, valid, segments, width)
-        convolved, _ = held_conv1d(mixed, taps, valid, halo, bias=bias, segments=segments, parts=parts,
+    if valid is not None or length < width:
+        real = jnp.ones(mixed.shape[:2], bool) if valid is None else valid
+        halo = sequence_halo(mixed, real, segments, width)
+        convolved, _ = held_conv1d(mixed, taps, real, halo, bias=bias, segments=segments, parts=parts,
                                    dtype=dtype)
         return convolved
     forward = [(shard, shard + 1) for shard in range(jax.lax.axis_size(SEQUENCE_AXIS) - 1)]

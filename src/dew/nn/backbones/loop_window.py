@@ -333,7 +333,7 @@ def held_exits(looped, entering, cut, buffers: tuple) -> tuple[tuple, dict]:
 
         return carry, _masked(looped, exited, step < cut)(module)
 
-    stepping = nn.remat(fixed_remat(later)) if looped.loop.checkpoints else later
+    stepping = nn.remat(fixed_remat(later)) if looped.loop.recomputed > 1 else later
     numbered = jnp.arange(steps.start, steps.stop, dtype=jnp.int32)
     (_, rows), sown = _scanned(looped, stepping, steps, (), (entering, numbered))
     held = numbered < cut
@@ -360,7 +360,7 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
     steps = cut + jnp.arange(window, dtype=jnp.int32)
     rows = None if thetas is None else jax.tree.map(
         lambda leaf: jnp.take(leaf, jnp.maximum(steps - 1, 0), axis=0), thetas)
-    recomputes_later = looped.loop.checkpoints
+    recomputes_later = looped.loop.recomputed > 1
     point = bank.point if isinstance(bank, MemoryBank) else bank
     if window > 1 and recomputes_later and isinstance(point, SpanOffsets):
         deduped = _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers, exits=exits)

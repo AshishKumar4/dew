@@ -237,9 +237,6 @@ def _rime_unfit(case: GroupedCase) -> str | None:
         return "a kernel gradient of cotangents side by side" if args.beside else None
     if case.kind.dense and (args.first is not None or case.gathered or case.scattered):
         return "a dense product of a bank's matrix, or gathered or scattered rows"
-    if (_needs_routed_prologue_a(case.gathered, None if prologue is None else prologue.text)
-            and not rime_gemm.ROUTED_PROLOGUE_A):
-        return "a row-addressed routed prologue on gathered rows without Rime routed_prologue_a support"
     return None
 
 
@@ -441,15 +438,15 @@ def gather_for_tgmm(op: jax.Array, tbl, *, after: jax.Array | None = None) -> ja
 
 
 def k_parts_eligible() -> bool:
-    """Whether the current target, Rime schema (`K_PARTS`), and `grouped_matmul` choice allow `k_parts=2`."""
-    return (rime_gemm.K_PARTS and rows_dispatch.target_sm() is not None
+    """Whether the current target and `grouped_matmul` choice allow `k_parts=2`."""
+    return (rows_dispatch.target_sm() is not None
             and selection.forced(generation.Choice.GROUPED_MATMUL) in (None, RIME.name))
 
 
 def k_parted_plan(a0, w0, a1, w1, group_sizes, *, out_dtype, first=None,
                   precision=None, summed_as: tuple = ()) -> RimeLaunch | None:
-    """Plan `a0 @ w0^T + a1 @ w1^T` as one Blackwell TMA `rime.grouped_gmm(..., k_parts=2)` launch when the
-    loaded Rime schema declares `k_parts` and Rime's planner admits it; else None."""
+    """Plan `a0 @ w0^T + a1 @ w1^T` as one Blackwell TMA `rime.grouped_gmm(..., k_parts=2)` launch where
+    Rime's planner admits it; else None."""
     from dew.nn.kernels.product import declared
     from dew.nn.sharding import launched_whole
 

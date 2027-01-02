@@ -18,10 +18,10 @@ from ..blocks import Downsample, FourierEmbedding, ResidualBlock, TimeProjection
 from ..conv import Conv
 from ..flops import MissingFlopsCount, patch_lengths
 from ..norms import GroupNorm, RMSNorm
-from ..pass_rules import read_modules
+from ..pass_rules import read_modules, refuse_unexiting_reads
 from .decoder_counts import first_read_flops, read_flops
 from .decoder_stack import Loop
-from .looping import refined, refuse_unexiting_reads, run_loop
+from .looping import refined, run_loop
 from .spatial import SpatialCount, SpatialForward, SpatialShape
 
 
