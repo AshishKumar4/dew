@@ -307,6 +307,6 @@ def abstract(tree):
                                                           sharding=getattr(leaf, "sharding", None)), tree)
 
 
-def held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[Held]:
+def held_by_all(compiled: Iterable[Iterable[tuple[int, int, int, bool]]]) -> set[Held]:
     """The steps every process has compiled, of what each says it has (`Held`)."""
     return set.intersection(*({Held(*step) for step in held} for held in compiled))
