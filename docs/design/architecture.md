@@ -4,7 +4,7 @@ Dew is a JAX and Flax library for training and serving language models, diffusio
 
 This page traces a run end to end through Dew's architecture and links out to each subsystem's deep dive.
 
-<!-- ILLUSTRATION: End-to-End Dew System Architecture - Full-stack vertical diagram from User Python (Flax / dew.nn model, Objective, Grain Dataset, Trainer / RunConfig) -> Single OuterProgram Compile Seam + FitSearch Memory-Planner Rung Ladder -> Rime Stage 5 (librime_xla.so inside XLA:GPU) & Stage 6 (rime_cuda PJRT monolithic CUDA graphs) -> Continuous-Batching Server & PlaneCodec Checkpoints. -->
+![Dew's stack: a model, an objective, a dataset and a Trainer in Python; OuterProgram, FitSearch and the compile cache; Rime's Stage 5 and Stage 6, or XLA on a CPU or a TPU; and the training step, its checkpoints and the server that run.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/arch-system-overview.svg)
 
 ## 1. User layer: models, objectives, data, and `Trainer`
 
@@ -60,7 +60,7 @@ When `Trainer.fit` encounters a batch shape for the first time:
 3. **Compile-time binary inspection:** the compile seam inspects compiled binaries for register counts and local-memory spills; if a candidate configuration spills, `OuterProgram` rejects it and steps to the next clean configuration before the step ever executes.
 4. **Persistent compilation and export cache:** compiled executables, traced `jax.export` artifacts, and ahead-of-time compiled steps (`compile_ahead`) persist across restarts keyed by canonical computation, device model, and `jaxlib` build ([Installation](../installation.md#compilation-cache)).
 
-<!-- ILLUSTRATION: OuterProgram Compile Seam, FitSearch Memory-Planner Ladder, and Binary Spill Feedback - Flow diagram showing jax.jit tracing a Transaction into StableHLO, FitSearch walking microbatch splits and selective remat / in_backward rungs via XLA memory analysis, ELF binary spill inspection rejecting bad configs before launch, and persistent compilation cache reuse across restarts. -->
+![A new batch shape on its way to an executable: jax.jit traces it, FitSearch takes a rung and XLA compiles it, a memory shortfall jumps to a rung forecast to fit, a kernel that spills has its config refused and is lowered again, and the result is cached for the next start.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/arch-compile-ladder.svg)
 
 ## 3. Native GPU compilation and algebra engine ([Rime](https://rime.dewml.dev))
 
@@ -73,7 +73,7 @@ Four capabilities inside Rime work together beneath Dew (explained in full in [C
 - **Unified layouts, scheduling, and `certify_kernel` (`rime-cute`, `rime-schedule`, `rime-ptx`, `rime-mosaic-tpu`):** lowers all kernel families through verified CuTe layout algebra (`B128` bank-conflict-free swizzles, `SmemStorage` overlays, Blackwell 128×4 FP4/MXFP8 scales) and device-agnostic `TiledProgram` schedules targeting both NVIDIA PTX (`sm_80` through `sm_120a`) via one SSA/PTX optimizer + happens-before protocol/overlap audit (`certify_kernel`) and Cloud TPU Mosaic MLIR (`v5e` through `tpu7x`).
 - **Stage 5 (`librime_xla.so`) and Stage 6 (`rime_cuda` PJRT monolithic CUDA graphs):** on Dew's default GPU path (Stage 5), XLA:GPU dynamically loads `librime_xla.so` from the `rime` wheel after SPMD partitioning, folding `rime.*` composites and traced hooks into native `xla::gpu::CustomKernelThunk` launches while deferring to vendor libraries (`RIME_XLA_STATUS_REFERENCE`) wherever cuBLAS, cuDNN, or FlashAttention-3 remains faster. On CPU or TPU, XLA compiles each composite's plain StableHLO body for identical math everywhere. Stage 6 (`rime_cuda` PJRT) compiles entire multi-device steps into single shape-polymorphic CUDA graphs driven by a fixed-address 4 KiB `DynamicWorkHeader` (`<1 µs` host patch), persistent CTAs (~20 ns idle exit), device-side `WHILE`/`IF`/`SWITCH` + PDL edges, non-overlapping static workspaces (`Rime.Graph.Check`), and deadlock-free NCCL collectives (`Rime.Graph.Ranks`).
 
-<!-- ILLUSTRATION: Dew to Rime Stage 5 (XLA:GPU) and Stage 6 (Monolithic CUDA Graphs) Execution Seam - Dual-path diagram showing Dew layers emitting stablehlo.composite ops + traced elementwise hooks into Stage 5 (librime_xla.so post-SPMD custom kernel thunks with portable CPU/TPU fallback and vendor deference) and Stage 6 (rime_cuda PJRT single CUDA graph with DynamicWorkHeader, PDL, and deadlock-free NCCL). -->
+![A dew.nn layer's composite, with its hooks and reference body, goes by default to librime_xla.so inside XLA:GPU, Stage 5, or opt-in to rime_cuda as one CUDA graph, Stage 6. On a CPU, a TPU, or where a vendor kernel is faster, XLA compiles the reference body.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/arch-rime-stages.svg)
 
 ## 4. Runtime, serving, checkpoints, and numerical accuracy
 

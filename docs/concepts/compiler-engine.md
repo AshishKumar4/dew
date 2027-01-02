@@ -86,7 +86,7 @@ Instead of hand-coding separate raw-PTX strings per kernel family and GPU genera
 
   On Dew's compile path, `OuterProgram` also parses compiled ELF cubins to reject spilling configs before execution.
 
-<!-- ILLUSTRATION: Unified Lowering Pipeline from rime-cute Layout and TiledProgram to certify_kernel PTX and Mosaic TPU - Three-layer diagram showing (1) rime-cute B128 XOR bank-conflict-free shared-memory swizzle grid and Blackwell 128x4 scale coordinates, (2) one TiledProgram branching to NVIDIA PTX (sm_80..sm_120a) and TPU Mosaic MLIR (v5e..tpu7x), and (3) the certify_kernel funnel running the 9-pass SSA/PTX optimizer plus the 5 audit_protocol happens-before checks before ptxas ELF spill inspection. -->
+![How Rime lowers a kernel: rime-cute places every byte, swizzled so a column's eight rows land in eight bank groups; one TiledProgram becomes NVIDIA PTX or a TPU's Mosaic MLIR; and every PTX kernel passes certify_kernel's nine optimizer passes and five overlap rules before ptxas, whose ELF must show no spill.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/engine-lowering-pipeline.svg)
 
 ## Stage 5 (`librime_xla.so`) and Stage 6 monolithic CUDA graphs
 

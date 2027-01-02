@@ -73,7 +73,7 @@ Standard reverse-mode autodiff materializes a full-stack gradient tree `grads` (
 
 Peak HBM drops by nearly a full parameter copy on deep decoders while keeping the exact same single-layer weight updates.
 
-<!-- ILLUSTRATION: FitSearch Memory-Planner Rung Ladder and in_backward Layer-Wise Parameter Updates - Two-panel systems diagram showing (Left) FitSearch's decision flow: microbatch split across row shards -> cold LiveProfile forecast -> XLA memory shortfall jump skipping insufficient rungs (Residual checkpoints NORMED/ATTENTION_KEPT/SCAN/GATED_PRODUCT/MX_CODES, head_tile, gathered) -> ELF register-spill inspection gate; (Right) Peak-memory timeline comparing standard autodiff (holding full-stack grads across all L layers until optimizer step) vs in_backward custom VJP updating layer l weights/MOMENTS/MASTERS top-down and freeing g_l immediately while accumulating [L] NORMS. -->
+![Left, a fit ladder: the first compile misses the device's memory and the search jumps to in_backward, the first rung forecast to fit. Right, memory through a backward pass: standard autodiff holds every layer's gradient until the update, in_backward updates and frees each in turn.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/perf-fitsearch-inbackward.svg)
 
 ### Single-pass exact loss and moment pooling (`Ratio`, `Weighted`, `Moments`)
 
@@ -91,7 +91,7 @@ $$\mathcal{L} = \frac{\sum_{m=1}^{M} \text{total}_m}{\sum_{m=1}^{M} \operatornam
 
 $$n_{AB} = n_A + n_B, \qquad \delta = \mu_B - \mu_A, \qquad \mu_{AB} = \mu_A + \delta\,\frac{n_B}{n_{AB}}, \qquad M_{2,AB} = M_{2,A} + M_{2,B} + \delta^2\,\frac{n_A n_B}{n_{AB}}$$
 
-<!-- ILLUSTRATION: Single-Pass Ratio and Weighted Mass Normalization vs Naive Microbatch Mean Averaging - Concrete numerical comparison of two packed microbatches (microbatch 1 with 120 real tokens, microbatch 2 with 40 real tokens) showing naive mean-of-means over-weighting microbatch 2 by 3x vs Dew's Ratio(total, stop_gradient(mass)) and Weighted(terms, weights) accumulating numerators and masses separately across microbatches and devices for exact global-batch gradient parity. -->
+![Micro-batches of 120 and 40 real tokens with mean losses 2.0 and 4.0. The mean of means is 3.0 and weighs a token of the second three times one of the first; Ratio pools totals and masses, 400 over 160, for 2.5, the whole batch's mean.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/perf-ratio-weighted.svg)
 
 ## XLA flags
 

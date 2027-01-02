@@ -254,7 +254,7 @@ Naive bitwise XOR (`ema ^ live`) breaks whenever a tiny update crosses a power-o
 
 Checkpoints written before ZigZag became default omit `custom["delta_encoding"]` (or record `"xor"`) and restore bit-for-bit through the legacy XOR inverse. The tables below record the baseline XOR-byte-plane savings measured against raw Zstd on two DiT checkpoints (ZigZag strictly improves over XOR at exponent and sign crossings while keeping the exact same zero-overhead plane layout):
 
-<!-- ILLUSTRATION: PlaneCodec Bit-Plane Splitting, ZigZag EMA Deltas, Frozen Deduplication, and Exact-Resume Cursors - Four-part checkpoint internals diagram showing (1) PlaneCodec rotating FP32/BF16 words left by 1 bit (rotl1) to isolate byte-aligned exp (Zstd-1) vs mantissa planes (64 KiB sample bypassing Zstd above 0.95), (2) the 0x3f7fffff vs 0x3f800000 worked example contrasting XOR (0x00ffffff) against _float_to_ordered + ZigZag (0x00000002), (3) step directories pointing to content-addressed frozen/<digest> bases, and (4) whole-accumulation commit boundary syncing TrainState with DataPartition/global record cursor and batch digest. -->
+![Inside a checkpoint: a float32 rotated one bit so its exponent fills a byte, and split into planes; an EMA one step above the live weight stored as 0x00000002 where XOR gives 0x00ffffff; unchanging weights saved once under their digest; and commits only after whole accumulations, with the data cursor of the same point.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/checkpoints-planecodec.svg)
 
 | Run | EMA, zstd alone | XOR, then zstd | XOR and byte planes, then zstd |
 |---|---|---|---|

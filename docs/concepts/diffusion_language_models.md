@@ -225,7 +225,7 @@ Whole-sequence masked diffusion (`MDLM`, `Dream`, `LLaDA`) attends bidirectional
 
 In `BlockDiffusionObjective`, training samples a valid canvas position, corrupts the response with uniform vocabulary noise, runs a detached first pass with probability $0.5$ to feed self-conditioning logits into the main pass, and combines `canvas_ce` and `encoder_ce` with independent per-row normalization.
 
-<!-- ILLUSTRATION: Bidirectional MDLM vs Block-Causal LLaDA2 and DiffusionGemma Self-Conditioning Masks - Side-by-side attention-mask heatmaps comparing (1) full bidirectional MDLM over prompt + response, (2) LLaDA 2.0 staircase block-causal mask with causal prefix/committed 32-token blocks and a bidirectional active block, and (3) DiffusionGemma's causal encoder + bidirectional self-conditioned canvas committing clean tokens into the shared KV cache. -->
+![Three attention masks, rows reading columns. MDLM, LLaDA and Dream read everything from everywhere. LLaDA 2.0 reads its own block and those before it, a staircase walked block by block. DiffusionGemma reads the prompt and finished canvases causally and the active canvas both ways.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/dlm-masks.svg)
 
 ### `Confident` iterative unmasking schedule
 
@@ -241,4 +241,4 @@ where $M_i$ is the set of still-masked indices. At step $i$, the model draws can
 2. **Quota fallback:** if $|H_i| < q_i$, commit the top $q_i$ masked positions ranked by $p_j$, breaking exact probability ties deterministically left-to-right by token index so batched and single-row trajectories agree.
 3. **Blockwise EOS termination:** once all positions in block $b$ are revealed, a blockwise walk checks whether EOS appeared inside block $b$. If so, the row stops immediately after block $b$ (avoiding refinement work on trailing blocks) and records the exact refinement steps executed across its active blocks.
 
-<!-- ILLUSTRATION: Confident Iterative Unmasking Schedule (Quota vs 0.95 Threshold Override) - Step-by-step visualization of a 32-token active block showing per-position token probabilities at steps t=0, t=1, t=2: positions exceeding the 0.95 confidence bar commit together under threshold override, while uncertain steps fall back to the exact top-q_i quota with left-to-right tie-breaking until the block commits and checks EOS. -->
+![Three steps of the Confident sampler on a block of 32 masked tokens. At steps 0 and 2 several candidates pass 0.95 and are all revealed together; at step 1 none does, so the quota reveals the most probable one.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/dlm-unmasking.svg)

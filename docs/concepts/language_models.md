@@ -472,7 +472,7 @@ $$h = \sum_{h'=1}^{H} \text{pre}_{h'} X_{h'}, \qquad X'_{h''} = \text{post}_{h''
 
 Two lighter variants share the same wiring: **Single-Pass mHC** (`head='carried'`, `Carried(streams, pre)`) carries the prior site's `pre` weights forward to save one projection per sublayer, while **low-rank gated residuals** (`hc_lowrank`) apply $g = \sigma(W_{\text{up}}(\operatorname{SiLU}(W_{\text{down}}(\operatorname{RMSNorm}(x))/H)))$ without cross-stream matrix mixing.
 
-<!-- ILLUSTRATION: Loop Recurrent Depth, ResidualReads Departure Bank, and mHC Doubly-Stochastic Stream Mixing - Three-panel architecture diagram showing (1) Loop executing prelude -> pass 0 -> scanned PassStack with static backprop_steps gradient cut and SharedPassView KV commit on the final pass, (2) ResidualReads attending over SpanOffsets sub-blocks to form departure D_l = sum(((omega+beta)*alpha - omega)*v) injected into R_l(r + D_l) without polluting the carried residual, and (3) mHC collapsing H streams via pre weights, running sublayer f, and scattering via post + doubly-stochastic Sinkhorn matrix C. -->
+![A Loop runs the same layers K times between a prelude and a coda, with gradient through the last passes alone and one write to the KV cache. ResidualReads gives a layer a departure read from earlier blocks at its input only. mHC collapses four residual streams into the layer and mixes them by a doubly stochastic matrix.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/lm-loop-mhc.svg)
 
 ### Sparse attention (`QSA`) and chunked linear recurrences (`GDN` / `KDA`)
 
@@ -493,7 +493,7 @@ $$\Bigl(I + \operatorname{diag}(s)\,\operatorname{strictly\_lower}\!\bigl(\sum_k
 
   Execution splits into three stages: parallel per-chunk `prepare` (forming the triangular inverse and local contributions), a short sequential carry `step` across chunk boundaries ($h_{\text{out}} = \gamma_{\text{last}} h_{\text{in}} + \sum_j (B_j \exp(G_{\text{last}} - G_j)) W_j^\top$), and parallel `mapped` output contraction using tensor-core matrix multiplies.
 
-<!-- ILLUSTRATION: QSA Block-Pooled Sparse Selection and Chunked Compact WY Recurrence (GDN/KDA) - Split technical diagram showing (Left) QSA compressing keys into fixed-width blocks, scoring blocks with ReLU(q . k_block) / sqrt(d_idx), selecting top-K blocks plus the trailing partial block, and routing only selected pages to full attention; (Right) GDN/KDA decomposing a sequence into chunks with segment-local fp32 decay cumsum G, parallel unit-lower-triangular WY solve, sequential chunk state carry h_in -> h_out, and parallel matmul output projection. -->
+![Left, QSA scores pooled blocks of keys and attends to the best three and the unfinished last one. Right, GDN and KDA prepare every chunk at once, carry a small state from chunk to chunk in order, and compute all outputs at once.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/lm-qsa-wy.svg)
 
 ### Packed `Coordinates` and `Forks` prefix trees
 
@@ -512,7 +512,7 @@ When multiple completions or candidate trajectories share a common prompt inside
 - **Linear recurrences (GDN, KDA, Mamba2)** reset state at root segments and inherit `h_exit` from `parents[d]` at the boundary of each child segment via `window_predecessors`.
 - **Short causal convolutions** gather the final $W - 1$ tail tokens from `parents[d]` instead of reading across an unrelated document boundary.
 
-<!-- ILLUSTRATION: Packed Coordinates and Forks Prefix-Sharing Trees Inside One Row - Sequence-layout diagram showing a single packed [B, S] row containing a shared root prompt (segment 1) branching into two child completions (segments 2 and 3) plus a separate root document (segment 4) and padding (segment 0), showing exact segment IDs, reset positions, attention ancestor visibility mask, recurrence parent-exit state handoff, and short-conv tail token gather. -->
+![One packed row holding a prompt, two completions that continue it, an unrelated document and padding: its segment IDs and positions, the links from parent to child, and the attention mask, in which a token reads its own segment and its parent.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/lm-packed-forks.svg)
 
 ## Diffusion language models
 
