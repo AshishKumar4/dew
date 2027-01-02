@@ -261,6 +261,86 @@ def test_a_packed_row_of_nsa_attention_computes_what_its_documents_compute_alone
     assert_packed_as_alone(model, "packed block_sparse_attention nsa", SEEDS["block_sparse_attention nsa"])
 
 
+def _nsa(**fields):
+    """NSA's block-selected attention at `fields` over its defaults (`selection="nsa"`)."""
+    return mixers.build("block_sparse_attention", selection="nsa", **fields)
+
+
+def _stepped(model, variables, ids, **call):
+    """`model`'s logits of `ids` and every parameter's gradient of their sum against a fixed cotangent."""
+    cotangent = jnp.asarray(np.random.default_rng(0x1958).normal(size=(*ids.shape, VOCAB)), jnp.float32)
+
+    def loss(params):
+        logits = model.apply({**variables, "params": params}, ids, **call)
+        return jnp.sum(logits * cotangent), logits
+
+    (_, logits), grads = jax.jit(jax.value_and_grad(loss, has_aux=True))(variables["params"])
+    return np.asarray(logits), grads
+
+
+def _finite(grads) -> None:
+    for leaf in jax.tree.leaves(grads):
+        assert np.all(np.isfinite(np.asarray(leaf))), leaf
+
+
+def test_nsa_attention_at_its_defaults_runs_calls_shorter_than_its_blocks_and_strides():
+    """NSA at its public defaults (blocks of 512, compressed keys every 16): a decoder initialized on 8 tokens
+    (fewer than a stride, no compressed key or block at all) runs its 128-token call (no complete block)
+    over the same parameters, each of its first 8 tokens' logits the 8-token call's, and both calls' gradients
+    finite (row 21958: an empty block table crashed the geometry)."""
+    from flax import linen as nn
+
+    model = tiny(mixer=_nsa(), dtype="float32", max_seq_len=128)
+    ids = jnp.asarray(np.random.default_rng(21958).integers(0, VOCAB, (1, 128)), jnp.int32)
+    variables = nn.unbox(model.init(jax.random.key(0), ids[:, :8]))
+    short, short_grads = _stepped(model, variables, ids[:, :8])
+    long, long_grads = _stepped(model, variables, ids)
+    assert_rows_near(long[0, :8], short[0], "nsa's first tokens at its defaults", scaled=1e-5)
+    _finite((short_grads, long_grads))
+
+
+def test_nsa_attention_reads_a_documents_real_keys_across_a_hole_as_the_document_alone():
+    """A document with a hole in it (`segments` and `valid` `[1, 1, 0, 1, 1, 1, 1, 1]`): NSA's window of four
+    keys reads each query's four real keys up to it, across the hole, so each real token's logits are the
+    document's run alone (row 21959: the window started at a slot its rank counted, dropping a real key)."""
+    from flax import linen as nn
+
+    from dew.layout import coordinates
+
+    model = tiny(mixer=_nsa(block=2, top_k=1, nsa_stride=1, nsa_length=2, nsa_window=4), dtype="float32")
+    real = np.array([[1, 1, 0, 1, 1, 1, 1, 1]], bool)
+    ids = jnp.asarray(np.random.default_rng(21959).integers(1, VOCAB, (1, 8)), jnp.int32)
+    alone = ids[:, real[0]]
+    variables = nn.unbox(model.init(jax.random.key(0), alone))
+    holed = coordinates(segments=jnp.asarray(real, jnp.int32), valid=jnp.asarray(real))
+    found = np.asarray(model.apply(variables, ids, coordinates=holed))[0, real[0]]
+    assert_rows_near(found, np.asarray(model.apply(variables, alone))[0], "nsa across a hole", scaled=1e-5)
+
+
+@pytest.mark.parametrize("fields", [{"exclusive_self_attention": True}, {}], ids=["exclusive", "loop"])
+def test_nsa_attention_trains_in_a_differential_loop_and_with_exclusive_self_attention(fields):
+    """NSA whose each branch leaves its token's own value out (`exclusive_self_attention`, row 21961), and NSA
+    in a loop whose second pass differences its heads against its reference's (`differential_attention`,
+    row 21960: its gate sized by the paired heads, twice the first pass's): each initializes and trains, its
+    logits and every gradient finite, its gates' gradient not zero."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    loop = {} if fields else {"loop": Loop(2, step_norm=False, rule=ResidualReads(
+        1, TimeReads(3), differential_attention=True))}
+    model = tiny(mixer=_nsa(block=2, top_k=1, nsa_stride=1, nsa_length=2, nsa_window=4, **fields),
+                 dtype="float32", **loop)
+    ids = jnp.asarray(np.random.default_rng(21960).integers(0, VOCAB, (2, 12)), jnp.int32)
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    logits, grads = _stepped(model, variables, ids)
+    assert np.all(np.isfinite(logits))
+    _finite(grads)
+    gates = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(grads) if "nsa_gate" in str(path)]
+    assert gates and all(np.any(np.asarray(leaf)) for leaf in gates), gates
+
+
 @pytest.mark.mesh(devices=2)
 def test_nsa_attention_split_over_its_heads_computes_as_on_one_device():
     """NSA's block-selected attention on a mesh whose tensor axis splits its heads (`MeshSpec(tensor=2)`):
