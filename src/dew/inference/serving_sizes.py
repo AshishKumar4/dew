@@ -23,7 +23,7 @@ from flax import linen as nn
 from dew.inference.serving_caches import SHARED_PAGES_FROM
 from dew.inference.serving_kernel import AdmittedSize, Held, Piece, Placement
 from dew.inference.serving_moves import held_by_all
-from dew.inference.serving_room import Waiting
+from dew.inference.serving_room import Waiting, stand_in
 from dew.inference.serving_rows import (
     NextPiece,
     PagedRows,
@@ -634,11 +634,30 @@ class StepSizes:
             return min(self.capacity, rows.count * rows.pages[0].size)
         return prompt
 
-    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, int]]]
+    def uncovered(self, held: Iterable[AdmittedSize], reached: Iterable[AdmittedSize], *, splits: bool
+                  ) -> set[tuple]:
+        """What the admissions `reached` must compile for (`AdmittedSize` past its rows) so none of their
+        prompts waits beside the programs `held`: the fewest sizes, the widest first, that neither those nor
+        each other take, padded to a program's width or, where the server `splits` a prompt, cut to it
+        (`stand_in`)."""
+        ready, lacking = list(held), set[tuple]()
+        for size in sorted({size[1:]: size for size in reached}.values(), reverse=True, key=lambda size: (
+                size.piece.width, size.piece.slots, size.piece.continues, not size.alone)):
+            width = size.piece.width
+            waiting = Waiting(
+                width, min(width, self.rows.least(after_pages=True)) if splits else width,
+                size.piece._replace(continues=self.apart or not self.continuing), ending=True)
+            if stand_in(size, waiting, ready) is None:
+                ready.append(size)
+                lacking.add(size[1:])
+        return lacking
+
+    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, int]]], *, replays: bool
                  ) -> dict[AdmittedSize, Iterable[Held]]:
-        """The admissions `Server.prepare` covers. A repeatable step can start at its earliest piece's
-        end, even for a long prompt, and read further for rows drawing beside it. Its largest group
-        seats more requests than the next smaller admission holds. Other servers prepare whole steps."""
+        """The admissions `Server.prepare` covers, of prompts that may be `replays` with their draws. A
+        repeatable step can start at its earliest piece's end, even for a long prompt, and read further for
+        rows drawing beside it. Its largest group seats more requests than the next smaller admission holds.
+        Other servers prepare whole steps."""
         every = tuple(sorted({name for row, _ in rows for name in row.groups}))
         any_counted = any(row.passes is not None for row, _ in rows)
         counts = padded_counts(self.share, self.share)
@@ -647,7 +666,7 @@ class StepSizes:
         for row, held in rows:
             fields, owns = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
             splits = self.rows.chunk is not None or (isinstance(self.rows, PagedRows) and self.rows.stateful)
-            last = self.replay_extent(len(row.prompt)) if splits else len(row.prompt)
+            last = self.replay_extent(len(row.prompt)) if splits and replays else len(row.prompt)
             # A piece beside a row's that goes on goes on with it, on a mesh of their own over as many slots.
             beside = ((piece._replace(slots=self.apart_slots(max(piece.slots, slots)), continues=True), end)
                       for piece, end in held.items() for slots in continuing)

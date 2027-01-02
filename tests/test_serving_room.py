@@ -10,7 +10,7 @@ import jax
 import pytest
 from model_support import moved, serving_task
 from process_support import compiled_while, run_pool, run_pools
-from serving_support import admission_bytes, assert_drawn_alone, served
+from serving_support import admission_bytes, assert_drawn_alone, drawn_alone, drew, flow_task, served
 
 from dew.inference import TextGeneration
 from dew.inference.serving import DenseKV, PagedKV, Server
@@ -107,6 +107,48 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
                       fsdp_size=4, interleaved=True, environment=kept)
     assert [report["raised"] for report in unread] == [["RuntimeError"] * 2, ["IsADirectoryError"] * 2]
     assert [report["alone"] for report in unread] == [None, "IsADirectoryError"]
+
+
+# --- what it compiles before it serves ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["sampled", "biased"], ids=["one forward", "prompts in their own"])
+@pytest.mark.usefixtures("unshared")
+def test_a_prepared_server_compiles_the_width_it_is_told_and_waits_on_no_other(kind):
+    """A server told of prompts of one length compiles admissions of that width alone: of one prompt and a
+    burst, and where prompts prefill in a forward of their own of every second count between, one prompt's
+    and a burst's again with no row drawing. Prompts that go on from cached pages, and rows preempted from a
+    pool they outgrow, whose replays are wider than any prompt, prefill in those, and no step compiles."""
+    server = Server.from_task(flow_task(kind), slots=8, capacity=128, cache=PagedKV(page_size=4, pages=56))
+    apart = server.sizes.two_forwards
+    assert apart == (kind == "biased")
+    server.prepare([56])
+    ready = {alone: {size.rows for size in server.programs.over.admits if size.alone == alone}
+             for alone in (False, True)}
+    assert {size.piece.width for size in server.programs.over.admits} == {64}
+    if apart:
+        assert ready == {False: {1, 2, 8}, True: {1, 8}}
+    else:
+        assert ready == {False: {1, max(ready[False])}, True: set()}
+    system = tuple(1 + at * 5 % 11 for at in range(48))
+    opening, *rest = [((*system, *(1 + (at + place) % 11 for place in range(8))), 30) for at in range(8)]
+    with compiled_while(Server, "step") as compiled:
+        tickets = served(server, [opening])
+        tickets += served(server, rest, first=1)
+    assert not compiled, compiled
+    assert server.prefix_hits and server.preempted
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, [opening, *rest], strict=True)):
+        assert drew(ticket.result(), budget) == drew(drawn_alone(kind, prompt, budget, key, 56), budget), key
+
+
+def test_a_server_prepares_one_width_after_another(caplog):
+    """A server told of prompts of two widths compiles the narrower one's steps, the decoding step's with
+    them, then the wider one's, and logs each round: none holds both, which crashed a B300's server."""
+    server = Server.from_task(flow_task("sampled"), slots=4, capacity=128, cache=DenseKV())
+    with caplog.at_level("INFO", "dew.inference.serving_programs"):
+        server.prepare([100, 56])
+    rounds = [{None if size is None else size.piece.width for size in record.args[-1]}
+              for record in caplog.records if record.funcName == "prepare"]
+    assert rounds == [{None, 64}, {128}]
 
 
 # --- what its devices have room for -------------------------------------------------------------------------

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import itertools
 import logging
 import statistics
 import time
@@ -753,14 +754,25 @@ class Programs:
             held.shape, carried.active.sharding, lambda part: held[part]))
 
     def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:
-        """Compile the decoding steps (`StepSizes.decoded`), the admitting steps of `sizes`
-        (`admitting_calls`) and, over a pool, what moves its pages, its tables and its rows' states."""
-        admitting = self.admitting_calls(sizes)
+        """Compile the decoding steps (`StepSizes.decoded`), the admitting steps of `sizes`, a round a width
+        (`_by_width`), and, over a pool, what moves its pages, its tables and its rows' states."""
+        rounds, paged = [*self._by_width(sizes)] or [[]], isinstance(self.rows, PagedRows)
+        rounds[0][:0] = map(self.decoding_call, self.sizes.decoded())
         with self.context():
-            paged = isinstance(self.rows, PagedRows)
-            self.compile([*map(self.decoding_call, self.sizes.decoded()), *admitting], movers=paged)
+            for at, calls in enumerate(rounds, 1):
+                seconds = self.compile(calls, movers=paged and at == 1)
+                _log.info("a server's steps compiled, round %d of %d, in %.1f s: %s", at, len(rounds),
+                          seconds, [call.size for call in calls])
             if paged:
                 self.movers.update(self.over.movers)
+
+    def _by_width(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> Iterator[list[Call]]:
+        """The admitting steps of `sizes` (`admitting_calls`), those of one width to compile at once, the
+        narrowest first, in one order on every process. Every width's compiled at once crashed a B300's
+        server inside XLA, 24 minutes in."""
+        for _, alike in itertools.groupby(sorted(sizes, key=lambda size: (size.piece.width, size)),
+                                          key=lambda size: size.piece.width):
+            yield self.admitting_calls({size: sizes[size] for size in alike})
 
     def prefilled_apart(self, admission: Admission, size: AdmittedSize, resident: Slots, carried: Slots
                         ) -> Admission:
@@ -1046,11 +1058,12 @@ class Programs:
         self.behind = chosen, compiled
 
     def judged(self, sizes: Iterable[AdmittedSize]) -> None:
-        """Where every process's devices state their memory, compile at once the `sizes` others are judged by
-        (`next_size`)."""
+        """Where every process's devices state their memory, compile the `sizes` others are judged by
+        (`next_size`), one width's at once (`_by_width`)."""
         if self._fits(()) is not None:
             with self.context():
-                self.compile(self.admitting_calls(dict.fromkeys(sizes, ())))
+                for calls in self._by_width(dict.fromkeys(sizes, ())):
+                    self.compile(calls)
 
     def _taken_behind(self) -> Step | None:
         """The step that compiles behind the others (`call_ahead`), once it has, every process alike, for the
