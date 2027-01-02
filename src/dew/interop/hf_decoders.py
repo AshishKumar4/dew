@@ -146,13 +146,13 @@ and those keys, which join its text_config (`_text_config`): SenseNova-Loop's lo
 def typed_part(hf_config: Mapping[str, object], nested: Mapping[str, object],
                part: str) -> Mapping[str, object]:
     """A wrapper's nested `part` config (text, vision or audio), typed as its wrapper declares it where it
-    names no type (`declared_section`; `<wrapper model_type>_<part>` of a wrapper transformers has no class
-    of), so a checkpoint's copy need not repeat the tag. A stated type stays."""
+    names no type (`declared_section`, else its family's text type, `_text_kind`, or
+    `<wrapper model_type>_<part>`), so a checkpoint's copy need not repeat the tag. A stated type stays."""
     if "model_type" in nested:
         return nested
     wrapper = _records.text(hf_config['model_type'], 'model_type')
-    return {"model_type": declared_section(wrapper, f"{part}_config", default=True)
-            or f"{wrapper}_{part}", **nested}
+    return {"model_type": declared_section(wrapper, f"{part}_config")
+            or (_text_kind(wrapper) if part == "text" else f"{wrapper}_{part}"), **nested}
 
 
 @functools.cache
@@ -651,6 +651,9 @@ class WrapperFamily:
 
     read: Callable[[Mapping[str, object], set[str]], WrapperFields]
     layout: WrapperLayout | None = None
+    text_type: str | None = None
+    """The type its text config has where it names none and transformers has no class of the wrapper:
+    `<wrapper>_text` where None."""
 
 
 WRAPPER_FAMILIES: Mapping[str, WrapperFamily] = {
@@ -667,11 +670,19 @@ WRAPPER_FAMILIES: Mapping[str, WrapperFamily] = {
                                     _states_vision),))),
     **{family: _qwen35_family(family) for family, kind in WRAPPERS.items() if kind.qwen35},
     "gemma3n": WrapperFamily(_gemma3n_wrapper), "sensenova_loop": WrapperFamily(_sensenova_loop_wrapper),
-    "muse_glimmer": WrapperFamily(_muse_glimmer_wrapper), "lfm3_vl": WrapperFamily(_lfm3_vl_wrapper),
+    "muse_glimmer": WrapperFamily(_muse_glimmer_wrapper),
+    # Lfm3VlConfig defaults its text_config to Lfm3Config (configuration_lfm3_vl.py, `__post_init__`).
+    "lfm3_vl": WrapperFamily(_lfm3_vl_wrapper, text_type="lfm3"),
     **dict.fromkeys(_TEXT_VLMS, WrapperFamily(_text_vlm_wrapper)),
 }
 """Every multimodal wrapper family Dew reads, by its model_type (`WrapperFamily`): one declaration its
 reader (`translate_wrapper_config`) and, where it has a layout, its writer read."""
+
+
+def _text_kind(family: str) -> str:
+    """The type a `family` wrapper's text config is of (`WrapperFamily.text_type`)."""
+    found = WRAPPER_FAMILIES.get(family)
+    return found.text_type if found is not None and found.text_type else f"{family}_text"
 
 
 def written_layout(family: str) -> WrapperLayout | None:
@@ -728,8 +739,7 @@ def structural_candidates(hf_config: Mapping[str, object]) -> list[tuple[str, st
                                if family.wrapper is not None}}
     found = []
     for kind, read in readers.items():
-        layout = written_layout(kind)
-        text_kind = layout.text_type if layout is not None and layout.text_type else f"{kind}_text"
+        text_kind = _text_kind(kind)
         text = hf_config.get("text_config")
         unread: set[str] = set()
         renamed = {**hf_config, "model_type": kind,
