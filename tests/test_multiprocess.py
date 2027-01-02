@@ -307,9 +307,11 @@ def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_proc
 def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
     """A two-stage pipeline over a pool of two processes, each holding half
     of every stage's devices, against this process running the same twenty
-    steps on the eight devices itself, pipelined and whole. Largest observed
-    difference on CPU: 4.8e-07 for the losses and 2.9e-06 for the
-    parameters, against a tolerance of rtol 2e-4 and atol 2e-5.
+    steps on the eight devices itself, pipelined and whole: the pipelined
+    losses the pool's bit for bit, the same program over the same mesh; the
+    whole run's within PARITY. Largest observed difference on CPU from the
+    whole run: 4.8e-07 for the losses and 2.9e-06 for the parameters,
+    against a tolerance of rtol 2e-4 and atol 2e-5.
     """
     steps = 20
     pool = run_pool("pipeline", tmp_path / "pool", 2, fsdp_size=2, stage_size=2,
@@ -324,8 +326,9 @@ def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
     assert np.isfinite(pool[0]["losses"]).all(), "the pool diverged"
     assert pool[0]["losses"] == pool[1]["losses"], "the processes disagreed with each other"
     assert pool[0]["mesh_shape"]["stage"] == 2
-    np.testing.assert_allclose(pool[0]["losses"], piped, rtol=PARITY["rtol"], atol=PARITY["atol"])
-    np.testing.assert_allclose(pool[0]["losses"], whole, rtol=PARITY["rtol"], atol=PARITY["atol"])
+    # The pool runs the program this process runs over the same mesh: the same losses, bit for bit.
+    assert pool[0]["losses"] == piped
+    assert_same_parameters({"losses": np.asarray(pool[0]["losses"])}, {"losses": np.asarray(whole)})
     assert pool[0]["sharding"]["fully_addressable"] == [False]
     assert_same_parameters(dumped_params(tmp_path / "pool" / "process0.json"),
                            worker.params_dict(whole_state.variables))
@@ -709,8 +712,8 @@ def test_a_pool_scores_a_diffusion_validation_pass(tmp_path):
     assert reports[0]["scores"]["val/global_mean"] == float(worker.global_images().mean())
 
     single = run_worker("validate", tmp_path / "single.json", steps=1)
-    assert single["scores"]["val/clip_similarity"] == pytest.approx(
-        score, rel=PARITY["rtol"], abs=PARITY["atol"])
+    assert_same_parameters({"val/clip_similarity": np.asarray(single["scores"]["val/clip_similarity"])},
+                           {"val/clip_similarity": np.asarray(score)})
 
 
 @pytest.mark.distributed
@@ -722,8 +725,9 @@ def test_a_pool_samples_rollouts_with_different_lengths_and_eos(tmp_path):
     rendezvous after sampling and after a peer rejects invalid input or a
     decoding component only it can describe, and over weights on no mesh
     each rank's input is its own.
-    The sampled rows, lengths and likelihoods match a single process over
-    the same prompts, and the update that follows moves the same parameters.
+    The sampled rows, lengths and likelihoods are a single process's over
+    the same prompts bit for bit, each row's arithmetic its own, and the
+    update that follows moves the same parameters.
     """
     reports = run_pool("rollout", tmp_path, 2, fsdp_size=2, timeout=90)
     single = run_worker("rollout", tmp_path / "single.json", fsdp_size=1)
@@ -759,7 +763,7 @@ def test_a_pool_samples_rollouts_with_different_lengths_and_eos(tmp_path):
         np.testing.assert_array_equal(mine["input_ids"], theirs["input_ids"])
         np.testing.assert_array_equal(mine["response_mask"], theirs["response_mask"])
         for name in ("old_log_probs", "behavior_log_probs"):
-            np.testing.assert_allclose(mine[name], theirs[name], rtol=1e-5, atol=1e-6)
+            np.testing.assert_array_equal(mine[name], theirs[name])
     # The ranks stop at different steps and hold different prompt lengths.
     drawn = [int(completion["response_mask"].sum()) for completion in pooled]
     assert len(set(drawn)) > 1
@@ -770,8 +774,7 @@ def test_a_pool_samples_rollouts_with_different_lengths_and_eos(tmp_path):
     for name in ("drawn_tokens", "drawn_lengths"):
         assert reports[0][name] + reports[1][name] == single[name]
     for name in ("drawn_behavior", "drawn_raw"):
-        np.testing.assert_allclose(reports[0][name] + reports[1][name], single[name],
-                                   rtol=1e-5, atol=1e-6)
+        assert reports[0][name] + reports[1][name] == single[name], name
     assert any(value < 0 for row in single["drawn_behavior"] for value in row)
     # A task takes a resident global array without fetching it to the host;
     # each rank generates from its own rows exactly as the direct call does:
