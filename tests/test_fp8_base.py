@@ -19,12 +19,7 @@ from dew.data.dataset import Loader
 from dew.lora import LoRA, unadapted
 from dew.nn.kernels.generation import device_generation, fp8_tensor_cores
 from dew.objectives.lm import LMObjective
-from dew.quantization import (
-    FROZEN_FP8,
-    QUANTIZATION,
-    InputQuantization,
-    frozen_fp8_product,
-)
+from dew.quantization import FROZEN_FP8, QUANTIZATION, InputQuantization, frozen_fp8_product
 from dew.registry import models
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 
