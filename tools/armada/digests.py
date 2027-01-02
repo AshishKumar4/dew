@@ -18,7 +18,7 @@ import re
 import sys
 import tomllib
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -510,15 +510,12 @@ def _operands(node: ast.Subscript) -> list[ast.expr]:
     return node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
 
 
-def _keys_made(node: ast.Call) -> list[object] | None:
-    """The keys a `MADE` call's first operand gives (`_Purity.made`): a string's characters, or a literal's
-    hashable constants (`_hashable`); None where they are other, or spelled by `*`."""
+def _keys_made(node: ast.Call) -> bool:
+    """Whether a `MADE` call's first operand gives it hashable constant keys (`_Purity.made`): a string's
+    characters, or a literal's constants (`_hashable`), none spelled by `*`."""
     keys = node.args[0] if node.args else None
-    if isinstance(keys, ast.Constant) and isinstance(keys.value, str):
-        return list(keys.value)
-    if isinstance(keys, (ast.Tuple, ast.List, ast.Set)) and all(map(_hashable, keys.elts)):
-        return [ast.literal_eval(each) for each in keys.elts]
-    return None
+    return (isinstance(keys, ast.Constant) and isinstance(keys.value, str)
+            or isinstance(keys, (ast.Tuple, ast.List, ast.Set)) and all(map(_hashable, keys.elts)))
 
 
 def _loads(node: ast.AST, annotations: bool) -> set[str]:
@@ -606,19 +603,22 @@ class _Purity:
         which a call may delete."""
 
     def ran(self, node: ast.stmt) -> None:
-        """Statement `node` run: the names it surely binds stand (`standing`), those it may delete not."""
-        if isinstance(node, CERTAIN) and not (isinstance(node, ast.AnnAssign) and node.value is None):
-            self.standing |= _bound(node) - self.declared
-        self.standing -= {target.id for each in ast.walk(node) if isinstance(each, ast.Delete)
-                          for target in each.targets if isinstance(target, ast.Name)}
+        """Statement `node` run: the names it surely binds stand (`standing`, `_definite`), and those it may
+        unbind not (`_deleted`)."""
+        self.standing |= _definite(node) - self.declared
+        self.standing -= _deleted(node)
 
     def dotted(self, node: ast.expr) -> str | None:
-        """The module and the name `node` names, a builtin's under `builtins`; None where the module binds it
-        itself, or may bind it again (`rebound`, `dynamic`)."""
+        """The module and the name `node` names as the statement read now runs (`standing`), a builtin's under
+        `builtins`: an import's bound by a statement before it, or a builtin the module binds nowhere; None
+        where the module binds it itself, may bind it again (`rebound`, `dynamic`), has not bound it yet (an
+        import after, `from builtins import list as L` among them), or no builtin is so named."""
         if isinstance(node, ast.Name):
             if self.dynamic or node.id in self.rebound:
                 return None
-            return self.origins.get(node.id) or (None if node.id in self.defined else f"builtins.{node.id}")
+            if node.id in self.defined:
+                return self.origins.get(node.id) if node.id in self.standing else None
+            return f"builtins.{node.id}" if hasattr(builtins, node.id) else None
         if isinstance(node, ast.Attribute) and (base := self.dotted(node.value)) is not None:
             return f"{base}.{node.attr}"
         return None
@@ -647,7 +647,9 @@ class _Purity:
         if isinstance(node, ast.Call):
             called = self.dotted(node.func)
             operands = [*node.args, *(each.value for each in node.keywords if each.arg is not None)]
-            return called in HOLDING and self.keywords(node) and all(map(self.pure, operands))
+            # A `**` mapping's keys and items are read.
+            return (called in HOLDING and all(self.inert(each.value) for each in node.keywords if each.arg is None)
+                    and all(map(self.pure, operands)))
         if isinstance(node, ast.Lambda):
             return all(map(self.pure, [*node.args.defaults, *node.args.kw_defaults]))
         if isinstance(node, (ast.Tuple, ast.List)):
@@ -711,17 +713,15 @@ class _Purity:
         return kind not in (None, collections.abc.Callable) and hasattr(kind, "__class_getitem__")
 
     def type_named(self, node: ast.expr) -> type | None:
-        """The builtin's or `collections.abc`'s class `node` names (`dotted`) as the statement read now runs:
-        a builtin the module binds nowhere, a name an import before it bound, or an attribute of that module's
-        own name so bound; not of a package's, which may not hold the submodule yet (`import collections`
-        holds no `collections.abc` until something imports it)."""
+        """The builtin's or `collections.abc`'s class `node` names (`dotted`, as the statement read now runs):
+        by its name, or as an attribute of that module's own name; not of a package's, which may not hold the
+        submodule yet (`import collections` holds no `collections.abc` until something imports it)."""
         name = None
         base = node.value if isinstance(node, ast.Attribute) else None
-        if isinstance(base, ast.Name) and base.id in self.standing:
-            held = self.dotted(base)
-            name = f"{held}.{node.attr}" if held in TYPE_MODULES else None
-        elif isinstance(node, ast.Name) and (dotted := self.dotted(node)) is not None:
-            name = dotted if dotted.startswith("builtins.") or node.id in self.standing else None
+        if isinstance(base, ast.Name) and (held := self.dotted(base)) in TYPE_MODULES:
+            name = f"{held}.{node.attr}"
+        elif isinstance(node, ast.Name):
+            name = self.dotted(node)
         module, _, attribute = (name or "").rpartition(".")
         kind = getattr(TYPE_MODULES[module], attribute, None) if module in TYPE_MODULES else None
         return kind if isinstance(kind, type) else None
@@ -731,27 +731,14 @@ class _Purity:
         and a settled value given each key (`settled`), as `dict.fromkeys(("a", "b"), 2)`: hashing a
         constant runs none of its methods."""
         return (isinstance(node, ast.Call) and self.dotted(node.func) in MADE and not node.keywords
-                and 1 <= len(node.args) <= 2 and _keys_made(node) is not None
+                and 1 <= len(node.args) <= 2 and _keys_made(node)
                 and all(map(self.settled, node.args[1:])))
 
     def mapping(self, node: ast.expr) -> bool:
-        """Whether `node`, a `**` mapping, is surely a dictionary whose keys and items reading runs nothing: a
-        settled display (`settled`), or a table `MADE` of constants (`made`)."""
+        """Whether `node`, a dictionary display's `**` mapping, is surely a dictionary whose keys and items
+        reading runs nothing: a settled display (`settled`), or a table `MADE` of constants (`made`). A call's
+        `**` is no such: its keys must be strings its callee takes."""
         return isinstance(node, ast.Dict) and self.settled(node) or self.made(node)
-
-    def keywords(self, node: ast.Call) -> bool:
-        """Whether a call's `**` mappings (`mapping`) give it keywords that cannot raise: each key a string,
-        none given twice among them and its named keywords."""
-        given = [each.arg for each in node.keywords if each.arg is not None]
-        for each in node.keywords:
-            if each.arg is None:
-                value = each.value
-                keys = (None if not self.mapping(value) else _keys_made(value) if isinstance(value, ast.Call)
-                        else [key.value if isinstance(key, ast.Constant) else None for key in value.keys])
-                if keys is None or not all(isinstance(key, str) for key in keys):
-                    return False
-                given += keys
-        return len(given) == len(set(given))
 
     def decorator(self, node: ast.expr) -> bool:
         """Whether decorator `node` holds the function it is given and runs none of it (`HOLDING`)."""
@@ -839,8 +826,7 @@ class _TopLevel:
             return
         self.purity.ran(node)
         names, importing = _bound(node), isinstance(node, (ast.Import, ast.ImportFrom))
-        if isinstance(node, CERTAIN) and not (isinstance(node, ast.AnnAssign) and node.value is None):
-            self.certain |= names
+        self.certain |= _definite(node)
         self.whole |= (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
                        or bool(names & {"__getattr__", "__dir__"}))
         epoch = self.effects
@@ -892,9 +878,46 @@ class _TopLevel:
         return _digest([unbound, [placed[place] for place in sorted(placed)]])
 
 
-CERTAIN = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import,
-           ast.ImportFrom, ast.TypeAlias)
-"""The statements that bind their names wherever they run (`_TopLevel.certain`)."""
+def _definite(statement: ast.stmt) -> set[str]:
+    """The names top-level `statement` binds wherever it runs (`_Purity.standing`, `_TopLevel.certain`): an
+    assignment's targets, an annotated one's with a value, an augmented one's, a `def`'s, a class's, an
+    import's and a type alias's name. None an expression in it binds: a `:=` a skipped operand never runs
+    (`F = False and (T := int)`), a comprehension's own; nor any a compound statement's body may bind."""
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {statement.name}
+    if isinstance(statement, ast.Import):
+        return {alias.asname or alias.name.partition(".")[0] for alias in statement.names}
+    if isinstance(statement, ast.ImportFrom):
+        return {alias.asname or alias.name for alias in statement.names if alias.name != "*"}
+    if isinstance(statement, ast.TypeAlias):
+        return {statement.name.id} if isinstance(statement.name, ast.Name) else set()
+    targets = (statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+               if isinstance(statement, ast.AugAssign) or isinstance(statement, ast.AnnAssign)
+               and statement.value is not None else [])
+    return set(_stored(targets))
+
+
+def _stored(targets: Sequence[ast.expr]) -> Iterator[str]:
+    """The names targets store to: each name, of a tuple or a list unpacked at any depth, or starred."""
+    for target in targets:
+        if isinstance(target, ast.Name):
+            yield target.id
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            yield from _stored(target.elts)
+        elif isinstance(target, ast.Starred):
+            yield from _stored([target.value])
+
+
+def _deleted(statement: ast.stmt) -> set[str]:
+    """The names `statement` may unbind wherever in it: a `del`'s, of a tuple or a list at any depth, and an
+    `except ... as` name, which Python deletes as its handler ends."""
+    found = set()
+    for each in ast.walk(statement):
+        if isinstance(each, ast.Delete):
+            found.update(_stored(each.targets))
+        elif isinstance(each, ast.ExceptHandler) and each.name:
+            found.add(each.name)
+    return found
 
 
 def bindings(hollow: ast.Module, held: list[list], declared: frozenset[str],
@@ -925,8 +948,7 @@ def bindings(hollow: ast.Module, held: list[list], declared: frozenset[str],
     first = {name: min(place for place, _ in module.binders[name]) for name in module.binders}
     bound[followed.BOUND] = _digest([(name, bound[name].hex()) for name in sorted(
         bound, key=lambda name: (first.get(name.removeprefix(followed.BIND), (math.inf, 0)), name))])
-    deleted = {target.id for node in ast.walk(hollow) if isinstance(node, ast.Delete)
-               for target in node.targets if isinstance(target, ast.Name)}
+    deleted = {name for node in hollow.body for name in _deleted(node)}
     binds = None if module.whole else frozenset(module.certain - deleted - declared)
     return head, bound, tuple(module.imports), binds
 
