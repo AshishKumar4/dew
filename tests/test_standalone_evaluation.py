@@ -1,6 +1,5 @@
 """Standalone evaluation uses the same variables, RNG and metrics as fit."""
 
-
 from dew.nn.backbones.causal_transformer import CausalTransformer
 
 

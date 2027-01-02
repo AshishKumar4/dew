@@ -1,7 +1,6 @@
 """What a server keeps between a conversation's requests: the pages a session owns until it is closed, and the
 host tier its pages go to behind the steps and come back from ahead of the request that shares them."""
 
-
 import numpy as np
 import pytest
 from model_support import attending, decoder, initialized

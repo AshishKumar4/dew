@@ -9,7 +9,6 @@ benchmark runs its pure pieces, and its real entry point where the step
 compiles on CPU in seconds.
 """
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -84,16 +83,6 @@ def test_layout_parity_refuses_a_loss_whose_randomness_or_rounding_escapes_its_w
         Drawing().recorded(tool, wide=wide)
         with pytest.raises(tool.CouplingRefused):
             Drawing(**{departure: True}).recorded(tool, wide=wide)
-
-
-# ---------------------------------------------------------------------------
-# tools/timing_cases.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/benchmark_host_offload.py
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------

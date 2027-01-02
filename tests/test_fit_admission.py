@@ -1,7 +1,6 @@
 """What a run admits, at one boundary (row 1872, audit TH-07): a configured model is built from its
 effective record, and a trainer makes its key only after the process is ready."""
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np

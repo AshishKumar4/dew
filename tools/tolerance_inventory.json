@@ -30,7 +30,7 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_data_mixtures.py": {
-   "comparisons": 2,
+   "comparisons": 1,
    "lane": "Training"
   },
   "tests/test_decision_joint_checkpoint.py": {
@@ -41,17 +41,9 @@
    "comparisons": 4,
    "lane": "Training"
   },
-  "tests/test_end_to_end.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
   "tests/test_gate_findings.py": {
    "comparisons": 1,
    "lane": "Accuracy Gate"
-  },
-  "tests/test_hf_decoder_moe.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_lora.py": {
    "comparisons": 4,
@@ -62,7 +54,7 @@
    "lane": "Kernels"
   },
   "tests/test_multiprocess.py": {
-   "comparisons": 8,
+   "comparisons": 3,
    "lane": "Training"
   },
   "tests/test_plan.py": {

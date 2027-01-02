@@ -1,13 +1,13 @@
 """`DecisionObjective`: proper scoring rules, metrics, row encoding, and training through LoRA."""
 
-
-from decision_support import TICKETS as EXAMPLES
+from decision_support import TICKETS
 
 from dew.data.text import ByteTokenizer
 from dew.decision import DecisionObjective, Specials
 from dew.decision.layout import SegmentLayout
 from dew.nn.backbones.causal_transformer import CausalTransformer
 
+EXAMPLES = TICKETS
 TOKENIZER = ByteTokenizer()
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 LAYOUT = SegmentLayout.state_first_row(max_len=96, head_max_len=48, option_tokens=8)

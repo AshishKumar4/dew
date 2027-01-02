@@ -270,9 +270,6 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
         assert drawn[kept:] == drew(new(on, budget, key=0), budget)[0][:budget - kept]
 
 
-# --- requests withdrawn, and rows that end ------------------------------------------------------------------
-
-
 # --- the weights a server draws with ------------------------------------------------------------------------
 
 GREEDY = Sampling(temperature=0, pad_token_id=0)
@@ -431,6 +428,3 @@ def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():
 
     assert_as_exact(ours, as_given(lambda seed: likelihoods(drawn(int(seed))[1])),
                     lambda seed: (np.int32(seed),), "a server on a mesh", seeds=16, truth_fn=truth)
-
-
-# --- apart from a server ------------------------------------------------------------------------------------

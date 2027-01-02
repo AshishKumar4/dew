@@ -230,6 +230,3 @@ def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_fille
         if ramp is not None:
             with contextlib.closing(single(0, count)) as unread:
                 assert _position.ramped(unread.get_state()) is not None
-
-
-# --- one read's position handed to another ----------------------------------------------

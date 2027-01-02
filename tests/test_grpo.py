@@ -445,12 +445,3 @@ def test_a_head_read_at_selected_columns_over_a_mesh_scores_as_on_one_device(kin
         with jax.default_matmul_precision(precision), jax.set_mesh(mesh):
             assert_as_exact(split_run, dew_path(running(whole=True)), drawn,
                             f"a bf16 head's selected columns, {kind} over {axes} at {precision}", seeds=8)
-
-
-# --- media beside split tokens, and a sparse observer ---------------------------
-
-
-# --- packed sessions -----------------------------------------------------------
-
-
-# --- what a run centering its scores admits ------------------------------------

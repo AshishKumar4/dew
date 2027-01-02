@@ -264,6 +264,3 @@ def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
     assert passes == {"holds no part": 4, "continues none": 7, "over no part": 7}[peer], server.metrics()
     for (answer, _), want in zip(answers, alone, strict=True):
         assert_rows_near(np.asarray(_numbers([answer])), np.asarray(_numbers([want])), peer, scaled=1e-5)
-
-
-# ------------------------------------------------- the served endpoint

@@ -109,9 +109,6 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     assert [report["alone"] for report in unread] == [None, "IsADirectoryError"]
 
 
-# --- the pool's size, and what compiles behind the steps ----------------------------------------------------
-
-
 # --- what its devices have room for -------------------------------------------------------------------------
 
 @dataclasses.dataclass(frozen=True)
@@ -172,6 +169,3 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
     else:
         assert widest < room.between[0][1] or widest < 64
         assert most > 1 or "tile" in name
-
-
-# --- the rules a step's size is settled by ------------------------------------------------------------------

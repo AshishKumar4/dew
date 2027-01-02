@@ -31,20 +31,6 @@ class Run:
         self.linked.append((artifact, target_path, tuple(aliases)))
 
 
-class Run:
-    """The tracker's run: what was logged and what was linked."""
-
-    def __init__(self):
-        self.logged, self.linked = [], []
-
-    def log_artifact(self, artifact, aliases):
-        self.logged.append((artifact, tuple(aliases)))
-        return artifact
-
-    def link_artifact(self, artifact, target_path, aliases):
-        self.linked.append((artifact, target_path, tuple(aliases)))
-
-
 class Tracker:
     def __init__(self):
         self.run = Run()

@@ -1,7 +1,6 @@
 """A fresh run's state as `Trainer.initial_state` builds it outside a trace: one program, its held trees the
 objective's own arrays, an override of it applied once (rows 8682, 8730)."""
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np

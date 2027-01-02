@@ -254,15 +254,3 @@ def test_a_ramped_balanced_read_deals_each_step_it_takes_and_resumes_at_any_over
     with contextlib.closing(train(ONE)) as resumed:
         resumed.set_state(state)
         assert alike(indices(resumed, 2)) == alike(given[2:])
-
-
-# --- phases of one corpus ----------------------------------------------------------
-
-
-# --- the steps after a balanced batch -------------------------------------------------
-
-
-# --- the examples a reorder holds ------------------------------------------------------
-
-
-# --- the rules a position names ----------------------------------------------------------

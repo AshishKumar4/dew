@@ -254,11 +254,6 @@ def test_a_resumed_run_over_packed_experts_trains_on_bitwise_as_an_uninterrupted
 
 
 # --------------------------------------------------------------------------
-# Kimi K2.5: a vision wrapper whose decoder is Kimi K2's, text half only
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
 # GLM 4.5: a half rotary over biased GQA, DeepSeek V3 routing, an MTP depth
 # --------------------------------------------------------------------------
 
@@ -316,12 +311,6 @@ def glm_depth_site(name: str, directory: Path, label: str, *, experts):
     assert_as_exact(depth_logits(source.variables), released_depth(name), draw, label,
                     seeds=GLM_DEPTH_SEEDS[name], truth_fn=truth)
     return source, depth_logits, draw, truth
-
-
-# --------------------------------------------------------------------------
-# GLM-5 (glm_moe_dsa): V3.2's sparse MLA with an interleaved indexer,
-# IndexShare layers and the MTP depth
-# --------------------------------------------------------------------------
 
 
 # --------------------------------------------------------------------------

@@ -6,7 +6,6 @@ the end-to-end one: train a tiny decoder with plain optax, then read the
 sequence back out of generate().
 """
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np

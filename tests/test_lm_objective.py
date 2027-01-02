@@ -80,9 +80,6 @@ def cycle_batches(batch=BATCH, seq=SEQ, seed=0):
         yield {TEXT_KEY: ((offsets + positions) % VOCAB).astype(np.int32)}
 
 
-# --- the loss --------------------------------------------------------------
-
-
 # --- what the trainer needs ------------------------------------------------
 
 
@@ -96,9 +93,6 @@ def make_trainer(tmp_path=None, fsdp=1, learning_rate=3e-3, tracker=None, **obje
         checkpoints=None if tmp_path is None else Checkpoints(str(tmp_path / "lm")),
         tracker=tracker,
     )
-
-
-# --- evaluation ------------------------------------------------------------
 
 
 # --- perplexity ------------------------------------------------------------
@@ -175,12 +169,6 @@ def test_the_validation_pass_scores_perplexity_per_token_and_logs_it():
     assert_as_exact(as_given(passed), evaluated(trainer.objective),
                     lambda seed: (variables, token_batch(BATCH, seed=seed + 2)[TEXT_KEY]),
                     "the pass's scores", seeds=PASS_SEEDS, truth_fn=evaluated(wide))
-
-
-# --- packed batches --------------------------------------------------------
-
-
-# --- loss_role: SFT on the chat data path --------------------------------------
 
 
 # --- z-loss: PaLM's log-partition penalty ---------------------------------

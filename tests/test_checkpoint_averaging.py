@@ -6,7 +6,6 @@ magnitude, subnormals included, a longer running mean on par with a stacked fp32
 trained under other remat or dropout averaged, and runs of another model refused by the field that
 differs."""
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np

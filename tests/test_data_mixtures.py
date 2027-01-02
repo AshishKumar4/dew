@@ -285,9 +285,6 @@ class _Asked(pygrain.DatasetIterator):
         self.documents.set_state(state)
 
 
-# --- mixtures measured in tokens ------------------------------------------------------------
-
-
 # --- phases of mixtures -------------------------------------------------------------------
 
 
@@ -357,9 +354,6 @@ def test_phases_switch_the_mixture_at_a_step_and_resume_into_any_later_phases(pa
     with positioned(scheduled_packed((first, 5000),
                                      (both, None)).train) as changed, pytest.raises(ValueError):
         changed.set_state(ended)
-
-
-# --- the batch ramp: MaxText's schedule ----------------------------------------------------
 
 
 # --- through the trainer --------------------------------------------------------------------
