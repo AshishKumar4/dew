@@ -242,6 +242,84 @@ def test_what_a_modules_import_does_is_the_input_of_the_runs_that_read_what_it_c
         (tmp_path / "src" / name).write_text(EFFECTS[name])
 
 
+TYPED = """from collections.abc import Mapping
+import typing
+
+
+def slots(kind):
+    return vars(kind).get("__slots__", ())
+
+
+TABLE = {"a": 1, **dict.fromkeys(("b", "c"), 2)}
+
+
+def keyed(x, table: Mapping[str, object] = None) -> int | None:
+    return x
+
+
+def other(x: list[int]) -> dict[str, int]:
+    return {"x": x[0]}
+
+
+def checked(x: typing.Optional[int]) -> int:
+    return x
+
+
+def reads():
+    return TABLE["b"]
+"""
+WRITTEN = """from collections.abc import Mapping
+
+
+def mark(kind):
+    vars(kind)["seen"] = True
+
+
+def keyed(x, table: Mapping[str, object] = None):
+    return x
+
+
+def other(x):
+    return x
+"""
+
+
+def test_an_annotation_or_a_table_no_other_run_reads_reruns_only_the_runs_that_read_its_name(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A function's annotations, which Python 3.12 evaluates as the module is imported, and a table built of
+    constants by `dict.fromkeys` are their names' bindings alone where making them runs nothing: an annotation
+    subscripting a builtin's or a `collections.abc` generic, or joining types by `|`, changed, reruns the runs
+    that read the function and no other importer's, and a key or a value of the table the runs that read the
+    table; a `vars(x)` read where it is made reads no name of the module's. What may raise as the module is
+    imported (a `typing` generic, which checks its operands, a name not yet bound, a division by zero) or
+    run other code (a union comparing aliases of values as it drops repeats), and a module that may write a
+    `vars` it makes, whose names it may bind by text, keep every importer's run theirs (2027-01-02: a
+    signature edit of `dew._code`'s reran 914 of 989 rows)."""
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_keyed.py": ON_SRC + "import m\ndef test_keyed():\n    assert m.keyed(1) == 1\n",
+        "test_other.py": ON_SRC + "import m\ndef test_other():\n    assert m.other([2]) == {'x': 2}\n",
+        "test_reads.py": ON_SRC + "import m\ndef test_reads():\n    assert m.reads() == 2\n",
+        "test_written.py": ON_SRC + "import w\ndef test_written():\n    assert w.other(3) == 3\n"},
+        {"m.py": TYPED, "w.py": WRITTEN})
+    assert reused() == [True] * 4
+    edits = [("m.py", "Mapping[str, object]", "Mapping[str, int]", [False, True, True, True]),
+             ("m.py", "-> int | None", "-> int | str | None", [False, True, True, True]),
+             ("m.py", '("b", "c"), 2)', '("b", "c"), 3)', [True, True, False, True]),
+             ("m.py", '("b", "c")', '("b", "c", "d")', [True, True, False, True]),
+             ("m.py", "typing.Optional[int]", "typing.Optional[str]", [False, False, False, True]),
+             ("m.py", "x: list[int]", "x: list[Missing]", [False, False, False, True]),
+             ("m.py", "-> int | None", "-> list[TABLE] | list[TABLE]", [False, False, False, True]),
+             ("m.py", '("b", "c"), 2)', '("b", "c"), 1 // 0)', [False, False, False, True]),
+             ("w.py", "Mapping[str, object]", "Mapping[str, int]", [True, True, True, False])]
+    # Each edit, and which files' rows are reused after it: test_keyed, test_other, test_reads, test_written.
+    for name, old, changed, kept in edits:
+        text = (tmp_path / "src" / name).read_text()
+        (tmp_path / "src" / name).write_text(text.replace(old, changed))
+        assert reused() == kept, (name, changed)
+        (tmp_path / "src" / name).write_text(text)
+    assert reused() == [True] * 4
+
+
 EXITING = """import subprocess, sys
 
 
