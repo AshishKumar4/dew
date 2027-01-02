@@ -273,6 +273,7 @@ def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
     later process can tell from another, runs and resumes nothing. A value is the one the sweep drew only in
     its own type: the sweep's 1 is neither the 1.0 nor the True a rerun asks."""
     import functools
+    import json
 
     from recording import RecordingTracker
 
@@ -301,6 +302,11 @@ def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
     for other in (Made(1), Made(2), Turning(1)):
         with pytest.raises(ValueError):
             swept("made", values, 2, other)
+    # A ledger an earlier Dew wrote names no search: it goes on by the one given.
+    earlier = json.loads((tmp_path / "made").read_text())
+    del earlier["search"]
+    (tmp_path / "earlier").write_text(json.dumps(earlier))
+    assert swept("earlier", values, 2, Made(1)) == [0.02, 0.03]
     only = bound(staying, start=0)
     assert swept("typed", [1], 1, only) == [1]
     for other in ([1.0], [True]):
