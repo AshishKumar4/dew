@@ -164,6 +164,47 @@ def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_th
     assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("xy", "zw", "uv")]
 
 
+@dataclass(frozen=True)
+class Unroomed(Named):
+    """`Named` on a device with no room for the programs its server compiles behind its passes."""
+
+    def compile(self, variables):
+        raise MemoryError("no room for the programs behind the first pass")
+
+
+@dataclass(frozen=True)
+class Slow(Named):
+    """`Named` whose programs compile once `released`, `ended` then set."""
+
+    released: threading.Event = field(default_factory=threading.Event, compare=False)
+    ended: threading.Event = field(default_factory=threading.Event, compare=False)
+
+    def compile(self, variables):
+        assert self.released.wait(timeout=60)
+        self.ended.set()
+        return ()
+
+
+def test_a_closing_engine_ends_every_kinds_compiles_whatever_one_failed_by():
+    """An engine closing over a kind whose programs behind its passes do not compile waits for the next
+    kind's still compiling, and keeps the failure: it left the second compiling past its own end. Each
+    request was answered by then."""
+    slow = Slow("b")
+    first, second = (ScoringServer.from_task(task, weights(1.0)) for task in (Unroomed("a"), slow))
+    engine = Engine(first, second)
+    engine.start()
+    answers = [server.submit("x") for server in (first, second)]
+    assert [answer.result(timeout=60) for answer in answers] == [(name, name, "x", 1.0) for name in "ab"]
+    closer = threading.Thread(target=engine.close, daemon=True)
+    closer.start()
+    closer.join(timeout=0.5)
+    assert closer.is_alive() and not slow.ended.is_set()
+    slow.released.set()
+    closer.join(timeout=60)
+    assert not closer.is_alive() and slow.ended.is_set()
+    assert isinstance(engine.failure, MemoryError)
+
+
 RESTARTED = """
 import collections, json, sys
 

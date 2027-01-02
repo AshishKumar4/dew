@@ -346,14 +346,49 @@ def test_a_run_whose_processor_extends_the_run_tokenizers_reloads_with_it(tmp_pa
         "ab", specials=False) != RunProcessor(ByteTokenizer()).encode("ab", specials=False)
 
 
+def test_a_task_of_no_conditions_prepares_as_many_samples_as_its_arrays_hold():
+    """A task that reads no condition takes its samples' count from the arrays beside them: one of one
+    sample's shape is one sample, whose height was read as so many, and a single one is shared by every
+    sample of another's; two that hold different counts are refused."""
+    from flax import linen as nn
+
+    from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
+    from dew.inputs import Field, InputSpec
+    from dew.sampling import Euler
+
+    class Scaled(nn.Module):
+        @nn.compact
+        def __call__(self, x, time, train=False):
+            return x * self.param("scale", nn.initializers.ones, ())
+
+    shape = (3, 2, 1)
+    task = TextToImage(Scaled(), Process(FlowMatchingScheduler(), DirectPredictionTransform()),
+                       InputSpec(Field("image", shape)), {"params": {"scale": jax.numpy.ones(())}}, steps=1,
+                       guidance=None, solver=Euler())
+
+    def held(count):
+        return np.linspace(-1, 1, count * 6, dtype=np.float32).reshape(count, *shape)
+
+    def noised(**arrays):
+        return np.asarray(task.prepare(conditions={}, key=0, **arrays).initial_state)
+
+    np.testing.assert_array_equal(noised(initial=held(1)[0]), held(1))
+    np.testing.assert_array_equal(noised(initial=held(4)), held(4))
+    shared = noised(image=held(1)[0], noise=held(4))
+    np.testing.assert_array_equal(shared, noised(image=np.broadcast_to(held(1), (4, *shape)), noise=held(4)))
+    with pytest.raises(ValueError):
+        noised(image=held(2), noise=held(3))
+
+
 @attending("reference")
 def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_served_beside(tmp_path):
-    """Two requests of one prompt and steps whose keys are of two PRNG implementations, queued together,
-    each draw what their lone calls draw; one of more prompts than a pass holds is refused as it is
+    """Two requests of one prompt and steps whose keys are of two PRNG implementations, or both RBG's, queued
+    together, each draw what their lone calls draw; one of more prompts than a pass holds is refused as it is
     submitted, the queue served all the same; and a guide that is a weaker model alone walks prepared
     conditions without an unconditional branch."""
     from dew.inference import ScoringServer
     from dew.inference.images import ImageRequest
+    from dew.sampling import DDIM
     from dew.sampling.guidance import Autoguidance
 
     saved_clip_run(tmp_path)
@@ -368,6 +403,17 @@ def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_ser
         alone = pipe(["a bird"], key=key, steps=2).host().images
         np.testing.assert_array_equal(future.result().host().images, alone)
     assert not np.array_equal(*(future.result().host().images for future in futures))
+
+    # An RBG's draws mapped over two keys are the first's alone, so a stochastic walk shows a pass of both.
+    solver = DDIM(eta=1.0)
+    stochastic = ScoringServer.from_task(*pipe.scoring(images=2, solver=solver))
+    pair = [jax.random.key(seed, impl="rbg") for seed in (5, 6)]
+    for ordered in (pair, pair[::-1]):
+        futures = [stochastic.submit(ImageRequest("a bird", key, steps=2)) for key in ordered]
+        stochastic.run()
+        for key, future in zip(ordered, futures, strict=True):
+            np.testing.assert_array_equal(future.result().host().images,
+                                          pipe(["a bird"], key=key, steps=2, solver=solver).host().images)
 
     prepared = dataclasses.replace(pipe.prepare(["a bird"], key=1, steps=2), unconditional=None)
     guided = dataclasses.replace(pipe, variables={**pipe.variables, "guide": {

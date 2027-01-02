@@ -1961,7 +1961,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                        f"pass holds (Budget.tokens={self.decide.budget.tokens})")
         return tuple(rows)
 
-    def enters(self, rows: Sequence[_Row]) -> JSON:
+    def enters(self, rows: Sequence[_Row], *, called: bool) -> JSON:
         """What a pool's processes run beside a pass of `rows` (`dew.inference.scoring.PooledScoring`): its
         images' program, their fields' shapes among it, or its text windows'. A server keeping parts fits
         text of any shape, or no row, to its pool's one (`KeptParts.pooled`)."""

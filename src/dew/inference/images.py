@@ -58,9 +58,8 @@ class _Resolved:
     `posterior` the key a VAE encode samples with. `tokens` and `null_tokens`
     are the two conditioning branches, as tokens to encode or, where
     `encoded` names the branch, already encoded (`null_tokens` None for an
-    encoded call with no unconditional branch), `samples` whatever image, mask, noise
-    or latent state the caller handed over, and `signature` the value the
-    pool compares before any of it reaches a device.
+    encoded call with no unconditional branch), and `samples` whatever image,
+    mask, noise or latent state the caller handed over.
     """
 
     plan: RowPlan
@@ -73,8 +72,17 @@ class _Resolved:
     times: tuple[float, ...] | None
     samples: dict
     posterior: jax.Array | None
-    signature: str
     encoded: frozenset[str] = frozenset()
+
+    @property
+    def signature(self) -> str:
+        """What a pool compares before any of it reaches a device, its keys' numbers read from theirs: one
+        process alone, or a pass compiled ahead, reads none."""
+        controls = (self.plan.rows, self.count, self.times, self.shape,
+                    tuple(jax.device_get(jax.random.key_data(self.request))),
+                    None if self.posterior is None
+                    else tuple(np.asarray(jax.random.key_data(self.posterior))))
+        return generation_signature((self.tokens, self.null_tokens, self.samples), controls)
 
 
 @struct.dataclass
@@ -470,8 +478,8 @@ class TextToImage(SavedRunTask, InItsForm):
         omitted. A request is answered with the `Images` its lone call `task(prompts, key=key, ...)` draws
         with its settings: its noise and its walk's draws are its key's, whatever requests share its pass.
         A pass holds requests alike (as many prompts and negatives, the same settings) up to `images`
-        images, and walks them as one program mapped over the requests, each request's walk its own; a
-        request of more prompts than that is refused. The
+        images, and walks them as one program mapped over the requests, each request's walk its own, one
+        whose key is an RBG's by itself (`_Drawn.alike`); a request of more prompts than that is refused. The
         scoring task holds no weights: a server holds them resident and swaps both whole on a reload
         (`ScoringServer.reload`)."""
         if type(decode) is not bool:
@@ -565,7 +573,7 @@ class TextToImage(SavedRunTask, InItsForm):
         A caller who hands over `DenoisingInputs` gets them checked against
         this task's geometry and this mesh here; everything else resolves
         the grid, the solver and the guidance a call runs with. The value
-        ends with the signature a pool compares.
+        ends with a call giving the signature a pool compares.
         """
         chosen = self._guidance(guidance)
         request = request_key(key)
@@ -588,11 +596,13 @@ class TextToImage(SavedRunTask, InItsForm):
                     and not prepared.unconditional):
                 raise ValueError("guidance reads the unconditional branch, which these inputs lack; prepare "
                                  "them with an encoded unconditional= too, or call with guidance=None")
-        controls = (count, times, solver, chosen, self.final_denoise, decode,
-                    tuple(jax.device_get(jax.random.key_data(request))), prepared is not None,
-                    None if prepared is None else prepared.rows)
-        arrays = None if prepared is None else (prepared.noise, prepared.conditions, prepared.unconditional)
-        signature = generation_signature(arrays, controls)
+
+        def signature() -> str:
+            controls = (count, times, solver, chosen, self.final_denoise, decode,
+                        tuple(jax.device_get(jax.random.key_data(request))), prepared is not None,
+                        None if prepared is None else prepared.rows)
+            return generation_signature(None if prepared is None else (
+                prepared.noise, prepared.conditions, prepared.unconditional), controls)
         return prepared, request, count, process, times, solver, chosen, signature
 
     def _checked_inputs(self, prepared: DenoisingInputs, mesh, count: int) -> DenoisingInputs:
@@ -628,8 +638,8 @@ class TextToImage(SavedRunTask, InItsForm):
         process and grid its caller resolved once.
 
         This is the half a pool has to agree on: every refusal a caller can
-        earn is raised here, and the signature at the end is what the ranks
-        compare before any of them touches a device.
+        earn is raised here, and its `signature` is what the ranks compare
+        before any of them touches a device.
         """
         given: list | Mapping[str, Conditioning]
         if prompts is not None and conditions is None:
@@ -638,10 +648,10 @@ class TextToImage(SavedRunTask, InItsForm):
                 raise ValueError("prompts must be a non-empty sequence of strings or conditioning records")
             samples_count = len(given)
         elif conditions is not None and prompts is None:
-            # A task of no conditions has as many samples as the arrays beside them have rows.
-            given, samples_count = conditions, _encoded_rows(conditions) if conditions else max(
-                (np.shape(rows)[0] for rows in (image, image_latents, noise, initial) if rows is not None),
-                default=1)
+            # A task of no conditions has as many samples as the arrays beside them hold.
+            given, samples_count = conditions, _encoded_rows(conditions) if conditions else _sample_rows(
+                [(image, self.inputs.sample.shape), (mask, (*self.inputs.sample.shape[:-1], 1)),
+                 *((rows, self.latent_shape) for rows in (image_latents, noise, initial))])
         else:
             raise ValueError("pass the prompts or their encoded conditions, one of the two")
         plan = RowPlan.over(mesh, samples_count)
@@ -660,12 +670,8 @@ class TextToImage(SavedRunTask, InItsForm):
             posterior = request_key(posterior)
         samples = self._supplied(samples_count, shape, image=image, image_latents=image_latents,
                                  mask=mask, noise=noise, initial=initial)
-        controls = (plan.rows, count, selected, shape,
-                    tuple(jax.device_get(jax.random.key_data(request))),
-                    None if posterior is None else tuple(np.asarray(jax.random.key_data(posterior))))
-        signature = generation_signature((tokens, null_tokens, samples), controls)
         return _Resolved(plan, process, request, tokens, null_tokens, shape, count,
-                         selected, samples, posterior, signature, encoded)
+                         selected, samples, posterior, encoded)
 
     def _branches(self, given: list | Mapping[str, Conditioning], unconditional,
                   count: int) -> tuple[dict, dict | None, frozenset[str]]:
@@ -831,7 +837,7 @@ class TextToImage(SavedRunTask, InItsForm):
             prepared, request, count, process, times, solver, chosen, signature = settings
             if mesh is not None and mesh.is_multi_process:
                 agreed_same("image input shapes and sampling",
-                            lambda: [signature, None if settled is None else settled.signature])
+                            lambda: [signature(), None if settled is None else settled.signature])
         if prepared is None:
             assert settled is not None, "prompts are resolved in the agreement above"
             prepared = self._inputs(settled, owns_grid=self.grid is not None)
@@ -934,10 +940,11 @@ class _Drawn:
     on_step: Callable[[int, np.ndarray], None] | None = None
 
     def alike(self, other: _Drawn) -> bool:
-        """Whether `other` walks in one program beside this one: as many prompts and negatives, keys of one
-        kind (a typed key's implementation), and the same settings."""
+        """Whether `other` walks in one program beside this one: as many prompts and negatives, the same
+        settings, and keys whose draws map over requests, threefry's alone: an RBG's mapped draws all come of
+        the first key (`jax.random`), so a request of one walks by itself."""
         return (len(self.prompts) == len(other.prompts) and self.walking == other.walking
-                and self.key.dtype == other.key.dtype
+                and {jax.random.key_impl(key) for key in (self.key, other.key)} == {"threefry2x32"}
                 and (self.negative is None) == (other.negative is None)
                 and (self.negative is None or len(self.negative) == len(other.negative or ())))
 
@@ -1020,16 +1027,19 @@ class ImageScoring:
     def planned(self) -> _ImagePass:
         return _ImagePass(self.images)
 
-    def enters(self, rows: Sequence[_Drawn]) -> JSON:
+    def enters(self, rows: Sequence[_Drawn], *, called: bool) -> JSON:
         """What a pool's processes walk beside `rows` (`dew.inference.scoring.PooledScoring`), as a lone
         call's agree it: as many requests, each of as many prompts and negatives, streamed or not, under its
-        settings and its keys. None walks beside a pass it has no request for."""
+        settings and its keys, whose numbers a pass compiled ahead reads none of. None walks beside a pass it
+        has no request for."""
+        def words(key: jax.Array) -> tuple:
+            return str(key.dtype), *(jax.device_get(jax.random.key_data(key)) if called else ())
+
         return None if not rows else generation_signature({}, (
             any(row.on_step is not None for row in rows),
             [(len(row.prompts), None if row.negative is None else len(row.negative), row.preparing,
               row.walking.count, row.walking.times, row.walking.solver, row.walking.guidance,
-              row.walking.decode, *((str(key.dtype), *jax.device_get(jax.random.key_data(key)))
-                                    for key in (row.prepared, row.key))) for row in rows]))
+              row.walking.decode, words(row.prepared), words(row.key)) for row in rows]))
 
     def forward(self, variables: Variables, rows: Sequence[_Drawn]) -> list[Images]:
         # A walk places its rows over the weights' mesh itself, as a lone call does, outside the server's
@@ -1104,6 +1114,16 @@ def _time_grid(times) -> tuple[float, ...]:
     if values.ndim != 1 or values.size < 1 or not np.isfinite(values).all() or np.any(np.diff(values) > 0):
         raise ValueError("times must be a finite descending grid with at least one point")
     return tuple(float(value) for value in values)
+
+
+def _sample_rows(given: Sequence[tuple[object, tuple[int, ...]]]) -> int:
+    """The samples the arrays `given` hold, each beside one sample's shape: the rows of those that hold
+    several, one where each holds a sample alone or a row every sample shares (`_image_rows`)."""
+    shapes = [(local_rows(value).shape, one) for value, one in given if value is not None]
+    counts = {shape[0] for shape, one in shapes if len(shape) > len(one)} - {1}
+    if len(counts) > 1:
+        raise ValueError(f"a call's arrays hold as many samples, or one they share; got {sorted(counts)}")
+    return counts.pop() if counts else 1
 
 
 def _image_rows(value, rows: int, shape: tuple[int, ...], name: str) -> np.ndarray:
@@ -1206,8 +1226,9 @@ def _noised(process, keys, shape):
 
 @functools.lru_cache(maxsize=64)
 def _default_grid(process: Process, count: int) -> tuple[float, ...]:
-    """The process's own grid of `count` steps, read once per process and count."""
-    return _time_grid(process.times(count))
+    """The process's own grid of `count` steps, made on this host and read once per process and count."""
+    with on_host():
+        return _time_grid(process.times(count))
 
 
 def _initial(solver, process, grid, x_T, key):

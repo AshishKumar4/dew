@@ -417,7 +417,7 @@ class ControlRollout:
         env = self.env
         if isinstance(env, Simulator):
             return None
-        key = jax.random.key(0)
+        key = jax.eval_shape(lambda: jax.random.key(0))
         # A start's and a collection's own shapes, so a field either writes is one a resume reads.
         carry, returns = jax.eval_shape(self._fresh, key)
         carry, returns, collected, ended, order = jax.eval_shape(

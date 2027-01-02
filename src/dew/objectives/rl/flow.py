@@ -350,20 +350,25 @@ class GroupedRollout:
         cuts for every method alike."""
         raise NotImplementedError
 
-    def _rows_held(self, tree, source: jax.Array, *, least: int = 1):
-        """This process's rows of each leaf of `tree` of `least` axes or more, which holds a row a sample,
-        and every other leaf whole, on the host: placed between the devices as the source's rows are, so no
-        process reads another's."""
+    def _rows_placed(self, conditions, walk, source: jax.Array):
+        """`conditions` and `walk` between the devices as the source's rows are, in one program that every
+        process enters, so each then reads its own rows (`_rows_held`) whatever becomes of another's read:
+        a row a sample of each leaf of the conditions, and of each of the walk's of two axes or more, its
+        others whole."""
         if source.is_fully_addressable:
-            return jax.tree.map(np.asarray, tree)
+            return conditions, walk
         placed = source.sharding
         assert isinstance(placed, jax.sharding.NamedSharding), "a pooled source is placed on its mesh"
         rows = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*placed.spec[:1]))
         whole = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec())
-        laid = program(_same, out_shardings=jax.tree.map(
-            lambda leaf: rows if leaf.ndim >= least else whole, tree))(tree)
-        return jax.tree.map(lambda leaf: local_rows(leaf) if leaf.ndim >= least
-                            else np.asarray(leaf.addressable_data(0)), laid)
+        return program(_same, out_shardings=tuple(
+            jax.tree.map(lambda leaf, least=least: rows if leaf.ndim >= least else whole, tree)
+            for least, tree in ((1, conditions), (2, walk))))((conditions, walk))
+
+    def _rows_held(self, placed):
+        """This process's rows of each leaf of `placed` (`_rows_placed`), and each whole one, on the host."""
+        return jax.tree.map(lambda leaf: np.asarray(leaf) if leaf.is_fully_replicated else local_rows(leaf),
+                            placed)
 
     def _owned_rows(self, source: jax.Array) -> slice | np.ndarray:
         """Select the expanded rows this process owns.
@@ -429,7 +434,7 @@ class GroupedRollout:
         It expands each prompt into its group, generates on every process,
         scores on process zero, which alone reads every sample, and broadcasts
         the rewards, then cuts each process's own rows of the generation into
-        training rows (`_rows_held`, `_training_rows`). The processes agree
+        training rows (`_rows_placed`, `_training_rows`). The processes agree
         that each phase succeeded before the next collective runs.
         """
         own_objective(type(self).__name__, self.objective, objective)
@@ -480,14 +485,16 @@ class GroupedRollout:
         rewards = np.asarray(broadcast_from_process_zero(
             None if rewards is None else rewards.tolist()), np.float64)
 
+        # Each condition the objective reads and the walk's spatial fields, every method's alike, beside the
+        # rows it trains on (`_training_rows`).
+        read = {condition.field: expanded[condition.field]
+                for condition in self.objective.inputs.conditions.values()}
+        laid = agreed("flow rollout rows", lambda: self._rows_placed(
+            {**read, **({"spatial": dict(spatial)} if spatial else {})}, generation, source))
+
         def training_batch() -> Batch:
-            # This process's rows of each condition the objective reads and of the walk's spatial fields, its
-            # rewards and which of its samples are real, every method's alike, beside the rows it trains on
-            # (`_training_rows`).
-            read = {condition.field: expanded[condition.field]
-                    for condition in self.objective.inputs.conditions.values()}
-            held = self._rows_held({**read, **({"spatial": dict(spatial)} if spatial else {})}, source)
-            trained = self._rows_held(generation, source, least=2)
+            # This process's rows, with its rewards and which of its samples are real.
+            held, trained = self._rows_held(laid)
             return {**held, **self._training_rows(trained, rewards, real, owned),
                     REWARDS_KEY: rewards[owned], VALID_ROWS: real[owned]}
 
