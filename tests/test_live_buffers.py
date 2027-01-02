@@ -19,7 +19,6 @@ allocation's peak and each over its heap simulation, each by what made it, the `
 carries and its dimensions' provenance among the call's arguments; on every backend whose compile states an
 assignment (XLA:CPU's, and XLA:GPU's, tests/test_gpu_live_buffers.py)."""
 
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -282,9 +281,8 @@ def test_a_wrapped_computation_reads_a_parameter_its_async_caller_states_no_oper
     from dew.training.live_buffers import provenance
 
     def shaped(*dims, element=11, tuple_shapes=()):
-        made = hlo.message_class("xla.ShapeProto")(element_type=element, dimensions=list(dims))
-        made.tuple_shapes.extend(tuple_shapes)
-        return made
+        return hlo.message_class("xla.ShapeProto")(element_type=element, dimensions=list(dims),
+                                                   tuple_shapes=list(tuple_shapes))
 
     def instruction(number, opcode, shape, *, operands=(), called=(), parameter=0):
         return hlo.message_class("xla.HloInstructionProto")(
@@ -298,8 +296,9 @@ def test_a_wrapped_computation_reads_a_parameter_its_async_caller_states_no_oper
     entry = hlo.Computation(0, "main", 3, (instruction(1, "parameter", rows),
                                            instruction(2, "async-start", started, called=(1,)),
                                            instruction(3, "async-done", rows, operands=(2,))))
-    # A module of these protos, read by its computations alone (no bindings of XLA's behind it).
-    module = hlo.Module("main", (wrapped, entry), 0, "main", {}, None, cast(hlo.NativeModule, None))
+    # A module of these protos, read by its computations alone: the bindings' module beside it none of theirs.
+    unread = hlo.module_from_text("HloModule unread\n\nENTRY main {\n  ROOT p = f32[4] parameter(0)\n}\n")
+    module = hlo.Module("main", (wrapped, entry), 0, "main", {}, None, unread)
     found = provenance(module)
     assert found[1] == (frozenset({(0, 0)}),)
     assert found[11] == found[3] == (None,)

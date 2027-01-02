@@ -117,7 +117,7 @@ def _check_tp_and_mixed_dim_handed_copies() -> None:
     from dew.nn.sharding import explicit_over, gathered_over, handed_over
     from dew.training import MeshSpec
     from dew.training.narrow import HandedCopies
-    from dew.training.transaction import folded_partials, with_partials
+    from dew.training.narrow import folded_partials, with_partials
 
     weight = np.arange(64, dtype=np.float32).reshape(8, 8)
     own_grad = np.arange(1, 65, dtype=np.float32).reshape(8, 8)

@@ -151,16 +151,14 @@ class Ratio(Pooled):
     divide one by the other.
 
     The denominator (`mass`) is nonnegative and does not depend on the
-    parameters. Zero mass means a zero numerator and no contribution.
-    """
+    parameters. Zero mass means a zero numerator and no contribution."""
     total: jax.Array
     mass: jax.Array
 
     def mean(self) -> tuple[jax.Array, jax.Array]:
         """Return `total` over `mass`, or zero where the mass is zero, and whether there is any mass.
 
-        The mass is treated as a constant, so no gradient flows through it.
-        """
+        The mass is treated as a constant, so no gradient flows through it."""
         mass = jax.lax.stop_gradient(self.mass)
         active = mass > 0
         dtype = jnp.result_type(self.total.dtype, mass.dtype, jnp.float32)
@@ -262,8 +260,7 @@ class Weighted(Pooled):
 
     Each term sums across microbatches and devices as a `Ratio` does, so every term is its mean over the
     whole update before the weights combine them (`Objective.reduce_loss`), and a metric of them pools so
-    (`Aux.metrics`): a router z-loss, the sum of its routers' ratios' means, weighs each by one.
-    """
+    (`Aux.metrics`): a router z-loss, the sum of its routers' ratios' means, weighs each by one."""
 
     terms: tuple[Ratio, ...]
     weights: tuple[float, ...] = struct.field(pytree_node=False)
@@ -1790,11 +1787,8 @@ class Objective(ABC, Generic[Loss, Effects]):
         return stats, aux
 
     def window_masses(self, batch: Batch, dtype: jax.typing.DTypeLike) -> Loss | None:
-        """The statistics the loss pools for `batch` with every numerator zero and every mass as the loss
-        states it in `dtype` (its statistics'), derived from the batch alone through the masks the loss weighs
-        by (no forward); None where a mass depends on the forward, as by default. Where a loss of several terms states them, an
-        accumulation window sums its microbatches' masses as they arrive and runs each microbatch once, at
-        the window's commit, under the window's exact cotangent (`dew.training.transaction.Transaction`)."""
+        """The loss's statistics of `batch` in `dtype`, numerators zero, masses its own, read off the batch;
+        None (default) where a mass reads the forward (`dew.training.transaction.Transaction.deferred`)."""
         return None
 
     def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:

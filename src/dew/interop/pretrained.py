@@ -654,8 +654,7 @@ class Pretrained(decoders.ReleaseRecord):
         source's own names (PEFT's directory for a decoder, the Diffusers file for a
         pipeline), and `save` writes the source with them merged in. A pipeline
         adapts only its denoiser's projections, so the text towers and the VAE stay
-        as published.
-        """
+        as published."""
         if self.adapter is not None:
             raise ValueError("this bundle already carries an adapter; adapt the source it was made from")
         from dew.lora import AdapterBase
@@ -732,8 +731,7 @@ class Pretrained(decoders.ReleaseRecord):
         split stands: an unsplit source's every weight trains beside the
         blocks, a full fine-tune. The source's own format holds no
         cross-attention, so `save` and `export` refuse the result; a run's
-        checkpoint keeps it.
-        """
+        checkpoint keeps it."""
         from dew.batch import merge
         from dew.distributed.host import frozen_as_stored
         from dew.nn.cross_attention import NAME, crossing
@@ -802,8 +800,7 @@ class Pretrained(decoders.ReleaseRecord):
         variables or a trainer's split of them; `adapter.save` writes the factors
         alone. A loaded task's tree, its projections packed for serving, is written
         as the source's own members (`dew.nn.projections.unpacked`). A model with DEX writes
-        each layer's differential folded into its output projection (`dew.nn.dex.folded`).
-        """
+        each layer's differential folded into its output projection (`dew.nn.dex.folded`)."""
         from dew.batch import thaw
         from dew.interop.layouts import unwritten_products
         from dew.nn.projections import model_tree
@@ -887,8 +884,7 @@ class Pretrained(decoders.ReleaseRecord):
         and its tokenizer files, and the source's own Python modules a load ran (`code`), so the directory
         loads as the source did.
 
-        The tensors are written in shards of at most `max_shard_size`.
-        """
+        The tensors are written in shards of at most `max_shard_size`."""
         self.release_plan(variables).write(directory, max_shard_size=max_shard_size)
 
     def push_to_hub(self, repo_id: str, *, variables: Mapping[str, object] | None = None,
@@ -898,8 +894,7 @@ class Pretrained(decoders.ReleaseRecord):
 
         It calls `save` into a staging directory, then `huggingface_hub.HfApi`'s
         `create_repo` and `upload_folder`. The Hub client handles retries, progress
-        and authentication.
-        """
+        and authentication."""
         import tempfile
 
         from huggingface_hub import HfApi
@@ -918,8 +913,7 @@ class PretrainedDecoder(Pretrained):
     """An autoregressive decoder, alone or inside a multimodal wrapper.
 
     It generates through its KV cache, fine-tunes on next-token prediction and
-    takes a low-rank adapter.
-    """
+    takes a low-rank adapter."""
 
     model: CausalTransformer | MultimodalTransformer
 
@@ -946,8 +940,7 @@ class PretrainedDecoder(Pretrained):
         `Pretrained.load` reads back includes its processor. `generation_config` is
         what generation_config.json records; None uses the native defaults with
         the exported model's cache mode. `layout` is the model's layout where the caller has resolved it
-        already (`Pretrained.from_saved`), so it is resolved once.
-        """
+        already (`Pretrained.from_saved`), so it is resolved once."""
         from dew.interop.layouts import source_layout
 
         resolved = source_layout(model) if layout is None else layout
@@ -1039,8 +1032,7 @@ class PretrainedDecoder(Pretrained):
         The task shares the bundle's weights and packs its decoder's projections inside
         each generation's compiled call; `dew.pipeline`'s task packs them once, after
         placing them. An adapted model whose factors are not merged keeps its
-        projection paths and is not packed.
-        """
+        projection paths and is not packed."""
         return _text_generation(self, sampling)
 
 
@@ -1051,8 +1043,7 @@ class PretrainedMaskedDecoder(Pretrained):
     It is a non-causal decoder with a mask id that generates by unmasking a whole
     response, or, where its family declares its release's walk (LLaDA2.0's
     blocks, Dream's grid), as the release does (`masked_walk`), which its task
-    and an objective over it (`MaskedDiffusionObjective`) take alike.
-    """
+    and an objective over it (`MaskedDiffusionObjective`) take alike."""
 
     model: CausalTransformer
 
@@ -1075,8 +1066,7 @@ class PretrainedMaskedDecoder(Pretrained):
     def text_generation(self) -> MaskedGeneration:
         """Build the masked generation task this source describes, walking as its release does where
         its family declares the walk (`masked_walk`), else refining a whole response with Dew's MDLM
-        sampler (`Unmask`), not its family's own recipe.
-        """
+        sampler (`Unmask`), not its family's own recipe."""
         from dew.diffusion.discrete import MDLM
         from dew.inference.tasks import MaskedSettings
 
@@ -1145,8 +1135,7 @@ class PretrainedPipeline(Pretrained):
 
     It also holds the policy the source samples with. It samples, fine-tunes by
     denoising and takes a low-rank adapter on its denoiser. `save` writes one
-    tensor set per component, in the diffusers layout.
-    """
+    tensor set per component, in the diffusers layout."""
 
     process: Process
     inputs: InputSpec
@@ -1188,8 +1177,7 @@ class PretrainedPipeline(Pretrained):
         """Build the pipeline as a sampling task with its published policy.
 
         A video source's task (Wan's) samples clips of shape
-        `[N, frames, height, width, 3]`.
-        """
+        `[N, frames, height, width, 3]`."""
         return self.formed(TextToImage(
             self.model, self.process, self.inputs, self.variables, self.autoencoder, grid=self.grid,
             final_denoise=False, solver=self.solver, steps=self.steps, guidance=self.guidance,

@@ -221,7 +221,7 @@ class Encoding:
                if field.when == "trained"},
         }
         if joint is not None:
-            joint[0].shown(groups, encoded, asked)
+            joint[0].shown(joint[1], encoded, asked)
         if groups is not None:
             row["groups"], row["canonical"] = _grouped(groups, encoded, asked, dropped, self.width)
             # A row of its own is a unit of one row (`_unit`).

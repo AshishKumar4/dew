@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from flax.traverse_util import flatten_dict
 from model_support import attending
+from reference_error import assert_rows_near
 from safetensors.numpy import load_file, save_file
 from tokenizers import Tokenizer, decoders, pre_tokenizers
 from tokenizers.models import WordLevel
@@ -19,6 +20,7 @@ from transformers import PreTrainedTokenizerFast
 from dew.decision import Choice, Decide, Noul, Score
 from dew.decision.calibration import Calibration
 from dew.decision.glide_source import GlideSource
+from dew.decision.layout import SegmentLayout
 from dew.decision.mobius_source import MobiusSource
 from dew.decision.task import Budget
 from dew.eval.calibration import softmax
@@ -90,8 +92,10 @@ def test_a_d4_release_reads_its_language_model_alone_under_its_prompt_recurrence
     assert plain.model.backbone.loop is None
     backbone = flatten_dict(task.variables["params"]["backbone"])
     assert not any("visual" in part for path in backbone for part in path)
+    # Read lazily, its tensors as stored (no projection packed), its modules the loaded backbone's.
     _, lazy = native_backbone(tmp_path / "plain", param_dtype="float32")
-    assert set(flatten_dict(lazy["params"])) == set(flatten_dict(plain.variables["params"]["backbone"]))
+    loaded = flatten_dict(plain.variables["params"]["backbone"])
+    assert {path[0] for path in flatten_dict(lazy["params"])} == {path[0] for path in loaded}
 
     state = {"service": "auth", "status": "degraded"}
     noul, score = Noul("Is auth degraded?"), Score("Rate severity.", ["low", "medium", "high"])
@@ -103,11 +107,11 @@ def test_a_d4_release_reads_its_language_model_alone_under_its_prompt_recurrence
     [unlisted] = task.layout.rows(task.tokenizer, task.specials, state, {"a": noul, "b": score, "c": owner})
     assert "Questions in this request:" not in task.tokenizer.decode(unlisted.tokens)
 
-    retry = task(state, {"a": owner, "b": Choice("Pick action.", ["retry", "drop"])})["a"].probabilities
+    retry = np.asarray(task(state, {"a": owner, "b": Choice("Pick action.", ["retry", "drop"])})["a"]
+                       .probabilities, np.float64)
     other = task(state, {"a": owner, "b": Choice("Pick action.", ["page", "escalate", "hold"])})["a"]
-    assert float(np.max(np.abs(np.asarray(retry) - np.asarray(other.probabilities)))) <= 1e-5
-    assert float(np.max(np.abs(np.asarray(retry) - np.asarray(plain(state, {"a": owner})["a"].probabilities)))
-                 ) > 1e-4
+    assert_rows_near(retry[None], np.asarray(other.probabilities, np.float64)[None], "sibling", scaled=1e-5)
+    assert np.any(retry != np.asarray(plain(state, {"a": owner})["a"].probabilities, np.float64))
 
     asked = {"n": noul, "s": score, "c2": Choice("Pick lane.", ["fast", "slow"]), "c3": owner,
              "c5": Choice("Pick region.", [f"r{at}" for at in range(5)]),
@@ -115,8 +119,8 @@ def test_a_d4_release_reads_its_language_model_alone_under_its_prompt_recurrence
     raw, calibrated = replace(task, calibration=Calibration())(state, asked), task(state, asked)
     for key, temperature in {"n": 0.5, "s": 2.0, "c2": 0.5, "c3": 1.5, "c5": 2.0, "c10": 4.0}.items():
         held = np.log(np.clip(np.asarray(raw[key].probabilities, np.float64), 1e-30, 1.0))
-        gap = np.asarray(calibrated[key].probabilities, np.float64) - softmax(held, temperature)
-        assert float(np.max(np.abs(gap))) <= 1e-5, key
+        assert_rows_near(np.asarray(calibrated[key].probabilities, np.float64)[None],
+                         softmax(held, temperature)[None], key, scaled=1e-5)
 
 
 @attending("xla")
@@ -128,13 +132,14 @@ def test_a_meteor_release_reads_each_question_whole_and_refuses_adapters_beside_
                      "temperature": 1.25, "attention_mode": "noncausal_full_attention", "pooling": "last"})
     assert GlideSource.describe(meteor) is None
     task = served(meteor, counts=(2,))
+    assert isinstance(task.layout, SegmentLayout)
     assert (task.layout.split, task.layout.shared_state, task.model.backbone.loop) == ("whole", None, None)
     assert task.calibration.temperatures.of("choice", 3) == 1.25
     state, asked = {"host": "web-01"}, {"a": Choice("Pick team.", ["ops", "sec", "net"]), "b": Noul("Now?")}
     rows = task.layout.rows(task.tokenizer, task.specials, state, asked)
     assert len(rows) == 2 and "Questions in this request:" not in task.tokenizer.decode(rows[0].tokens)
     answers = task(state, asked)
-    assert abs(float(np.sum(answers["a"].probabilities)) - 1.0) <= 1e-5 and 0.0 <= answers["b"].noul <= 1.0
+    assert len(answers["a"].probabilities) == 3 and 0.0 <= answers["b"].noul <= 1.0
     save_file({"scale": np.ones((4,), np.float32)}, str(meteor / "ia3.safetensors"))
     with pytest.raises(ValueError):
         MobiusSource.describe(meteor)

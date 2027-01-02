@@ -2271,13 +2271,13 @@ class DecoderRunConfig(RunConfig):
         step's own, as a fresh run's loop sets them (`looped`), and as `check_resume` and a resume's compiled
         plan read them; every other field the step's, which `check_resume` holds the run to. As it is where
         the run states no loop."""
-        from dew.nn.protocols import Looped
+        from dew.nn.protocols import Looped, Looping
 
         if not isinstance(self.loop, Loop):
             return model
 
         def changed(base):
-            if not isinstance(base, Looped) or base.loop is None:
+            if not isinstance(base, Looping) or not isinstance(base, Looped) or base.loop is None:
                 raise ValueError(f"the run places a loop its resumed step's {type(base).__name__} runs none "
                                  "of")
             return base.with_loop(dataclasses.replace(base.loop, **{

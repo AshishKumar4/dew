@@ -27,15 +27,13 @@ from dew.state import (
     started_fields,
     update_open,
 )
-from dew.training.narrow import dict_keys, handed_in, stacked_in
+from dew.training.narrow import dict_keys, folded_partials, handed_in, stacked_in, with_partials
 from dew.training.transaction import (
     batch_statistics_shapes,
     cleared,
     compact_qk,
-    folded_partials,
     largest_recorded,
     pooled_by_mean,
-    with_partials,
 )
 
 if TYPE_CHECKING:

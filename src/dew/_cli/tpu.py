@@ -16,7 +16,7 @@ import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Annotated, ClassVar
 
@@ -369,18 +369,25 @@ class Delete(Named):
 
 
     def run(self, rest: list[str]) -> int:
-        cfg, gcloud, tpu = self.opened()
-        node = None if gcloud.dry_run else tpu.describe()
-        if node is not None and node.queued_resource:
-            argv = gcloud.argv("compute", "tpus", "queued-resources", "delete",
-                               node.queued_resource, f"--zone={tpu.zone}", "--force", "--quiet")
-        else:
-            argv = tpu.vm("delete", self.name, f"--zone={tpu.zone}", "--quiet")
-        code = gcloud.run(argv, capture=False).returncode
-        if not code and not gcloud.dry_run:
-            config.forget_zone(_known(cfg, self.name))
-            ssh_config.forget(self.name)
-        return code
+        return deleted(*self.opened())
+
+
+def deleted(cfg: config.TpuConfig, gcloud: Gcloud, tpu: Tpu, forget: Callable[[str], None] = ssh_config.forget
+            ) -> int:
+    """Delete `tpu`, through the queued resource that holds it where one does; once it is gone, forget it:
+    its zone as its project's cache knows it (`_known`) and its ssh block (`forget`). The command's exit
+    code."""
+    node = None if gcloud.dry_run else tpu.describe()
+    if node is not None and node.queued_resource:
+        argv = gcloud.argv("compute", "tpus", "queued-resources", "delete",
+                           node.queued_resource, f"--zone={tpu.zone}", "--force", "--quiet")
+    else:
+        argv = tpu.vm("delete", tpu.name, f"--zone={tpu.zone}", "--quiet")
+    code = gcloud.run(argv, capture=False).returncode
+    if not code and not gcloud.dry_run:
+        config.forget_zone(_known(cfg, tpu.name))
+        forget(tpu.name)
+    return code
 
 
 @dataclasses.dataclass

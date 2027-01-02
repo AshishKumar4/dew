@@ -60,7 +60,7 @@ from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import mixed_reads, narrowed_reads, pruned, readers
 from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
 from dew.nn.residuals import GATHERED_WEIGHTS
-from dew.nn.sharding import spec_partitions
+from dew.nn.sharding import handed_layout, manual_map, reordered_placement, spec_partitions
 
 
 class Reads(NamedTuple):
@@ -127,7 +127,7 @@ class HandedCopies(NamedTuple):
     """A looped block's matrices a window holds a whole copy of on each device of `axes` (the step's gathered
     axes of more than one device, `sharding.stacked_axes`, in `mesh`'s order) by their `paths` under `params`
     (`loop_gathering.summed_reads`'): made once a window (`forward_copies`), their gradients each device's
-    partial sum until its commit reduces them (`dew.training.transaction.folded_partials`). `per_path` records
+    partial sum until its commit reduces them (`dew.training.folded_partials`). `per_path` records
     subsets of `axes` for leaves whose exchange-owned axes stay split in place; `released` records
     storage-only axes gathered once at handoff and sliced back at commit."""
 
@@ -486,3 +486,68 @@ def narrowing(copies: dict[tuple[str, ...], jnp.dtype], out_shardings, handed: H
     for it (`dew.training.ahead.started`)."""
     return owned_program(lambda variables: forward_copies(variables, copies, handed),
                          out_shardings=out_shardings)
+
+
+def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies, placed: Variables
+                  ) -> Variables:
+    """Pool a copy's partials at the matrix's full path under the objective's parameters.
+    A use outside the loop, such as a tied readout, contributes its own gradient too. Add each
+    shard once across replicas, so `folded_partials` reduces both contributions at commit: into
+    its own window of the device's copy alone, the rest of the copy as it was (no value the copy's
+    size made beside it: three expert stacks' zeros, write and select cost a step 26.4 GB)."""
+    stacked = {dict_keys(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(partials)}
+
+    def joined(path, own: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
+        stack = stacked.get(dict_keys(path))
+        if stack is None:
+            return own
+        key = dict_keys(path)
+        layout = handed_layout(sharding.spec, own.ndim, handed.axes_for(key), handed.released_for(key))
+
+        def added(local: jax.Array, shard: jax.Array) -> jax.Array:
+            # The shard's window of the device's copy (`local`, the stack's one place): each dimension
+            # split by `handed.axes` at the device's index along those axes; non-handed shards match in place.
+            starts: list[int | jax.Array] = [0] * (shard.ndim + 1)
+            for dim, axes in layout.handed_splits:
+                if axes:
+                    starts[dim + 1] = jax.lax.axis_index(axes) * shard.shape[dim]
+            share = shard.astype(local.dtype)[None]
+            if layout.replicas:
+                # The first replica of the shard adds it; every other adds nothing.
+                share = jnp.where(jax.lax.axis_index(layout.replicas) == 0, share, jnp.zeros_like(share))
+            window = jax.lax.dynamic_slice(local, starts, share.shape)
+            return jax.lax.dynamic_update_slice(local, window + share, starts)
+        return manual_map(added, in_specs=(layout.stack, layout.inserted), out_specs=layout.stack)(
+            stack, reordered_placement(own, sharding.spec, layout.inserted))
+    return jax.tree_util.tree_map_with_path(joined, gradient, placed)
+
+
+def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables) -> Variables:
+    """`gradient` with each of `handed`'s stacked partial sums (`with_partials`) reduced once to its
+    parameter's placement (`placed`'s), in one explicit program over the stack's axes (`manual_map`, which
+    places each operand as its spec does where the mesh's axes are Explicit): each that splits a
+    dimension of the parameter, in the order the placement splits it, reduce-scatters each device's partial
+    onto its shard, and those that split none (the replicas') sum what is left."""
+    paths = frozenset(handed.paths)
+
+    def folded(path, grad: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
+        if dict_keys(path) not in paths:
+            return grad
+        key = dict_keys(path)
+        leaf_axes, leaf_released = handed.axes_for(key), handed.released_for(key)
+        layout = handed_layout(sharding.spec, grad.ndim - 1, leaf_axes, leaf_released)
+
+        def reduced(local: jax.Array, _axes=leaf_axes, _rel=leaf_released) -> jax.Array:
+            whole = local[0]
+            for dim, axes in layout.splits:
+                for axis in axes:
+                    if axis in _axes:
+                        whole = jax.lax.psum_scatter(whole, axis, scatter_dimension=dim, tiled=True)
+                    elif axis in _rel:
+                        size = whole.shape[dim] // jax.lax.axis_size(axis)
+                        whole = jax.lax.dynamic_slice_in_dim(
+                            whole, jax.lax.axis_index(axis) * size, size, axis=dim)
+            return jax.lax.psum(whole, layout.replicas) if layout.replicas else whole
+        folded_out = manual_map(reduced, in_specs=layout.stack, out_specs=layout.aligned)(grad)
+        return reordered_placement(folded_out, layout.aligned, sharding.spec)
+    return jax.tree_util.tree_map_with_path(folded, gradient, placed)

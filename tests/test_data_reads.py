@@ -260,6 +260,7 @@ def test_a_tpu_is_looked_for_in_the_configured_zones_alone(tmp_path, monkeypatch
     """A TPU last found in a zone the config no longer names is looked for in those it does, by a dry run
     too; the cache orders them, apart for each project, and deleting the TPU forgets its project's entry."""
     from dew._cli import config, tpu
+    from dew._cli.gcloud import Tpu
 
     monkeypatch.setattr(config, "zone_cache_path", lambda: tmp_path / "zones.json")
     asked = []
@@ -278,12 +279,12 @@ def test_a_tpu_is_looked_for_in_the_configured_zones_alone(tmp_path, monkeypatch
     config.cache_zone("first/one", "new-b")
     other = config.TpuConfig(project="second", zones=now.zones)
     assert tpu._zone(dry, now, "one", None) == "new-b" and tpu._zone(dry, other, "one", None) == "new-a"
-    deleted = types.SimpleNamespace(dry_run=False, nodes=lambda zone, timeout=None: [
+    gone = types.SimpleNamespace(dry_run=False, nodes=lambda zone, timeout=None: [
         types.SimpleNamespace(name="one", queued_resource=None)], argv=lambda *args: list(args),
         run=lambda argv, capture=True: types.SimpleNamespace(returncode=0))
-    monkeypatch.setattr(tpu, "_open", lambda command: (now, deleted))
-    monkeypatch.setattr(tpu.ssh_config, "forget", lambda name: None)
-    assert tpu.Delete(name="one").run([]) == 0 and config.cached_zone("first/one") is None
+    forgotten = []
+    assert tpu.deleted(now, gone, Tpu(gone, "one", "new-b"), forgotten.append) == 0
+    assert config.cached_zone("first/one") is None and forgotten == ["one"]
 
 
 def test_a_batch_splits_its_tokens_over_the_sequence_axis_and_no_rows_table():

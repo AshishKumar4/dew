@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 from decision_support import brief_joint_row, decision_rows, fitted
 from model_support import attending
+from reference_error import assert_rows_near
 from test_decision_objective import EXAMPLES, SPECIALS, TOKENIZER, tiny_backbone
 
 from dew.data.dataset import DataPartition
@@ -116,22 +117,31 @@ def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_and_step
     assert int(trainer.fit(data, steps=3, log_every=100).step) == 3
 
 
+TWINS = Example("the site is down", {"team": Choice("Which team?", ["billing", "tech", "sales"]),
+                                    "owner": Choice("Who owns it?", ["sales", "billing", "tech"])},
+                {"team": "tech", "owner": "tech"},
+                groups=(Group("team", {name: {key: key for key in ("billing", "tech", "sales")}
+                                       for name in ("team", "owner")}),))
+"""One question asked twice, its options re-ordered: a group of two choices of three options."""
+
+
 def test_a_groups_members_are_shown_in_orders_no_other_member_of_it_shows():
-    """A consistency group's members, a noul and its negation, are drawn together (`TWIN_ORDERS`): every
-    training row shows them in two orders of their canonical options, either order first as often, where
-    members drawn apart showed one order in half of them."""
+    """A consistency group's members, two choices over one set of options, are drawn together (`TWIN_ORDERS`):
+    every training row shows them in two orders of their canonical options, the first member in any of the
+    six as often, where members drawn apart showed one order in a sixth of the rows."""
+    layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [TWINS])
     head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
-    objective = DecisionObjective(tiny_backbone().clone(max_seq_len=LAYOUT.max_len), tokenizer=TOKENIZER,
-                                  specials=SPECIALS, layout=LAYOUT, head=head, consistency=0.5)
-    reader = decision_rows([NEGATED] * 8, None, objective=objective.data(), tokens=LAYOUT.max_len)
+    objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
+                                  specials=SPECIALS, layout=layout, head=head, consistency=0.5)
+    reader = decision_rows([TWINS] * 8, None, objective=objective.data(), tokens=layout.max_len)
     firsts = []
-    for batch in itertools.islice(reader.train(DataPartition()), 64):
+    for batch in itertools.islice(reader.train(DataPartition()), 96):
         groups, canonical = np.asarray(batch["groups"]).reshape(-1), np.asarray(batch["canonical"])
         rows = canonical.reshape(len(groups), -1)[groups >= 0]
-        shown = [tuple(int(key) for key in row[:2]) for row in rows]
+        shown = [tuple(int(key) for key in row[:3]) for row in rows]
         assert len(shown) == 2 and shown[0] != shown[1], shown
         firsts.append(shown[0])
-    assert 16 <= firsts.count((0, 1)) <= 48, firsts
+    assert len(set(firsts)) == 6 and max(firsts.count(order) for order in set(firsts)) <= 32, firsts
 
 
 @attending("xla")
@@ -186,32 +196,39 @@ def test_a_consistency_window_runs_each_microbatch_once_at_its_commit(tmp_path):
             logs.setdefault(step, {}).update(scalars)
         return params, logs, len(forwards)
 
-    def agree(ours, theirs, within=1e-5):
-        return all(float(jnp.max(jnp.abs(a - b))) <= within for a, b in zip(
-            jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True))
+    def agree(ours, theirs, label: str) -> None:
+        """`ours` and `theirs` alike, parameter trees or logged values, each entry within 1e-5 of its size."""
+        for (path, held), other in zip(jax.tree_util.tree_leaves_with_path(ours), jax.tree.leaves(theirs),
+                                       strict=True):
+            where = f"{label}{jax.tree_util.keystr(path)}"
+            assert_rows_near(np.asarray(held, np.float64).reshape(1, -1),
+                             np.asarray(other, np.float64).reshape(1, -1), where, scaled=1e-5)
 
     reported = ("train/loss", "train/accuracy", "train/consistency")
     deferred, logs, ran = fit(Counted, steps=8)
     replayed, replayed_logs, replays = fit(Replaying, steps=8)
     whole, whole_logs, _ = fit(Counted, accumulation=1, rows=32, steps=2)
     assert (ran, replays) == (8, 16)
-    assert agree(deferred, replayed) and agree(deferred, whole)
+    agree(deferred, replayed, "replayed")
+    agree(deferred, whole, "read whole")
     assert all(not set(reported) & set(logs[step]) for step in (1, 2, 3, 5, 6, 7))
     for commit, read_whole in ((4, 1), (8, 2)):
-        assert abs(logs[commit]["train/loss"] - replayed_logs[commit]["train/loss"]) <= 1e-5
-        assert all(abs(logs[commit][name] - whole_logs[read_whole][name]) <= 1e-5 for name in reported)
+        agree(logs[commit]["train/loss"], replayed_logs[commit]["train/loss"], f"loss at {commit}")
+        agree([logs[commit][name] for name in reported], [whole_logs[read_whole][name] for name in reported],
+              f"logged at {commit}")
 
     halves, halves_logs, parts = fit(Counted, accumulation=2, split=2, rows=16, steps=4)
-    assert parts == 8 and agree(halves, deferred)
-    assert "train/loss" not in halves_logs[1]
-    assert abs(halves_logs[2]["train/loss"] - logs[4]["train/loss"]) <= 1e-5
+    assert parts == 8 and "train/loss" not in halves_logs[1]
+    agree(halves, deferred, "halves")
+    agree(halves_logs[2]["train/loss"], logs[4]["train/loss"], "halves' loss")
 
     closed, closed_logs, _ = fit(Counted, examples=24)
     replayed, replayed_logs, _ = fit(Replaying, examples=24)
     last = max(closed_logs)
-    assert last % 4 and agree(closed, replayed), last
-    assert abs(closed_logs[last]["train/loss"] - replayed_logs[last]["train/loss"]) <= 1e-5
+    assert last % 4, last
+    agree(closed, replayed, "closed")
+    agree(closed_logs[last]["train/loss"], replayed_logs[last]["train/loss"], "closed loss")
 
     fit(Counted, directory=tmp_path, steps=6, checkpoint_every=4)
     resumed, _, _ = fit(Counted, directory=tmp_path, steps=8, checkpoint_every=4)
-    assert agree(resumed, deferred)
+    agree(resumed, deferred, "resumed")

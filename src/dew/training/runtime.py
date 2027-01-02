@@ -45,7 +45,6 @@ from dew._devices import (
     xla_flag,
 )
 from dew._interrupts import interrupts_held, interrupts_let
-from dew._records import scoped
 from dew._pool import (
     PREEMPTED_EXIT,
     joins_pool,
@@ -55,6 +54,7 @@ from dew._pool import (
     slurm_tasks_here,
 )
 from dew._process import pooled, ready_process
+from dew._records import scoped
 from dew._waits import wake_installed
 from dew.clusters import LOCAL_DEVICES, ClusterEnvironment, Joining, Scheduler, detected_environment
 
