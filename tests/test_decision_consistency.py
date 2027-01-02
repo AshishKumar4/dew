@@ -131,6 +131,8 @@ def test_a_consistency_window_runs_each_microbatch_once_at_its_commit(tmp_path):
     import optax
     from recording import RecordingTracker
 
+    from dew.data import Memory
+    from dew.decision import decisions
     from dew.training import Checkpoints, Trainer
 
     forwards = []
@@ -154,7 +156,10 @@ def test_a_consistency_window_runs_each_microbatch_once_at_its_commit(tmp_path):
         trainer = Trainer(objective, optax.sgd(0.05), key=7, tracker=tracker, accumulation=accumulation,
                           split=split, checkpoints=None if directory is None else Checkpoints(str(directory)))
         forwards.clear()
-        data = decision_rows([NEGATED, *EXAMPLES] * 8, rows, objective=objective.data())
+        pool = [NEGATED, *EXAMPLES] * 8
+        # A run bounded in examples is handed its chain, which the fit bounds and compiles.
+        data = (Memory([{"example": example} for example in pool]).pipe(decisions).batch(rows)
+                if examples is not None else decision_rows(pool, rows, objective=objective.data()))
         params = trainer.fit(data, log_every=1, steps=steps, examples=examples,
                              checkpoint_every=checkpoint_every).variables["params"]
         jax.effects_barrier()

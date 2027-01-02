@@ -83,6 +83,14 @@ def recorded(value: JSON) -> TypeGuard[Mapping[str, JSON]]:
     return isinstance(value, Mapping) and len({"version", "source", "stages"} & value.keys()) > 1
 
 
+def record_in(text: str) -> Mapping[str, JSON] | None:
+    """The chain's record (`recorded`) a JSON file's `text` holds, read whole, so one damaged past its first
+    value is refused as JSON refuses it; None where its first value is none, as a store's rows are: an array
+    of them, or JSON lines, an object a line, which no one JSON value holds (`dew.data.sources.files`)."""
+    first, _ = json.JSONDecoder().raw_decode(text, len(text) - len(text.lstrip()))
+    return json.loads(text) if recorded(first) else None
+
+
 def decode(written: Mapping[str, object], *, trust: Sequence[str] = ()) -> Pipeline:
     """The chain `encode` recorded, building the classes of a package outside Dew only where
     `trust` names it."""

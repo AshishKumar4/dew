@@ -88,13 +88,13 @@ def chain_of(named: str, branch: Literal["train", "validation"], trust: tuple[st
     from dew.data.sources import source
 
     path = Path(named)
-    written = (json.loads(path.read_text()) if path.suffix == ".json" and path.is_file() and not is_uri(named)
-               else None)
+    written = (records.record_in(path.read_text())
+               if path.suffix == ".json" and path.is_file() and not is_uri(named) else None)
     if path.suffix == ".py" and not is_uri(named):
         module = user_module(path)
         held = getattr(module, "data" if branch == "train" else "validation", None)
         chain = held() if callable(held) and not isinstance(held, Dataset) else held
-    elif records.recorded(written):
+    elif written is not None:
         chain = records.decode(written, trust=trust)
     elif branch == "validation":
         raise ValueError(f"{named} is a store, which holds no validation chain; name a Python file's")

@@ -81,7 +81,15 @@ from dew.data.pipeline import (
     runs,
     with_children,
 )
-from dew.data.plan import Manifest, StepIdentity, _changed, _semantic, identified, streams_parquet
+from dew.data.plan import (
+    Manifest,
+    StepIdentity,
+    _changed,
+    _semantic,
+    identified,
+    streams_parquet,
+    structured,
+)
 from dew.data.sources.base import (
     READS,
     SAME_ROWS,
@@ -97,7 +105,7 @@ from dew.data.sources.base import (
 )
 from dew.data.sources.memory import Memory
 from dew.data.sources.provisioning import provisioner
-from dew.data.steps.text import weighed_field
+from dew.data.steps.text import ValidTargets, weighed_field
 
 if TYPE_CHECKING:
     from dew.data.generation import Generation
@@ -1196,6 +1204,9 @@ def _order(source: Source | Combined, lowered: Sequence[_Lowering], stages: Sequ
             "members": _members(source.pipelines),
             "weights": list(source.weights),
             "shares": "accepted rows" if source.tokens is None else STATED_SHARES if stated else "tokens",
+            # The rule its shares count targets by where it is not the text's own (`ValidTargets`), whose
+            # deficits a position of another rule holds: another order, which an exact resume refuses.
+            **({} if source.tokens in (None, ValidTargets()) else {"counted": structured(source.tokens)}),
             # The seed of the mix's corpus order where it has one, which another plan's is not.
             **({} if source.seed is None else {"selection_seed": source.seed}),
         }

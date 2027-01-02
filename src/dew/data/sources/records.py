@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import weakref
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -125,18 +126,17 @@ class ShardReaders[K, P, V]:
                 pass
 
     @classmethod
-    def released(cls, local: str) -> bool:
-        """Close the process's idle reader that holds the mirrored file `local` open, whichever source's,
-        where one does: what Dew's mirror, which every source of the process shares, asks of a file it would
-        evict for a new copy (`dew.data.storage.releasing`); a busy reader keeps its file. Whether one was."""
+    def released(cls, local: str) -> None:
+        """Close every idle reader of the process that holds the mirrored file `local` open, whichever
+        source's: what Dew's mirror, which every source of the process shares, asks of a file it would evict
+        for a new copy (`dew.data.storage.releasing`); a busy reader keeps its file."""
         with cls._registry:
-            idle = next((opened for opened in cls._idle if opened.reader.holds(local)), None)
-            if idle is None:
-                return False
-            del cls._idle[idle]
-            idle.evicted = True
-        idle.reader.close()
-        return True
+            idle = [opened for opened in cls._idle if opened.reader.holds(local)]
+            for opened in idle:
+                del cls._idle[opened]
+                opened.evicted = True
+        for opened in idle:
+            opened.reader.close()
 
     def close(self) -> None:
         """Close every idle reader, retiring busy ones until their reads drain."""
@@ -195,6 +195,21 @@ class ArrayRecords:
             raise ValueError("ArrayRecord counts must name every physical shard with a nonnegative row count")
         self._pins = []
         self._shards = ShardReaders(self._shard)
+
+    @classmethod
+    def indexed(cls, urls: Sequence[str], storage_options: Mapping[str, object] | None, *, record_codec: bool,
+                counts: Sequence[int] | None, declared: Sequence[Declared | None]) -> ArrayRecords:
+        """Shards read by index through the process's shared idle readers (`ShardReaders`), each one's rows
+        counted off a reader of its own where `counts` states none (an unprovisioned shard's), closed once
+        counted: no reader stays open beside the shared ones, whose idle ones a mirror closes to evict."""
+        if counts is None:
+            counted = []
+            for url, held in zip(urls, declared, strict=True):
+                with closing(cls((url,), storage_options, record_codec=record_codec,
+                                 declared=(held,))) as rows:
+                    counted.append(len(rows))
+            counts = counted
+        return cls(urls, storage_options, record_codec=record_codec, counts=counts, declared=declared)
 
     def _shard(self, shard: int) -> ArrayRecords:
         """Physical shard `shard`'s own reader, checked against its producer's row count."""
