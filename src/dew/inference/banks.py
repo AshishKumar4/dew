@@ -188,12 +188,14 @@ class HeldBanks(LayerBanks):
         rows = [one_layer(self.variables, index, namespace=namespace) for index in layers]
         if len(rows) == 1:
             return jax.device_put(rows[0], placement)
-        # Rows on devices are stacked where they lie (`stacked_bank`), shards no one host holds among them.
-        return jax.device_put(jax.tree.map(
-            lambda sharding, *leaves: stacked_bank(
-                leaves, jax.ShapeDtypeStruct((len(leaves), *jnp.shape(leaves[0])), jnp.result_type(leaves[0]),
-                                             sharding=sharding)),
-            _on_device(placement), *rows), placement)
+
+        def stacked(sharding: Sharding, *held: Variables) -> Variables:
+            """One placed leaf's rows, or the box a drawn tree holds them in (`ExpertBox`), on a new first
+            axis: those on devices where they lie (`stacked_bank`), shards no one host holds among them."""
+            return jax.tree.map(lambda *leaves: stacked_bank(leaves, jax.ShapeDtypeStruct(
+                (len(leaves), *jnp.shape(leaves[0])), jnp.result_type(leaves[0]), sharding=sharding)), *held)
+
+        return jax.device_put(jax.tree.map(stacked, _on_device(placement), *rows), placement)
 
 
 @dataclasses.dataclass(frozen=True)
