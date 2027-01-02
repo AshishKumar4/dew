@@ -54,4 +54,3 @@ def test_a_run_restores_its_parameters_in_the_dtype_asked_or_refuses_one_this_pr
     assert {leaf.dtype for leaf in jax.tree.leaves(wide["params"])} == {np.dtype(np.float64)}
     held = Checkpoints(str(tmp_path / "run")).variables()
     assert {leaf.dtype for leaf in jax.tree.leaves(held["params"])} == {np.dtype(np.float32)}
-

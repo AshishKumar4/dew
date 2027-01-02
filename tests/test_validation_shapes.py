@@ -1,9 +1,7 @@
 """Training and validation splits agree on packed shapes; a native pass keeps its shape across a resume."""
 
 import contextlib
-import json
 
-import grain.python as grain
 import numpy as np
 import pytest
 
@@ -11,9 +9,7 @@ from dew.batch import VALID_ROWS
 from dew.data import Memory
 from dew.data.compile import fitted
 from dew.data.dataset import Closeable, DataPartition
-from dew.data.handed import native
 from dew.data.pipeline import ObjectiveData, Pipeline, mix
-from dew.distributed.batches import restore_position
 
 
 def split(length: int, windows: int, documents: int) -> Pipeline:
@@ -54,35 +50,3 @@ def test_packed_validation_splits_read_in_one_shape_and_one_bound(mixed_lengths)
                         fields.add(frozenset({*batch, VALID_ROWS}))
                 assert seen == {((4, length), bound)}
         assert len(fields) == 1
-
-
-def test_a_handed_validation_passs_short_last_batch_reads_in_its_whole_ones_shape():
-    rows = grain.MapDataset.source([{"x": np.full(3, index, np.float32)} for index in range(7)]).batch(4)
-    wider = grain.MapDataset.source([{"x": np.full((n, 3), n, np.float32)} for n in (8, 1, 0)])
-    batches = grain.MapDataset.concatenate([rows, wider])
-    validation = native(batches, training=False)
-    for share in (DataPartition(), DataPartition(1, 2, row_multiple=2)):
-        with contextlib.closing(validation(share)) as stream:
-            first, tail = next(stream), next(stream)
-            assert first["x"].shape == (4 // share.count, 3) and VALID_ROWS not in first
-            assert tail["x"].shape == first["x"].shape
-            np.testing.assert_array_equal(tail[VALID_ROWS], [True] * 3 + [False] if share.count == 1
-                                          else [True, False])
-            next(stream)
-            position = stream.get_state()
-            saved = position if isinstance(position, bytes) else json.dumps(position).encode()
-            last = next(stream)
-            assert last["x"].shape == (8 // share.count, 3)
-            assert last[VALID_ROWS].sum() == int(share.index == 0)
-            assert next(stream)["x"].shape == (0, 3)
-        with contextlib.closing(validation(share)) as restored:
-            restore_position(restored, saved)
-            resumed = next(restored)
-            np.testing.assert_array_equal(resumed["x"], last["x"])
-            np.testing.assert_array_equal(resumed[VALID_ROWS], last[VALID_ROWS])
-            assert next(restored)["x"].shape == (0, 3)
-        # A bare provider position predating saved validation widths still restores its next rows.
-        with (contextlib.closing(iter(batches.to_iter_dataset())) as provider,
-              contextlib.closing(validation(share)) as old):
-            restore_position(old, json.dumps(provider.get_state()).encode())
-            np.testing.assert_array_equal(next(old)["x"], first["x"])

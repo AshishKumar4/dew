@@ -2,8 +2,6 @@
 (`tools/meanflow_reference.py`), and the objective and interval sampling
 built around it."""
 
-
-
 import jax
 import jax.numpy as jnp
 import numpy as np

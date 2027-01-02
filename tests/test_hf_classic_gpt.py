@@ -38,5 +38,3 @@ def test_exact_nanogpt_architecture_trains_through_dew(bias):
     def loss(logits):
         return float(optax.softmax_cross_entropy_with_integer_labels(logits, jnp.asarray(rows[:, 1:])).mean())
     assert np.isfinite(loss(after)) and loss(after) < loss(before)
-
-

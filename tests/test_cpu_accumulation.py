@@ -12,23 +12,9 @@ import numpy as np
 import pytest
 from reference_error import with_gradients
 
-from dew.nn.precision import accumulated, float32_dot_general, float32_einsum, float32_matmul
+from dew.nn.precision import accumulated
 
 pytestmark = pytest.mark.skipif(jax.default_backend() != "cpu", reason="the policy is the CPU's")
-
-CANCELLING = np.asarray([2.0 ** 24, 1.0, -(2.0 ** 24)], np.float32)
-"""Terms whose float32 sum, in the order given, loses the 1 (2^24 + 1 rounds to 2^24), and whose
-float64 sum is 1 exactly."""
-
-
-def products():
-    """Each public product over `CANCELLING` against ones, as a [1, 3] by [3, 1] contraction."""
-    lhs, rhs = CANCELLING[None], np.ones((3, 1), np.float32)
-    return {
-        "dot_general": lambda: float32_dot_general(lhs, rhs, (((1,), (0,)), ((), ()))),
-        "einsum": lambda: float32_einsum("ik,kj->ij", lhs, rhs),
-        "matmul": lambda: float32_matmul(lhs, rhs),
-    }
 
 
 def test_a_contraction_bound_to_any_arguments_sums_as_it_is_called():

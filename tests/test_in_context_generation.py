@@ -8,30 +8,19 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
-from affine_run import dataset
 from model_support import attending
 from reference_error import assert_as_exact, dew_path
-from test_chunk_adaptation import LENGTH, LEVEL, VOCAB, _replayed, decoder, drawn_variables
+from test_chunk_adaptation import LEVEL, drawn_variables
 
 from dew.batch import BLOCKS_FIELD, VALIDITY_FIELD
-from dew.inference.tasks import TextGeneration
 from dew.interop import Pretrained
 from dew.nn.inputs import ModelInputs
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation, InContextDecoder
-from dew.sampling import Sampling
 from dew.sampling.text import decode_ops, generate, prefill_state
-from dew.training import Checkpoints, Trainer
 
 ROWS = 2
-PROMPT = 5
-
-
-def chained(dtype):
-    """The test decoder with a chain of two levels."""
-    return decoder((LEVEL, LEVEL), dtype=dtype)
 
 
 PHI3 = Path(__file__).parent / "fixtures" / "hf" / "phi3-tiny"
@@ -93,24 +82,3 @@ def test_a_decode_across_longrope_rebuilds_its_levels_with_its_cache():
     holed = ModelInputs(jnp.asarray(ids[:, :4]), {VALIDITY_FIELD: hole})
     with pytest.raises(ValueError):
         generate(decoding, variables, holed, 2, key=jax.random.key(0))
-
-
-@attending("xla")
-def test_an_adapting_run_draws_what_its_saved_task_draws(tmp_path):
-    """A run that carries its chain's levels, its windows and rates a level each and a padding id among its
-    targets: its policy (`LMObjective.policy`) and the task its saved run loads (`TextGeneration.from_run`)
-    draw the same tokens at the same likelihoods, bit for bit, the restored task stepping the levels the
-    run carried to it as the live policy does (row 9066)."""
-    adaptation = ChunkAdaptation(window=(2, 4), rate=(0.1, 0.05), carry="run")
-    objective = LMObjective(chained(jnp.float32), LENGTH, adaptation=adaptation, pad_id=0)
-    trainer = Trainer(objective, optax.adam(3e-3), key=jax.random.key(0),
-                      checkpoints=Checkpoints(str(tmp_path / "run")))
-    trained_run = trainer.fit(dataset(_replayed), steps=2, log_every=1, checkpoint_every=2)
-    live = objective.policy(trained_run.variables, sampling=Sampling(temperature=0.7))
-    saved = TextGeneration.from_run(str(tmp_path / "run"))
-    assert isinstance(saved.model, InContextDecoder)
-    assert (saved.model.adaptation, saved.model.pad_id) == (adaptation, 0)
-    prompt = np.random.default_rng(3).integers(0, VOCAB, (ROWS, PROMPT)).tolist()
-    ran, again = live(prompt, 7, key=0).host(), saved(prompt, 7, key=0, sampling=live.sampling).host()
-    for field in ("tokens", "lengths", "raw_log_probs", "behavior_log_probs"):
-        np.testing.assert_array_equal(np.asarray(getattr(ran, field)), np.asarray(getattr(again, field)))

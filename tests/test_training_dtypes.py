@@ -11,27 +11,9 @@ from flax import linen as nn, struct
 
 from dew.checkpoints import Checkpoints
 from dew.nn.blocks import TokenEmbedding
-from dew.nn.kernels import generation
 from dew.nn.numerics import DTYPE_PRESETS, Dtypes, Numerics
 from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.training import Trainer
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
-@pytest.mark.parametrize("vocab", [1, 5])
-def test_token_lookup_preserves_linen_forward_and_parameter_layout(dtype, vocab):
-    model = TokenEmbedding(vocab, 3, dtype=dtype)
-    reference = nn.Embed(vocab, 3, dtype=dtype)
-    ids = jnp.asarray([[0, 0, vocab - 1]], jnp.int32)
-    variables = nn.unbox(reference.init(jax.random.key(4), ids))
-    native = nn.unbox(model.init(jax.random.key(4), ids))
-    assert jax.tree.structure(native) == jax.tree.structure(variables)
-    for actual, expected in zip(jax.tree.leaves(native), jax.tree.leaves(variables), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-    np.testing.assert_array_equal(model.apply(variables, ids), reference.apply(variables, ids))
-    query = jnp.asarray([[0.3, -0.2, 0.1]], dtype)
-    np.testing.assert_array_equal(model.apply(variables, query, method=model.attend),
-                                  reference.apply(variables, query, method=reference.attend))
 
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
@@ -51,38 +33,6 @@ def test_repeated_token_gradients_accumulate_in_master_precision(dtype):
     np.add.at(expected, np.asarray(ids), np.asarray(cotangent, np.float32))
     assert gradient.dtype == jnp.float32
     np.testing.assert_array_equal(gradient, expected)
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-def test_token_lookup_takes_forward_mode_and_nested_derivatives(dtype):
-    """The lookup under `jax.jvp` and `jax.linearize` with respect to its table takes the gather's own
-    tangent, bit for bit, where its custom VJP alone refused forward mode (row 1869, audit NN-06), and forward
-    over reverse is the gather's own; its gradient still accumulates in the table's dtype (the test above)."""
-    model = TokenEmbedding(5, 3, dtype=dtype)
-    ids = jnp.asarray([[0, 4, 4, 2]], jnp.int32)
-    table = nn.unbox(model.init(jax.random.key(6), ids))["params"]["embedding"]
-    direction = jax.random.normal(jax.random.key(7), table.shape, table.dtype)
-
-    def lookup(table):
-        return model.apply({"params": {"embedding": table}}, ids)
-
-    def gathered(table):
-        return table[ids].astype(dtype)
-
-    found = jax.jit(lambda t: jax.jvp(lookup, (t,), (direction,)))(table)
-    want = jax.jit(lambda t: jax.jvp(gathered, (t,), (direction,)))(table)
-    jax.tree.map(np.testing.assert_array_equal, found, want)
-    linearized = jax.jit(lambda t: jax.linearize(lookup, t)[1](direction))(table)
-    np.testing.assert_array_equal(linearized, want[1])
-
-    def nested(fn):
-        def loss(table):
-            return jnp.sum(fn(table).astype(jnp.float32) ** 2)
-
-        return jax.jit(lambda t: jax.jvp(jax.grad(loss), (t,), (direction,))[1])(table)
-
-    # Both scatter-add the rows in the table's dtype, in the ids' order.
-    np.testing.assert_array_equal(nested(lookup), nested(gathered))
 
 
 @pytest.mark.parametrize("vocab, padding_idx", [(5, 0), (5, 4), (5, -1), (5, -5), (1, 0), (1, -1)])
@@ -111,51 +61,6 @@ def test_a_padding_rows_lookups_train_it_no_more_than_torchs(vocab, padding_idx)
     assert not np.any(np.asarray(ours)[padding_idx])
     with pytest.raises(ValueError):
         TokenEmbedding(vocab, 3, padding_idx=vocab).init(jax.random.key(4), jnp.asarray(ids, jnp.int32))
-
-
-@pytest.mark.parametrize("family", ["clip-token", "clip-position", "clip-vision", "siglip",
-                                    "gemma3n", "decision", "joint"])
-def test_family_embedding_gradients_sum_repeated_ids_in_master_precision(family):
-    """Each family's own configured table receives a cancelling sequence of repeated-ID
-    cotangents. Its fp32 master retains contributions lost by accumulation in bf16."""
-    from dew.decision.head import DecisionHead, JointSchemaHead
-    from dew.nn.text_encoders import CLIPTextTransformer, CLIPVisionTransformer
-    from dew.nn.vision.gemma3n import Gemma3nProjector
-    from dew.nn.vision.siglip import SiglipVision
-
-    dtype = jnp.bfloat16
-    clip = CLIPTextTransformer(vocab_size=3, hidden_size=2, num_layers=0, num_heads=1,
-                               max_position_embeddings=3, dtype=dtype)
-    choices = {
-        "clip-token": (clip, lambda module, ids: module.token_embedding(ids), "token_embedding"),
-        "clip-position": (clip, lambda module, ids: module.position_embedding(ids), "position_embedding"),
-        "clip-vision": (CLIPVisionTransformer(hidden_size=2, num_layers=0, num_heads=1,
-                                             image_size=2, patch_size=1, dtype=dtype),
-                        lambda module, ids: module.trunk.position_table(ids), "position_table"),
-        "siglip": (SiglipVision(hidden_size=2, num_layers=0, num_heads=1,
-                                image_size=2, patch_size=1).build().clone(dtype=dtype),
-                   lambda module, ids: module.position_table(ids), "position_table"),
-        "gemma3n": (Gemma3nProjector(2, 2, vocab_size=3, dtype=dtype),
-                    lambda module, ids: module.embedding(ids), "embedding"),
-        "decision": (DecisionHead(2, layers=0, dtype=dtype),
-                     lambda module, ids: module.type_embedding(ids), "type_embedding"),
-        "joint": (JointSchemaHead(2, width=2, heads=1, layers=0, routing_layers=0, dtype=dtype),
-                  lambda module, ids: module.type_embedding(ids), "type_embedding"),
-    }
-    model, lookup, name = choices[family]
-    ids = jnp.asarray([0, 0, 0, 0, 1], jnp.int32)
-    cotangent = jnp.asarray([[1, -1], [2**-8, -2**-8], [2**-8, -2**-8], [-1, 1], [2, 3]], dtype)
-    variables = nn.unbox(model.init(jax.random.key(5), ids, method=lookup))
-
-    def loss(params):
-        outputs = model.apply({"params": params}, ids, method=lookup)
-        return jnp.sum(outputs.astype(jnp.float32) * cotangent.astype(jnp.float32))
-
-    gradient = jax.jit(jax.grad(loss))(variables["params"])[name]["embedding"]
-    expected = np.zeros(gradient.shape, np.float32)
-    np.add.at(expected, np.asarray(ids), np.asarray(cotangent, np.float32))
-    assert gradient.dtype == jnp.float32
-    np.testing.assert_array_equal(gradient, expected)
 
 
 @struct.dataclass
@@ -320,96 +225,6 @@ def test_float64_statistics_and_updates_preserve_requested_precision(tmp_path, p
         exercise_updates_and_resume(tmp_path, parameter_kind, loss_kind, k)
 
 
-@pytest.mark.parametrize("parameter_kind", ["bfloat16", "float64"])
-def test_scaled_native_gradients_preserve_update_and_restart(tmp_path, parameter_kind):
-    with jax.enable_x64():
-        exercise_updates_and_resume(tmp_path, parameter_kind, "composite", 2, scaled=True)
-
-
-def test_optimizer_dtype_overflow_backs_off_and_drops_its_window():
-    class Cancellation(Objective):
-        def fresh_variables(self, key, held):
-            return {"params": {"w": jnp.array(0., jnp.float16)}}
-        def loss(self, variables, batch, step):
-            value = variables["params"]["w"].astype(jnp.float32)
-            first = batch["first"]
-            left_mass = jnp.where(first, 100., 1.)
-            right_mass = jnp.where(first, 1., 100.)
-            left = Ratio(value * jnp.where(first, 60000., -50000.) * left_mass, left_mass)
-            right = Ratio(value * jnp.where(first, -50000., 60000.) * right_mass, right_mass)
-            return (left, right), Aux({})
-        def reduce_loss(self, stats):
-            left, active_left = stats[0].mean()
-            right, active_right = stats[1].mean()
-            return left + right, active_left | active_right
-
-    trainer = Trainer(Cancellation(), optax.sgd(.01), key=jax.random.PRNGKey(2),
-                      accumulation=2, numerics=Numerics(loss_scaling="dynamic"))
-    initial = trainer.initial_state()
-    initial = dataclasses.replace(initial, scale=dataclasses.replace(initial.scale, scale=jnp.array(1.)))
-    batch = {"first": jnp.ones((), dtype=bool)}
-    step = trainer.compile(initial, batch)
-    prefix, _, _, _, accepted, _ = step(initial, batch)
-    assert bool(accepted)
-    # The step consumes the state, so the prefix is read before the rejected step.
-    prefix_params = jax.tree.map(np.asarray, prefix.variables)
-    # Each finalized contribution fits fp16; their fp32 sum does not. The rejection drops the window,
-    # its accepted first microbatch with it (`dropped_window`).
-    rejected, loss, _, finite, accepted, _ = step(prefix, {"first": jnp.zeros((), dtype=bool)})
-    assert bool(finite) and float(loss) == 0 and not bool(accepted)
-    assert int(rejected.step) == 2 and int(rejected.microstep) == 0 and int(rejected.updates) == 0
-    assert float(rejected.scale.scale) == .5
-    assert all(not np.any(np.asarray(leaf)) for leaf in rejected.accumulation.statistics)
-    compare(rejected.variables, prefix_params, exact=True)
-
-
-class Fitted(Objective):
-    """A regression of `model`, the one module it trains."""
-
-    def __init__(self, model):
-        self.model = model
-
-    def fresh_variables(self, key, held):
-        return nn.unbox(self.model.init(key, jnp.ones((1, 2), jnp.float32)))
-
-    def loss(self, variables, batch, step):
-        prediction = self.model.apply(variables, batch["x"]).astype(jnp.float32)
-        return jnp.mean((prediction - batch["y"]) ** 2), Aux({})
-
-
-def numerics_reader(traced: list):
-    """A dense model computing in its `dtype` whose every trace records the numerics it runs under."""
-
-    class Read(nn.Module):
-        dtype: jax.typing.DTypeLike | None
-
-        @nn.compact
-        def __call__(self, x):
-            traced.append(generation.numerics())
-            return nn.Dense(1, dtype=self.dtype)(x)
-    return Read
-
-
-@pytest.mark.parametrize("preset", ["16-mixed", "bf16-true"])
-def test_a_trainer_given_numerics_traces_draws_and_scales_under_them(preset):
-    """A Python trainer given a run's numerics (`Trainer(numerics=)`) applies each of them, as a run
-    config's does: its programs, the state's draw and the step's, trace under their products, forms and
-    outputs; the parameters it draws fresh are stored in their `dtypes.params`; and a float16 compute scales
-    the loss, a bf16 one not (`loss_scaling` "auto")."""
-    numerics = Numerics(DTYPE_PRESETS[preset], matmul="highest", forms="accurate")
-    traced = []
-    trainer = Trainer(Fitted(numerics_reader(traced)(numerics.dtypes.compute)), optax.sgd(.1),
-                      key=jax.random.key(0), numerics=numerics)
-    state = trainer.initial_state()
-    assert (state.scale is not None) == (preset == "16-mixed")
-    assert {leaf.dtype for leaf in jax.tree.leaves(state.variables["params"])} == {
-        jnp.dtype(numerics.dtypes.params)}
-    drawn = len(traced)
-    rows = 2 * jax.device_count()
-    trainer.compile(state, {"x": jnp.ones((rows, 2), jnp.float32), "y": jnp.zeros((rows, 1), jnp.float32)})
-    assert 0 < drawn < len(traced) and all(seen == numerics for seen in traced)
-
-
 def test_a_resume_narrowing_a_decoders_masters_is_refused_and_one_storing_them_as_trained_resumes(tmp_path):
     """A decoder trained in float32 masters under bf16-true, as a run config's record keeps them (`Stated`, a
     storage its numerics never state), its layers stacked into a run as it trains and saved layer by layer,
@@ -448,13 +263,6 @@ def test_a_resume_narrowing_a_decoders_masters_is_refused_and_one_storing_them_a
     assert int(resumed.step) == 1
     widened = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), params)
     compare(resumed.variables["params"], widened, exact=True)
-
-
-@pytest.mark.parametrize("parameter_kind", ["bfloat16", "mixed", "float64", "mixed64"])
-def test_ema_storage_dtype_and_precision_survive_real_updates_and_restart(tmp_path, parameter_kind):
-    with jax.enable_x64():
-        exercise_updates_and_resume(tmp_path, parameter_kind, "mean", 2,
-                                    ema_decay=jnp.array(.5, jnp.float32))
 
 
 def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own():

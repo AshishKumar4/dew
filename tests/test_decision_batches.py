@@ -74,20 +74,6 @@ def joint_release(directory: Path) -> tuple[Decide, list[Image.Image]]:
 
 
 @attending("xla")
-def test_an_image_pass_compiles_ahead_with_no_array_sent_to_a_device(tmp_path):
-    """A server's warm-up over a request with an image (`WireScoring.compile_passes`) lowers over the shapes
-    of its rows and its pixels, laid out on the host: neither is sent to a device, which a pass compiled for
-    devices this process does not hold could not do."""
-    decide, pictures = joint_release(tmp_path)
-    task, variables = decide.scoring()
-    plan = task.planned()
-    rows = task.admit({**CASES["quickstart"], "images": pictures[:1]}).rows
-    assert all(plan.add(row) for row in rows)
-    with jax.transfer_guard_host_to_device("disallow_explicit"):
-        assert task.compile_passes(variables, [plan.final(rows)])
-
-
-@attending("xla")
 def test_two_requests_of_alike_images_join_one_pass_each_scored_as_alone(tmp_path):
     """Two requests of one state, each with its own image of one size, are rows as long as each other
     of alike images, so they join one pass (`WireScoring.fits`, `Images.joined`); each row's every

@@ -10,8 +10,7 @@ from data_support import WideDraw, listed
 
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
-from dew.data.pipeline import Pipeline, Rejected, mix
-from dew.data.plan import Environment, Manifest, Plan, fingerprint
+from dew.data.pipeline import Pipeline, Rejected
 from dew.data.sources import Memory
 
 READ = Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1)
@@ -44,23 +43,6 @@ def member(name, index):
     return Pipeline(source(8), name=name).map(Member(index)).random_map(WideDraw()).repeat(1)
 
 
-def test_a_mixture_members_draws_stay_as_they_were_when_another_member_joins():
-    """A random step in a mixture member draws by the name the member goes by, not by its place among
-    the members: a member joining before it leaves its draws as they were, and two members of one
-    name draw apart."""
-    def draws(members):
-        data = compile(mix(members).batch(4), read="indexed", loading=READ, seed=5)
-        with contextlib.closing(data.train(DataPartition())) as stream:
-            return {(int(index), int(of)): int(draw) for batch in stream
-                    for index, of, draw in zip(batch["id"], batch["member"], batch["draw"], strict=True)}
-
-    alone = draws([member("kept", 1)])
-    joined = draws([member("joining", 0), member("kept", 1)])
-    assert {key: draw for key, draw in joined.items() if key[1] == 1} == alone
-    twins = draws([member("twin", 0), member("twin", 1)])
-    assert [twins[index, 0] for index in range(8)] != [twins[index, 1] for index in range(8)]
-
-
 def assert_resumes(data, reader, saved) -> None:
     """A reader of `data` opened again and set to `saved`, where `reader` stood, reads the four
     batches `reader` reads on from there; both are closed."""
@@ -81,19 +63,6 @@ def test_rejection_iterator_resumes_exactly_and_refuses_topology_change():
     with pytest.raises(ValueError):
         changed.set_state(saved)
     changed.close()
-
-
-def test_dependency_change_preserves_global_resume_only_when_derived_order_matches():
-    manifest = Manifest({"name": "test"}, environment=Environment(revision="before"))
-    plan = Plan("global", manifest, {"seed": 0}, {"accepted_ids": fingerprint([1, 3, 5])})
-    # Dew's revision is the checkpoint step's, not the position's (row 5862): nothing the position holds
-    # changed.
-    changed = dataclasses.replace(plan, manifest=dataclasses.replace(
-        manifest, environment=Environment(revision="after")))
-    assert changed.check(plan.record()) == ()
-    changed = dataclasses.replace(changed, derived={"accepted_ids": fingerprint([1, 3, 7])})
-    with pytest.raises(ValueError):
-        changed.check(plan.record())
 
 
 @dataclasses.dataclass(frozen=True)

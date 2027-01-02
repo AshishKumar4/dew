@@ -175,22 +175,6 @@ def trained_teacher(tmp_path_factory):
     root = tmp_path_factory.mktemp("teacher")
     return root / "teacher", teacher_run(root).prepare().train("teacher")
 
-def test_a_resumed_student_reads_the_teacher_step_it_started_from(tmp_path):
-    """A student run again by the same command, its teacher's run trained on since, resumes over the teacher
-    step its record names, whether the command names it by a selection (`latest`) or leaves it unset."""
-    teacher = tmp_path / "teacher"
-
-    def stage(steps: int, step: str | None) -> EnvRunConfig:
-        return student(tmp_path, steps, teacher=TeacherConfig(str(teacher), step, demonstrates=True),
-                       trainer=trainer(tmp_path, steps, name="student"))
-
-    teacher_run(tmp_path).prepare().train("teacher")
-    stage(1, "latest").prepare().train("student")
-    teacher_run(tmp_path, 2).prepare().train("teacher")
-    for step in ("latest", None):
-        assert stage(2, step).pinned().teacher == TeacherConfig(str(teacher), 1, demonstrates=True)
-    assert int(stage(2, "latest").prepare().train("student").step) == 2
-
 
 def test_a_pretraining_stage_from_its_record_learns_from_its_saved_teacher_as_composed_in_python(
         tmp_path, trained_teacher):

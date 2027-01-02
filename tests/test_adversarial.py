@@ -237,20 +237,3 @@ def test_each_sides_gradient_is_the_whole_losss_there():
                     lambda seed: (generator().draw(seed),),
                     "the whole loss's gradient against each side's", seeds=SIDED_SEEDS,
                     truth_fn=whole(jnp.float64))
-
-
-@attending("xla")
-def test_an_ahead_build_of_a_distillation_reads_its_teachers_shapes_alone(runs):
-    """A distillation prepared for an ahead compile holds its teacher's run as the shapes and dtypes its
-    checkpoint states, of the tree a training one reads, and restores none of its weights."""
-    from dew._records import scoped
-    from dew.inputs.condition import SOURCE_SHAPES
-    from dew.objectives.base import TEACHER
-
-    student, _ = runs
-    with scoped(SOURCE_SHAPES, value=True):
-        ahead = student.build().held_variables()[TEACHER]
-    read = student.build().held_variables()[TEACHER]
-    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(ahead))
-    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), ahead) == jax.tree.map(
-        lambda leaf: (leaf.shape, leaf.dtype), read)

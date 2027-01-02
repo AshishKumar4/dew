@@ -26,5 +26,3 @@ def test_a_precision_named_outright_outside_the_policy_is_reported(tmp_path):
     that name not."""
     assert linted(tmp_path, {"src/sparx/layer.py": SOURCE}) == [
         ("src/sparx/layer.py", line, "SLOP034") for line in (9, 10, 11, 12)]
-
-

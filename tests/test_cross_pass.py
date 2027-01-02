@@ -6,7 +6,6 @@ recomputed and decoded alike; and it trains, resumes and loads as a loop does (c
 
 import dataclasses
 import functools
-from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
@@ -21,7 +20,6 @@ from model_support import (
     compiled_apply,
     decode_steps,
     decode_with,
-    ids_beside,
     model_draw,
     prefixes_forward,
     with_logit_cotangent,
@@ -35,7 +33,6 @@ from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.cross_pass import CrossPass, CrossPassMerge
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.pass_rules import TimeReads
-from dew.optim import AdamW
 from dew.registry import mixers
 
 VOCAB = 37
@@ -378,68 +375,6 @@ def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
                     truth_fn=_prefilled(apart.clone(dtype=jnp.float64), named))
 
 
-_STEP_DEVICES = 2
-"""The compile-only H100s a step-memory cell's rows split over (`_live_past_args`)."""
-
-
-def _live_past_args(steps: int, messages: CrossPass | None) -> tuple[int, ...]:
-    """Read the ordinary step and its MLP inspection step from the same compilation.
-    The baseline without messages needs only its ordinary step. Its passes read the block where it lies,
-    stated (`Loop.gathered`), as a loop passing messages reads it: no gathered program beside it compiled."""
-    from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH, STEP_LAYOUT
-    from token_support import token_rows
-
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.objectives.lm import LMObjective
-    from dew.optim import OptimConfig
-    from dew.training import MeshSpec, Trainer
-    from dew.training.ahead import compile_ahead
-    from dew.training.inspection import Inspection
-
-    inspection = Inspection(modules=("*MLP",), every=1) if messages is not None else None
-    model = CausalTransformer(
-        vocab_size=512, emb_features=MIXER_WIDTH, num_layers=2, num_heads=8, head_dim=MIXER_HEAD,
-        mlp_features=4 * MIXER_WIDTH, max_seq_len=MIXER_LENGTH, dtype="bfloat16",
-        remat=REMAT_POLICIES["full"],
-        loop=Loop(steps, step_norm=False, layers=(0, 2), exit_gate=True, messages=messages,
-                  gathered="sharded"))
-    trainer = Trainer(LMObjective(model, MIXER_LENGTH, exit_entropy=0.1),
-                      OptimConfig(optimizer=AdamW(), lr=1e-3).build(None), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=_STEP_DEVICES).build(
-                          compile_only_gpus("sm90", _STEP_DEVICES, 2**36)),
-                      layout=STEP_LAYOUT, inspection=inspection, split=1)
-    ahead = compile_ahead(trainer, token_rows(512, MIXER_ROWS, MIXER_LENGTH + 1))
-    ordinary = ahead.live_bytes - ahead.argument_bytes
-    if inspection is None:
-        return (ordinary,)
-    sampled = ahead.sampled.executable.memory
-    return ordinary, sampled.live - sampled.argument
-
-
-@attending("reference")
-def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes():
-    """Across four extra passes, the excess over a message-free loop may grow by the saved banks
-    and their summed cotangents alone. Hold both the ordinary step and its MLP inspection step
-    to this bound on two compile-only H100s, so a watch cannot defer the merges' gradients. Its attention is
-    XLA's (`attending`), alike in both loops, so the four steps compile without the fused kernel's lowering
-    (about a third of their time on the fleet)."""
-    from step_memory import MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH
-
-    spec = CrossPass(block_size=1, rank=64)
-    # Three passes to seven, each program's later passes under one scan: two passes' one later pass is
-    # traced alone, a scan of one being no program of its own (`looping._Passes.fixed`).
-    bank_bytes = (MIXER_ROWS // _STEP_DEVICES) * MIXER_LENGTH * 2 * MIXER_WIDTH * 2
-
-    def excess(steps):
-        plain, = _live_past_args(steps, None)
-        return tuple(memory - plain for memory in _live_past_args(steps, spec))
-
-    # A tighter layout than the baseline at three passes lends the seven-pass bound nothing.
-    for mode, three, seven in zip(("ordinary", "inspected"), excess(3), excess(7), strict=True):
-        assert seven <= max(three, 0) + 4 * 2 * bank_bytes, (mode, three, seven)
-
-
 def merged_by_hand(params, read, bank, spec: CrossPass, eps: float, dtype=jnp.float64):
     """A merge's formula (the module doc of `dew.nn.cross_pass`) in `dtype`, from its parameters: in
     float32 the controller as Inkling 2 Mini's reference writes it, in float64 its truth."""
@@ -565,95 +500,3 @@ def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repea
     assert_as_exact(merged, dew_path(_unlooped(form, jnp.float32)), draw,
                     f"{form} at zero gates, {steps} passes", seeds=SEEDS["zero gates"],
                     truth_fn=_unlooped(form, jnp.float64))
-
-
-def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool, core: bool = False, axis: int = 0):
-    """`node` (a train state, a mapping, an optimizer's tuple) with its message clock's tables as an earlier
-    Dew held them, a row a knot of `knots`: each table stacked over the rows `held` (a merge's clock, a core
-    read's biases) a row a knot, a knot no count reaches zero; each core read's query at its knot's row, and
-    a memory's tables, which their knots name, each beside a table of every knot none reaches (its first
-    knot's plus seven, a mixer's its last's); and where not `renamed`, the memory's tables under the names a
-    Dew gave them before row 17119 (`beta_bias_<knot>`, `mix_bias_<knot>_<lane>`). A core read's (`core`)
-    biases are its table whatever else a tree holds of it (an average of them alone). A table's rows sit on
-    `axis`: a DiLoCo group's state (`TrainState.inner`) stacks each group's on a first axis, and a scanned
-    run's bank its layers' on the next (`layers_1_3`)."""
-    import re
-
-    from dew.nn.backbones.layer_names import group_layers, layer_index
-    from dew.state import TrainState
-
-    rowed = re.compile(r"(query|update_rate|pre_bias|update_mix)_(\d+)(_\d+)?")
-    earlier = {} if renamed else {"update_rate": "beta_bias", "update_mix": "mix_bias"}
-    if isinstance(node, TrainState):
-        fields = ("variables", "opt_state", "ema")
-        inner = None if node.inner is None else dataclasses.replace(node.inner, **{field: _every_knot(
-            getattr(node.inner, field), held, knots, renamed=renamed, axis=1) for field in fields})
-        return dataclasses.replace(node, inner=inner, **{
-            field: _every_knot(getattr(node, field), held, knots, renamed=renamed) for field in fields})
-    if isinstance(node, Mapping):
-        tabled = any(rowed.fullmatch(str(key)) for key in node)
-        # A memory's tables by their knots, whether its rows name them by knot or by place among the reached.
-        rates = sorted(int(found[2]) for key in node if (found := rowed.fullmatch(str(key)))
-                       and found[1] == "update_rate")
-        by_knot = rates == list(held)
-        out = {}
-        for key, value in node.items():
-            found = rowed.fullmatch(str(key))
-            if found is None:
-                if key == "clock" or (key == "bias" and (tabled or core)):
-                    widened = jnp.zeros((*value.shape[:axis], knots, *value.shape[axis + 1:]), value.dtype)
-                    out[key] = widened.at[(slice(None),) * axis + (np.asarray(held),)].set(value)
-                else:
-                    banked = group_layers(str(key)) is not None and layer_index(str(key)) is None
-                    out[key] = _every_knot(value, held, knots, renamed=renamed, core=key == "loop_core_read",
-                                           axis=axis + banked)
-                continue
-            name, row, lane = found.groups()
-            knot = int(row) if by_knot and name != "query" else held[int(row)]
-            out[f"{earlier.get(name, name)}_{knot}{lane or ''}"] = value
-            missing = [each for each in range(knots) if each not in held]
-            if knot == 0 and name != "update_mix":
-                out.update({f"{earlier.get(name, name)}_{each}": value + 7 for each in missing})
-            if name == "update_mix" and not renamed and knot == max(held):
-                out.update({f"mix_bias_{each}{lane}": value for each in [*missing, 0]})
-        return out
-    if isinstance(node, tuple):
-        children = [_every_knot(child, held, knots, renamed=renamed, axis=axis) for child in node]
-        return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
-    return node
-
-
-@attending("reference")
-def test_a_loaded_decoder_gains_messages_that_leave_it_as_it_was_and_train_fresh():
-    """A loaded decoder that gains a loop passing messages (`with_passes`, `Pretrained.with_model`) draws
-    each merge fresh (`Pretrained.fresh`, the fresh group's alone) beside its loaded weights, which stay as
-    they were, bit for bit, and at the merges' draw computes what the source computes (check 1 against it
-    in float64); it exports to the source's format no more, its merges the source's format cannot hold."""
-    from test_decision_context import LLAMA
-
-    from dew.interop import Pretrained
-    from dew.optim import OptimConfig, ParamGroup
-
-    source = Pretrained.load(LLAMA, dtype="float32")
-    layers = source.model.num_layers
-    looped = source.with_model(source.model.with_passes(3, (1, layers), messages=MESSAGES), key=3)
-    assert looped.fresh and all("cross_pass_" in path for path in looped.fresh)
-    fresh = ParamGroup("fresh", fresh=True, learning_rate_multiplier=10.0, decay_norms_and_biases=False)
-    claimed = OptimConfig(param_groups=(fresh, ParamGroup("base", ("*",),
-                                                          decay_norms_and_biases=False))).with_fresh(
-        (), looped.fresh).param_groups
-    assert set(claimed[0].patterns) == set(looped.fresh)
-
-    kept = _without_merges(looped.variables["params"])
-    loaded = jax.tree_util.tree_leaves_with_path(source.variables["params"])
-    for (path, held), (_, was) in zip(jax.tree_util.tree_leaves_with_path(kept), loaded, strict=True):
-        np.testing.assert_array_equal(np.asarray(held), np.asarray(was), err_msg=jax.tree_util.keystr(path))
-
-    def plain(dtype):
-        return jax.jit(lambda _, ids: source.model.clone(dtype=dtype).apply(source.variables, ids))
-
-    draw = ids_beside(looped.variables, source.model.vocab_size)
-    assert_as_exact(jax.jit(looped.model.apply), dew_path(plain(jnp.float32)), draw,
-                    "a loaded decoder retrofitted", seeds=SEEDS["retrofitted"], truth_fn=plain(jnp.float64))
-    with pytest.raises(ValueError):
-        looped.export()

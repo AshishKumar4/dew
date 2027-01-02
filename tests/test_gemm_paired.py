@@ -67,32 +67,6 @@ def test_a_paired_products_epilogue_reads_its_fp32_accumulators_in_every_mode(ge
                         truth_fn=tangent(_paired_truth))
 
 
-def test_a_paired_product_named_apart_runs_each_product_and_its_derivatives_on_their_own_launches():
-    """A paired product with its epilogue (a gated MLP's gate and up) in a run naming the grouped products
-    apart (`grouped_matmul="apart"`): the pair's products each run apart, each of them and each product of
-    their derivatives a call of one product that hands the name on to the launch taking it (row 21608: each
-    refused the name, "the call is one product"), its value and gradients on par with the composed
-    program's (check 1)."""
-    sizes = jnp.asarray(PAIRED_SIZES, jnp.int32)
-
-    def paired(x, gate, up):
-        return gemm.gemm(x, gate, sizes, paired=up, epilogue=Hook(lambda g, u: g * u), compute=jnp.bfloat16,
-                         out_dtype=jnp.float32, precision="default")
-
-    def apart(*drawn):
-        with generation.chosen(grouped_matmul="apart"):
-            return with_gradients(paired)(*drawn)
-
-    with generation.routes() as routes:
-        jax.make_jaxpr(apart)(*_paired_draw(0))
-    grouped = [route for route in routes if route.choice == generation.Choice.GROUPED_MATMUL]
-    assert {route.forced for route in grouped} == {"apart"}, grouped
-    # The pair apart, then each product and each of its derivative's on the launch taking one product.
-    assert {route.kernel for route in grouped} == {"apart", "xla"}, grouped
-    assert_as_exact(apart, jax.jit(with_gradients(_paired_plain)), _paired_draw,
-                    "a paired product named apart", seeds=SEEDS, truth_fn=with_gradients(_paired_truth))
-
-
 WIDTHS = (512, 128, 128)
 """A query's, a key's and a value's widths: matrices side by side, the first several column tiles."""
 

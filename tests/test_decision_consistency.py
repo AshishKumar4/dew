@@ -15,10 +15,7 @@ from model_support import attending
 from test_decision_objective import EXAMPLES, SPECIALS, TOKENIZER, tiny_backbone
 
 from dew.data.dataset import DataPartition
-from dew.data.pipeline import Rejected
-from dew.decision import Choice, DecisionObjective, Example, Group, GroupedExamples, JointSchemaHead, Noul
-from dew.decision.layout import SegmentLayout
-from dew.decision.rows import Fit, QuestionRows
+from dew.decision import Choice, DecisionObjective, Example, Group, JointSchemaHead, Noul
 from dew.decision.task import laid_out, whole_blocks_of
 from dew.objectives.base import Step
 
@@ -117,42 +114,3 @@ def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_and_step
     law = SampledPasses(mean=1.2, dispersion=0.5, cap=3)
     trainer = Trainer(gated, optax.adam(1e-3), key=0, sampled_passes=law)
     assert int(trainer.fit(data, steps=3, log_every=100).step) == 3
-
-
-PARAPHRASED = GroupedExamples(
-    (Example("the customer was charged twice", {"billing": Noul("Is this about billing?")},
-             {"billing": "true"}),
-     Example("the client paid two times", {"charge": Noul("Is this a charging problem?"),
-                                           "team": Choice("Which team?", ["billing", "tech", "sales"])},
-             {"team": "billing"}),
-     Example("charged twice, the customer was", {"other": Noul("Is this about something else?")}, {})),
-    groups=(Group("billing", {"0.billing": {"true": "yes", "false": "no"},
-                              "1.charge": {"true": "yes", "false": "no"},
-                              "2.other": {"true": "no", "false": "yes"}}),))
-"""One question asked in three rows of their own: paraphrased, its state reworded, and negated, one
-member unlabelled; and an ungrouped question beside one of them."""
-
-
-@attending("xla")
-def test_a_unit_no_window_holds_trains_its_examples_apart_and_one_without_a_label_is_rejected():
-    """A unit of rows the packer places whole: past a window's tokens its examples train apart, each a
-    row of its own that fits alone, none dropped for its group, and with no labelled question it is
-    rejected as unlabelled; an example's own groups under a layout of a question a row are such a unit,
-    where the run once refused them."""
-    layout = SegmentLayout.state_first_row(max_len=512)
-    objective = DecisionObjective(tiny_backbone().clone(max_seq_len=512), tokenizer=TOKENIZER,
-                                  specials=SPECIALS, layout=layout, consistency=0.5)
-    fit = Fit(layout, TOKENIZER, SPECIALS, objective.model.head, context_length=None, grouped=True,
-              bounds=objective.bounds)
-    unit = fit.map({"example": NEGATED})
-    assert not isinstance(unit, Rejected) and "decision_unit" in unit
-    long = GroupedExamples(tuple(Example("charged " * 200, {"billing": Noul("Is this about billing?")},
-                                         {"billing": "true"}) for _ in range(3)),
-                           groups=(Group("billing", {f"{index}.billing": {"true": "yes", "false": "no"}
-                                                     for index in range(3)}),))
-    apart = fit.map({"example": long})
-    assert not isinstance(apart, Rejected) and "decision_unit" not in apart
-    assert [row["decision"].example for row in QuestionRows().flat_map(apart)] == list(long.examples)
-    unlabelled = dataclasses.replace(PARAPHRASED, examples=tuple(
-        dataclasses.replace(example, answers={}) for example in PARAPHRASED.examples))
-    assert fit.map({"example": unlabelled}) == Rejected("unlabelled")

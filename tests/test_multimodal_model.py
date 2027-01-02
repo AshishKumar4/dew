@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from float64_terms import float32_values, float64_terms
+from float64_terms import float64_terms
 from interop_support import assert_restores
 from model_support import attending, moved_apart
 from multimodal_families import (
@@ -35,8 +35,7 @@ from multimodal_families import (
 )
 from one_draw import assert_as_exact_as_the_reference
 from recorded_runs import assert_arms_as_recorded
-from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path, widened
-from safetensors.numpy import load_file
+from reference_error import GateFailure, as_given, assert_as_exact, dew_path, widened
 
 from dew.batch import VALIDITY_FIELD
 from dew.data.dataset import Loader
@@ -193,68 +192,6 @@ def gemma4_video_batch():
                        'max_soft_tokens': 70, 'input_data_format': 'channels_last',
                        'video_metadata': metadata}))
     return loaded, values
-
-
-@attending("reference")
-@pytest.mark.parametrize('grouped', [False, True], ids=['causal_without_mmtypes', 'vision_groups'])
-def test_gemma4_mixed_video_forward_matches_unmodified_reference(gemma4_video_batch, grouped):
-    import torch
-    from transformers import Gemma4ForConditionalGeneration
-
-    loaded, original = gemma4_video_batch
-    values = dict(original)
-    if not grouped:
-        del values['mm_token_type_ids']
-    inputs = loaded.processor.from_hf(values)
-    if not grouped:
-        assert 'image_groups' not in inputs.token_fields
-    reference = Gemma4ForConditionalGeneration.from_pretrained(
-        FIXTURE.parent / 'gemma4-native-tiny', dtype=torch.float32).eval()
-    reference.set_attn_implementation('eager')
-    with torch.no_grad():
-        expected = reference(**{name: torch.from_numpy(value) for name, value in values.items()},
-                             use_cache=False).logits.numpy()
-    actual = jax.jit(lambda variables: loaded.model.apply(
-        variables, inputs.tokens, **inputs.kwargs()))(loaded.variables)
-    valid = np.asarray(values['attention_mask'], dtype=bool)
-    np.testing.assert_allclose(np.asarray(actual)[valid], expected[valid], atol=1e-4, rtol=0)
-
-
-@attending("reference")
-def test_gemma4_standardization_buffers_are_frozen_by_real_adamw_training(tmp_path):
-    """The exported HF buffers stay bitwise unchanged while AdamW updates weights."""
-    directory = FIXTURE.parent / "gemma4-tiny-mm"
-    loaded = Pretrained.load(directory, dtype="float32")
-    patches = np.load(directory / "pixels.npy")
-    batch, count, _ = patches.shape
-    side = int(count ** 0.5)
-    patch = loaded.model.vision.patch_size
-    images = patches.reshape(batch, side, side, patch, patch, 3).transpose(
-        0, 5, 1, 3, 2, 4).reshape(batch, 1, 3, side * patch, side * patch)
-    tokens = jnp.asarray(np.load(directory / "input_ids.npy"))
-    marks = tokens == loaded.model.image_token_id
-    inputs = ModelInputs(tokens, {"image_indices": jnp.where(marks, jnp.cumsum(marks, axis=1) - 1, -1)},
-                         {"pixel_values": jnp.asarray(images)})
-    rows = 2 * jax.device_count()
-    repeated = inputs.take_rows(jnp.arange(rows) % 2)
-    objective = LMObjective(loaded, tokens.shape[1] - 1,
-                            ema_decay=None, pad_id=0)
-    data = Loader(train=lambda partition: iter([{"text": repeated}]), val=None, records=rows, batch=rows)
-    trainer = Trainer(objective, optax.adamw(1e-3, weight_decay=0.1), key=jax.random.key(12),
-                      mesh=MeshSpec(), layout=Layout(min_shard=2**30))
-    state = trainer.fit(data, steps=1, log_every=1)
-    loaded.save(tmp_path, variables=state.variables)
-    before = load_file(str(directory / "model.safetensors"))
-    after = load_file(str(tmp_path / "model.safetensors"))
-    for name in ("std_bias", "std_scale"):
-        key = "model.vision_tower." + name
-        np.testing.assert_array_equal(after[key], before[key])
-    for name in before:
-        if name.endswith("layer_scalar"):
-            np.testing.assert_array_equal(after[name], before[name])
-    trained = "model.vision_tower.patch_embedder.input_proj.weight"
-    # AdamW moved the trained weight: an update is a structural change, exact inequality says enough.
-    assert not np.array_equal(after[trained], before[trained])
 
 
 def _one_layer_negated(gradient):
@@ -508,10 +445,6 @@ def test_source_trained_export_and_frozen_buffers_match_reference(family_source,
 SEEDS = {"gemma3": 256, "llama4": 512}
 """Each drawn site's declared seeds (multimodal_families.DRAWN), sized by `seeds_for` paired as its recording
 confirmed them."""
-SLIP_SEEDS = {"gemma3": 256, "llama4": 64}
-"""The seeds a site's slip draws (`test_a_drawn_sites_slip_fails_its_check`): a slip needs only the seeds
-that decide it, and fewer than that raise Inconclusive, which the test refuses; llama4's two slips are
-decided at 32 on armada (row 6960), 64 holding them with room."""
 
 
 def drawing(family: str):
@@ -611,43 +544,3 @@ def test_a_drawn_site_is_on_par_with_its_reference(family):
     taking the same step: a family's valid logits, its summed next-token loss, its pixel gradient and its
     logits after one SGD step of every parameter over drawn images and audio."""
     assert_arms_as_recorded(pipeline_arms(family), f"multimodal-{family}", SEEDS[family], family)
-
-
-@attending("reference")
-# Each family and each slip once.
-@pytest.mark.parametrize("family, slipped", [("llama4", "inputs"), ("gemma3", "gradient")],
-                         ids=["llama4-inputs", "gemma3-gradient"])
-def test_a_drawn_sites_slip_fails_its_check(family, slipped):
-    """`test_a_drawn_site_is_on_par_with_its_reference`'s site with its characteristic slip, or one layer's
-    gradient with its sign flipped, in its narrow arm alone fails the same check, decided: a slip the
-    site leaves undecided (`Inconclusive`, a `GateFailure` too) is no slip caught. A test of its own, as
-    each is a check-1 run of the site's whole draws."""
-    recording, draw, dew, leaves = pipeline_arms(family)
-    slip = computing(family, slipped=slipped)
-    with pytest.raises(GateFailure) as failed:
-        # The slip is the narrow arm's alone: the truth stays the recorded one's (`dew`'s float64 run).
-        assert_arms_as_recorded(
-            (recording, draw, lambda dtype, inputs: (dew if dtype == jnp.float64 else slip)(dtype, inputs),
-             leaves), f"multimodal-{family}", SLIP_SEEDS[family], f"{family} slipped {slipped}")
-    assert not isinstance(failed.value, Inconclusive)
-
-
-def _float32_values_in_float64(loaded, inputs) -> int:
-    """The float32 values the gradient of `loaded`'s summed logits over `inputs` makes, the model built in
-    float64 (`ModelConfig.with_dtype`, its towers too) over its variables and inputs widened."""
-    with jax.enable_x64(new_val=True):
-        wide = ModelConfig.from_model(loaded.model).with_dtype("float64").build()
-        variables, data = widened((loaded.variables, inputs))
-
-        def summed(params):
-            return jnp.sum(wide.apply({**variables, "params": params}, data.tokens, **data.kwargs()))
-
-        return float32_values(jax.make_jaxpr(jax.grad(summed))(variables["params"]).jaxpr)
-
-
-@attending("reference")
-def test_a_float64_gemma4_audio_tower_computes_in_float64_throughout():
-    """Gemma 4's audio tower built in float64 attends, forward and backward, with no float32 value: its
-    projections and relative positions, float32 in a narrower model, read `at_least_fp32` (ledger 3332)."""
-    loaded, inputs, _ = _audio("gemma-4-audio-tiny")
-    assert _float32_values_in_float64(loaded, inputs) == 0

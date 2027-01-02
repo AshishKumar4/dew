@@ -57,5 +57,3 @@ def test_llama_cpp_reads_the_decoder_dew_exports_at_dews_logits():
     llama.cpp reads otherwise moves libllama's logits far past Dew's distance from float64."""
     assert_arms_as_recorded((FIXTURE, draw, dew, OUTPUTS), "llama-cpp", LLAMA_SEEDS, "llama.cpp logits",
                             host=True, judged=True)
-
-

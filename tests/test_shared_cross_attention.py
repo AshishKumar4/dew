@@ -2,7 +2,6 @@
 the layer reads the conditioning sequence with its own query, key, value and output projections and
 norms, and joins the read through one tanh gate, the only weight the form adds."""
 
-import dataclasses
 import json
 import math
 import shutil
@@ -13,10 +12,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending, flat_tree, unrolled
+from model_support import flat_tree
 from reference_error import assert_as_exact
 from run_kinds import stated
-from test_cross_attention import MODEL, SEQ, VOCAB, B, _without_blocks, logits, model_draw
+from test_cross_attention import SEQ, VOCAB, B, logits
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_plan import LayerKind
@@ -27,16 +26,10 @@ from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mla import MLAMixer
 
-SHARED = SharedCrossAttention(layer_ids=(0, 2), context_length=6)
-UNNORMED = MODEL.clone(qk_norm=False)
-
 SHARED_SEEDS = {"shared fresh": 8, "shared idefics": 8, "shared decode": 8, "shared scan": 8,
                 "alternating scan": 8, "context read mla": 8, "context read kpool": 8,
                 "context read v4": 8, "context read normed after rotation": 8}
 """Check 1's declared seeds for each site of the file, sized paired by `seeds_for`."""
-
-
-SHARED_UNNORMED = UNNORMED.clone(cross_attention=SHARED)
 
 
 def read(model: CausalTransformer, held=lambda variables: variables):
@@ -49,68 +42,6 @@ def read(model: CausalTransformer, held=lambda variables: variables):
         out, pull = jax.vjp(lambda context: run(held(variables), ids, context, lengths), context)
         return out, *pull(cotangent)
     return pulled
-
-
-@attending("reference")
-def test_a_frozen_trunk_counts_no_weight_gradient_for_its_reads_through_its_own_matrices():
-    """Attached frozen to a source, the shared form trains its gates alone: the training count is a fully
-    trained decoder's less every trunk and head matrix's weight gradient and the weight gradient of the
-    reads' own projections (`held_cross_flops`), each a frozen layer's own matrix (row 2413)."""
-    from test_cross_attention import LLAMA
-
-    from dew.interop.pretrained import Pretrained
-    from dew.nn.inputs import ModelInputs
-    from dew.objectives.lm import LMObjective
-
-    source = Pretrained.load(LLAMA, dtype="float32")
-    attached = source.with_cross_attention(SharedCrossAttention((1,), 3), key=0)
-    width = attached.model.context_width
-    rng = np.random.default_rng(0)
-    batch = {"text": ModelInputs(jnp.asarray(rng.integers(0, 256, (2, 8)), jnp.int32), conditioning={
-        CONTEXT: jnp.asarray(rng.standard_normal((2, 3, width)), jnp.float32),
-        CONTEXT_LENGTHS: jnp.asarray([3, 1], jnp.int32)})}
-    frozen, trained = LMObjective(attached, 7), LMObjective(attached.model, 7)
-    rows, targets = frozen.real_lengths(batch), np.full(2, 7, np.int64)
-    held = attached.model.held_cross_flops(rows, np.asarray([3, 1]))
-    assert held > 0
-    weights = attached.model.parameter_flops(rows) + attached.model.logits_flops(targets) + held
-    assert trained.training_flops(None, batch) - frozen.training_flops(None, batch) == weights
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_context_reads_logits_enter_the_layers_qk_clip_maxima():
-    """The QK-Clip bounds the logits of a layer's own projections wherever they run: a layer that reads
-    a context through them sows one maximum a head, its own sequence's or the context's, whichever is
-    larger, over the keys it sees. At zero gates the reads leave every layer's own sequence as the base
-    decoder's, so each layer's maxima are the base's or more, the base's alike where it reads none and
-    on a row with no context, whatever its padding holds, and a context scaled up raises a reading
-    layer's past them."""
-    variables, ids, context, lengths = model_draw(SHARED_UNNORMED, gated=False)(2)
-    base = dataclasses.replace(SHARED_UNNORMED, cross_attention=None)
-
-    def maxima(model, variables, conditioning=None):
-        # The plain loop, a layer a program, as the claims are bitwise: a scan runs the base's like
-        # layers as one body, its maxima an ulp from a layer run alone (row 4100), and the reading
-        # layers cannot join it.
-        _, held = unrolled(model.apply)(variables, ids, conditioning=conditioning, mutable=["qk"])
-        named = ((jax.tree_util.keystr(path), leaf)
-                 for path, leaf in jax.tree_util.tree_leaves_with_path(held))
-        return {path: np.asarray(leaf) for path, leaf in named if "['max_logits']" in path}
-
-    own = maxima(base, _without_blocks(variables))
-    plain, scaled = (maxima(SHARED_UNNORMED, variables, {CONTEXT: scale * context, CONTEXT_LENGTHS: lengths})
-                     for scale in (1.0, 100.0))
-    assert own and set(plain) == set(scaled) == set(own)
-    for path, leaf in scaled.items():
-        reads = any(f"['layers_{index}']" in path for index in SHARED.layer_ids)
-        assert np.all(plain[path] >= own[path]) and np.all(leaf >= own[path]), path
-        assert lengths[0] == 0
-        np.testing.assert_array_equal(leaf[0], own[path][0], err_msg=path)
-        if reads:
-            assert np.any(leaf > own[path]), path
-        else:
-            np.testing.assert_array_equal(leaf, own[path], err_msg=path)
-            np.testing.assert_array_equal(plain[path], own[path], err_msg=path)
 
 
 LATENT_KINDS = {

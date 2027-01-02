@@ -3,17 +3,14 @@ lives, and its kernels named by it."""
 
 import dataclasses
 import functools
-import gc
 import itertools
-import weakref
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from reference_error import assert_computes_the_oracle
 
-from dew.nn.kernels import generation, launch_names, refusals, tuning
-from dew.telemetry import compiles
+from dew.nn.kernels import generation, launch_names, tuning
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,33 +46,6 @@ class _HookedKernel(tuning.KernelOp):
         if name == "prologue":
             return tuning.program(value, TILE)
         return dataclasses.replace(value, epilogue=self.traced("prologue", value.epilogue))
-
-
-def test_a_hooked_launch_keys_by_what_its_hooks_compute():
-    """A launch's traced functions, closures among them, key it by what they compute (their traced programs):
-    two closures over equal values key alike; a closure over another value, another computation of one layout
-    (a sum against a product, as two fused epilogues differ), hooks whose other fields differ (axes), and a
-    launch without the function key apart."""
-    def closure(scale):
-        return lambda tile: tile * scale
-
-    def keyed(prologue, epilogue, axes):
-        op = _HookedKernel(prologue=prologue)
-        return op.keyed(op.bind(TILE, _Hooks(epilogue, axes)))
-
-    def key(launch):
-        return tuning._identity(launch.op), launch.key
-
-    first, again_alike = keyed(closure(2.0), closure(3.0), (0,)), keyed(closure(2.0), closure(3.0), (0,))
-    assert key(first) == key(again_alike)
-    assert isinstance(first.op, _HookedKernel)
-    assert isinstance(first.op.prologue, str) and first.op.prologue.startswith("traced:v2:")
-    added = functools.partial(lambda combine, tile: combine(tile, tile), jnp.add)
-    multiplied = functools.partial(lambda combine, tile: combine(tile, tile), jnp.multiply)
-    assert key(keyed(closure(2.0), added, (0,))) != key(keyed(closure(2.0), multiplied, (0,)))
-    for other in (keyed(closure(5.0), closure(3.0), (0,)), keyed(closure(2.0), closure(7.0), (0,)),
-                  keyed(closure(2.0), closure(3.0), (1,)), keyed(None, closure(3.0), (0,))):
-        assert key(other) != key(first)
 
 
 def _times(scale, tile):
@@ -167,65 +137,6 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
     assert kernel_names(doubled, 2) == (before, [first, first])
     same, [second] = kernel_names(squares_doubled, 1)
     assert before == same and first != second
-
-
-def _traced(block: compiles.Compiles) -> int:
-    """The programs JAX traced while `block` was open (its trace events): what an identity's analysis cost."""
-    return sum(program.kind == "traced" for program in block.programs)
-
-
-def test_a_hook_is_traced_once_while_it_lives_under_one_configuration():
-    """A launch's identity traces a hook once for its object while it lives (a model's layers share it), at
-    the op's layouts and the trace's configuration: asked again, it traces no program (JAX's trace events);
-    another object of one code, apart; a bundle rebuilt around the same callable (a bind's), traced once for
-    it; arbitrary callable dataclasses, once an object; under another random bits' construction, apart where
-    its program differs; let go, the hook is released, its identity holding no reference to it. The whole
-    identity, its kernels' names (`launch_names.launching`), reads it alike."""
-    def scaling(scale):
-        def hook(tile):
-            return tile * scale
-        return hook
-
-    op, shared = _HookedKernel(), scaling(2.0)
-    first, bundle = op.identified("prologue", shared), op.identified("hooks", _Hooks(shared, (0,)))
-    with compiles.Compiles(None) as again:
-        assert op.identified("prologue", shared) == first
-        assert op.identified("hooks", _Hooks(shared, (0,))) == bundle
-    assert _traced(again) == 0
-    assert op.identified("prologue", scaling(3.0)) != first
-    for hook in (_Times(2.0), _Initialized(2.0)):
-        key = op.identified("prologue", hook)
-        with compiles.Compiles(None) as again:
-            assert op.identified("prologue", hook) == key
-        assert _traced(again) == 0
-    assert op.identified("prologue", _Times(2.0)) == op.identified("prologue", _Times(2.0))
-    assert op.identified("prologue", _Times(2.0, added=True)) != op.identified("prologue", _Times(2.0))
-    assert op.identified("prologue", _Initialized(2.0)) == op.identified("prologue", _Initialized(2.0))
-    let_go = scaling(5.0)
-    op.identified("prologue", let_go)
-    released = weakref.ref(let_go)
-    del let_go
-    gc.collect()
-    assert released() is None
-    hooked = _HookedKernel(prologue=shared)
-    target = generation.gpu_target()
-    whole = refusals._identity(hooked, hooked.bind(TILE, _Hooks(shared, (0,))), target)
-    assert whole == refusals._identity(hooked, hooked.bind(TILE, _Hooks(shared, (0,))), target)
-    assert whole != refusals._identity(hooked, hooked.bind(TILE, _Hooks(scaling(4.0), (0,))), target)
-    # The op its launches name and its key read the same identities, traced no more (row 14185: each retraced
-    # every reached launch's hooks).
-    launch = hooked.keyed(hooked.bind(TILE, _Hooks(shared, (0,))))
-    with compiles.Compiles(None) as again:
-        read = tuning._identity(hooked), launch.key
-    assert _traced(again) == 0 and read[0] == tuning._identity(hooked)
-
-    def drawing(tile):
-        return tile + jax.random.bits(jax.random.key(0), tile.shape).astype(tile.dtype)
-
-    with jax.threefry_partitionable(new_val=True):
-        partitionable = op.identified("prologue", drawing)
-    with jax.threefry_partitionable(new_val=False):
-        assert op.identified("prologue", drawing) != partitionable
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

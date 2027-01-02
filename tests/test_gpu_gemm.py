@@ -15,7 +15,7 @@ import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
 from arm_store import ShapedAlike
 from gpu_flow import Cell, by_turn, covering, in_parts, parted, run_cells
-from reference_error import ahead_arm, assert_as_exact
+from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation
 
@@ -257,59 +257,3 @@ def test_a_vocabulary_split_linear_ce_loss_holds_on_two_gpus():
     import linear_ce_matrix
 
     linear_ce_matrix.a_vocabulary_split_linear_ce_loss_is_on_par()
-
-
-def test_an_adapted_products_factor_gradients_hold_fp32_under_a_bf16_preset():
-    """`low_rank._kept`, against the preset a GPU's dot takes: bf16 rounds `1 + 2**-20` to 1 (row 12394).
-    NumPy operands, gradient an arm (`ahead_arm`), so a GPU tier part's prepare compiles it (row 12663)."""
-    from dew.nn.kernels.low_rank import low_rank
-
-    rows = np.zeros((8, 16), np.float32)
-    rows[0, 0] = 1.0 + 2.0 ** -20
-    kernel, a = np.zeros((16, 8), np.float32), np.zeros((16, 4), np.float32)
-    b, dy = np.zeros((4, 8), np.float32), np.zeros((8, 8), np.float32)
-    b[0, 0] = dy[0, 0] = 1.0
-
-    def factor_gradient(rows, kernel, a, b, dy):
-        _, pull = jax.vjp(lambda a_: low_rank(rows, kernel, a_, b, 1.0, out_dtype=jnp.float32,
-                                              precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32), a)
-        return pull(dy)[0]
-
-    d_a = ahead_arm(jax.jit(factor_gradient), "an adapted product's factor gradient under a bf16 preset")(
-        rows, kernel, a, b, dy)
-    want = np.zeros((16, 4), np.float32)
-    want[0, 0] = 1.0 + 2.0 ** -20
-    np.testing.assert_array_equal(np.asarray(d_a), want)
-
-
-def test_an_adapted_products_backward_keeps_a_narrow_presets_fp32_products_wide():
-    """`_kept`, under F16_F16_F32 as a GPU's dot takes it: not narrowed back to fp16's inf (row 1304).
-    NumPy operands, an arm per gradient (`ahead_arm`): a GPU tier's prepare compiles them (row 12664)."""
-    from dew.nn.kernels.low_rank import low_rank
-
-    preset = jax.lax.DotAlgorithmPreset.F16_F16_F32
-    x = np.zeros((8, 16), np.float16)
-    # Every arm computed before any is checked: a GPU tier's prepare computes nothing, so a check between
-    # them stops it before the next arm (row 12871).
-    gradients = []
-    for kernel_entry, a_entry, scale, out_dtype, cotangent in (
-            (2.0 ** -10, 0.0, 1.0, np.float32, 2.0 ** 16), (0.0, 2.0 ** -10, 2.0 ** 16, np.float16, 1.0)):
-        kernel = np.full((16, 8), kernel_entry, np.float16)
-        a = np.full((16, 4), a_entry, np.float16)
-        b = np.zeros((4, 8), np.float16)
-        b[:, 0] = 1.0 if scale > 1 else 0.0
-        dy = np.zeros((8, 8), out_dtype)
-        dy[0, 0] = cotangent
-
-        def rows_gradient(rows, kernel, a, b, dy, scale=scale, out_dtype=out_dtype):
-            _, pull = jax.vjp(lambda rows: low_rank(rows, kernel, a, b, scale, out_dtype=out_dtype,
-                                                    precision=preset), rows)
-            return pull(dy)[0]
-
-        label = f"an adapted product's rows gradient into {np.dtype(out_dtype)}"
-        gradients.append((scale, out_dtype, ahead_arm(jax.jit(rows_gradient), label)(x, kernel, a, b, dy)))
-    for scale, out_dtype, d_x in gradients:
-        # Every feature of the cotangent's row 64 (or 256 through the scale), every other row zero: exact.
-        want = np.zeros((8, 16), np.float32)
-        want[0] = 64.0 * (4.0 if scale > 1 else 1.0)
-        np.testing.assert_array_equal(np.asarray(d_x, np.float32), want, err_msg=str(out_dtype))

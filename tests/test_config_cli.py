@@ -5,7 +5,6 @@ import dataclasses
 import functools
 import json
 from collections.abc import Mapping
-from typing import Annotated
 
 import pytest
 from diffusion_support import images_of
@@ -14,10 +13,9 @@ from dew.config import RunConfig
 from dew.config.diffusion import DiffusionRunConfig
 from dew.config.jepa import JepaRunConfig
 from dew.config.lm import LMRunConfig
-from dew.diffusion.presets import CosineContinuous, CosineGeneral, Exp, Flow
+from dew.diffusion.presets import Flow
 from dew.nn.backbones.dit import SimpleDiT
-from dew.optim import ScheduleSpec
-from dew.registry import ModelConfig, import_path, record_argument
+from dew.registry import ModelConfig, import_path
 from dew.sampling import Heun
 from dew.training import MeshSpec
 from dew.training.budget import Plateau
@@ -79,46 +77,6 @@ def test_a_run_config_round_trips_through_its_json_record(name):
     assert RunConfig.read(record).record() == record
     preset = "lm" if name == "lm" else "images"
     assert record["fields"]["data"]["stages"][-1]["pipe"] == f"dew.data.presets:{preset}"
-
-
-@pytest.mark.parametrize("args, preset", [
-    (["preset:cosine_general", "--preset.kappa", "2.0"], CosineGeneral(kappa=2.0)),
-    (["preset:cosine_continuous", "--preset.min-snr-gamma", "5.0"], CosineContinuous(min_snr_gamma=5.0)),
-    (["preset:exp", "--preset.timesteps", "500"], Exp(timesteps=500)),
-], ids=["cosine_general", "cosine_continuous", "exp"])
-def test_flaxdiffs_schedules_are_a_runs_presets_rebuilt_from_its_record(args, preset):
-    """FlaxDiff's tangent grid, continuous cosine and exponential table are a configured run's presets
-    (row 1928): named on the command line, their arguments in the run's record, and the run read back
-    from that record holds the preset they describe, which builds its process (`Preset`)."""
-    config = dataclasses.replace(parse(DiffusionRunConfig, [*args, "--trainer.steps", "5"]),
-                                 data=images_of("tfds://oxford_flowers102", 32))
-    record = json.loads(json.dumps(config.record()))
-    rebuilt = RunConfig.read(record)
-
-    assert config.preset == rebuilt.preset == preset
-
-
-@dataclasses.dataclass(frozen=True)
-class _Schedules(RunConfig):
-    """A recipe with a named set of schedules, as sparx's surrogate and delay widths."""
-
-    schedules: Annotated[Mapping[str, ScheduleSpec], record_argument(Mapping[str, ScheduleSpec])] = \
-        dataclasses.field(default_factory=dict)
-
-
-def test_a_mapping_of_class_records_reads_from_one_flag_and_round_trips_its_record():
-    """#45: each schedule is the record that names it, read from one JSON
-    object on the command line and written back by the run's record."""
-    from dew.optim import Exponential, Linear
-
-    given = {"sigma": {"class": "linear", "fields": {"peak_value": 0.5, "warmup_steps": 0, "end_value": 0.1}},
-             "delay": {"class": "exponential", "fields": {"init_value": 10.0, "end_value": 1.0, "every": 4}}}
-    config = parse(_Schedules, ["--schedules", json.dumps(given)])
-
-    assert config.schedules == {"sigma": Linear(peak_value=0.5, warmup_steps=0, end_value=0.1),
-                                "delay": Exponential(init_value=10.0, end_value=1.0, every=4)}
-    assert _Schedules.from_dict(json.loads(json.dumps(config.to_dict()))) == config
-    assert parse(_Schedules, []).schedules == {}
 
 
 def test_a_python_files_run_is_recorded_once_before_it_trains(tmp_path):

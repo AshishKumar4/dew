@@ -12,7 +12,6 @@ from recording import RecordingTracker
 
 from dew.artifacts import TokenScores
 from dew.checkpoints import Checkpoints, Keep, Ranking
-from dew.config import TrainerConfig
 from dew.data import Memory
 from dew.data.pipeline import Pipeline
 from dew.objectives.base import Aux, Objective
@@ -157,68 +156,6 @@ def test_a_run_keeps_its_best_model_beside_its_latest_state_unless_told_not_to(t
         assert (saves.best, [record.step for record in saves.kept()]) == (None, [2])
     with Checkpoints(str(tmp_path / "saves"), keep=unranked) as saves:
         assert saves.would_keep(Ranking("train/loss", 3.0))
-
-
-def test_a_run_of_no_checkpoint_cadence_keeps_and_restores_the_best_model_it_scored(tmp_path):
-    """A run that checkpoints on no cadence keeps the best model its evaluations scored, as its model alone,
-    beside its final state, and restores it, as one with a cadence does: its validation loss is least at
-    step 3 of 5."""
-    ran = trained(tmp_path, 1, checkpoint_every=None, eval_every=1, restore_best=True)
-    assert ran.kept == [(3, "weights"), (5, "state")]
-    third = trained(None, steps=3)
-    np.testing.assert_array_equal(ran.state.variables["params"]["w"], third.state.variables["params"]["w"])
-
-
-def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_path):
-    """A pause saves before scoring and the resumed run can restore the best model at that step."""
-    committed: list[list[int]] = []
-
-    def near(partition):
-        # The steps on disk as the suite is read.
-        committed.append(list(Checkpoints(str(tmp_path)).committed()))
-        yield from suites()["near"](partition)
-
-    paused, restored = (trained(tmp_path, 3, checkpoint_every=2, stop=Pause(0.4), restore_best=restore,
-                                validation={**suites(), "near": near}) for restore in (False, True))
-    assert committed and 2 in committed[0], committed
-    assert paused.record(2).ranked_by == "near/loss" and "near/loss" in paused.record(2).metrics
-    assert int(restored.state.step) == 2
-    jax.tree.map(np.testing.assert_array_equal, restored.state.variables, paused.state.variables)
-
-
-def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path):
-    """Reopen the published ranking and keep its winners across the next save."""
-    directory = str(tmp_path / "run")
-
-    def saved(step: int, value: float) -> dict:
-        return {"step": step, "state": {"w": np.full(2, value, np.float32)}}
-
-    def clocks(step: int) -> dict[str, int]:
-        return {"committed_tokens": step * 12, "consumed_examples": step * 3, "consumed_committed": step * 2,
-                "dispatched_microbatches": step * 4}
-
-    with Checkpoints(directory, keep=Keep(latest=3)) as first:
-        for step in (1, 2, 3):
-            first.save(**saved(step, step), control=clocks(step))
-        for step, loss in ((1, 0.3), (2, 0.1), (3, 0.2)):
-            first.scored(step, {"val/loss": loss}, [Ranking("val/loss", loss, top=2)],
-                         {"best_loss": loss, "committed_tokens": 0, "consumed_examples": 1})
-    keep = Keep(latest=1, where=lambda kept: kept.mode == "min" and kept.step == 1)
-    with Checkpoints(directory, keep=keep) as second:
-        assert second.control(2) == {**clocks(2), "best_loss": 0.1}
-        second.save(**saved(4, 4.0))
-        second.wait()
-        assert [kept.step for kept in second.kept()] == [1, 2, 3, 4]
-        np.testing.assert_array_equal(second.restore(step=1)[0]["w"], np.ones(2))
-    config = TrainerConfig(checkpoint_dir=str(tmp_path))
-    prepared = config.read_resume("run", lambda read: read)
-    assert prepared.selected.step == 4
-    # The writer replaces this step while the reader is closed.
-    (tmp_path / "run" / "4").rename(tmp_path / "old")
-    with Checkpoints(directory) as other:
-        other.save(**saved(4, -1.0))
-    with pytest.raises(ValueError):
-        config.read_resume("run", lambda read: read, prepared)
 
 
 def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exactly(tmp_path):

@@ -48,15 +48,6 @@ def port_training(module, dtype=jnp.bfloat16, *, interpret: bool = True) -> tupl
     return both, operands
 
 
-def rule_launches(module) -> list:
-    """The launches the port of `module` (`port_training`'s) makes forward and backward, as its trace records
-    them (`generation.seen`)."""
-    both, operands = port_training(module)
-    with generation.seen() as found:
-        jax.make_jaxpr(both)(*operands)
-    return [observed.keyed for observed in found]
-
-
 class KernelCase(NamedTuple):
     """One declared kernel call for the compile test (tests/kernel_compile.py): the kernel with its
     config, and abstract operands at a training shape."""

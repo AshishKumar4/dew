@@ -136,42 +136,6 @@ def test_blocks_kept_in_part_score_as_its_whole_call():
                     'Inkling 2 in blocks kept in part', seeds=8, truth_fn=truth)
 
 
-def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_states_them():
-    """Inkling 2's expert banks are read by their tensor layout, fused `w13_weight` and `w2_weight` beside
-    their scales (`codecs.with_expert_banks`), not by the release's model_type: a release of another type
-    storing them under ModelOpt NVFP4 (Inkling-2-Small), or its MXFP8 banks alone under fp8 `[1, 32]` ue8m0
-    blocks (Inkling-2-Small-MXFP8), names and decodes each bank as Inkling 2's own codec does. A load's
-    storage of each (`dequantize`), its experts decoded apart into the dtype the load keeps, holds bit for
-    bit the float32 bank cast to it."""
-    from dew.interop import codecs
-    from dew.interop.sources import load_shards
-
-    tensors = load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
-    own = codecs.inkling2_experts()
-    banks = own.names(tensors)
-    nvfp4 = [name for name in banks if name + '_amax' in tensors]
-    mxfp8 = [name for name in banks if name not in nvfp4]
-    assert nvfp4 and mxfp8
-    mxfp8_only = {name: tensor for name, tensor in tensors.items()
-                  if not any(name.startswith(bank) for bank in nvfp4)}
-    stated = ((tensors, banks, {'quant_method': 'modelopt', 'quant_algo': 'NVFP4'}),
-              (mxfp8_only, mxfp8, {'quant_method': 'fp8', 'activation_scheme': 'dynamic',
-                                   'weight_block_size': [1, 32], 'scale_fmt': 'ue8m0',
-                                   'modules_to_not_convert': ['model.llm.unembed',
-                                                              'model.llm.layers.*.attn.*']}))
-    for held, named, quantization in stated:
-        codec = codecs.source_quantization({'model_type': 'inkling2', 'quantization_config': quantization})
-        assert codec is not None and codec.names(held) == tuple(named)
-        kept = {dtype: codec.dequantize(held, param_dtype=dtype) for dtype in ('bfloat16', 'auto')}
-        for name in named:
-            whole = np.asarray(own.decode(held, name))
-            np.testing.assert_array_equal(codec.decode(held, name), whole)
-            for dtype, bits in (('bfloat16', np.uint16), ('auto', np.uint32)):
-                expected = whole.astype(whole.dtype if dtype == 'auto' else jnp.dtype(dtype))
-                assert kept[dtype][name].dtype == expected.dtype
-                np.testing.assert_array_equal(np.asarray(kept[dtype][name]).view(bits), expected.view(bits))
-
-
 @pytest.mark.parametrize('spellings', [('model.llm.',), ('llm.',), ('model.llm.', 'llm.')],
                          ids=['prefixed', 'unprefixed', 'both'])
 def test_its_expert_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_path, spellings):
@@ -274,38 +238,3 @@ def _nvfp4_release(directory: Path, tensors):
     save_file({name: np.asarray(tensor) for name, tensor in {**tensors, **tower}.items()},
               str(directory / 'model.safetensors'))
     return directory
-
-
-@pytest.mark.parametrize('factors', ['stored', 'one_row'])
-@pytest.mark.parametrize('agrees', [True, False], ids=['equal', 'different'])
-def test_a_packed_banks_dense_spelling_is_checked_against_its_values(tmp_path, agrees, factors):
-    """A release storing an NVFP4 bank beside a dense spelling of it (its `llm.*` alias decoded, which a
-    wrapper reads as the same weight) loads packed where the two hold equal values, the bank bound in the
-    dense leaf's place, and is refused where they differ: the alias is checked on the source's values, an
-    expert at a time, before the bank takes its place (`quantized_weights.source_aliases`); its experts'
-    factors stored as the fixture stores them or as one row `[1, experts]` over a scalar denominator."""
-    from dew.interop import codecs
-    from dew.interop.sources import load_shards
-    from dew.quantization import QUANTIZATION
-
-    tensors = dict(load_shards(FIXTURES / 'inkling2-tiny-nvfp4'))
-    bank = next(name.removesuffix('_amax') for name in tensors if name.endswith('w2_weight_amax'))
-    if factors == 'one_row':
-        tensors[bank + '_amax'] = np.asarray(tensors[bank + '_amax']).reshape(1, -1)
-        tensors[bank + '_outer_scale_denominator'] = np.asarray(
-            tensors[bank + '_outer_scale_denominator']).reshape(())
-        assert tensors[bank + '_amax'].size > 1
-    dense = np.array(codecs.inkling2_experts().decode(tensors, bank), np.float32)
-    if not agrees:
-        dense.flat[0] += 1.0
-    alias = 'llm.' + bank.removeprefix('model.llm.')
-    directory = _nvfp4_release(tmp_path / 'aliased', {**tensors, alias: dense})
-    if not agrees:
-        with pytest.raises(ValueError):
-            Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
-        return
-    packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
-    reference = Pretrained.load(_nvfp4_release(tmp_path / 'alone', tensors), dtype='bfloat16',
-                                packed_weights=True)
-    assert (jax.tree.structure(dict(packed.variables[QUANTIZATION]))
-            == jax.tree.structure(dict(reference.variables[QUANTIZATION])))

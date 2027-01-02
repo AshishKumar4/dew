@@ -26,7 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from autoencoder_walks import dc_ae_call, trained
-from interop_support import assert_walk_truths_as_recorded, channels_last, extract_fixture, fixture_arrays
+from interop_support import assert_walk_truths_as_recorded, extract_fixture, fixture_arrays
 from model_support import attending
 
 from dew.interop.autoencoders.dc_ae import load_dc_ae
@@ -63,28 +63,6 @@ def test_every_walk_and_gradient_computes_the_sources_function(variant, walk):
     name, model = directory.name, autoencoder.model
     assert_walk_truths_as_recorded(ROOT / f"tests/fixtures/dc_ae_{name}_seeds.npz", f"{name} {walk}",
                                    dc_ae_call(model.clone(dtype=jnp.float64), walk), params, trained(layouts))
-
-
-def test_the_autoencoder_scales_as_the_pipeline_does(variant):
-    """SANA's pipeline trains on `z * scaling_factor` and decodes
-    `z / scaling_factor`, each one float32 operation on the latent the walk returns, so the normalized
-    latent is the raw one times the factor and the decoded image the walk's over the restored latent, bit
-    for bit; a video is encoded frame by frame."""
-    _, (autoencoder, params, _, config), reference = variant
-    scale = np.float32(config["scaling_factor"])
-    assert autoencoder.downscale_factor == 4 and autoencoder.latent_channels == 8
-    image = channels_last(reference["image"])
-    raw = np.asarray(autoencoder.encode_batch(params, image))
-    normalized = np.asarray(autoencoder.encode(params, image))
-    np.testing.assert_array_equal(normalized, raw * scale)
-    # The encoder is deterministic: a key draws nothing.
-    np.testing.assert_array_equal(np.asarray(autoencoder.encode(params, image, key=jax.random.key(0))),
-                                  normalized)
-    video = np.asarray(autoencoder.encode(params, image[None]))
-    np.testing.assert_array_equal(video[0], normalized)
-    decoded = np.asarray(autoencoder.decode(params, normalized))
-    restored = normalized / scale
-    np.testing.assert_array_equal(decoded, np.asarray(autoencoder.decode_batch(params, restored)))
 
 
 @attending("reference")

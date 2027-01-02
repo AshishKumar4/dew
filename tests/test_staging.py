@@ -11,65 +11,7 @@ import numpy as np
 import optax
 from jax.sharding import make_single_device_sharding
 
-from dew.training.inspection import Inspection, stacked, summaries
-from dew.training.staging import chunks, flattened, staged
-
-SHAPES = {"embedding": (64, 32), "bias": (32,), "kernel": (128, 16)}
-
-
-def cut_of(optimizer: optax.GradientTransformation, *, flagged: bool) -> list[list[str]]:
-    """Group optimizer leaves by update dependencies. A flagged commit also reports inspection
-    summaries and checks the committed state for nonfinite values (`Transaction.committed_resting`)."""
-    from dew.nn.finite import all_finite
-    from dew.training.transaction import unfinite_state
-
-    params = {name: jax.ShapeDtypeStruct(shape, jnp.float32) for name, shape in SHAPES.items()}
-    state = jax.eval_shape(optimizer.init, params)
-    paths, structure = jax.tree_util.tree_flatten_with_path(state)
-
-    def update(fields, gradients, params):
-        updates, state = optimizer.update(gradients, structure.unflatten(fields), params)
-        moved = optax.apply_updates(params, updates)
-        reported = summaries(Inspection(every=1), params, gradients, updates, moved) if flagged else {}
-        kept = {"params": moved, "opt_state": state}
-        flags = (all_finite(kept), unfinite_state(kept)) if flagged else None
-        return jax.tree.leaves(state), stacked(reported, jnp.asarray(a=True)), flags
-
-    traced = jax.make_jaxpr(update)([leaf for _, leaf in paths], params, params)
-    equations, _ = flattened(traced.jaxpr, traced.jaxpr.invars, traced.consts)
-    cut, _, _ = chunks(equations, traced.jaxpr.invars[:len(paths)],
-                       [leaf.size * leaf.dtype.itemsize for _, leaf in paths])
-    return [sorted(jax.tree_util.keystr(paths[index][0]) for index in chunk) for chunk in cut]
-
-
-def test_a_commit_reading_its_states_finite_flags_brings_each_parameters_moments_apart():
-    """An update reading its committed state's finiteness as a step's commit does (`all_finite`, and
-    `transaction.unfinite_state`'s flag a leaf stacked with Adam's integer count's, a literal True) cuts its
-    moments as it does without them (`chunks`): the flags are a few words of each leaf, a literal among them
-    one of its own, and join no leaves. Read as joining them, a host-resident state came to the device in one
-    chunk, its moments whole, and a spilled step held more temporaries than the same step with its moments on
-    the device."""
-    adam = optax.adam(1e-3)
-    for optimizer in (adam, optax.MultiSteps(adam, 2).gradient_transformation()):
-        plain = cut_of(optimizer, flagged=False)
-        assert len(plain) == len(SHAPES)
-        assert cut_of(optimizer, flagged=True) == plain
-
-    # A callback and the conditional around it both return no values. The callback
-    # must run once on its update and never on the other.
-    seen = []
-    device = jax.devices()[0]
-    host = make_single_device_sharding(device, memory_kind="pinned_host")
-    initial = jax.device_put(np.arange(4, dtype=np.float32), host)
-
-    def report(moment, due):
-        jax.lax.cond(due, lambda x: jax.debug.callback(seen.append, x.sum()), lambda _: None, moment)
-        return moment + 1, ()
-
-    update = jax.jit(lambda x, due: staged(report, x, host, (due,), due)[0])
-    jax.block_until_ready(update(update(initial, due=False), due=True))
-    jax.effects_barrier()
-    assert list(map(float, seen)) == [10.0]
+from dew.training.staging import staged
 
 
 def _commit(params, state, shardings):

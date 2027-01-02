@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import shutil
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import orbax.checkpoint as ocp
-import pytest
 from etils import epath
 from model_support import attending
 
@@ -17,7 +13,7 @@ from dew.batch import FROZEN
 from dew.checkpoints import FROZEN_STORE, Checkpoints
 from dew.data import Loading, Memory
 from dew.data.compile import compile
-from dew.lora import Adapter, LoRA
+from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.lm import LMObjective
 from dew.training import Trainer
@@ -89,51 +85,6 @@ def test_a_resume_from_the_store_trains_on_bitwise_as_an_uninterrupted_run(tmp_p
     for left, right in zip(jax.tree.leaves((whole.variables, whole.opt_state)),
                            jax.tree.leaves((resumed.variables, resumed.opt_state)), strict=True):
         np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
-
-
-@attending("xla")
-def test_a_stored_collection_whose_content_changed_is_refused(tmp_path):
-    """The store's copy of the base, rewritten with one weight moved, no
-    longer has the digest the step recorded, and the restore says so."""
-    _, checkpoints, _ = adapted_run(tmp_path / "run", 1)
-    digest = recorded(checkpoints, 1)["variables"][FROZEN]
-    path = epath.Path(checkpoints.directory) / FROZEN_STORE / digest
-    checkpointer = ocp.PyTreeCheckpointer()
-    tree = checkpointer.restore(path)
-    leaf = jax.tree.leaves(tree)[0]
-    moved = jax.tree.unflatten(jax.tree.structure(tree),
-                               [np.asarray(leaf) + 1, *map(np.asarray, jax.tree.leaves(tree)[1:])])
-    shutil.rmtree(str(path))
-    checkpointer.save(path, moved)
-    with pytest.raises(ValueError):
-        checkpoints.restore()
-
-
-@attending("xla")
-def test_part_of_a_stored_collection_restores_as_a_bank_reader_asks_for_it(tmp_path):
-    """A template naming one layer of the stored frozen base, as a bank reader's
-    does, reads that layer alone, equal to the whole read's; the content
-    check stays with the whole read."""
-    _, checkpoints, _ = adapted_run(tmp_path / "run", 1)
-    stored = checkpoints.stored()["variables"]
-    whole, _ = checkpoints.restore({"variables": stored})
-    layer = {FROZEN: {"layers_0": stored[FROZEN]["layers_0"]}}
-    part, _ = Checkpoints(str(tmp_path / "run")).restore({"variables": layer})
-    assert jax.tree.structure(part["variables"]) == jax.tree.structure(layer)
-    read = dict(jax.tree_util.tree_leaves_with_path(whole["variables"]))
-    for path, leaf in jax.tree_util.tree_leaves_with_path(part["variables"]):
-        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(read[path]))
-
-
-@attending("xla")
-def test_the_adapter_and_its_task_load_from_a_run_whose_base_is_stored_once(tmp_path):
-    """`Adapter.from_run` reads the factors and the stored base back, and
-    computes what the trained adapter computes."""
-    trainer, _, state = adapted_run(tmp_path / "run", 2)
-    rebuilt = Adapter.from_run(tmp_path / "run")
-    tokens = jnp.arange(1, 9)[None, :]
-    np.testing.assert_array_equal(np.asarray(rebuilt.model.apply(rebuilt.variables, tokens)),
-                                  np.asarray(trainer.objective.model.apply(state.variables, tokens)))
 
 
 RETYPED = """

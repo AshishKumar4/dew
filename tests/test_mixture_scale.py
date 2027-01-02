@@ -27,30 +27,6 @@ source (24, a thousand sources mixed by records), so no step reopens a source, a
 every source's records to name it costs compiling a thousand of them 8 s, not 61 (row 4247)."""
 SOURCE_TOKENS = 100_000
 """The tokens each packed source's documents count from, past any of another's (`Documents`)."""
-class Counted:
-    """A source's records, each saying which source and record it is, and how many reads reach it."""
-
-    reads = 0
-
-    def __init__(self, tag: int, records: int = RECORDS):
-        self.tag, self.records = tag, records
-
-    def __repr__(self) -> str:
-        return f"Counted(tag={self.tag}, records={self.records})"
-
-    def __len__(self) -> int:
-        return self.records
-
-    def __getitem__(self, index: int) -> dict:
-        if not 0 <= index < self.records:
-            raise IndexError(index)
-        Counted.reads += 1
-        return {"id": np.int64(self.tag * 1000 + index)}
-
-
-def sources(count: int = SOURCES, *, repeat: bool = True) -> list[Pipeline]:
-    chains = [Pipeline(Memory(Counted(tag)), name=f"source-{tag}") for tag in range(count)]
-    return [chain.repeat() for chain in chains] if repeat else chains
 
 
 class Documents:

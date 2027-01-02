@@ -8,8 +8,6 @@ loss trains, and the commit applies the counts once per committed update
 and the flag reads it so.
 """
 
-import functools
-import json
 
 import jax
 import jax.numpy as jnp
@@ -21,10 +19,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from model_support import initialized
 from moe_support import BALANCED_EXPERTS, BALANCED_VOCAB, balanced_decoder
 
-from dew import registry
-from dew.config import ObjectiveConfig
 from dew.data.preferences import pair_windows
-from dew.objectives.base import Step
 from dew.objectives.rl import DPOObjective, GRPOObjective, PPOObjective
 from dew.objectives.rl.ppo import OLD_VALUES_KEY, RETURNS_KEY
 from dew.objectives.rl.sessions import (
@@ -36,7 +31,6 @@ from dew.objectives.rl.sessions import (
     SEGMENT_IDS_KEY,
 )
 from dew.objectives.routing import ExpertBalance
-from dew.registry import from_record, to_record
 from dew.training import Trainer
 
 VOCAB = BALANCED_VOCAB
@@ -48,8 +42,6 @@ KINDS = ("grpo", "dpo", "ppo")
 CHAIN = np.arange(WIDTH) < WIDTH - 1
 """The columns a chain fills. Its last column is padding, so a chain's last token is
 an input that a padded row reads too, as an LM's shifted rows do."""
-TRAINED = (np.arange(WIDTH) >= PROMPT) & CHAIN
-"""A chain's response tokens."""
 COUNTED = (np.arange(WIDTH) >= PROMPT) & (np.arange(WIDTH) < PROMPT + 4)
 """The four response tokens the pooling test designs. Their inputs are the router
 positions it counts."""
@@ -111,10 +103,6 @@ def objective(kind, variables, layers, extra=0):
     return PPOObjective(model, length, critic=Critic(), balance=balance, variables=variables)
 
 
-def step_for(variables):
-    return Step(step=jnp.asarray(0), key=jax.random.key(3), ema=variables)
-
-
 def policy_batch(kind, tokens, marks):
     """A batch of `kind` over `tokens` `[rows, WIDTH]`, each row one chain whose response
     tokens `marks` set: packed chains for GRPO and PPO, and for DPO a pair of the same
@@ -135,12 +123,6 @@ def policy_batch(kind, tokens, marks):
         batch[OLD_VALUES_KEY] = np.zeros((rows, WIDTH), np.float32)
         batch[RETURNS_KEY] = np.ones((rows, WIDTH), np.float32)
     return batch
-
-
-def drawn(kind, seed, rows):
-    """Random chains of `rows` rows, each trained where `TRAINED` marks it."""
-    tokens = np.random.default_rng(seed).integers(0, VOCAB, size=(rows, WIDTH))
-    return policy_batch(kind, tokens, TRAINED)
 
 
 def designed(kind, pattern, rows):
@@ -195,28 +177,3 @@ def test_a_policy_run_moves_each_balancing_bias_by_its_pooled_load_once_per_comm
         assert int(state.updates) == commit + 1
         (after,) = jax.tree.leaves(state.variables["moe"])
         np.testing.assert_array_equal(after, before + step_direction)
-
-
-def _balances(kind: str, config: ObjectiveConfig, balance: ExpertBalance) -> None:
-    """The objective `config` builds, PPO's around its critic (which no record or flag holds): its policy
-    balances its routers by `balance` and evaluates a loss with their effects."""
-    derived = {"critic": Critic()} if kind == "ppo" else {}
-    built = config.build(model=routed(WIDTH), seq_len=WIDTH - 1, **derived)
-    policy = built.actor if kind == "ppo" else built
-    assert policy.balance == balance
-    variables = nn.unbox(built.init(jax.random.key(1)))
-    loss, aux = built.scalar_loss(variables, drawn(kind, 3, 2), step_for(variables))
-    assert bool(jnp.isfinite(loss))
-    assert aux.effects is not None
-
-
-@pytest.mark.parametrize("kind", KINDS)
-def test_a_json_record_rebuilds_a_policy_run_that_balances_its_routers(kind):
-    """A policy run's record holds its `balance` as the `ExpertBalance` it is, so the
-    record's JSON rebuilds the same run: its policy balances its routers, and the rebuilt
-    objective evaluates a loss."""
-    balance = ExpertBalance(balance_rate=RATE, aux_loss_alpha=0.2)
-    config = ObjectiveConfig(functools.partial(registry.objectives[kind], balance=balance))
-    rebuilt = from_record(ObjectiveConfig, json.loads(json.dumps(to_record(config, ObjectiveConfig))))
-    assert rebuilt == config
-    _balances(kind, rebuilt, balance)

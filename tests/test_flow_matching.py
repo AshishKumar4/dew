@@ -20,10 +20,6 @@ from dew.diffusion import broadcast_rates, expand, presets
 from dew.sampling import Euler, sample
 
 ############################################################################################################
-# The existing solvers already integrate the flow ODE
-############################################################################################################
-
-############################################################################################################
 # Toy end-to-end: a two-mode gaussian mixture in the plane
 ############################################################################################################
 
@@ -131,5 +127,3 @@ def test_flow_matching_learns_a_two_mode_mixture():
     margins on average (the learning gate), each claim's two sides held by the one-sided t. CI trains the
     runs in map tasks of 27 each (`shards`), about 50 s apiece where the 80 together took 125 s (row 3980)."""
     assert_learns(mixture_contrasts, "two-mode mixture", units=MIXTURE_RUNS)
-
-

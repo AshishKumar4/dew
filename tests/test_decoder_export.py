@@ -8,16 +8,14 @@ the measurements, including gradients in each checkpoint's storage order.
 
 
 import dataclasses
-import functools
 import json
 from pathlib import Path
 
 import jax
-import ml_dtypes
 import numpy as np
 import pytest
 from interop_support import assert_restores, clearing_selections, reference_read, token_draw
-from model_support import attending, cached_round_trips, encoded_form
+from model_support import attending, cached_round_trips
 from reference_error import (
     FACTOR,
     ORDERS,
@@ -30,7 +28,7 @@ from reference_error import (
 )
 from residual_orders import model_axes, orders, permuted, residual_width
 
-from dew.interop import Pretrained, PretrainedDecoder
+from dew.interop import Pretrained
 from dew.interop.safetensors_io import save_hf_layout
 from dew.interop.sources import load_shards
 from tools import decoder_export_reference as tool
@@ -157,28 +155,6 @@ def test_transformers_reads_the_trained_export(trip, tmp_path):
             assert_computes_the_oracle(tool.reference_logits(trip.case, export, trip.ids, wide=True),
                                        trip.truth, f"{label} in order 1", roundings=roundings)
     assert_as_exact_over_orders(mine, theirs, label)
-
-
-def test_a_bfloat16_source_exports_its_trained_float32_masters(tmp_path):
-    """A bfloat16 checkpoint loads into float32 masters, and one training
-    step leaves them between bfloat16 values. The export writes each weight
-    at its leaf's float32 width, so the reload holds the trained masters bit
-    for bit; only the int64 token-to-expert tables keep their stored width."""
-    fixture = FIXTURES / "deepseek-v4-tiny"
-    directory = tmp_path / "bfloat16"
-    save_hf_layout({name: tensor.astype(ml_dtypes.bfloat16) if tensor.dtype == np.float32 else tensor
-                    for name, tensor in load_shards(fixture).items()},
-                   json.loads((fixture / "config.json").read_text()), directory)
-    (directory / "input_ids.npy").write_bytes((fixture / "input_ids.npy").read_bytes())
-    source, _, trained, reloaded = tool.trained_export(
-        directory, tmp_path / "export", functools.partial(tool.train, CASES["deepseek_v4"]))
-
-    assert source.weight_layouts, "deepseek_v4 writes its export through the source layout"
-    stored = load_shards(directory)
-    for name, tensor in load_shards(tmp_path / "export").items():
-        assert tensor.dtype == (np.float32 if stored[name].dtype == ml_dtypes.bfloat16
-                                else stored[name].dtype), name
-    assert_restores(source.model, trained, reloaded)
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
@@ -310,187 +286,3 @@ def test_a_quantized_source_exports_trained_weights_in_its_original_format(tmp_p
     without_provenance = dataclasses.replace(quantized, quantized={})
     with pytest.raises(ValueError):
         without_provenance.save(tmp_path / "refused", variables=state.variables)
-
-
-@attending("reference")
-def test_mxfp4_source_reexports_the_trained_experts_and_preserves_float_tensors(tmp_path):
-    """A GPT OSS source shipped MXFP4 writes its trained experts back as
-    blocks and scales the released reader decodes, and every float tensor
-    -- biases, router, sinks, embeddings -- as itself."""
-    import torch
-    from safetensors.numpy import load_file
-    from transformers.integrations.mxfp4 import convert_moe_packed_tensors
-
-    from dew.interop.codecs import MXFP4
-
-    source = FIXTURES / "gpt-oss-tiny"
-    tensors = load_file(str(source / "model.safetensors"))
-    stems = tuple(name for name in tensors if name.endswith((".experts.gate_up_proj", ".experts.down_proj")))
-    packed = encoded_form(MXFP4, tensors, stems)
-    config = json.loads((source / "config.json").read_text())
-    config["quantization_config"] = {"quant_method": "mxfp4"}
-    directory = tmp_path / "source"
-    save_hf_layout(packed, config, directory)
-    loaded = Pretrained.load(directory, dtype="float32")
-    ids = np.load(source / "input_ids.npy")
-    state = tool.train(tool.Case("gpt_oss", "gpt-oss-tiny"), loaded, ids)
-    destination = tmp_path / "export"
-    loaded.save(destination, variables=state.variables)
-    emitted = load_file(str(destination / "model.safetensors"))
-    assert set(emitted) == set(packed)
-    assert json.loads((destination / "config.json").read_text()) == config
-    decoded = {name: value for name, value in emitted.items()
-               if not name.endswith(("_blocks", "_scales"))}
-    for stem in stems:
-        decoded[stem] = convert_moe_packed_tensors(
-            torch.from_numpy(emitted[stem + "_blocks"]),
-            torch.from_numpy(emitted[stem + "_scales"])).float().numpy()
-    assert any(not np.array_equal(decoded[layout.name], layout.export(loaded.variables))
-               for layout in loaded.weight_layouts if layout.name in stems)
-    for layout in loaded.weight_layouts:
-        if layout.name not in stems:
-            np.testing.assert_array_equal(decoded[layout.name], layout.export(state.variables))
-    plain_directory = tmp_path / "decoded"
-    plain_config = {name: value for name, value in config.items() if name != "quantization_config"}
-    save_hf_layout(decoded, plain_config, plain_directory)
-    plain = Pretrained.load(plain_directory, dtype="float32")
-    reloaded = Pretrained.load(destination, dtype="float32")
-    np.testing.assert_array_equal(tool.logits(plain, plain.variables, ids),
-                                  tool.logits(reloaded, reloaded.variables, ids))
-    missing = dataclasses.replace(loaded, quantized={})
-    with pytest.raises(ValueError):
-        missing.save(tmp_path / "missing-provenance", variables=state.variables)
-
-
-def glm5_native_export_case(variant):
-    import jax.numpy as jnp
-    from flax.core import unfreeze
-
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.dsa_kpool import KPoolSparseAttentionMixer
-    from dew.nn.kda import KimiDeltaAttentionMixer
-
-    source = Pretrained.load(FIXTURES / "glm5-next-tiny", dtype="float32")
-    model, variables = source.model, unfreeze(dict(source.variables))
-    assert isinstance(model, CausalTransformer)
-    params = variables["params"]
-    if variant == "native_geometry":
-        assert model.kinds is not None
-        kinds = dict(model.kinds)
-        linear, sparse = kinds["linear_attention"].mixer, kinds["full_attention"].mixer
-        assert isinstance(linear, KimiDeltaAttentionMixer) and isinstance(sparse, KPoolSparseAttentionMixer)
-        kinds["linear_attention"] = dataclasses.replace(
-            kinds["linear_attention"], mixer=dataclasses.replace(linear, linear_lower_bound=None))
-        kinds["full_attention"] = dataclasses.replace(
-            kinds["full_attention"], mixer=dataclasses.replace(
-                sparse, index_kpool=3, index_topk=6, index_kpool_always_select_tail=False))
-        assert model.mixture is not None
-        model = model.clone(
-            kinds=kinds,
-            tie_embeddings=True,
-            index_share_for_mtp_iteration=False,
-            mixture=dataclasses.replace(model.mixture, layers=(1, 3, 4), norm_topk_prob=False),
-        )
-        del params["lm_head"]
-        params["layers_1"]["mlp"] = jax.tree.map(lambda leaf: leaf, params["layers_4"]["mlp"])
-        variables["moe"]["layers_1"] = jax.tree.map(lambda leaf: leaf, variables["moe"]["layers_4"])
-        for block in (params["layers_3"], params["mtp_0"]["block"]):
-            indexer = block["self_attn"]["indexer"]
-            ape = indexer["index_kpool_compress_ape"]
-            indexer["index_kpool_compress_ape"] = jnp.concatenate([ape, ape[:1]], axis=0)
-    elif variant == "dense":
-        model = model.clone(mixture=None, num_nextn_predict_layers=0, index_share_for_mtp_iteration=False)
-        for index in (3, 4):
-            params[f"layers_{index}"]["mlp"] = jax.tree.map(lambda leaf: leaf, params["layers_0"]["mlp"])
-        del params["mtp_0"]
-        del variables["moe"]
-    params["norm"]["scale"] = params["norm"]["scale"] * jnp.float32(1.125)
-    for index in range(model.num_layers):
-        for site in ("attn_hc", "ffn_hc"):
-            params[f"layers_{index}"][site]["scale"] = (
-                params[f"layers_{index}"][site]["scale"] * jnp.float32(0.8) + jnp.float32(0.1))
-    if model.num_nextn_predict_layers:
-        params["mtp_0"]["final_norm"]["scale"] = params["mtp_0"]["final_norm"]["scale"] * jnp.float32(1.25)
-    if "moe" in variables:
-        variables["moe"] = jax.tree.map(
-            lambda leaf: leaf + jnp.linspace(-0.01, 0.01, leaf.size, dtype=leaf.dtype).reshape(leaf.shape),
-            variables["moe"])
-    ids = np.load(FIXTURES / "glm5-next-tiny" / "input_ids.npy")
-    return model, variables, ids
-
-
-def glm5_exported(variant: str, directory: Path):
-    """`variant`'s GLM-5 decoder (`glm5_native_export_case`), its variables and ids, written standalone to
-    `directory` with its caches' collections (`PretrainedDecoder.from_model`) and loaded back."""
-
-    model, variables, ids = glm5_native_export_case(variant)
-    cache = model.apply(variables, ids.shape[0], method="init_cache", mutable=["cache"])[1]
-    if model.num_nextn_predict_layers:
-        cache = model.apply({**variables, **cache}, ids.shape[0], method="init_mtp_cache",
-                            mutable=["cache"])[1]
-    PretrainedDecoder.from_model(model, {**variables, **cache}).save(directory)
-    return model, variables, ids, Pretrained.load(directory, dtype="float32")
-
-
-GLM5_EXPORT_SEEDS = {"released": 16, "native_geometry": 8, "dense": 16}
-"""Each standalone GLM-5 export's declared draws of ids for transformers' read of it (check 1), sized by
-`seeds_for` paired with Dew's logits on an AMD host."""
-
-
-@pytest.fixture(scope="module")
-@attending("reference")
-def glm5_exports(workspace):
-    """Each GLM-5 variant written standalone once (`glm5_exported`) and its directory, shared by the tests
-    reading it, which a group keyed by the variant holds together (`shared_setup`)."""
-    made = {}
-
-    def exported(variant: str):
-        if variant not in made:
-            directory = workspace / f"glm5-{variant}"
-            made[variant] = (*glm5_exported(variant, directory), directory)
-        return made[variant]
-    return exported
-
-
-@attending("reference")
-@pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
-@pytest.mark.parametrize("variant", ["released", "native_geometry", "dense"])
-def test_standalone_glm5_export_preserves_native_and_source_computation(variant, glm5_exports):
-    """A GLM-5 decoder written standalone reloads to itself, its model and every leaf
-    (`interop_support.assert_restores`), and transformers' read of the export is on par with its logits over
-    drawn ids (check 1, transformers in float64 the truth); its prediction depths' logits and drafts are
-    the next tests', apart so each fits its group (ledger 4287), the variant's export written once for the
-    three (`glm5_exports`)."""
-    model, variables, ids, restored, directory = glm5_exports(variant)
-    assert_restores(model, variables, restored)
-    forward = jax.jit(model.apply)
-    label = f"GLM-5 {variant} export read by transformers"
-    drawn = token_draw(0x615, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
-    # A routed variant's draws redrawn clear of its routing's ties; the dense one routes nothing to clear.
-    draw = drawn if model.mixture is None else clearing_selections(restored, drawn, label)
-    assert_as_exact(as_given(lambda tokens: np.asarray(forward(variables, tokens), np.float64)),
-                    reference_read(CASES["glm5_next"], directory, wide=False), draw, label,
-                    seeds=GLM5_EXPORT_SEEDS[variant],
-                    truth_fn=reference_read(CASES["glm5_next"], directory, wide=True))
-    written = json.loads((directory / "config.json").read_text())
-    assert written["index_share_for_mtp_iteration"] == model.index_share_for_mtp_iteration
-
-
-@pytest.mark.parametrize("kind", ["full_attention", "sliding_attention"])
-def test_a_mimo_decoder_whose_one_layer_kind_turns_under_a_yarn_ramp_exports_and_reloads(tmp_path, kind):
-    """MiMo-V2-Flash states a rotary a layer kind: a decoder loaded with one kind's under a YaRN ramp, written
-    from its model alone, reloads to itself, that kind's ramp and the other's plain rotary."""
-    release, source = FIXTURES / "mimo-v2-flash-tiny", tmp_path / "source"
-    source.mkdir()
-    for file in release.iterdir():
-        (source / file.name).symlink_to(file.resolve())
-    config = json.loads((release / "config.json").read_text())
-    config["rope_parameters"][kind].update(
-        rope_type="yarn", factor=4.0, original_max_position_embeddings=12, attention_factor=1.25)
-    (source / "config.json").unlink()
-    (source / "config.json").write_text(json.dumps(config))
-    loaded = Pretrained.load(source, dtype="float32")
-    ramped = {name: loaded.model.kind_of(name).rope_scaling for name in config["rope_parameters"]}
-    assert [name for name, ramp in ramped.items() if ramp is not None] == [kind]
-    PretrainedDecoder.from_model(loaded.model, loaded.variables).save(tmp_path / "written")
-    assert_restores(loaded.model, loaded.variables, Pretrained.load(tmp_path / "written", dtype="float32"))

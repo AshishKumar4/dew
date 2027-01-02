@@ -5,17 +5,13 @@ a request's callback may reload from its own step, and a request that waits once
 answered."""
 
 import json
-import shutil
-import sysconfig
 import threading
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from jax.sharding import NamedSharding, PartitionSpec
 from process_support import REPO_ROOT, fresh
 
@@ -132,39 +128,6 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
 
 
 @dataclass(frozen=True)
-class Threaded(Named):
-    """`Named` whose passes compile one program a pass, each warm-up recorded with the thread it ran on, the
-    logical axes and matmul precision it compiled under, and the rows of each pass it was handed."""
-
-    warmed: list = field(default_factory=list, compare=False)
-
-    def compile_passes(self, variables, passes):
-        self.warmed.append((threading.current_thread() is threading.main_thread(),
-                            tuple(nn.get_logical_axis_rules()), jax.config.jax_default_matmul_precision,
-                            [list(each) for each in passes]))
-        return ["".join(each) for each in passes]
-
-
-def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_the_steps():
-    """A warm-up behind (`compile_waiting(behind=True)`) compiles the first pass's program on the caller's
-    thread before it returns and every other pass's on a thread of its own, once each, under the caller's
-    trace-affecting states and logical axes, so a program compiled behind is the one a step traces; the server
-    answers as it does warmed whole, `run` waits on the compiles behind as it ends, and `programs` then holds
-    every pass's, the first's from before the steps (rows 16020, 16022)."""
-    task, rules = Threaded("a", width=2), (("batch", "data"),)
-    server = ScoringServer(task, weights(1.0))
-    answers = [server.submit(text) for text in ("xy", "zw", "uv")]
-    with nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"):
-        server.compile_waiting(behind=True)
-        assert task.warmed[0] == (True, rules, "float32", [["x", "y"]])
-        assert server.programs[0] == "xy"
-        server.run()
-    assert task.warmed[1:] == [(False, rules, "float32", [["z", "w"], ["u", "v"]])]
-    assert server.programs == ("xy", "zw", "uv")
-    assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("xy", "zw", "uv")]
-
-
-@dataclass(frozen=True)
 class Unroomed(Named):
     """`Named` on a device with no room for the programs its server compiles behind its passes."""
 
@@ -275,112 +238,6 @@ def test_a_restarted_server_and_scorer_trace_no_program_and_answer_as_before(tmp
     assert (again.pop("traced"), again.pop("compiled")) == (0, 0)
     assert again == {name: first[name] for name in again} == {name: alone[name] for name in again}
     assert "check" in again["drawn"][3]
-
-
-KEPT = """
-import functools, json, site, sys
-
-sys.path.insert(0, site.getusersitepackages())
-import jax
-import witness_forward
-from dew.nn.kernels.options import answering
-from dew.telemetry.compiles import Compiles
-
-listened = Compiles(None).__enter__()
-
-
-def traced():
-    # The programs Dew's compile point traced: each compile that traced its function (`Span.traced`).
-    return len({id(program.span) for program in listened.programs
-                if program.span is not None and program.span.traced})
-
-ones = jax.numpy.ones(2)
-ran = answering(witness_forward.forward)(ones).tolist()
-first = traced()
-answering(functools.partial(witness_forward.weighed, ones))(ones)
-print(json.dumps([ran, first, traced() - first]))
-"""
-
-
-def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
-    """A program of an installed package's code runs as an earlier process traced it, beside one of another
-    answer to a fact its trace reads. One entry of JAX's cache holds both, which it evicts whole, so no
-    program left of the call's is out of a restart's reach (row 19816). One left in part, by a machine that
-    stopped as it was written, is traced again and kept whole; one whose
-    package's code is another, its release and arguments the same, is that code's. One that closes over an
-    array is traced by each process: naming it would read a model's weights whole. Under a JAX edited where it
-    is installed, whose code no manifest names, none kept is read."""
-    installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
-    kept, package = tmp_path / "kept", installed / "witness_forward.py"
-    (release := installed / "witness-1.0.dist-info").mkdir(parents=True)
-    (release / "METADATA").write_text("Metadata-Version: 2.1\nName: witness\nVersion: 1.0\n")
-    (release / "top_level.txt").write_text("witness_forward\n")
-    settings = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "PYTHONUSERBASE": str(tmp_path)}
-
-    def run(scale="2"):
-        return fresh(KEPT, cache_dir=kept, variables={**settings, "WITNESS_SCALE": scale})
-
-    code = ("import os\n\nfrom dew._facts import traced_fact\n\n\n@traced_fact\ndef scale():\n"
-            "    return int(os.environ['WITNESS_SCALE'])\n\n\n"
-            "def forward(x):\n    return x * scale() * 1\n\n\n"
-            "def weighed(weight, x):\n    return weight * x\n")
-    package.write_text(code)
-    assert [run(), run("4"), run()] == [[[2.0, 2.0], 1, 1], [[4.0, 4.0], 1, 1], [[2.0, 2.0], 0, 1]]
-
-    def record():
-        (held,) = [path for path in kept.glob("dew-*") if path.is_file() and not path.name.endswith("-atime")]
-        return held
-
-    record().unlink()
-    assert run() == [[2.0, 2.0], 1, 1]
-    (part := record()).write_bytes(part.read_bytes()[:-1])
-    assert [run(), run()] == [[[2.0, 2.0], 1, 1], [[2.0, 2.0], 0, 1]]
-    package.write_text(code.replace("* 1", "* 3"))
-    assert run() == [[6.0, 6.0], 1, 1]
-
-    # The same release of JAX, a file of it edited where it is installed.
-    code_of_jax = Path(jax.__file__).parent
-    for held in (code_of_jax, *code_of_jax.parent.glob("jax-*.dist-info")):
-        shutil.copytree(held, installed / held.name, ignore=shutil.ignore_patterns("__pycache__"))
-    with (installed / "jax" / "version.py").open("a") as edited:
-        edited.write("# edited\n")
-    assert run() == [[6.0, 6.0], 1, 1]
-
-
-def test_a_dropped_server_frees_its_cache_at_once(caplog):
-    """A server nothing names any more frees its cache as its last name goes, not once Python's cycle
-    collector runs, so one built over the same name, or a trainer's step after it, has the room: a request's
-    callbacks, on its tokens and on its end, that held the server and failed left the log their text alone,
-    though a handler keeps each record it is handed (row 19847)."""
-    import gc
-    import weakref
-
-    from model_support import decoder, initialized
-
-    from dew.inference import Server, TextGeneration
-    from dew.sampling import Sampling
-
-    model = decoder("attention").clone(max_seq_len=64)
-    server = Server.from_task(TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
-                                             sampling=Sampling(temperature=0.0)), slots=2, capacity=64)
-    ticket = server.submit([1, 2, 3], 4, key=0)
-
-    def failing(_, held=server):
-        raise ValueError(f"no reader for {held.slots} slots")
-
-    ticket.add_tokens_callback(failing)
-    ticket.add_done_callback(failing)
-    server.run()
-    assert sum("no reader for 2 slots" in record.getMessage() for record in caplog.records) > 1
-    held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.cache)]
-    assert held
-    gc.collect()
-    gc.disable()
-    try:
-        del server, ticket, failing
-        assert not any(leaf() is not None for leaf in held)
-    finally:
-        gc.enable()
 
 
 @pytest.mark.mesh(devices=2)

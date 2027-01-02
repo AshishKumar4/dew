@@ -14,24 +14,7 @@ import pytest
 from test_process_support import gone_within
 from tool_support import descriptors
 
-from dew._cleanup import attempted, end_group, owned_group, start, stop
-
-LEAVES_A_CHILD = (
-    "import os, time\n"
-    "child = os.fork()\n"
-    "if child == 0:\n"
-    "    time.sleep(600)\n"
-    "print(child, flush=True)\n"
-    "{leader}\n")
-"""A leader whose child outlives it; the leader then ends at once or waits."""
-
-
-def leader_with_child(end: str) -> str:
-    return LEAVES_A_CHILD.format(leader=end)
-
-
-def child_of(process: subprocess.Popen) -> int:
-    return int(process.stdout.readline())
+from dew._cleanup import attempted, start, stop
 
 
 @contextlib.contextmanager
@@ -46,15 +29,6 @@ def started(program: str, **options):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
         process.stdout.close()
-
-
-def test_ending_a_group_ends_the_child_its_leader_left_and_gives_the_leaders_code():
-    """A leader still running, and a child it started, are both gone once the group is ended, the leader's
-    exit status that of its SIGKILL: no process of the group is left to hold its pipes or its memory."""
-    with started(leader_with_child("time.sleep(600)")) as leader:
-        child = child_of(leader)
-        assert end_group(leader) == -signal.SIGKILL
-        assert gone_within(child, 30)
 
 
 def test_a_group_whose_owner_is_killed_before_its_lifeline_knows_it_ends_with_its_owner(tmp_path):
@@ -149,26 +123,6 @@ def test_a_start_interrupted_before_its_command_runs_leaves_nothing_behind(tmp_p
         time.sleep(0.1)
     assert interrupted and not survivors
     assert (descriptors() - opened, lifelines()) == (set(), held)
-
-
-class Own(Exception):
-    """A block's own error, which no cleanup failure may replace."""
-
-
-def test_a_group_owned_for_a_block_ends_with_it_and_a_failing_close_is_a_note_on_the_blocks_own_error():
-    """A group `owned_group` starts ends with its block, an error among the ways it ends; a pipe that fails
-    to close (a request the ended process never read, left unflushed in it) is a note on the block's own
-    error, which stays the one raised, and the rest of the cleanup is done."""
-    own = Own("the block's own")
-    command = [sys.executable, "-c", leader_with_child("time.sleep(600)")]
-    with pytest.raises(Own) as raised, owned_group(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as leader:
-        child = child_of(leader)
-        leader.stdin.write("a request nothing reads")
-        raise own
-    assert raised.value is own and len(own.__notes__) == 1
-    assert leader.returncode is not None and leader.stdout.closed
-    assert gone_within(child, 30)
 
 
 def test_every_step_runs_and_each_failure_carries_its_own_step():

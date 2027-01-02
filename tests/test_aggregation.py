@@ -53,5 +53,3 @@ def test_an_agent_trained_to_imitate_labels_learns_the_labels_not_the_actions_ta
 
     assert imitation(final, LABEL) < imitation(initial, LABEL)
     assert imitation(final, LABEL) < imitation(final, "action")
-
-
