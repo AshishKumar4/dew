@@ -1941,6 +1941,8 @@ class VLLMGenerateServer(_RequestServer):
         cache's. A replica started without vLLM's RL routes (`VLLM_SERVER_DEV_MODE=1`) has none to release it
         by: it is told once, which is logged, and its own eviction ends each session there."""
         named = _session(session_id)
+        if not self._releasing:
+            return
 
         def close(root: str) -> None:
             _post(root, "/close_session", {"session_id": named}, self._timeout, reports=True)
