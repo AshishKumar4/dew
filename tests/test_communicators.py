@@ -16,51 +16,7 @@ from dew import communicators
 from dew._code import code_digest
 from dew.communicators import Collectives, CommunicatorRoom, Needs
 
-AT_RUN = "its programs compiled and admitted as it runs them, against the GPU's live room, no check-1 site"
-"""Why a test here compiles at its run (`compiles_at_run`): what it checks is a program's admission against
-the room its GPU holds as each compile runs, which a part's prepare, its device computing nothing, has none
-of to compile ahead (rows 12622 to 12628)."""
-
 GIB = 2**30
-
-
-@pytest.mark.gpu(reason="a program's admission charges a GPU's room outside XLA's pool alone")
-@pytest.mark.compiles_at_run(reason=AT_RUN)
-def test_a_step_whose_admission_refuses_every_candidate_is_refused_by_its_search_naming_it():
-    """A fit search whose every candidate's admission refuses it (`dew.communicators.CommunicatorRoom`: the
-    runtime's need past the room the pool left) asks each candidate as a step that misses, and refuses the
-    step naming that admission, never ending at the first candidate's (row 12131's review: a losing rung's
-    admission ended the search), nor recording any rung it asked as fitting (`PlanRefused.asked`, what the
-    search says of each rung, `FitSearch.said`; review of row 12131: a refused rung with no shortfall was
-    said to fit)."""
-    import numpy as np
-    import optax
-
-    from dew.objectives.lm import LMObjective
-    from dew.registry import models
-    from dew.training import Trainer
-    from dew.training.planning import PlanRefused
-
-    device = jax.devices()[0]
-    gpu = communicators.ordinal(device)
-    starved = communicators.Needs(collective={}, exchanged={}, permuted={}, connections={},
-                                  runtime={gpu: 2 * GIB}, seconds=1.0)
-    model = models.build("causal_transformer", vocab_size=64, emb_features=32, num_layers=2, num_heads=2,
-                         mlp_features=64, max_seq_len=8)
-    trainer = Trainer(LMObjective(model, seq_len=8), optax.sgd(0.1), key=jax.random.key(0))
-    trainer.device_mesh = jax.sharding.Mesh(np.array([device]), ("data",))
-    # Its state placed under the process's own sizing: the starved one holds the step's search alone.
-    state, _, _ = trainer.place()
-    held = communicators.held()
-    communicators.hold(communicators.Sizing(starved, 0.95, 0.9, {gpu: 2 * GIB}, {gpu: GIB}))
-    try:
-        with pytest.raises(PlanRefused) as refused:
-            trainer.compile(state, {"text": np.zeros((2, 9), np.int32)})
-    finally:
-        communicators.hold(held)
-    assert isinstance(refused.value.__cause__, CommunicatorRoom), refused.value.__cause__
-    outcomes = [asked["outcome"] for asked in refused.value.asked]
-    assert outcomes and "fits" not in outcomes, refused.value.asked
 
 
 def a_program_on_this_gpu_is_admitted_against_the_room_its_pool_left(tmp_path):

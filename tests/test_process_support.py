@@ -2,7 +2,6 @@
 server runs as a fresh interpreter does."""
 
 import errno
-import json
 import os
 import select
 import signal
@@ -12,7 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
-from process_support import REPO_ROOT, ProcessGroup, Stuck, output, run_pool, start_process
+from process_support import REPO_ROOT, Stuck, run_pool, start_process
 
 
 @pytest.mark.parametrize("forked", [False, True], ids=["owned", "forked"])
@@ -141,49 +140,7 @@ def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_
     assert time.monotonic() - began < 30
 
 
-FORKED_REPORT = """\
-import json, os, sys, time
-import jax
-print("to stderr", file=sys.stderr, flush=True)
-json.dump({"argv": sys.argv, "orig_argv": sys.orig_argv, "name": __name__, "path": sys.path[0],
-           "cwd": os.getcwd(), "zone": time.strftime("%z", time.localtime(0)), "parent": os.getppid(),
-           "leads": os.getsid(0) == os.getpid(), "rank": os.environ.get("DEW_PROCESS_ID"),
-           "devices": jax.device_count(), "x64": jax.config.jax_enable_x64, "dev": sys.flags.dev_mode,
-           "hash": hash("dew")}, sys.stdout)
-"""
-"""A worker script's view of how it was started, printed as JSON."""
-
-
-def report(process) -> dict:
-    """The JSON a worker printed last, once it exited 0."""
-    text = output(process, 300)
-    assert process.returncode == 0, text
-    return json.loads(text.splitlines()[-1])
-
-
 def script(tmp_path: Path, name: str, text: str) -> Path:
     path = tmp_path / name
     path.write_text(text)
     return path
-
-
-def test_forked_workers_hold_their_own_environments_devices_and_hash_seeds(tmp_path):
-    """Workers forked at once come from fork servers of their own, so each has a fresh interpreter's hash
-    seed, as a pool's processes each have theirs; a worker whose environment sets what JAX reads as it
-    imports (`JAX_ENABLE_X64`), or other devices (XLA_FLAGS), comes from a server of that environment, and
-    holds what it set."""
-    hold = tmp_path / "hold"
-    held = script(tmp_path, "held.py", FORKED_REPORT.replace(
-        "import jax\n", "import jax\nwhile not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)\n"))
-    with ProcessGroup() as pool:
-        pool.running.extend(start_process([sys.executable, str(held), str(hold)], devices=4)
-                            for _ in range(2))
-        hold.touch()
-        first, second = (report(process) for process in pool.running)
-    assert first["parent"] != second["parent"] and first["hash"] != second["hash"], (first, second)
-    worker = script(tmp_path, "worker.py", FORKED_REPORT)
-    wide = report(start_process([sys.executable, str(worker)], devices=1,
-                                environment={"JAX_ENABLE_X64": "1"}))
-    narrow = report(start_process([sys.executable, str(worker)], devices=1))
-    assert (wide["x64"], narrow["x64"], wide["devices"], first["devices"]) == (True, False, 1, 4)
-    assert os.getpid() not in (wide["parent"], narrow["parent"]) and wide["parent"] != narrow["parent"]

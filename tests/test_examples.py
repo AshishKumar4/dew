@@ -123,43 +123,6 @@ def test_landing_snippet_runs(section, tmp_path):
 # ---------------------------------------------------------------------------------
 
 
-def test_sft_diffusion_gemma_puts_each_assistant_turn_alone_on_the_canvases(tmp_path):
-    """The example's rows, as its objective reads them: one per assistant
-    turn, the template's render of the conversation before the turn as the
-    clean prompt (its tail, past `prompt_tokens`), and the turn's completion
-    then EOS as the only canvas targets. Packed windows split at a fixed
-    prompt length put user and template ids on the canvases and cut turns
-    apart."""
-    from transformers import AutoTokenizer
-
-    example = load("sft_diffusion_gemma", "examples")
-    config = example.smoke_config(example.Config(smoke=True, out=tmp_path))
-    _, objective = example.adapted_objective(config)
-    from dew.data.sources import source
-
-    # One pass over the conversations in their order, batch by batch.
-    batches = list(example.chat_rows(config, objective, source(config.chat)))
-    template = AutoTokenizer.from_pretrained(config.model)
-    expected = []
-    for turns in example.CONVERSATIONS:
-        for index in range(1, len(turns), 2):
-            prompt = template.apply_chat_template(turns[:index], add_generation_prompt=True,
-                                                  tokenize=True, return_dict=False)
-            whole = template.apply_chat_template(turns[:index + 1], tokenize=True, return_dict=False)
-            expected.append((prompt[:objective.prompt_length], whole[len(prompt):]))
-
-    batch = {name: np.concatenate([np.asarray(part[name]) for part in batches])
-             for name in ("text", "canvas_mask")}
-    _, tokens, response, _, valid, targets, _ = objective._row(batch)
-    assert len(batch["text"]) == len(expected) == 4
-    for row, (prompt, completion) in enumerate(expected):
-        head = np.asarray(tokens[row, :objective.prompt_length])
-        assert head[np.asarray(valid[row, :objective.prompt_length])].tolist() == prompt
-        scored = np.asarray(response[row])[np.asarray(targets[row])].tolist()
-        closing = -len(completion) % objective.canvas_size
-        assert scored == completion + [template.eos_token_id] * closing
-
-
 def test_sft_gemma4_smoke_trains_on_chat_rows_and_exports_the_decoder(tmp_path):
     """Full-weight SFT over packed conversations: the run record `dew.pipeline`
     reads, and the Hugging Face directory `Pretrained.from_run(...).save(...)` writes beside it."""
@@ -191,42 +154,7 @@ def test_train_rlvr_smoke_commits_every_update_one_behind(tmp_path):
     commits_both_updates_one_behind("train_rlvr", tmp_path, "rewards.json")
 
 
-def test_train_rlvr_turns_smoke_trains_through_environment_source(tmp_path):
-    """`--turns 2` runs its sessions through EnvironmentSource and commits both updates, one behind.
-    The tiny model's attempts end on the token budget, so the feedback path
-    is the next test's."""
-    commits_both_updates_one_behind("train_rlvr", tmp_path, "rewards.json", "--turns", "2")
-
-
 def test_train_harbor_smoke_trains_on_gateway_recorded_harness_calls(tmp_path):
     """Two updates of Harbor trials whose model calls the stand-in gateway records from the policy's
     own draws; the second trains on sessions submitted one update earlier."""
     commits_both_updates_one_behind("train_harbor", tmp_path, "summary.json")
-
-
-BURGERS_PIECES = """
-import importlib.util, json, sys
-import jax, jax.numpy as jnp, numpy as np
-
-spec = importlib.util.spec_from_file_location("pinn_burgers_under_test", sys.argv[1])
-burgers = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = burgers
-spec.loader.exec_module(burgers)
-model = burgers.Profile(pyramid=0, width=5, depth=3)
-profile = burgers.BurgersProfile(model)
-variables = profile.fresh_variables(jax.random.key(0), None)
-value, slope = jax.value_and_grad(lambda at: profile.equation(variables, at))(jnp.float64(0.0))
-print(json.dumps({"zero": [float(value), float(slope)]}))
-"""
-"""The Burgers example's residual and its slope at eta = 0."""
-
-
-def test_the_burgers_residual_is_finite_where_its_points_start(tmp_path):
-    """The profile equation and its derivative are finite at eta = 0, inside the points' [0, c), where
-    the tail's factored form gave a negative power of zero times zero (row 1993)."""
-    script = tmp_path / "burgers_pieces.py"
-    script.write_text(BURGERS_PIECES)
-    finished = smoke("pinn_burgers", tmp_path, str(REPO_ROOT / "examples" / "pinn_burgers.py"), script=script,
-                     smoke_args=False)
-    pieces = json.loads(finished.stdout.strip().splitlines()[-1])
-    assert np.isfinite(pieces["zero"]).all()

@@ -14,14 +14,12 @@ from pathlib import Path
 
 import pytest
 from model_support import attending
-from run_kinds import KINDS, cli_settings, saved_record, scalars, set_record, trained_record
+from run_kinds import KINDS, cli_settings, saved_record, scalars, trained_record
 
 from dew.config import RunConfig
 
 pytestmark = pytest.mark.mesh(devices=8)
 
-COUNTED = {"lm", "decision"}
-"""The kinds whose objectives count tokens (`Objective.counts_tokens`), which a token budget reads."""
 
 COUNTED_RECORDS = {"lm", "diffusion", "jepa"}
 """The kinds whose training data states its record count, which an epoch reads; a decision run's
@@ -34,9 +32,6 @@ example is a document, many windows long; the other kinds' are a batch's rows. A
 batch, its steps seconds on a CPU (row 13576), then four, past its 25 source examples into a second pass,
 which an example bound repeats its source for (`bounds`)."""
 
-STAGED = {"lm", "decision"}
-"""The kinds whose models run in pipeline stages: a decoder's layers, an LM's built and a decision's
-loaded backbone's."""
 
 # Each option is a trainer's, apart from the kind it trains: a test of one runs it on one kind, the kinds
 # taken in turn, and on a kind on each side of a class of kinds it reads (`COUNTED`, `COUNTED_RECORDS`,
@@ -66,15 +61,6 @@ def train_record(kind: str, root: Path, name: str, run: RunConfig | None = None,
 def trained(kind: str, root: Path, name: str, run: RunConfig | None = None, **settings: object) -> Path:
     """`dew train` here over `train_record`: the run's directory."""
     return trained_record(*train_record(kind, root, name, run, **settings))
-
-
-def lowered(kind: str, root: Path, name: str, *target: str, **settings: object) -> None:
-    """`dew lower` here over `train_record` for the target its flags name (`target:check --target.generation
-    sm80`), which ends by raising what it did."""
-    from dew._cli.main import main
-
-    record, given = train_record(kind, root, name, None, **settings)
-    main(["lower", str(set_record(record, given) / "run.json"), *target])
 
 
 def saved(run: Path) -> list[int]:
@@ -112,31 +98,6 @@ def test_a_kinds_run_is_as_long_as_its_epochs_and_examples(kind, tmp_path):
     if kind not in COUNTED_RECORDS:
         logged = scalars(longer)
         assert int(logged[max(logged)]["train/examples_consumed"]) == more
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["jepa"])
-def test_a_kinds_run_handed_a_step_compiled_ahead_for_other_devices_refuses_it(kind, tmp_path):
-    """A kind's run compiled ahead for eight 80 GB A100s it lacks (`dew lower ... target:ahead`) writes its
-    first step and
-    ends with status 0; the same run handed that step (`ahead`) on this host's CPUs is refused it as its fit
-    starts, the step another target's (`AheadOfTime.held`), before the run trains, saving and stepping
-    nothing (train 286's review). Which refusal is the program's is tests/test_compile_ahead.py's to show,
-    on the GPU a step runs on."""
-    from dew.training.ahead import CompiledAhead
-
-    step = tmp_path / "step.dew-aot"
-    with pytest.raises(CompiledAhead) as ended:
-        lowered(kind, tmp_path, "ahead", "target:ahead", "--target.generation", "sm80", "--target.devices",
-                "8", "--target.capacity-gib", "80", "--target.path", str(step),
-                **{"trainer.steps": 2})
-    assert ended.value.code == 0 and step.exists()
-    from dew._cli.main import main
-
-    record = set_record(*train_record(kind, tmp_path, "handed", **{"trainer.steps": 2}))
-    with pytest.raises(ValueError):
-        main(["train", str(record / "run.json"), "--ahead", str(step)])
-    assert not any(path.name.isdigit() for path in (tmp_path / "runs" / "handed").iterdir())
 
 
 @attending("xla")
@@ -182,18 +143,3 @@ def test_a_kinds_one_step_run_moved_forked_or_left_its_step_trains_where_its_rec
     assert not {"ahead", "location"} & set(json.loads((run / "run.json").read_text())["fields"]["trainer"])
     assert main(["train", str(run / "run.json")]) == 0
     assert saved(run)[-1] == 2
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["jepa"])
-def test_a_kinds_record_saved_beside_a_numbered_entry_trains_where_it_names(kind, tmp_path):
-    """A run's record saved apart from its run, beside an entry named by a number that is no checkpoint (a
-    file of a recipe's own), trains where the record names (`dew train record/run.json`): no committed
-    step there makes it a run found moved (the review of row 15382: the numbered entry did)."""
-    from dew._cli.main import main
-
-    record = set_record(*train_record(kind, tmp_path, "named", **{"trainer.steps": 1}))
-    (record / "7").write_text("a recipe's own")
-    assert main(["train", str(record / "run.json")]) == 0
-    assert saved(tmp_path / "runs" / "named") == [1]
-

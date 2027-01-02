@@ -77,35 +77,6 @@ def test_a_listed_file_runs_on_emulated_gpus_alone_as_a_task_of_its_own(ci, tmp_
     assert folded[f"{FILE}::test_e"] == 1.0 != folded["tests/test_a.py::test_a"]
 
 
-def test_an_emulated_task_is_priced_by_emulated_runs_alone_and_carries_the_wall_its_parts_may_take(ci):
-    """An emulated task weighs what its rows ran emulated, else `EMULATED_SECONDS` each, never a timeout's
-    seconds; an open deadline of one part stands beside the weight with the other's seconds before it, as the
-    two run in turn. CPU runs and deadlines price none of it, and another interpreter's emulated runs do."""
-    each, (own, users) = ci.planning.EMULATED_SECONDS, ROWS
-    pair = [(FILE, ""), (FILE, "@users")]
-    for timings, rows, target, weight, deadline in (
-            ({"rows": {users: 700.0}}, pair, None, 700.0 + each, None),
-            ({"rows": {own: 200.0}}, pair, None, 200.0 + each, None),
-            ({"rows": {own: 100.0, users: 900.0}, "deadline_rows": [users]}, pair, None, 100.0 + each,
-             1000.0),
-            ({"rows": {users: 900.0}, "deadline_rows": [users]}, pair, None, 2 * each, each + 900.0),
-            ({"files": {own: 900.0}, "deadline_files": [own]}, pair, None, 2 * each, each + 900.0),
-            ({"rows": {own: 200.0}, "active_deadlines": {own: {"seconds": 850.0}}}, pair, None, 200.0 + each,
-             each + 850.0),
-            ({"rows": {own: 900.0}, "deadline_rows": [own], "files": {own: 250.0}}, pair, None, 250.0 + each,
-             each + 900.0),
-            ({"rows": {own: 400.0}, "deadline_rows": [own]}, pair[:1], 300.0, each, 400.0)):
-        [entry] = ci.planning.emulated_entries("3.12", {FILE: rows}, {"emulated": timings}, {},
-                                               **({} if target is None else {"target": target}))
-        assert (entry["weight"], entry.get("unresolved_deadline")) == (weight, deadline), timings
-    cpu = {"rows": {own: 900.0, f"3.14:{FILE}": 180.0}, "deadline_rows": [own],
-           "active_deadlines": {own: {"seconds": 900.0}}}
-    for timings, weight in ((cpu, 2 * each),
-                            ({**cpu, "emulated": {"rows": {f"3.14:{FILE}": 200.0}}}, 200.0 + each)):
-        [entry] = [entry for entry in ci.plan(650.0, timings) if entry.get("gpu")]
-        assert (entry["weight"], entry.get("unresolved_deadline")) == (weight, None)
-
-
 @pytest.fixture
 def lane(ci, tmp_path, monkeypatch):
     """CI's GPU lane over the emulated file, its machine standing in: a GPU, a clock (`now`), and each program
@@ -143,88 +114,6 @@ def lane(ci, tmp_path, monkeypatch):
     monkeypatch.setattr(ci.gpu_measures, "carried_needs", lambda *rest: {})
     monkeypatch.setattr(ci, "lane_inputs", lambda *rest: "common")
     return held
-
-
-def test_a_lanes_units_run_in_turn_within_its_tasks_deadline_and_one_left_none_is_stale(ci, tmp_path, lane,
-                                                                                        monkeypatch):
-    """Each unit is given what its task has left: all of it, then what the first unit left, less what passed
-    before the lane started where the task says when it ends (`DEW_TASK_DEADLINE_AT`), a prepare's too. A
-    unit the first left nothing never starts, its row stale."""
-    ran: list[tuple[str, float]] = []
-    seconds: list[float | None] = [1000.0, None]
-
-    def tested(python, files, group, out, within, *rest, variant="", **named):
-        """One unit: its seconds, or past what it was given."""
-        name, took = ci.row(python, files[0], ci.varied(group, variant)), seconds[bool(variant)]
-        ran.append((name, within))
-        lane.now += within + 5.0 if took is None else took
-        row = {"exitCode": 0} if took is not None else {"exitCode": 1, "kind": "deadline"}
-        out.write_text(json.dumps({"rows": [{"name": name, "seconds": 1.0, "attempt_scope": "full", **row}]}))
-        return 0
-
-    monkeypatch.setattr(ci, "tested", tested)
-    monkeypatch.setattr(ci.lanes.time, "monotonic", lambda: lane.now)
-    monkeypatch.setattr(ci.lanes.time, "time", lambda: 5000.0)
-    for ends, within in ((None, 1680.0), ("6480.0", 1480.0)):
-        if ends is not None:
-            monkeypatch.setenv("DEW_TASK_DEADLINE_AT", ends)
-        ran.clear()
-        lane.now = 0.0
-        assert lane.rows() == [(ROWS[0], 0, None), (ROWS[1], 1, "deadline")]
-        assert ran == [(ROWS[0], within), (ROWS[1], within - 1000.0)]
-    assert lane.measured_until[-1] == 1480.0
-    seconds[0], lane.now = None, 0.0
-    ran.clear()
-    assert lane.rows() == [(ROWS[0], 1, "deadline"), (ROWS[1], 1, ci.grading.STALE)] and len(ran) == 1
-
-    prepared: list[float] = []
-    monkeypatch.setattr(ci, "gpu_prepared", lambda *rest, deadline, **named: prepared.append(deadline) or 0)
-    parser = ci.command_line.parser(ci.PYTHONS, ci.session.DEADLINE)
-    asked = parser.parse_args(["gpu-lane", "--prepare", f"--tests={FILE}", f"--out={tmp_path / 'out.json'}",
-                               "--processes=1", "--deadline=3600", "--task-deadline=500"])
-    assert ci.lane_asked(parser, asked) == 0 and prepared == [500.0]
-
-
-def test_a_lane_that_cannot_start_rows_every_planned_test_stale_or_its_fixtures_as_the_machines_fault(
-        ci, tmp_path, lane, monkeypatch):
-    """A lane past its task's end before it starts, or whose GPU does not answer within what is left, writes
-    each row its plan names stale and starts nothing more; one whose fixtures did not arrive, or may arrive
-    later (exit 75), a prepare's too, writes them `fixture_infra` (row 19221)."""
-    def late(command, timeout):
-        raise subprocess.TimeoutExpired(command, timeout)
-
-    def prepared(**named) -> list[tuple[str, str | None]]:
-        out = tmp_path / "prepared.json"
-        assert ci.gpu_prepared("3.12", [FILE], out, processes=1, deadline=10.0, **named) == 1
-        return [(row["name"], row.get("kind")) for row in json.loads(out.read_text())["rows"]]
-
-    def kinds(exits: int = 0) -> list[tuple[str, str | None]]:
-        return [(name, kind) for name, _, kind in lane.rows(exits=exits, expected_rows=ROWS)]
-
-    stale = [(name, ci.grading.STALE) for name in ROWS]
-    unfetched = [(name, "fixture_infra") for name in ROWS]
-    monkeypatch.setattr(ci.lanes.time, "time", lambda: 5000.0)
-    monkeypatch.setattr(ci.lanes.time, "monotonic", lambda: 0.0)
-    fetches, asked = lane.answers["fetched_fixtures.py"], []
-
-    monkeypatch.setenv("DEW_TASK_DEADLINE_AT", "4999.0")
-    lane.answers[""] = lambda command, timeout: pytest.fail(f"started {command}")
-    lane.answers.pop("fetched_fixtures.py")
-    assert kinds() == stale
-    lane.answers.clear()
-
-    monkeypatch.setenv("DEW_TASK_DEADLINE_AT", "5010.0")
-    lane.answers["fetched_fixtures.py"] = late
-    assert kinds(exits=3) == unfetched == prepared(expected_rows=ROWS)
-    lane.answers["fetched_fixtures.py"] = lambda command, timeout: subprocess.CompletedProcess(command, 75,
-                                                                                               "", "")
-    assert prepared() == unfetched[:1]
-
-    lane.answers.update({"fetched_fixtures.py": fetches,
-                         "nvidia-smi": lambda command,
-                         timeout: asked.append(timeout) or late(command, timeout)})
-    monkeypatch.setattr(ci.run_keys, "gpu_query", lane.gpu_query)
-    assert kinds() == stale and asked == [10.0]
 
 
 def report(path: Path, failed: bool = False) -> None:

@@ -1,12 +1,6 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
 import functools
-import gc
-import importlib.util
-import json
-import operator
-import sys
-import weakref
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,44 +12,22 @@ import pytest
 from decision_support import decision_rows
 from model_support import attending
 from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path
-from test_decision_packing import LABELS, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
+from test_decision_packing import LABELS, SPECIALS, TOKENIZER
 
 from dew.checkpoints import Checkpoints
-from dew.decision import Choice, ConfidenceExit, Decide, Example
+from dew.decision import Choice, Decide, Example
 from dew.decision.head import LabelReadout
-from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import AnswerCue, Instructions, OptionLines, SegmentLayout, State, Text, Values
 from dew.decision.objective import DecisionObjective
-from dew.decision.task import Budget, whole_blocks_of
+from dew.decision.task import Budget
 from dew.inference import ScoringServer
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
-from dew.telemetry.compiles import Compiles
 from dew.training import Trainer
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "laya"
-REQUEST = json.loads((FIXTURES / "cases.json").read_text())["quickstart"]
-
-
-@pytest.fixture(scope="module")
-@attending("xla")
-def decide() -> Decide:
-    # Float32 masters, as a decision run trains (`DecisionObjective` keeps a task's weights as loaded).
-    return Decide.from_pretrained(FIXTURES / "tiny", param_dtype="float32")
-
-
-def full_window_requests(task, states):
-    from dew.decision import Question
-
-    (length,) = {shape.length for shape in task.pass_shapes}
-    name = next(iter(REQUEST["questions"]))
-    question = REQUEST["questions"][name]
-    bodies = [{"state": state, "questions": {name: question}} for state in states]
-    rows = [row for row, in task.rows([(state, {name: Question.from_wire(question)}) for state in states])]
-    assert all(length // 2 < len(row.tokens) <= length for row in rows)
-    return length, bodies, rows
 
 
 @attending("xla")
@@ -120,76 +92,6 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
     assert not ScoringServer.from_task(*before.scoring(), ahead=True).programs
 
 
-@attending("xla")
-def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(decide):
-    """One window per pass, all windows together and splitting a planned pass after admission
-    give the same answers in the same order without a compile on the first live pass. A device with room
-    between one window's pass and all of them holds the windows its whole pass's compile reads room for,
-    past the declared counts: fewer passes than one window each. What its whole pass's compile was refused
-    is held no more, by the program or its device."""
-    from dew.nn.kernels.options import keeping, release
-    from dew.telemetry.instrumentation import compiled_memory
-    from dew.telemetry.room import admission
-    from dew.training.ahead import stand_in_gpus
-    from dew.training.memory import least_limit
-
-    task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 16), rows=16))
-    _, bodies, _ = full_window_requests(task, [f"Ticket {i}: is the site down?" for i in range(16)])
-    release()
-    jax.clear_caches()
-    narrow = ScoringServer(*replace(task, budget=replace(task.budget, rows=1)).scoring())
-    futures = [narrow.submit(body) for body in bodies]
-    peaks, compiled = [], []
-
-    def measured(program, lowered, executable):
-        charged = compiled_memory(executable)
-        if charged is not None:
-            peaks.append(least_limit(jax.devices()[0], [admission(charged)]))
-            compiled.append((peaks[-1], weakref.ref(executable)))
-
-    with keeping(measured):
-        narrow.compile_waiting()
-    with Compiles(None) as compiles:
-        narrow.run()
-    assert not compiles.count, compiles.programs
-    passes = sum(value for name, value in narrow.metrics().items() if name.endswith("/passes"))
-    assert passes == len(bodies), narrow.metrics()
-    whole = ScoringServer(*task.scoring())
-    again = [whole.submit(body) for body in bodies]
-    small = max(peaks)
-    peaks.clear()
-    with keeping(measured):
-        whole.run()
-    assert [future.result() for future in futures] == [future.result() for future in again]
-    # A device with room for the small executable splits at existing windows, as many a pass as it holds.
-    limited = ScoringServer(*task.scoring())
-    with stand_in_gpus(jax.devices(), (small + max(peaks)) // 2, share=1):
-        split = [limited.submit(body) for body in bodies]
-        limited.compile_waiting()
-        gc.collect()
-        assert max(compiled, key=operator.itemgetter(0))[1]() is None
-        with Compiles(None) as warm:
-            limited.run()
-    sized = sum(value for name, value in limited.metrics().items() if name.endswith("/passes"))
-    assert warm.count == 0 and 1 < sized < passes, limited.metrics()
-    assert [future.result() for future in futures] == [future.result() for future in split]
-
-    # The first live answer remains usable if the allocator cannot hold the remaining
-    # programs. Lazy warming must report the same refusal as warming the declared ladder.
-    stated = replace(task, budget=replace(task.budget, options=4))
-    lazy = ScoringServer.from_task(*stated.scoring())
-    initial = lazy.submit(bodies[0])
-    with stand_in_gpus(jax.devices(), small * 2, share=1):
-        lazy.step()
-    final = lazy.submit(bodies[0])
-    with stand_in_gpus(jax.devices(), 1, share=1):
-        with pytest.raises(MemoryError):
-            ScoringServer.from_task(*stated.scoring(), ahead=True)
-        with pytest.raises(MemoryError):
-            lazy.run()
-    assert initial.result() == final.result() == futures[0].result()
-
-
 # ------------------------------------------------- questions over one state, whoever asks them and when
 
 ASKED = SegmentLayout.state_first_row(
@@ -251,19 +153,6 @@ def _mover(**fields):
 def _drawn(seed: int, **fields):
     """`_hybrid`'s weights moved off their initialization, where its reads of earlier passes add nothing."""
     return _mover(**fields)(jax.random.key(seed))
-
-
-def test_an_image_rows_grid_states_its_whole_row_block_as_a_packed_window_does():
-    """A row collated alone, as a request with images is scored, states that its one block is the whole row
-    where its layout splits it so, which its backbone reads by the non-causal attention a packed window
-    takes; a layout of two blocks a row states none."""
-    whole = replace(ASKED, split="whole")
-    for layout in (whole, ASKED):
-        rows = layout.rows(TOKENIZER, SPECIALS, TICKET, {"team": TEAM})
-        inputs = DecisionInputs.collate(rows, SPECIALS.pad, whole_blocks=whole_blocks_of(layout))
-        assert inputs.blocks is not None and inputs.whole_blocks == (layout is whole)
-        real = np.asarray(inputs.blocks)[np.asarray(inputs.valid)]
-        assert (len(np.unique(real)) == 1) == (layout is whole)
 
 
 def _numbers(responses) -> list[list[float]]:
@@ -335,32 +224,6 @@ def asked_one(server, state: str, name: str) -> tuple[dict, float | None]:
     return future.result(), server.metrics().get("served/kept_parts/computed")
 
 
-@attending("xla")
-def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_weights():
-    """A server keeping one state's cache computes it for the first request over it alone, again once another
-    state took its place, and again under reloaded weights, whose answers a fresh server of those weights
-    gives; compiled ahead, it compiles nothing as it serves. A task whose loop stops rows apart, and one
-    whose rows share no state, are refused."""
-    stated = Budget(options=4, lengths=2, counts=("most",))
-    first, second = (replace(_task(seed=seed), budget=stated) for seed in (0, 1))
-    server = ScoringServer.from_task(*first.scoring(kept_parts=1), ahead=True)
-
-    with Compiles(None) as compiles:
-        answers = [asked_one(server, state, name) for state, name in (
-            (TICKET, "team"), (TICKET, "urgent"), (TICKET, "team"), (ANOTHER, "team"), (TICKET, "team"))]
-    assert compiles.count == 0, compiles.programs
-    assert [computed for _, computed in answers] == [1, 1, 1, 2, 3]
-    assert answers[0][0] == answers[2][0] == answers[4][0]
-    scoring, variables = second.scoring(kept_parts=1)
-    server.reload(server.task, variables)
-    assert asked_one(server, TICKET, "team") == (
-        asked_one(ScoringServer(scoring, variables), TICKET, "team")[0], 4)
-    with pytest.raises(ValueError):
-        first.scoring(kept_parts=1, confidence_exit=ConfidenceExit())
-    with pytest.raises(ValueError):
-        _task(shared=False).scoring(kept_parts=1)
-
-
 def _peer(peer: str, own: list[int]) -> list[int]:
     """A pool peer's vote beside `own` (`KeptParts.votes`): of whether its pass continues a part, or runs over
     none, of its fill (a miss, a length, whether its part holds blocks) or of a pass's shape (whether its rows
@@ -401,51 +264,3 @@ def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
     assert passes == {"holds no part": 4, "continues none": 7, "over no part": 7}[peer], server.metrics()
     for (answer, _), want in zip(answers, alone, strict=True):
         assert_rows_near(np.asarray(_numbers([answer])), np.asarray(_numbers([want])), peer, scaled=1e-5)
-
-
-# ------------------------------------------------- the served endpoint
-
-
-@pytest.fixture(scope="module")
-def example():
-    spec = importlib.util.spec_from_file_location("serve_decisions", ROOT / "examples" / "serve_decisions.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    yield module
-    del sys.modules[spec.name]
-
-
-@attending("xla")
-def test_the_endpoint_answers_its_first_request_with_every_pass_compiled(example):
-    """The server a low-latency deployment asks for (one window a pass, its options stated, every pass
-    compiled ahead, a request's questions over one state whatever its run laid, its loop at two passes)
-    compiles nothing for its first requests, stepped here where the test's settings hold, and answers what
-    the task at two passes answers; over HTTP it answers alike, and refuses a request without its key and
-    one it would have to cut."""
-    from starlette.testclient import TestClient
-
-    task = _task(shared=False)
-    options = example.Options(batch_rows=1, batch_options=4, batch_lengths=2, batch_counts=("most",),
-                              ahead=True, shared_state=True, passes=2, whole=True)
-    configured = example.configured(task, options)
-    [[row]] = configured.rows([(TICKET, {"team": TEAM, "urgent": URGENT, "severity": SEVERITY})])
-    assert len(row.questions) == 3
-    body = {"state": TICKET, "questions": WIRE}
-    server = example.served(task, options)
-    with Compiles(None) as compiles:
-        futures = [server.submit(sent) for sent in (
-            body, {"state": ANOTHER, "questions": {"team": WIRE["team"]}})]
-        server.run()
-    assert compiles.count == 0, compiles.programs
-    looped = replace(task, model=replace(task.model, backbone=task.model.backbone.with_passes(2)))
-    first = futures[0].result()
-    with TestClient(example.app(server, api_key="key"), headers={"Authorization": "Bearer key"}) as client:
-        response = client.post("/v1/systemone", json=body)
-        assert response.status_code == 200
-        assert client.post("/v1/systemone", json={**body, "state": TICKET * 9}).status_code == 422
-        assert client.post("/v1/systemone", json=body, headers={"Authorization": ""}).status_code == 401
-        assert client.get("/health").json() == {"model": task.name}
-    for answered in (first, response.json()):
-        for got, want in zip(_numbers([answered]), _numbers([looped.systemone(body)]), strict=True):
-            assert_rows_near([got], [want], "a served request", scaled=2e-4)

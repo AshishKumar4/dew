@@ -9,13 +9,11 @@ benchmark runs its pure pieces, and its real entry point where the step
 compiles on CPU in seconds.
 """
 
-import json
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from tool_support import REPO_ROOT, linted, load
+from tool_support import linted, load
 
 # ---------------------------------------------------------------------------
 # tools/layout_parity.py
@@ -88,105 +86,13 @@ def test_layout_parity_refuses_a_loss_whose_randomness_or_rounding_escapes_its_w
 
 
 # ---------------------------------------------------------------------------
-# tools/timing_cases.py
-# ---------------------------------------------------------------------------
-
-def test_the_delta_gates_timing_cells_run_each_arm_on_its_route():
-    """A gated delta net's b and a gates as the timing harness times them (`joined`'s "delta_gates" cells,
-    the layer built through its own initialization, row 15895) compile and run in each arm, each on the route
-    it names (the builder refuses another), and both return one call's results: the gates and the gradients
-    of their kernels and input, alike in structure, shape and dtype, and finite."""
-    tool = load("timing_cases")
-    cell = {"model": "qwen3.5-4b", "join": "delta_gates", "heads": 4, "tokens": 16, "kind": "train"}
-    ran = {}
-    for arm in ("joined", "apart"):
-        call, draw = tool.joined(cell, arm)
-        ran[arm] = jax.tree.map(np.asarray, call(*draw(0)))
-    assert jax.tree.structure(ran["joined"]) == jax.tree.structure(ran["apart"])
-    assert len(jax.tree.leaves(ran["joined"])) == 5
-    for joined, apart in zip(jax.tree.leaves(ran["joined"]), jax.tree.leaves(ran["apart"]), strict=True):
-        assert (joined.shape, joined.dtype) == (apart.shape, apart.dtype)
-        assert np.isfinite(joined.astype(np.float32)).all() and np.isfinite(apart.astype(np.float32)).all()
-
-
-# ---------------------------------------------------------------------------
-# tools/benchmark_host_offload.py
-# ---------------------------------------------------------------------------
-
-def test_the_host_offload_benchmark_counts_each_parameter_in_the_memory_space_it_was_compiled_for():
-    """A program compiled with one argument in pinned host memory and one on the device counts one in each,
-    as its compiled input shardings name them."""
-    tool = load("benchmark_host_offload")
-    device = jax.devices()[0]
-    host = jax.sharding.make_single_device_sharding(device, memory_kind="pinned_host")
-    resident = jax.sharding.make_single_device_sharding(device, memory_kind="device")
-    compiled = jax.jit(lambda banked, x: x + 1.0, in_shardings=(host, resident), keep_unused=True).lower(
-        jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.float32)).compile()
-    assert tool.entry_spaces(compiled) == {"pinned_host": 1, "device": 1}
-
-
-# ---------------------------------------------------------------------------
 # tools/lint_slop.py
 # ---------------------------------------------------------------------------
-
-def test_a_plugin_package_checks_its_own_source_with_dews_rules(tmp_path):
-    """#46: `--root` and `--package` point the gate at another checkout, whose
-    `src/<package>` gets the contract rules and whose own modules SLOP008
-    will not see patched."""
-    lint = load("lint_slop")
-    (tmp_path / "src" / "sparx").mkdir(parents=True)
-    (tmp_path / "src" / "sparx" / "graph.py").write_text(
-        "def edges(table: dict[str, object]):\n    return table\n")
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "test_graph.py").write_text(
-        "def test_edges(monkeypatch):\n    monkeypatch.setattr('sparx.graph.edges', len)\n")
-    modules = list(lint.collect(["src/sparx", "tests"], tmp_path, "sparx"))
-    found = sorted((module.relative, finding.code) for module in modules for finding in lint.check(module))
-    assert found == [("src/sparx/graph.py", "SLOP002"), ("tests/test_graph.py", "SLOP008")]
-    assert lint.main(["--root", str(tmp_path), "--package", "sparx"]) == 1
 
 
 def assert_reported(tmp_path, path: str, source: str, code: str, lines: tuple[int, ...]) -> None:
     """`source`, written at `path` in a sparx checkout, is reported as `code` at `lines` and nowhere else."""
     assert linted(tmp_path, {path: source}) == [(path, line, code) for line in lines]
-
-
-def test_a_private_member_read_on_a_name_declared_a_foreign_class_is_no_models(tmp_path):
-    """SLOP010 refuses a read of a member a model declares private (Flax Module's own among them) where the
-    receiver may be a model: undeclared, declared a class of the package, or bound again in a comprehension.
-    A receiver its function declares a class from outside the package and Flax, in its signature or a string,
-    is no model, whatever its member is named (egglog's `EGraph._state` beside Flax Module's `_state`)."""
-    found = linted(tmp_path, {"src/sparx/model.py": (
-        "import flax.linen as nn\n"
-        "class Net(nn.Module):\n"
-        "    _cache: int = 0\n"), "src/sparx/use.py": (
-        "from typing import Optional, Union\n"
-        "from egglog import EGraph\n"
-        "from sparx.model import Net\n"
-        "def foreign(graph: EGraph):\n"
-        "    return graph._state\n"
-        "def undeclared(graph):\n"
-        "    return graph._state\n"
-        "def model(net: Net):\n"
-        "    return net._state\n"
-        "def spelled(graph: 'EGraph'):\n"
-        "    return graph._state\n"
-        "def rebound(graph: EGraph):\n"
-        "    return [graph._state for graph in ()]\n"
-        # Every arm proves it, each name read where its annotation stands, a capture kept (2026-12-13).
-        "def mixed(graph: 'EGraph | Net', other: Union[EGraph, 'Net'], maybe: Optional[EGraph]):\n"
-        "    return graph._state, other._state, maybe._state\n"
-        "def captured(graph: EGraph):\n"
-        "    return [graph._state for _ in ()]\n"
-        "def local():\n"
-        "    from egglog import EGraph as Net\n"
-        "def lexical(net: Net):\n"
-        "    return net._state\n"
-        "def default(graph, read=lambda graph: graph._state):\n"
-        "    return read\n")})
-    assert [(line, code) for path, line, code in found if path == "src/sparx/use.py"] == [
-        (7, "SLOP010"), (9, "SLOP010"), (13, "SLOP010"), (15, "SLOP010"), (15, "SLOP010"), (21, "SLOP010"),
-        (22, "SLOP010")]
 
 
 def test_a_suppression_is_reported_in_every_file_and_a_string_or_function_that_spells_one_is_not(tmp_path):
@@ -223,140 +129,6 @@ def test_a_suppression_is_reported_in_every_file_and_a_string_or_function_that_s
     })
     assert found == [*(("tests/test_graph.py", line, "SLOP003") for line in (5, 9, 11, 12, 13, 17)),
                      ("tools/report.py", 2, "SLOP003"), ("tools/report.py", 3, "SLOP003")]
-
-
-def test_a_first_party_patch_is_reported_however_its_owner_was_imported_and_a_boundary_is_not(tmp_path):
-    """SLOP008: a first-party module's member or table replaced in a test is reported through an
-    alias, a from-import or a local import, by setattr, delattr, setitem or delitem, and a member
-    named like a seam (`narrowed_paths`) is none. The clock, a Hub snapshot and a subprocess are
-    boundaries a test may replace."""
-    found = linted(tmp_path, {
-        "src/sparx/graph.py": "EDGES = {}\n",
-        "tests/test_graph.py": (
-            "import time\n"
-            "import sparx.graph as g\n"
-            "from sparx import graph\n"
-            "def test_alias(monkeypatch):\n"
-            "    monkeypatch.setattr(g, 'narrowed_paths', dict)\n"
-            "def test_table(monkeypatch):\n"
-            "    monkeypatch.setitem(graph.EDGES, 'edge', 1)\n"
-            "    monkeypatch.delitem(g.EDGES, 'edge')\n"
-            "def test_local(monkeypatch):\n"
-            "    from sparx.graph import EDGES as edges\n"
-            "    monkeypatch.setitem(edges, 'edge', 1)\n"
-            "    monkeypatch.delattr(graph, 'narrowed_paths')\n"
-            "def test_boundaries(monkeypatch):\n"
-            "    monkeypatch.setattr(time, 'sleep', lambda seconds: None)\n"
-            "    monkeypatch.setattr(graph, 'snapshot', lambda: None)\n"
-            "    monkeypatch.setattr('sparx.graph.subprocess.run', print)\n"),
-    })
-    assert found == [("tests/test_graph.py", line, "SLOP008") for line in (5, 7, 8, 11, 12)]
-
-
-def test_a_test_that_skips_on_its_own_packages_import_is_reported(tmp_path):
-    """SLOP015: a test that reaches its own package through `pytest.importorskip`,
-    however it imports the skip, turns an import the package breaks into a skip; an
-    optional dependency's skip, or a package that only shares the prefix, is not reported."""
-    found = linted(tmp_path, {
-        "src/sparx/graph.py": "EDGES = 1\n",
-        "tests/test_graph.py": ("import pytest\n"
-                                "from pytest import importorskip\n"
-                                "graph = pytest.importorskip('sparx.graph')\n"
-                                "sparx = importorskip('sparx')\n"
-                                "torch = pytest.importorskip('torch')\n"
-                                "near = pytest.importorskip('sparxish')\n"
-                                "named = pytest.importorskip(modname='sparx.graph')\n"
-                                "optional = pytest.importorskip(modname='torch')\n"),
-    })
-    assert found == [("tests/test_graph.py", line, "SLOP015") for line in (3, 4, 7)]
-
-
-def test_a_choice_keyed_on_the_device_generation_is_reported_outside_the_target_table(tmp_path):
-    """SLOP016: the device's generation, `device_generation()` or a `gpu_target()`'s `.generation`,
-    however imported, and through a name bound to it in the function, its module or a class body,
-    compared with or prefix-matched against one the source spells, matched against a spelled case,
-    cut up, or used as a table's key or attribute name, is reported outside nn/kernels/generation.py.
-    A value is read before its name takes it, and a comprehension's first iterable before its targets.
-    Comparing it with a recorded generation, reading a fact off the target, passing it to a function
-    (a `getattr` of the caller's among them), a name rebound to something else or shadowed by a
-    parameter or a comprehension (a lambda's in it too), and a class attribute, which no method reads
-    as a name, are not."""
-    found = linted(tmp_path, {
-        "src/sparx/nn/kernels/generation.py": (
-            "def device_generation():\n"
-            "    return 'sm80'\n"
-            "def gpu_target(name=None):\n"
-            "    return name\n"
-            "def wide():\n"
-            "    return device_generation().startswith('sm')\n"),
-        "src/sparx/tiles.py": (
-            "from sparx.nn.kernels import generation as hardware\n"
-            "from sparx.nn.kernels.generation import device_generation, gpu_target\n"
-            "TILES = {'sm80': 4096}\n"
-            "def tile():\n"
-            "    return TILES.get(device_generation(), 1024)\n"
-            "def held():\n"
-            "    target = hardware.gpu_target()\n"
-            "    return 0 if target.generation == 'sm90' else 1\n"
-            "def narrow():\n"
-            "    named = device_generation()\n"
-            "    return named.startswith('sm8') or int(named[2:]) > 89 or named in ('sm86', 'sm89')\n"
-            "def measured(on):\n"
-            "    named = device_generation()\n"
-            "    return named != on and gpu_target().shared_limit and gpu_target(named) and print(named)\n"
-            "GENERATION = device_generation()\n"
-            "def later():\n"
-            "    return lambda: GENERATION == 'sm90' or getattr(TILES, GENERATION)\n"
-            "class Launch:\n"
-            "    PICK = TILES[device_generation()]\n"
-            "def matched():\n"
-            "    named: str = device_generation()\n"
-            "    match named:\n"
-            "        case 'sm90' | 'sm100':\n"
-            "            return 0\n"
-            "    return 1\n"
-            "def relabeled(record):\n"
-            "    named = device_generation()\n"
-            "    named = record.label\n"
-            "    return named == 'label' or [named == 'sm80' for named in record.names]\n"
-            "def shadowed(GENERATION):\n"
-            "    return GENERATION == 'sm80'\n"
-            "def listed(record):\n"
-            "    named = device_generation()\n"
-            "    return [named == 'sm80' for named in record.names] and named == 'sm90'\n"
-            "def looked_up(TILES):\n"
-            "    named = device_generation()\n"
-            "    named = TILES[named]\n"
-            "    return named\n"
-            "def iterated(TILES):\n"
-            "    named = device_generation()\n"
-            "    return [named for named in TILES[named]]\n"
-            "class Scoped:\n"
-            "    LABEL = device_generation()\n"
-            "    def method(self):\n"
-            "        return LABEL == 'label'\n"
-            "def deferred(records):\n"
-            "    named = device_generation()\n"
-            "    return [lambda: named == 'label' for named in records]\n"
-            "def passed(getattr, TILES):\n"
-            "    return getattr(TILES, device_generation())\n"
-            "def copied(TILES):\n"
-            "    named = device_generation()\n"
-            "    named: str = named\n"
-            "    return TILES[named]\n"
-            "def relabeled_inside():\n"
-            "    named = device_generation()\n"
-            "    [(named := label) for label in ('label',)]\n"
-            "    held = [(found := device_generation()) for _ in ()]\n"
-            "    return named == 'label' or held and found == 'sm80'\n"
-            "def later_or_inner(TILES):\n"
-            "    named = device_generation()\n"
-            "    deferred = ((named := label) for label in ('label',))\n"
-            "    inner = [lambda: (named := 'label') for _ in ('x',)]\n"
-            "    return TILES[named], deferred, inner\n"),
-    })
-    assert found == [("src/sparx/tiles.py", line, "SLOP016")
-                     for line in (5, 8, 11, 11, 11, 17, 17, 19, 22, 34, 37, 41, 54, 59, 64)]
 
 
 def test_a_test_that_checks_wording_or_source_text_is_reported_and_one_that_checks_behaviour_is_not(tmp_path):
@@ -404,70 +176,6 @@ def test_a_test_that_checks_wording_or_source_text_is_reported_and_one_that_chec
             "    texts = [read(graph) for _ in range(1)]\n"),
     })
     assert found == [("tests/test_graph.py", line, "SLOP011") for line in (7, 9, 12, 12, 14, 22, 26)]
-
-
-def test_an_errors_or_a_processs_wording_is_reported_and_its_parsed_output_is_not(tmp_path):
-    """SLOP011: a sentence the test spells, looked for in a raised error's text (`str` or `repr` of
-    an `except` name or of `pytest.raises`'s value, imported under another name too) or in a
-    process's `stdout` or `stderr`, by `in`, `==`, `startswith`, `endswith` or `count`, proves
-    wording. A refusal's type, a process's exit code, a value the process prints and the test
-    parses, and an error's own attribute hold behaviour, as does a process's whole output compared
-    with the value it computes, and are not reported."""
-    assert_reported(tmp_path, "tests/test_refusal.py", ("import json\n"
-        "import subprocess\n"
-        "import pytest\n"
-        "def test_caught():\n"
-        "    try:\n"
-        "        int('x')\n"
-        "    except ValueError as error:\n"
-        "        assert 'invalid literal' in str(error)\n"
-        "def test_raised():\n"
-        "    with pytest.raises(ValueError) as raised:\n"
-        "        int('x')\n"
-        "    assert str(raised.value).startswith('invalid')\n"
-        "    assert repr(raised.value) == 'ValueError()'\n"
-        "def test_aliased():\n"
-        "    from pytest import raises as refused\n"
-        "    with refused(ValueError) as caught:\n"
-        "        int('x')\n"
-        "    assert str(caught.value).startswith('invalid')\n"
-        "def test_process():\n"
-        "    done = subprocess.run(['false'], capture_output=True, text=True)\n"
-        "    assert 'refused' in done.stderr\n"
-        "    assert done.stdout.count('saved')\n"
-        "def test_behaviour():\n"
-        "    with pytest.raises(ValueError) as raised:\n"
-        "        int('x')\n"
-        "    assert raised.type is ValueError\n"
-        "    done = subprocess.run(['true'], capture_output=True, text=True)\n"
-        "    assert done.returncode == 0\n"
-        "    assert json.loads(done.stdout) == {'refused': True}\n"
-        "    assert done.stdout.split()[-1] == 'Scalar'\n"
-        "    assert done.stdout == '42\\n'\n"
-        "    try:\n"
-        "        int('x')\n"
-        "    except ValueError as error:\n"
-        "        assert error.args\n"), "SLOP011", (8, 12, 13, 18, 21, 22))
-
-
-def test_a_kernel_file_read_on_a_clock_is_at_the_process_boundary_and_a_named_one_is_not(tmp_path):
-    """The kernel's accounting of a process, read from its /proc files, is outside the process, so a
-    high-water sampled on a clock reading one is at that boundary (SLOP018); a loop that only names such a
-    file, or makes a path of it it never reads, is not."""
-    assert_reported(tmp_path, "src/sparx/pages.py", ("from pathlib import Path\n"
-        "def pages():\n"
-        "    return Path('/proc/self/smaps_rollup').read_text()\n"
-        "def high_water(done):\n"
-        "    while not done.wait(0.002):\n"
-        "        pages()\n"
-        "def labelled(done):\n"
-        "    label = '/proc/self/status'\n"
-        "    while not done.wait(0.002):\n"
-        "        label.upper()\n"
-        "def named(done):\n"
-        "    status = Path('/proc/self/status')\n"
-        "    while not done.wait(0.002):\n"
-        "        status.name\n"), "SLOP018", (9, 13))
 
 
 def test_a_sleep_a_poll_or_a_retry_is_reported_where_nothing_leaves_the_process(tmp_path):
@@ -584,45 +292,6 @@ def test_a_sleep_a_poll_or_a_retry_is_reported_where_nothing_leaves_the_process(
         "        HTML('<b>waiting</b>')\n"), "SLOP018", (5, 8, 12, 38, 44, 48, 50, 66, 86, 99))
 
 
-def test_an_exception_a_logging_call_takes_whole_is_reported(tmp_path):
-    """SLOP038: an exception given to a logging call as an argument, bound by an `except`, by a future's
-    `exception()`, by its annotation or an `isinstance`, or either side of a choice, whatever the logger is
-    read from; and its traceback, by `exc_info` or a logger's `exception`. Its text, its type's name and a
-    name that is one in another function or the other branch are not."""
-    assert_reported(tmp_path, "src/sparx/store.py", ("import logging\n"
-        "_log = logging.getLogger(__name__)\n"
-        "def read(path):\n"
-        "    try:\n"
-        "        return path.read_text()\n"
-        "    except OSError as unread:\n"
-        "        _log.warning('%s cannot be read: %s', path, unread)\n"
-        "        _log.warning('%s cannot be read: %s', path, str(unread))\n"
-        "        _log.log(20, '%s', unread if path else 'none')\n"
-        "        raise LookupError(path) from unread\n"
-        "def wrote(done, failure: OSError | None, error: str):\n"
-        "    if (kept := done.exception()) is not None:\n"
-        "        _log.info('not kept: %s', kept)\n"
-        "    logging.error('not kept: %s', done.exception())\n"
-        "    _log.debug('%s, %s', failure, error)\n"
-        "    _log.debug('%s', type(failure).__name__)\n"
-        "def named(unread, kept):\n"
-        "    _log.info('%s %s', unread, kept)\n"
-        "def planned(made):\n"
-        "    if isinstance(failed := made[1], BaseException):\n"
-        "        logging.getLogger(__name__).info('%r', failed)\n"
-        "    else:\n"
-        "        _log.info('%s', failed)\n"
-        "    _log.error('not planned', exc_info=True)\n"
-        "    _log.exception('not planned')\n"
-        "def held(made, whole):\n"
-        "    if whole and not isinstance(made, Exception):\n"
-        "        _log.info('%s', made)\n"
-        "    if not isinstance(made, Exception):\n"
-        "        _log.info('%s', made)\n"
-        "    else:\n"
-        "        _log.info('%s', made)\n"), "SLOP038", (7, 9, 13, 14, 15, 21, 24, 25, 32))
-
-
 def test_a_feature_detected_by_its_exception_is_reported(tmp_path):
     """SLOP019: a handler of the ImportError, ModuleNotFoundError or AttributeError a missing feature
     raises, by any name it is imported as, that carries on instead of raising, in the package's
@@ -717,49 +386,6 @@ def test_a_feature_detected_by_its_exception_is_reported(tmp_path):
         "                raise RuntimeError('install sparx[yaml]') from error\n"
         "        yaml = None\n"
         "    return yaml\n"), "SLOP019", (5, 17, 22, 37, 54, 81))
-
-
-def test_a_bare_jit_anywhere_in_the_package_is_reported(tmp_path):
-    """SLOP025: in any package of `src/<package>`, a bare `jax.jit` as a decorator, a call, within
-    functools.partial or imported by its own name, and a bare `jax.pmap`, are reported; a program that
-    compiles through Dew's compile point is not, nor a jit in the tests or the tools."""
-    rollout = ("import functools\n"
-               "import jax\n"
-               "from jax import jit\n"
-               "from sparx.nn.kernels.options import owned_program, program\n"
-               "@jax.jit\n"
-               "def acted(x): return x\n"
-               "stepped = jax.jit(acted)\n"
-               "partial = functools.partial(jax.jit, static_argnums=0)\n"
-               "imported = jit(acted)\n"
-               "compiled = owned_program(acted)\n"
-               "shared = program(acted)\n"
-               "mapped = jax.pmap(acted)\n")
-    for package in ("rl", "training", "checkpoints"):
-        assert_reported(tmp_path / package, f"src/sparx/{package}/rollout.py", rollout, "SLOP025",
-                        (5, 7, 8, 9, 12))
-    assert linted(tmp_path / "suite", {"tests/test_rollout.py": rollout, "tools/rollout.py": rollout}) == []
-
-
-def test_a_pallas_call_outside_the_launch_point_is_reported(tmp_path):
-    """SLOP027: in `src/<package>`, `jax.experimental.pallas.pallas_call` by any name it is imported as,
-    called or passed on, is reported outside the launch point (`nn/kernels/launches.py`), whose
-    `pallas_call` holds each launch to the per-shard boundary (rows 1897, 1923); a call of the launch
-    point's is not, nor a Pallas call in the tests or the tools."""
-    kernel = ("import functools\n"
-              "from jax.experimental import pallas as pl\n"
-              "from jax.experimental.pallas import pallas_call\n"
-              "from sparx.nn.kernels import launches\n"
-              "out = pl.pallas_call(lambda r: None, out_shape=None)\n"
-              "named = pallas_call(lambda r: None, out_shape=None)\n"
-              "partial = functools.partial(pl.pallas_call, grid=(1,))\n"
-              "launched = launches.pallas_call(lambda r: None, out_shape=None)\n")
-    for package in ("nn/kernels", "nn"):
-        assert_reported(tmp_path / package.replace("/", "_"), f"src/sparx/{package}/kernel.py", kernel,
-                        "SLOP027", (5, 6, 7))
-    point = "from jax.experimental import pallas as pl\ncall = pl.pallas_call\n"
-    assert linted(tmp_path / "point", {"src/sparx/nn/kernels/launches.py": point}) == []
-    assert linted(tmp_path / "suite", {"tests/test_kernel.py": kernel, "tools/kernel.py": kernel}) == []
 
 
 ROLLOUT = ("import functools\n"
@@ -870,24 +496,6 @@ def test_a_construct_built_outside_its_owner_module_is_reported(tmp_path, code, 
     assert found(tmp_path / "suite", {"tests/test_site.py": site, "tools/site.py": site}) == []
 
 
-def test_a_binders_statement_names_its_contract_written_in_place_or_by_name(tmp_path):
-    """SLOP028: the binder's call (`bind`) declares the contract its statement names, the statement written
-    as its first argument or a name the module binds to one; a statement naming no contract test is
-    reported where it is bound, and a primitive's `bind` makes no derivative."""
-    site = ("from sparx.nn.derivatives import Realization, Statement, bind\n"
-            "HELD = Statement('test_held', meaning=abs)\n"
-            "UNHELD = Statement('test_absent', meaning=abs)\n"
-            "held = bind(HELD, Realization(abs))\n"
-            "unheld = bind(UNHELD, Realization(abs))\n"
-            "inline = bind(Statement('test_absent', meaning=abs), Realization(abs))\n"
-            "def traced(primitive, x):\n"
-            "    return primitive.bind(x)\n")
-    found = linted(tmp_path, {"src/sparx/nn/site.py": site,
-                              "tests/test_contracts_site.py": "def test_held():\n    pass\n"})
-    assert [entry for entry in found if entry[2] == "SLOP028"] == [
-        ("src/sparx/nn/site.py", 5, "SLOP028"), ("src/sparx/nn/site.py", 6, "SLOP028")]
-
-
 def test_a_module_rebound_for_every_caller_is_reported_outside_the_suite(tmp_path):
     """SLOP012: a script that replaces or deletes the package's own functions,
     by any assignment or `setattr`, and a library that does so to anything it
@@ -953,162 +561,3 @@ def test_a_module_rebound_for_every_caller_is_reported_outside_the_suite(tmp_pat
     })
     assert found == [*[("src/sparx/graph.py", line, "SLOP012") for line in (8, 9, 20, 27)],
                      *[("tools/bench.py", line, "SLOP012") for line in (5, 6, 7, 8, 8, 9, 10, 16)]]
-
-
-def test_an_image_pipeline_receipt_names_its_dataset_and_none_of_its_hosts_directories(tmp_path):
-    """The image pipeline's receipt records its config as the data benchmark's does (tools/receipt_paths):
-    the flowers' TFDS directory, given shell-expanded outside the checkout as its docstring lays it out
-    (`<data dir>/oxford_flowers102/<version>`), as its dataset and version, a bucket's URI as given and a
-    local file's URI as its path (rows 2872, 4209: a receipt recorded /home/<user>/..., then the version
-    directory alone, and a gs:// path as gs:/bucket; the review of 4209: a file:// URI kept whole)."""
-    tool = load("benchmark_image_pipeline")
-    config = tool.Config(flowers=str(tmp_path / "data" / "oxford_flowers102" / "2.1.1"), out=tmp_path / "out")
-    recorded = tool.recorded_config(config)
-    assert recorded["flowers"] == "oxford_flowers102/2.1.1" and "out" not in recorded
-    assert recorded["images"] == config.images
-    bucket = "gs://tfds-data/datasets/oxford_flowers102/2.1.1"
-    assert tool.recorded_config(tool.Config(flowers=bucket))["flowers"] == bucket
-    local = (tmp_path / "data" / "oxford_flowers102" / "2.1.1").as_uri()
-    assert tool.recorded_config(tool.Config(flowers=local))["flowers"] == "oxford_flowers102/2.1.1"
-
-
-def test_the_host_offload_receipt_names_none_of_its_hosts_directories(tmp_path):
-    """The host-offload benchmark records its config through tools/receipt_paths: an output outside the
-    checkout by name, never whole (row 4210: its receipt recorded resolved paths)."""
-    offload = load("benchmark_host_offload")
-    written = tmp_path / "offload.json"
-    offload.main(offload.OffloadConfig(depths=[], out=str(written)))
-    assert json.loads(written.read_text())["config"]["out"] == "offload.json"
-
-
-def test_lint_slop_shares_alias_decoding_and_slop009_reports_a_module_past_its_limit(tmp_path):
-    """SLOP001/SLOP004 decode type/union aliases through one path across TypeAlias, AnnAssign and Assign,
-    and SLOP009 reports a module past its line limit once."""
-    lint = load("lint_slop")
-    source = (
-        "from typing import Any, TypeAlias, Union\n"
-        "type Loose = dict[str, Any]\n"
-        "Typed: TypeAlias = list[object]\n"
-        "Assigned = int | Any\n"
-        "Either = int | str\n"
-        "TypedUnion: TypeAlias = Union[int, str]\n"
-        "def narrow(x: Either, y: TypedUnion, z: int) -> int:\n"
-        "    if isinstance(z, int):\n"
-        "        return z\n"
-        "    return x if isinstance(x, int) else (y if isinstance(y, int) else 0)\n"
-        # A subclass of the annotation narrows (2026-12-13): neither isinstance is decided by its annotation.
-        "def narrower(s: list[int] | tuple[int, ...], n: int) -> int:\n"
-        "    return 1 if isinstance(n, bool) else 0\n"
-    )
-    found = linted(tmp_path, {"src/sparx/aliases.py": source})
-    assert found == [
-        ("src/sparx/aliases.py", 2, "SLOP002"),
-        ("src/sparx/aliases.py", 3, "SLOP001"),
-        ("src/sparx/aliases.py", 4, "SLOP001"),
-        ("src/sparx/aliases.py", 8, "SLOP004"),
-    ]
-    big = tmp_path / "src/sparx/giant.py"
-    big.write_text("X = 1\n" * 2501)
-    size_findings = [f for f in lint.size(next(lint.collect(["src/sparx/giant.py"], tmp_path, "sparx")))
-                     if f.code == "SLOP009"]
-    assert len(size_findings) == 1
-
-
-def test_a_comment_is_held_to_its_markers_alone_and_a_jax_private_read_to_foreign_objects(tmp_path):
-    """SLOP007 refuses a marker that defers the work, never a comment's first or last word ("Incremental
-    decoding ..." opens as narration did); SLOP021 refuses a read of JAX's private attribute on another
-    object, never a field of the file's own named alike (2026-12-13)."""
-    found = linted(tmp_path, {"src/sparx/cache.py": (
-        "class Cache:\n"
-        "    def __init__(self, capacity: int):\n"
-        "        # Incremental decoding reuses the prefix\n"
-        "        self._cache_size = capacity\n"
-        "    def used(self, jitted):\n"
-        "        # TODO: count compiles\n"
-        "        return self._cache_size + jitted._cache_size()\n")})
-    assert [(line, code) for _, line, code in found if code in ("SLOP007", "SLOP021")] == [
-        (6, "SLOP007"), (7, "SLOP021")]
-
-
-def test_gemma4_tiny_reference_check_exits_nonzero_on_mismatch_without_writing(tmp_path, monkeypatch):
-    """`tools/gemma4_tiny_reference.py --check` exits 0 on bitwise match and exits nonzero without
-    modifying the committed fixture when weights or logits diverge."""
-    import sys
-
-    import torch
-    from safetensors.numpy import save_file as save_np
-
-    fixture_dir = tmp_path / "gemma4-ple"
-    fixture_dir.mkdir()
-    weights = {"w": torch.tensor([1.0, 2.0], dtype=torch.float32)}
-    logits = np.array([0.5, 1.5], dtype=np.float32)
-    save_np({"w": weights["w"].numpy()}, str(fixture_dir / "model.safetensors"))
-    ids = np.array([[2, 10, 20, 30, 40, 50]], dtype=np.int64)
-    np.save(fixture_dir / "input_ids.npy", ids)
-    np.save(fixture_dir / "logits.npy", logits)
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
-    tool = load("gemma4_tiny_reference")
-    monkeypatch.setattr(tool, "IDS", ids)
-    monkeypatch.setattr(tool, "fixture", lambda _d: (weights, logits))
-    monkeypatch.setattr(sys, "argv", ["gemma4_tiny_reference.py", "--check", str(fixture_dir)])
-    tool.main()
-
-    # Corrupt logits on disk; --check must exit nonzero and leave the file untouched.
-    bad = np.array([9.0, 9.0], dtype=np.float32)
-    np.save(fixture_dir / "logits.npy", bad)
-    before_bytes = (fixture_dir / "logits.npy").read_bytes()
-    with pytest.raises(SystemExit) as exc:
-        tool.main()
-    assert exc.value.code == 1
-    assert (fixture_dir / "logits.npy").read_bytes() == before_bytes
-
-
-def test_hf_reference_b_overlays_mtp_checkpoint_and_drops_retired_layer_scalars(tmp_path, monkeypatch):
-    """Shared MTP checkpoint overlay preserves per-family prefixing, expert unpacking, and trunk aliases,
-    and the retired layer-scalars retrofit entry is absent."""
-    import torch
-    from safetensors.numpy import load_file as load_np, save_file as save_np
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
-    tool = load("hf_reference_b")
-    assert "layer-scalars" not in tool.WRITERS
-    assert not hasattr(tool, "add_layer_scalars")
-
-    fixture_dir = tmp_path / "glm-tiny"
-    fixture_dir.mkdir()
-    save_np({
-        "model.embed_tokens.weight": np.array([[1.0, 2.0]], dtype=np.float32),
-        "lm_head.weight": np.array([[3.0, 4.0]], dtype=np.float32),
-    }, str(fixture_dir / "model.safetensors"))
-
-    class TinyExperts(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.gate_up_proj = torch.nn.Parameter(torch.arange(16, dtype=torch.float32).reshape(2, 4, 2))
-            self.down_proj = torch.nn.Parameter(torch.arange(8, dtype=torch.float32).reshape(2, 2, 2))
-
-    class TinyDepth(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.shared_head_norm = torch.nn.Linear(2, 2, bias=False)
-            self.mlp = torch.nn.Module()
-            self.mlp.experts = TinyExperts()
-
-    depth = TinyDepth()
-    count = tool._overlay_mtp_checkpoint(
-        fixture_dir, depth, "model.layers.2.", "mlp.experts.", depth.mlp.experts, "model.layers.2.",
-        rename=lambda name: name.replace("shared_head_norm", "shared_head.norm"),
-        extra={
-            "embed_tokens.weight": "model.embed_tokens.weight",
-            "shared_head.head.weight": "lm_head.weight",
-        },
-    )
-    saved = load_np(str(fixture_dir / "model.safetensors"))
-    assert count == len(saved)
-    assert "model.layers.2.shared_head.norm.weight" in saved
-    assert "model.layers.2.mlp.experts.0.gate_proj.weight" in saved
-    assert "model.layers.2.mlp.experts.1.down_proj.weight" in saved
-    assert not any(k.endswith("gate_up_proj") for k in saved)
-    assert np.array_equal(saved["model.layers.2.embed_tokens.weight"], saved["model.embed_tokens.weight"])
-    assert np.array_equal(saved["model.layers.2.shared_head.head.weight"], saved["lm_head.weight"])

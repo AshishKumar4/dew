@@ -6,5 +6,3 @@ published ones."""
 from tool_support import load
 
 drawn_weights = load("lpips_weights").drawn_weights
-
-

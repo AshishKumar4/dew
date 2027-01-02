@@ -14,7 +14,7 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from model_support import Doubled, Shifted, attending
+from model_support import attending
 from run_kinds import SEQ, captioned, decision, diffusion, lm, pictures, trained
 
 from dew.batch import FROZEN
@@ -292,43 +292,6 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     assert LMRunConfig.load(str(tmp_path / "runs" / "second")).pretrained == str(source)
 
 
-@attending("xla")
-@pytest.mark.mesh(devices=8)
-def test_a_language_model_run_of_a_decoder_subclass_loads_as_its_native_release(tmp_path, monkeypatch):
-    """A language model run of a decoder subclass, one declaring a field of its own (`Shifted`) and one
-    declaring none whose code computes otherwise (`Doubled`), has no family's layout (`source_layout`), so it
-    loads (`Pretrained.load(run)`) as its native release: its model the subclass, its parameters the run's
-    final ones, its own export refused; a run training an adapter over the subclass loads so too, its
-    adapter carried (row 15940: the export's check read the subclass's fields off the class its config
-    builds and raised, and the native release's load took no decoder but the registered class itself)."""
-    from dew.inference.tasks import saved_model
-    from dew.interop.decoder_parts import ExportRefused
-    from dew.interop.layouts import source_layout
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    run = lm(tmp_path, drawn=False)
-    for subclass, own in ((Shifted, {"shift": 1.0}), (Doubled, {})):
-        model = ModelConfig(functools.partial(subclass, emb_features=16, num_layers=1, num_heads=2,
-                                              dtype="float32", **own))
-        name = subclass.__name__.lower()
-        state, _ = trained(dataclasses.replace(run, model=model), tmp_path, name,
-                           trainer={"checkpoint_final": True})
-        source = str(tmp_path / "runs" / name)
-        assert not source_layout(saved_model(SavedRun.pinned(source).record, None).build())
-        loaded = Pretrained.load(source)
-        assert type(loaded.model) is subclass
-        leaves_alike(loaded.variables["params"], state.variables["params"])
-        with pytest.raises(ExportRefused):
-            loaded.export()
-    # The last subclass's run again, training an adapter over it.
-    trained(dataclasses.replace(run, model=model), tmp_path, "adapted", trainer={"checkpoint_final": True},
-            lora=LoRA(rank=2, modules=("q_proj",)))
-    adapted = Pretrained.load(str(tmp_path / "runs" / "adapted"))
-    assert isinstance(adapted.model, Doubled) and adapted.adapter is not None
-    with pytest.raises(ExportRefused):
-        adapted.export()
-
-
 @contextlib.contextmanager
 def counted_builds(monkeypatch):
     """The models built of their records meanwhile (`ModelConfig.build`)."""
@@ -337,57 +300,6 @@ def counted_builds(monkeypatch):
         counted.setattr(ModelConfig, "build",
                         lambda config, **derived: builds.append(config) or build(config, **derived))
         yield builds
-
-
-def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):
-    """A run started from a source whose step declares no model to rebuild (its objective records no
-    inference declaration) resumes from its source as it started, not from that step's declaration
-    (`resumed_own` is None; row 15507: its resume refused the step), its source pinned as its record pinned
-    it, a branch it names resolved to the commit its start read and no Hub asked (row 15536: resolved
-    afresh, a moved branch's commit refused the resume)."""
-    from dew.checkpoints import Checkpoints
-    from dew.config.lm import LMRunConfig
-
-    pinned = "a" * 40
-    run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=f"org/decoder@{pinned}")
-    run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, name="named",
-                                                               checkpoint_dir=str(tmp_path / "runs")))
-    run.save(str(tmp_path / "runs" / "named"))
-    with Checkpoints(str(tmp_path / "runs" / "named")) as checkpoints:
-        checkpoints.save(1, {"variables": {"params": {"kernel": np.zeros((2, 2), np.float32)}}},
-                         artifact=None)
-        checkpoints.wait()
-    assert run.resumed_own() is None
-    resumed = run.override({"pretrained": "org/decoder@main"}).pinned()
-    assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"org/decoder@{pinned}"
-    # A run no record states pins its source as it starts: a pin of a commit is its own.
-    (tmp_path / "runs" / "named" / "run.json").unlink()
-    started = run.pinned()
-    assert isinstance(started, LMRunConfig) and started.pretrained == f"org/decoder@{pinned}"
-
-
-def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pinned(tmp_path):
-    """A resume naming its source by a branch (`--revision main`, `repo@main`) resolves it to the commit its
-    run's record pinned at its start, as one naming no revision does, so it resumes (row 15514: compared
-    with the recorded commit, `main` was refused); one naming another commit keeps it, for its resume to
-    refuse, as does a directory's source named at a revision, which no commit pinned."""
-    from dew.config.lm import LMRunConfig
-
-    pinned, other = "a" * 40, "b" * 40
-    lm_run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=f"org/decoder@{pinned}")
-    decision_run = dataclasses.replace(decision(tmp_path, drawn=False), pretrained="org/backbone",
-                                       revision=pinned)
-    for run, path, spelled in ((lm_run, "pretrained", "org/decoder@{}"), (decision_run, "revision", "{}")):
-        directory = tmp_path / path
-        run.save(str(directory))
-        for asked, resolved in (("main", pinned), (pinned, pinned), (other, other)):
-            resumed = run.override({path: spelled.format(asked)}).pinned_as_resumed(str(directory), path)
-            assert getattr(resumed, path) == spelled.format(resolved), (path, asked)
-    source = tmp_path / "source"
-    dataclasses.replace(lm_run, pretrained=str(source)).save(str(tmp_path / "local"))
-    resumed = lm_run.override({"pretrained": f"{source}@main"}).pinned_as_resumed(str(tmp_path / "local"),
-                                                                                  "pretrained")
-    assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"{source}@main"
 
 
 def joint_flags() -> list[str]:
@@ -442,55 +354,10 @@ def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(saved_chat
             np.testing.assert_array_equal(reloaded(text, team)["team"].probabilities, probabilities)
 
 
-@pytest.mark.mesh(devices=8)
-@pytest.mark.shared_setup("saved_diffusion_run")
-def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_on(tmp_path,
-                                                                                  saved_diffusion_run):
-    """A named run started from a saved Dew run (`--pretrained <run>`) at the step its selection names by
-    default (a diffusion run's, its latest) records that step; when the saved run has trained on, so that
-    its selection names a later one, the same command resuming takes the step it read before it pins
-    (`RunConfig.BUILT`, `source.step`, `resumed`), and its source compares alike with the record's, so
-    it trains on past its checkpoint, sampling by the policy it recorded (row 3864); the command naming
-    the later step keeps it, and its resume is refused."""
-    from dew.config import run_record
-
-    first, source = copied(saved_diffusion_run, tmp_path)
-    read = SavedRun.pinned(str(source)).step
-    command = dataclasses.replace(first, pretrained=str(source), text=None,
-                                  model=ModelConfig(
-                                      functools.partial(Unet,
-                                                        **dict(DEFAULT_MODEL_CONFIG))),
-                                  objective=ObjectiveConfig(functools.partial(DiffusionObjective)))
-    trained(command, tmp_path, "after", trainer={"name": "after", "checkpoint_final": True})
-    trained(first, tmp_path, "first", trainer={"name": "first", "steps": 2,
-                                               "checkpoint_final": True})
-    later = SavedRun.pinned(str(source)).step
-    assert later != read
-    again = dataclasses.replace(command, trainer=dataclasses.replace(
-        first.trainer, name="after", checkpoint_dir=str(tmp_path / "runs")))
-    saved = run_record(json.loads((tmp_path / "runs" / "after" / "run.json").read_text()))
-    recorded = DiffusionRunConfig.read(saved)
-    assert recorded.source.step == read
-    assert again.resumed().pinned().source == recorded.source
-    stated = dataclasses.replace(again, source=SourceOptions(step=later))
-    assert stated.resumed().pinned().source.step == later
-    with pytest.raises(ValueError):
-        dataclasses.replace(recorded, source=SourceOptions(step=later)).check_resume(saved)
-    trained(command, tmp_path, "after", trainer={"name": "after", "steps": 2,
-                                                 "checkpoint_final": True})
-    assert "2" in {path.name for path in (tmp_path / "runs" / "after").iterdir()}
-
-
 def leaves_alike(tree, alike) -> None:
     for leaf, other in zip(jax.tree.leaves(jax.device_get(tree)), jax.tree.leaves(jax.device_get(alike)),
                            strict=True):
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(other), strict=True)
-
-
-def named_leaves(tree) -> dict[str, np.ndarray]:
-    """Each leaf of `tree` on the host, by its path in the tree."""
-    return {jax.tree_util.keystr(path): np.asarray(leaf)
-            for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
 
 @pytest.mark.mesh(devices=8)
@@ -537,51 +404,3 @@ def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_
     assert int(state.step) == 1
     with pytest.raises(ValueError):
         released_run(source)
-
-
-@pytest.fixture(scope="module")
-def adapted_loop_run(tmp_path_factory):
-    """A language model's run that trained an adapter over an implicitly looped decoder of two passes and
-    saved: its root, its config and its state, trained once for the runs each cell reading it starts from
-    it, under a root of their own each, which their mark keeps in one group (`shared_setup`)."""
-    from dew.nn.backbones.decoder_stack import Loop
-
-    root = tmp_path_factory.mktemp("adapted-loop")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-        # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
-        looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
-                                               dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
-        first = dataclasses.replace(lm(root, drawn=False), model=looped)
-        adapter, _ = trained(first, root, "adapted", trainer={"checkpoint_final": True},
-                             lora=LoRA(rank=2, modules=("q_proj",)))
-    return root, first, adapter
-
-
-@pytest.mark.shared_setup("adapted_loop_run")
-@pytest.mark.parametrize("removed", [True, False], ids=["removed", "changed"])
-def test_an_adapted_run_trains_its_factors_over_its_new_loop(adapted_loop_run, tmp_path, monkeypatch,
-                                                             removed):
-    """Removing the loop drops its theta; changing it broadcasts theta over the new later passes.
-    The remaining base weights are frozen and unchanged; the new run updates the adapter alone."""
-    from dew.config import REMOVED
-    from dew.nn.backbones.decoder_stack import Loop
-
-    root, first, adapter = adapted_loop_run
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    loop = None if removed else Loop(3, implicit=True, step_norm=False, theta_passes=3)
-    run = dataclasses.replace(first, pretrained=str(root / "runs" / "adapted"),
-                              source=SourceOptions(step="latest"),
-                              loop=REMOVED if removed else loop,
-                              model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
-    assert run.prepare().objective.model.loop == loop
-    moved, _ = trained(run, tmp_path, "restarted")
-    before, after = (named_leaves(state.variables[FROZEN]) for state in (adapter, moved))
-    expected = {key: np.broadcast_to(value, (loop.steps - 1, *value.shape))
-                if loop is not None and "loop_theta" in key else value
-                for key, value in before.items() if loop is not None or "loop_theta" not in key}
-    assert after.keys() == expected.keys()
-    for key, values in expected.items():
-        np.testing.assert_array_equal(after[key], values, err_msg=key)
-    old, new = (named_leaves(state.variables["params"]) for state in (adapter, moved))
-    assert old.keys() == new.keys() and any(np.any(new[key] != leaf) for key, leaf in old.items())

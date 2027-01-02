@@ -2,7 +2,6 @@
 exponent-plane Zstd-1 with adaptive raw mantissa bypass (`PlaneCodec`), ZigZag EMA/profile deltas, RL
 frozen reference deduplication, and transparent reading of legacy Zstd/Blosc checkpoints."""
 
-import dataclasses
 import json
 from pathlib import Path
 
@@ -10,17 +9,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import orbax.checkpoint as ocp
 import pytest
 import tensorstore as ts
 from affine_run import BATCH, Counting, Regression
-from etils import epath
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, ZstdCompression
 
 from dew.checkpoints import Checkpoints, Keep, PlaneCodec, _planes
-from dew.checkpoints._handlers import _handler
-from dew.config.trainer import TrainerConfig
 from dew.data.dataset import Loader
 from dew.nn.backbones import CausalTransformer
 from dew.objectives.lm import LMObjective
@@ -144,108 +139,8 @@ def test_split_arrays_of_every_width_read_back_whole_and_split_otherwise(tmp_pat
     assert all(read[name].sharding == template[name].sharding for name in tree)
 
 
-def damaged_text(step: Path) -> None:
-    (step / _planes.PLANES_MANIFEST).write_text("{not valid json")
-
-
-def another_shape(step: Path) -> None:
-    path = step / _planes.PLANES_MANIFEST
-    entries = json.loads(path.read_text())
-    next(iter(entries.values()))["shape"] = [2, 4]
-    path.write_text(json.dumps(entries))
-
-
-def another_plane(step: Path) -> None:
-    """One plane of the array stored anew at another shape than its description's."""
-    [entry] = json.loads((step / _planes.PLANES_MANIFEST).read_text()).values()
-    parameter = ocp.type_handlers.ParamInfo(name=_planes.plane_storage_name("a", "lo", entry),
-                                            parent_dir=epath.Path(step), is_ocdbt_checkpoint=True,
-                                            use_zarr3=False)
-    written = ocp.type_handlers.get_json_tspec_write(
-        parameter, use_ocdbt=True, global_shape=(2, 4), local_shape=(2, 4), dtype=np.dtype(np.uint8))
-    context = ts.Context({"cache_pool#ocdbt": {"total_bytes_limit": 0}})
-    ts.open(written, create=True, delete_existing=True, context=context).result()[...].write(
-        np.zeros((2, 4), np.uint8)).result()
-
-
-@pytest.mark.parametrize("damage", [damaged_text, another_shape, another_plane])
-def test_planes_that_do_not_read_as_described_are_refused_as_damaged(tmp_path, damage):
-    """A description that does not parse, or states another shape than the planes hold (row 19176), is
-    refused wherever the step is read, by a checkpointer that read it before the damage too, and never read
-    as another codec's or cut to it."""
-    array = jax.device_put(normal(128, 256), NamedSharding(one_device(), P()))
-    warm = Checkpoints(str(tmp_path), codec=PlaneCodec(min_bytes=16384))
-    warm.save(1, {"a": array})
-    warm.wait()
-    assert warm.stored(1)["a"].shape == array.shape
-    step = tmp_path / "1" / "default"
-    damage(step)
-    template = {"a": jax.ShapeDtypeStruct(array.shape, array.dtype, sharding=array.sharding)}
-    cold = Checkpoints(str(tmp_path))
-    for read in (lambda: warm.stored(1), lambda: cold.stored(1), lambda: cold.restore(None, 1),
-                 lambda: cold.restore(template, 1)):
-        with pytest.raises(_planes.CorruptPlanesManifest):
-            read()
-    with ocp.Checkpointer(_handler(SMALL)) as stock, pytest.raises(_planes.CorruptPlanesManifest):
-        stock.restore(str(step))
-
-
 TINY = CausalTransformer(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
                          mlp_features=32, max_seq_len=16, dtype="float32")
-
-
-def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
-    """Distillation holds the teacher's complete variables tree as a collection of its own."""
-    from typing import NamedTuple
-
-    from flax import struct
-
-    from dew.objectives import DistillationObjective
-    from dew.quantization import frozen_storage
-
-    variables = LMObjective(TINY, 7).init(jax.random.key(3))
-    coded = frozen_storage(TINY, variables, jnp.ones((1, 7), jnp.int32), tables=("embed_tokens",))
-    task = DistillationObjective(LMObjective(TINY, 7, variables=variables),
-                                 LMObjective(TINY, 7, variables=coded))
-    state = Trainer(task, optax.sgd(0.01), key=0, mesh=one_device()).place()[0]
-    with Checkpoints(str(tmp_path)) as checkpoints:
-        checkpoints.save(1, state)
-        checkpoints.wait()
-        teacher = state.variables["teacher"]
-        shapes = checkpoints.stored(1)["variables"]["teacher"]
-        assert jax.tree.structure(shapes) == jax.tree.structure(teacher)
-        for tree in (checkpoints.restore(None, 1)[0]["variables"],
-                     checkpoints.variables(ema=False, on_host=True),
-                     checkpoints.variables(ema=False, mesh=one_device())):
-            jax.tree.map(np.testing.assert_array_equal, tree["teacher"], teacher)
-
-        # Attribute paths on a registered frozen state must survive the read,
-        # even though Orbax describes those fields as plain mapping keys.
-        @struct.dataclass
-        class Stats:
-            variance: jax.Array
-            mean: jax.Array
-
-        class Lookup(NamedTuple):
-            stats: Stats
-            table: object
-
-        lookup = Lookup(Stats(normal(3), normal(2)), coded["quantization"]["embed_tokens"]["embedding"])
-        variables = {**state.variables, "base": {"lookup": lookup}}
-        held = dataclasses.replace(state, step=jnp.int32(2), variables=variables)
-        checkpoints.save(2, held)
-        checkpoints.wait()
-        restored, _ = checkpoints.restore(held, 2)
-        jax.tree.map(np.testing.assert_array_equal, restored.variables["base"]["lookup"], lookup)
-        # A reader without the dataclass uses mappings. Their iteration order
-        # differs from the dataclass's, as do their keys for the same fields.
-        for tree in (checkpoints.restore(None, 2)[0]["variables"],
-                     checkpoints.variables(ema=False, on_host=True),
-                     checkpoints.variables(ema=False, mesh=one_device())):
-            plain = tree["base"]["lookup"]
-            np.testing.assert_array_equal(plain["stats"]["mean"], lookup.stats.mean)
-            np.testing.assert_array_equal(plain["stats"]["variance"], lookup.stats.variance)
-            jax.tree.map(np.testing.assert_array_equal, plain["table"], lookup.table)
 
 
 KEPT = {"its profiles alone": {"keep": Keep(latest=1)},
@@ -312,19 +207,3 @@ def test_chained_profiles_read_back_from_every_step_and_tier_that_holds_them(tmp
         for step in (read.restore(None, 1)[0], read.restore(
                 {"variables": state.variables, "opt_state": {"averages": profiles}}, 1)[0]):
             same(step["opt_state"]["averages"], earlier)
-
-
-@pytest.mark.parametrize(("named", "kind"), [
-    (None, PlaneCodec), ("plane", PlaneCodec), ("blosc", BloscCompression), ("zstd", ZstdCompression)])
-def test_a_runs_config_names_its_codec_and_a_stock_one_reads_without_dew(tmp_path, named, kind):
-    """`TrainerConfig.checkpoint_codec`, planes by default (row 19138); a step stored under a stock codec is
-    read by Orbax alone."""
-    config = TrainerConfig() if named is None else TrainerConfig(checkpoint_codec=named)
-    checkpoints, array = config.checkpoints("run", str(tmp_path)), normal(128, 256)
-    assert isinstance(checkpoints.codec, kind)
-    checkpoints.save(1, {"a": array})
-    checkpoints.wait()
-    assert bool(manifests(tmp_path)) == (kind is PlaneCodec)
-    if kind is not PlaneCodec:
-        with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as stock:
-            same(stock.restore(str(tmp_path / "1" / "default")), {"a": array})

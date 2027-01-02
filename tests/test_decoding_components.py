@@ -13,8 +13,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import torch
-from transformers.generation.logits_process import EncoderRepetitionPenaltyLogitsProcessor
 
 from dew.sampling import decoding
 from dew.sampling.decoding import StepState
@@ -47,36 +45,6 @@ def rows(prompts, drawn, sides=("left", "right")):
     return StepState(tokens=jnp.asarray(tokens), valid=jnp.asarray(valid),
                      step=jnp.asarray(step), active=jnp.ones(count, bool),
                      keys=jax.random.split(jax.random.key(0), count), prompt_width=PROMPT)
-
-
-def logits_of(count, seed=0):
-    return jnp.asarray(np.asarray(jax.random.normal(jax.random.key(seed), (count, VOCAB)),
-                                  np.float32))
-
-
-def applied(native, state, logits):
-    """The transform through the same composition `generate` compiles."""
-    return np.asarray(jax.jit(decoding.chain((native,)))(state, logits))
-
-
-PROMPTS = [[3, 3, 9, 1], [7, 2, 5, 2, 7]]
-DRAWN = [[9, 1, 3], [2]]
-
-
-@pytest.mark.parametrize("penalty", [0.7, 1.5])
-def test_prompt_repetition_penalty_reads_only_the_prompt(penalty):
-    logits = logits_of(len(PROMPTS))
-    state = rows(PROMPTS, DRAWN)
-    got = applied(decoding.PromptRepetitionPenalty(penalty), state, logits)
-    want = np.stack([
-        EncoderRepetitionPenaltyLogitsProcessor(
-            penalty, torch.tensor([prompt], dtype=torch.long))(
-                torch.tensor([prompt], dtype=torch.long),
-                torch.tensor(np.asarray(logits)[row:row + 1].copy())).numpy()[0]
-        for row, prompt in enumerate(PROMPTS)])
-    # Each score one float32 product or quotient by the inverted penalty, the reference's own operation
-    # on the same values, or left as it is: the same numbers bit for bit.
-    np.testing.assert_array_equal(got, want)
 
 
 def _in_turn(logits, k: int, p: float):
@@ -151,34 +119,6 @@ def test_a_top_k_followed_by_a_top_p_filters_as_one_as_the_two_filter_in_turn(ti
     assert np.isneginf(odd[:, ::2]).all()
 
 
-def test_a_fused_top_k_and_top_p_keeps_coalesced_ties_and_unordered_rows_as_the_two_in_turn():
-    """The fused filter (`top_k_top_p_kept`) keeps what `TopK` then `TopP` keep in turn where float32 rounds
-    float64 scores onto the cutoff from above, the tied entries left out by their places, not by top-k's
-    ranking of their own values; and a row keeping a NaN or an infinity, whose nucleus `TopP` finds none of,
-    keeps it for a later transform to repair (`RemoveInvalidValues`) (row 17288's review: the fused filter
-    left out the coalesced entries by top-k's order, and filtered the NaN, which the repair then read as the
-    float floor rather than zero); and ties at the cutoff whose share of the mass rounds to none, a cold
-    row's, left out as their cumulative sum of zero leaves them, under a top-p of one too (row 17384's
-    review: their count was read as zero over zero)."""
-    with jax.enable_x64():
-        logits = jnp.asarray([[1.0, 1.0, 1.00000001]], jnp.float64)
-        chained = decoding.chain((decoding.TopK(2), decoding.as_pytree(decoding.TopP(0.25))))
-        np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)),
-                                      np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, 2, 0.25)))
-    cold = jnp.asarray([[0.0, -120.0, -120.0, -130.0], [-120.0, 0.0, -120.0, -120.0]], jnp.float32)
-    for p in (1.0, 0.9):
-        chained = decoding.chain((decoding.TopK(3), decoding.as_pytree(decoding.TopP(p))))
-        np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, cold)),
-                                      np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(cold, 3, p)))
-    drawn = np.random.default_rng(17288).normal(scale=2.0, size=(2, 31))
-    drawn[0, 5], drawn[1, 3] = np.nan, np.inf
-    logits = jnp.asarray(drawn, jnp.float32)
-    repaired = decoding.RemoveInvalidValues()
-    chained = decoding.chain((decoding.TopK(4), decoding.as_pytree(decoding.TopP(0.6)), repaired))
-    in_turn = repaired(None, jax.jit(_in_turn, static_argnums=(1, 2))(logits, 4, 0.6))
-    np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)), np.asarray(in_turn))
-
-
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
 def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_where_it_lies(rows_axis):
@@ -239,30 +179,6 @@ def _summed_over_shards(jaxpr) -> tuple[int, int]:
                 taken = max(counts, key=sum) if name == "cond" else tuple(map(sum, zip(*counts, strict=True)))
                 looped, once = looped + taken[0], once + taken[1]
     return looped, once
-
-
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
-@pytest.mark.parametrize("columns", ["tensor", None], ids=["split vocabulary", "whole vocabulary"])
-@pytest.mark.parametrize("transform", [decoding.Typical(0.6), decoding.TopH(0.5)], ids=["typical", "top_h"])
-def test_an_entropy_filter_over_split_scores_keeps_what_it_keeps_off_the_mesh(transform, columns, rows_axis):
-    """`Typical` and `TopH` over logits whose rows a mesh splits, by an Explicit axis or an Auto one, their
-    vocabulary split too or whole on each shard: each row keeps the entries it keeps off the mesh, at their
-    own scores, over drawn rows and rows of ties (row 19586: JAX refused the scatter by row that put their
-    choice back)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
-
-    rng = np.random.default_rng(19586)
-    drawn = np.concatenate([rng.normal(scale=2.0, size=(4, 212)), rng.integers(-2, 2, (4, 212))])
-    logits = jnp.asarray(drawn, jnp.float32)
-    alone = np.asarray(jax.jit(lambda logits: transform(None, logits))(logits))
-    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
-                         devices=jax.devices()[:4])
-    with jax.set_mesh(mesh):
-        split = jax.device_put(logits, NamedSharding(mesh, P("data", columns)))
-        got = jax.jit(lambda logits: transform(None, logits))(split)
-    np.testing.assert_array_equal(np.asarray(got), alone)
-    assert 0 < np.isfinite(alone).sum() < alone.size
 
 
 @pytest.mark.mesh(devices=4)

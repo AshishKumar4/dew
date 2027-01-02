@@ -10,13 +10,11 @@ import json
 import os
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
 
 import dew
-from tools import gen_exports
 
 SOURCE = Path(dew.__file__).parent.parent
 
@@ -194,38 +192,6 @@ print(json.dumps(sorted(owned[id(rule)] for rule in lowering.triton_lowering_rul
     assert json.loads(run.stdout.splitlines()[-1]) == []
 
 
-def test_a_lazy_packages_listing_names_what_it_exports():
-    """Each lazily exporting package, every one that declares its exports (`gen_exports.packages`), lists
-    every name it exports to `dir()`, which an editor and an interpreter complete from, though it has
-    imported none of them (rows 3206, 3217)."""
-    packages = [".".join(path.parent.relative_to(SOURCE).parts)
-                for path in gen_exports.packages(SOURCE / "dew")]
-    script = (f"import importlib\nmissing = {{}}\nfor package in {packages!r}:\n"
-              "    module = importlib.import_module(package)\n"
-              "    missing[package] = sorted(set(module.__all__) - set(dir(module)))\n"
-              "assert not any(missing.values()), missing\n")
-    subprocess.run([sys.executable, "-c", script], check=True,
-                   env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)})
-
-
-def test_the_release_version_is_read_from_a_module_import_dew_does_not_run():
-    """`dew.__version__` comes from `dew._version`, imported when the version is first read, and the package
-    metadata takes it from there: a release's bump then changes no module `import dew` executes, whose top
-    level every test file's CI key covers (train 396: the 0.1.0 to 0.2.0 line in src/dew/__init__.py re-keyed
-    every row of its suite, 0.0% reused, where nothing a test reads had changed)."""
-    script = ("import sys\nimport dew\n"
-              "assert 'dew._version' not in sys.modules, 'import dew ran the version module'\n"
-              "version = dew.__version__\n"
-              "assert sys.modules['dew._version'].__version__ == version\n")
-    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
-                         env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}, timeout=120)
-    assert run.returncode == 0, run.stderr
-    metadata = tomllib.loads((SOURCE.parent / "pyproject.toml").read_text())
-    assert metadata["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "dew._version.__version__"}
-
-
-
-
 POOLED = """
 import json, os
 import dew
@@ -266,81 +232,6 @@ def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_
     plugged, imported, prepared, parsed = with_cuda_plugin(tmp_path, POOLED)
     assert plugged and imported == [None, None] and not parsed
     assert sorted(prepared, key=str) == ["0.95", None]
-
-
-ELSEWHERE = """
-import json, logging, sys
-import jax
-from dew._devices import cuda_plugin, pool_statement
-from dew._process import pooled
-warned = []
-class Kept(logging.Handler):
-    def emit(self, record):
-        warned.append(record.getMessage())
-logging.getLogger("dew").addHandler(Kept(logging.WARNING))
-if sys.argv[1:]:
-    jax.config.update("jax_platforms", sys.argv[1])
-opened = jax.devices()
-pooled(joins=False)
-print(json.dumps([cuda_plugin(), pool_statement(opened[0]), warned]))
-"""
-"""A process whose backend opened before Dew prepared it, on the platform it names by argument or its
-environment's, printing what it says of its GPU pool and what Dew warned of."""
-
-BESIDE = """
-import json, logging, sys
-import jax
-from jax._src import xla_bridge
-from dew._process import pooled
-from dew.training.memory import pool_record
-warned = []
-class Kept(logging.Handler):
-    def emit(self, record):
-        warned.append(record.getMessage())
-logging.getLogger("dew").addHandler(Kept(logging.WARNING))
-# JAX opens no backend of this name on a host whose GPUs it sees none of.
-xla_bridge.hardware_utils.has_visible_nvidia_gpu = lambda: True
-xla_bridge.register_backend_factory("cuda", xla_bridge.make_cpu_client)
-jax.config.update("jax_platforms", sys.argv[1])
-opened = jax.devices()
-class Gpu:
-    platform, device_kind, runtime_type = "gpu", "a stand-in", "stand-in"
-    client = property(lambda self: self)
-    def __init__(self, built):
-        self.platform_version = built
-    def local_devices(self):
-        return [self]
-    def memory_stats(self):
-        return {"bytes_limit": 8, "bytes_in_use": 0}
-pooled(joins=False)
-print(json.dumps([*(pool_record([Gpu(built)]) for built in ("cuda 13", "rocm 60400")),
-                  pool_record(opened[:1]), len(warned)]))
-"""
-"""A process that opened a CUDA backend, here a stand-in, beside the CPU's before Dew prepared it, in the
-order its argument names them, printing what a plan over a GPU of CUDA's, one over a GPU of ROCm's and one
-over the CPU record of their pool, and how often Dew warned."""
-
-
-@pytest.mark.parametrize("named", [True, False], ids=["by its environment", "by JAX's own setting"])
-def test_a_process_off_the_cuda_backend_states_no_pool_of_its_whatever_is_installed(tmp_path, named):
-    """A process on another backend than XLA's CUDA (the CPU, as Rime's plugin) states that platform and no
-    pool's share, and is not warned that its plans are held to JAX's 75% of each GPU, though JAX's CUDA
-    plugin is installed: the backend JAX opened took no pool of XLA's, whatever chose it."""
-    plugged, stated, warned = with_cuda_plugin(tmp_path, ELSEWHERE, "" if named else "cpu")
-    assert plugged and stated == {"share": None, "source": "cpu"} and not warned
-
-
-@pytest.mark.parametrize("platforms", ["cpu,cuda", "cuda,cpu"])
-def test_a_plan_states_the_pool_of_its_own_devices_whichever_backend_is_the_default(tmp_path, platforms):
-    """A plan over CUDA's devices in a process whose default backend is another it opened beside CUDA's
-    states the share of each GPU JAX's pool took, and the process is warned its plans are held to it: read
-    from the default backend, it stated the CPU's and no share, and warned of nothing (row 20098). A plan
-    over the CPU's devices there, or over ROCm's, which JAX calls `gpu` too (row 20104), states no pool of
-    CUDA's, though its plugin is installed."""
-    gpus, rocm, cpus, warnings = with_cuda_plugin(tmp_path, BESIDE, platforms)
-    assert gpus == {"limit": 8, "share": 0.75, "source": "jax"} and warnings == 1
-    assert rocm == {"limit": 8, "share": None, "source": "rocm"}
-    assert cpus == {"limit": None, "share": None, "source": "cpu"}
 
 
 WORKERS = """

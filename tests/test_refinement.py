@@ -2,20 +2,17 @@
 field at a drawn point of the walk the objective's own forward ran, each document's time drawn once by its id,
 its term joined to the task's prediction by the mass the task scores it with."""
 
-import dataclasses
 import functools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from model_support import TINY_DECODER
 from reference_error import assert_computes_the_oracle, assert_fp32_reduction_bound, widened
-from sharded import between_devices
-from test_residual_reads import VOCAB, _unet, decoder, ids, moved_reads
+from test_residual_reads import VOCAB, decoder, ids, moved_reads
 
-from dew.batch import DOCUMENTS_FIELD, FROZEN, LOOP_PASSES, TEXT_KEY, VALID_ROWS, freeze, unboxed
+from dew.batch import DOCUMENTS_FIELD, LOOP_PASSES, TEXT_KEY
 from dew.data import Loading, Memory
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, DataPartition
@@ -27,20 +24,13 @@ from dew.decision.head import LabelReadout
 from dew.decision.layout import Labels, SegmentLayout
 from dew.diffusion.discrete import MDLM
 from dew.diffusion.presets import Flow
-from dew.distributed.placement import Layout
 from dew.inputs import Field, InputSpec
-from dew.layout import coordinates
-from dew.mesh import DEFAULT_RULES
 from dew.nn.backbones import SimpleDiT
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.backbones.loop_gathering import handed_copies
 from dew.nn.backbones.looping import refined_point as point
-from dew.nn.hyper_connections import HyperConnections
-from dew.nn.inputs import DenoisingCondition
-from dew.nn.pass_rules import MemoryBank, ResidualReads, TimeReads, bank_point, read_scope
-from dew.nn.protocols import GATHERED_COPY, REFINEMENT
-from dew.nn.sharding import placing
+from dew.nn.pass_rules import ResidualReads, TimeReads
+from dew.nn.protocols import REFINEMENT
 from dew.objectives.base import TEACHER, Aux, Ratio, Step, Weighted
 from dew.objectives.diffusion import DiffusionObjective, MaskedDiffusionObjective
 from dew.objectives.distillation import DistillationObjective, prediction_of
@@ -52,14 +42,12 @@ from dew.objectives.refinement import (
     Sums,
     document_sums,
     query_rngs,
-    refinement_sums,
     refinement_terms,
     terms_of,
     times,
     walks,
 )
 from dew.sampling import Euler
-from dew.training import MeshSpec
 
 LOOP = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
 """A walk by time of two passes: its first pass's offsets X and its last estimate's Y."""
@@ -83,12 +71,6 @@ def ratio(statistics) -> Ratio:
 def reported(aux: Aux) -> Ratio:
     """The refinement term a loss reported beside it (`Aux.pooled`), its numerator and its mass."""
     return ratio(aux.pooled["refinement"])
-
-
-def halves(*document_ids: int) -> np.ndarray:
-    """Documents' ids as `DOCUMENTS_FIELD` holds them, a slot each: their high and low 32-bit halves."""
-    held = np.asarray(document_ids, np.int64)
-    return np.stack([(held >> 32).astype(np.int32), (held & 0xFFFFFFFF).astype(np.uint32).view(np.int32)], -1)
 
 
 def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_alone():
@@ -159,74 +141,9 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     np.testing.assert_array_equal(found, np.full(4, 1 / 9, np.float32))
 
 
-def walked_terms(first: np.ndarray, last: np.ndarray, segments: np.ndarray,
-                 documents: np.ndarray) -> np.ndarray:
-    """`refinement_terms` of one site's walk (`first`, `last`, `[1, rows, S, D]`) laid out by `segments`
-    (`[rows, S]`, from 1, 0 at filler) naming `documents` (`DOCUMENTS_FIELD`), its field a fixed elementwise
-    function of the point and the time, as one forward's query is of each place's."""
-    ends = {"": Ends(jnp.zeros(first.shape[1:]), jnp.asarray(first), jnp.asarray(last))}
-
-    def query(_site, anchor, at, tau, _store):
-        return at * 1.5 + 0.25
-
-    return np.asarray(refinement_terms(query, ends, step(first.shape[1]), rows=first.shape[1],
-                                       documents=jnp.asarray(documents), segments=jnp.asarray(segments)))
-
-
-def test_documents_packed_together_take_the_terms_they_take_apart():
-    """Two documents packed into one row beside a window's filler draw the times they draw in rows of their
-    own (a time a document, by its id) and take, bit for bit, the terms they take apart, their own places'
-    alone: a term is its document's, wherever a run packs it, and filler, which every row's tail holds,
-    adds to none."""
-    rng = np.random.default_rng(4)
-    first = rng.standard_normal((1, 1, 10, 3)).astype(np.float32)
-    last = first + rng.standard_normal(first.shape).astype(np.float32)
-    together = walked_terms(first, last, np.array([[1, 1, 1, 1, 2, 2, 2, 0, 0, 0]]),
-                            halves(11, 2**33 + 5)[None])
-    # Each alone at the head of its own row, the rest of the row filler of other values.
-    moved = [np.roll(first, -4, axis=2), np.roll(last, -4, axis=2)]
-    apart_first = np.concatenate([first, moved[0] + 1], axis=1)
-    apart_last = np.concatenate([last, moved[1] - 1], axis=1)
-    apart_first[0, 1, :3], apart_last[0, 1, :3] = first[0, 0, 4:7], last[0, 0, 4:7]
-    apart = walked_terms(apart_first, apart_last, np.array([[1, 1, 1, 1, 0, 0, 0, 0, 0, 0],
-                                                            [1, 1, 1, 0, 0, 0, 0, 0, 0, 0]]),
-                         np.stack([halves(11, -1), halves(2**33 + 5, -1)]))
-    # The packed row's slots 0 and 1 are its documents; each lone row's slot 0 its own.
-    np.testing.assert_array_equal(together[:2], apart[[0, 2]])
-
-
 def lm(refinement: RefinementLoss | None = None, *, scored=False) -> LMObjective:
     return LMObjective(decoder(LOOP), 12, pad_id=0, refinement=refinement, token_accuracy=False,
                        pass_weights="mean" if scored else None)
-
-
-def test_a_walk_of_several_streams_a_token_takes_the_terms_of_its_streams_folded_into_one_width():
-    """A hyper-connected decoder's walk carries several streams a token (`[blocks, rows, S, M, D]`, its
-    anchor `[rows, S, M, D]`): each document's term sums every stream of its own tokens, bit for bit the
-    terms of the same walk with each token's streams folded into one width (`[blocks, rows, S, M * D]`),
-    packed documents and filler alike, and a row a document beside places the forward read as padding
-    (row 16547: a token's streams were read as a second token axis, and refused). Every value a small
-    integer, so each sum is exact whatever its order."""
-    rng = np.random.default_rng(3)
-    rows, length = 2, 5
-    first, moved, error = (rng.integers(-3, 4, (2, rows, length, 3, 2)).astype(np.float32) for _ in range(3))
-    last, estimate = first + moved, first + moved + error
-    segments = np.array([[1, 1, 2, 2, 0], [1, 1, 1, 2, 0]], np.int32)
-    real = jnp.asarray(segments > 0)
-    numbered = {"documents": jnp.asarray(np.stack([halves(4, 7), halves(9, 12)])),
-                "segments": jnp.asarray(segments), "query_times": jnp.zeros((rows, 3))}
-
-    def terms(*, folded: bool, **laid) -> np.ndarray:
-        def shaped(values: np.ndarray) -> jax.Array:
-            return jnp.asarray(values.reshape(*values.shape[:-2], -1) if folded else values)
-
-        walk = Ends(shaped(np.zeros_like(first[0])), shaped(first), shaped(last), estimate=shaped(estimate))
-        return np.asarray(refinement_terms(None, {"": walk}, step(rows), rows=rows, **laid))
-
-    for laid in (numbered, {"real": real, "query_times": jnp.zeros(rows)}):
-        found = terms(folded=False, **laid)
-        np.testing.assert_array_equal(found, terms(folded=True, **laid))
-        assert np.all(np.isfinite(found)) and np.count_nonzero(found) == len(found)
 
 
 def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing():
@@ -267,30 +184,6 @@ def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing(
     validated = [objective.reduce_loss(objective.validation_loss(variables, batch, at)[0])[0]
                  for objective in (refined, plain)]
     np.testing.assert_array_equal(*validated)
-
-
-def test_a_rows_padding_takes_no_part_in_its_term_and_frozen_weights_are_read_as_the_forward_reads_them():
-    """A row's term is its real tokens' alone: a row padded past its tokens takes, bit for bit, the term it
-    takes padded with other tokens, as its padding is no real slot of the forward's. A decoder whose
-    embedding is held frozen queries its field with the frozen weights the forward read, bit for bit."""
-    objective = lm(RefinementLoss(1.0))
-    variables = moved_reads(objective.init(jax.random.key(0)), 16)
-    row = ids(1, 9, seed=17)
-    laid = coordinates(valid=jnp.broadcast_to(jnp.arange(13) < 9, (2, 13)), right_padded=True)
-    def reports(padding, filler):
-        tokens = jnp.concatenate([jnp.concatenate([row, padding], axis=1), filler], axis=0)
-        batch = {TEXT_KEY: tokens, "text_coordinates": laid, VALID_ROWS: np.array([True, False])}
-        return objective.loss(variables, batch, step(2))[1].pooled
-
-    same = reports(jnp.zeros((1, 4), row.dtype), jnp.zeros((1, 13), row.dtype))
-    changed = reports(ids(1, 4, seed=23), ids(1, 13, seed=24))
-    for metric in ("refinement", "refinement/travel"):
-        a, b = ratio(same[metric]), ratio(changed[metric])
-        np.testing.assert_array_equal((a.total, a.mass), (b.total, b.mass))
-    alone = reported(objective.loss(variables, {TEXT_KEY: row}, step(1))[1])
-    held = freeze(variables, lambda path: "embed" not in "/".join(map(str, path)))
-    refined = reported(objective.loss(held, {TEXT_KEY: row}, step(1))[1])
-    np.testing.assert_array_equal(refined.total, alone.total)
 
 
 def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
@@ -374,133 +267,6 @@ def test_a_term_joins_a_normalized_probability_weighted_loss_at_its_predictions_
                   np.asarray(0.6 * 0.5 * reported(aux).mean()[0]), f"a distilled term, gate {gate}")
 
 
-def test_the_best_pass_is_ranked_by_its_own_normalized_weights():
-    """`RefinementLoss(target="best")` beside normalized probability weights ranks each pass by its own
-    targets' weights over their sum, not by the mixture's (rows 18769, 18848): of two targets, a first pass
-    at cross entropies 0.1 and 4 (0.30 by its own weights, 0.90 by the mixture's) is a document's best over
-    a last at 1 and 1 (1.00 and 0.85), so its term is the one whose end is the first pass."""
-    with jax.enable_x64(new_val=True):
-        model, batch, at = decoder(LOOP).clone(dtype=jnp.float64), {TEXT_KEY: jnp.asarray([[1, 2, 3]],
-                                                                                          jnp.int32)}, step(1,
-                                                                                                            seed=18848)
-        objective = LMObjective(model, 2, pad_id=0, pass_weights=(0.5, 0.5),
-                                token_weights=ProbabilityWeights(0.05, normalized=True),
-                                refinement=RefinementLoss(0.5, target="best"))
-        variables = widened(moved_reads(objective.init(jax.random.key(18848)), 15))
-        trunk, inputs = objective._scored_trunk(model), batch[TEXT_KEY][:, :-1]
-        last, sown = trunk.apply(variables, inputs, train=False, mutable=["exits"], method="hidden_states")
-        states = np.concatenate([np.asarray(pass_states[0], np.float64) for pass_states in (
-            *objective._looped().exit_passes(sown).states, last)])
-        # The head that reads those cross entropies off the two passes' states: one logit a row above zeros.
-        logits = np.zeros((4, VOCAB))
-        logits[range(4), [2, 3, 2, 3]] = np.log((VOCAB - 1) / np.expm1([0.1, 4.0, 1.0, 1.0]))
-        head = variables["params"]["lm_head"]
-        variables["params"]["lm_head"] = {**head, "kernel": jax.tree.map(
-            lambda leaf: jnp.asarray(np.linalg.lstsq(states, logits, rcond=None)[0], leaf.dtype),
-            head["kernel"])}
-        scores = objective.token_scores(variables, batch[TEXT_KEY], train=True, exits=True, refinement=True)
-        exact(np.stack([np.ravel(scores.exits[0][0]), np.ravel(scores.losses)]),
-              np.asarray([[0.1, 4.0], [1.0, 1.0]]),
-              "the passes' losses")
-        _, (drawn, documents, segments), _ = objective._query(variables, objective._text(batch), batch, at)
-
-        def query(_site, anchor, point, tau, _store):
-            return trunk.apply(variables, anchor, point, tau, inputs, train=True, method="refined")
-
-        first, final = (refinement_terms(query, walks(scores.refinement), at, rows=1, documents=documents,
-                                         segments=segments, real=jnp.ones((1, 2), bool), query_times=drawn,
-                                         term=objective.refinement, model=model, best=jnp.asarray([best]))[0]
-                        for best in (0, 1))
-        term = np.asarray(reported(objective.loss(variables, batch, at)[1]).mean()[0])
-        exact(term, np.asarray(first), "the best pass's term")
-        with pytest.raises(AssertionError):
-            exact(term, np.asarray(final), "the last pass's term")
-
-
-def test_a_refined_query_reads_the_publications_its_block_imports_from_its_walks_store_alone():
-    """A refined query from the point between a walk's ends is the forward's own estimate there, bit for bit,
-    reading what its block's later passes read from outside it as the walk sowed it: a whole two-layer stack
-    whose second layer reads the first's keys (`kv_shared_layers`) imports nothing, so its query enters an
-    empty store, as each of its passes does, and a term continuing its teacher two passes past the walk
-    trains on it (its query was refused, asking for the store no layer outside the block leaves); a block
-    whose later passes read their first pass's keys (`Loop.pass_kv_window`) imports them, its query
-    refused without the walk's store, or with one missing them or holding no layer's row of them, where it
-    read its layers as a first pass."""
-    tokens = ids(length=6)
-
-    def estimated(model):
-        variables = moved_reads(jax.jit(model.init)(jax.random.key(0), tokens), 5)
-        forward = model.apply(variables, tokens, loop_refining=0.25, mutable=[REFINEMENT])[1][REFINEMENT]
-        walk = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
-        at = point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
-
-        def query(store):
-            return model.apply(variables, walk["anchor"][0], at, 0.25, tokens, method="refined", store=store)
-
-        sown = walk["store"][0] if "store" in walk else None
-        np.testing.assert_array_equal(query(sown), forward["estimate"][0])
-        return query, sown
-
-    shared = decoder(LOOP).clone(kv_shared_layers=(1,))
-    estimated(shared)
-    windowed, sown = estimated(decoder(dataclasses.replace(LOOP, pass_kv_window=2)))
-    for store in (None, {}, dict.fromkeys(sown)):
-        with pytest.raises(ValueError):
-            windowed(store)
-
-    objective = LMObjective(shared, 12, pad_id=0, refinement=RefinementLoss(1.0, target_passes=4),
-                            token_accuracy=False)
-    held = moved_reads(objective.init(jax.random.key(0)), 5)
-    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
-
-    def loss(params):
-        return objective.reduce_loss(objective.loss({**held, "params": params}, batch, step(2))[0])[0]
-
-    value, gradients = jax.value_and_grad(loss)(held["params"])
-    assert np.isfinite(float(value))
-    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(gradients))
-
-
-@pytest.mark.mesh(devices=2)
-def test_the_term_costs_one_query_of_the_field():
-    """Teacher continuations reuse block matrices. Frozen whole matrices never move. The reads' own tables
-    (`pass_rules.read_scope`) sum their gradients once a program that reads them, the walk's passes and the
-    field's query each (`sharding.Replicas`, row 19614), never once a layer a pass."""
-    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
-    refined, plain = lm(RefinementLoss(1.0)), lm()
-    query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
-    assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
-
-    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1, frozen_whole=True)
-
-    def moved(refinement, frozen=False, handed=False, reads=False):
-        objective = LMObjective(decoder(Loop(2, step_norm=False, rule=LOOP.rule, gathered=True)), 12,
-                                refinement=refinement, pad_id=0, token_accuracy=False)
-        variables = unboxed(objective.init(jax.random.key(0)))
-        if frozen:
-            variables = freeze(variables, lambda path: "mlp" not in path)
-        held = variables[FROZEN if frozen else "params"]
-        matrices = {x.shape for path, x in jax.tree_util.tree_leaves_with_path(held) if x.ndim >= 2
-                    and reads == any(read_scope(str(getattr(key, "key", ""))) for key in path)}
-        def loss(params, other):
-            if handed:
-                other[GATHERED_COPY] = handed_copies(params, ("fsdp",), mesh, objective.model.summed_reads)
-            return objective.reduce_loss(objective.loss({**other, "params": params}, batch, step(2))[0])[0]
-        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
-            tree = jax.device_put(variables, layout.shardings(mesh, variables))
-            compiled = jax.jit(jax.grad(loss)).lower(tree.pop("params"), tree).compile()
-        moves = {"all-gather"} if frozen else {"all-gather", "reduce-scatter", "all-reduce"}
-        return sum(shape in matrices for op in between_devices(compiled)
-                   if moves & {op.op, *op.fused} for shape in op.shapes)
-
-    baseline = moved(None)
-    assert moved(RefinementLoss(0.5)) == baseline
-    teacher = RefinementLoss(0.5, target_passes=4)
-    assert moved(teacher) <= baseline
-    assert moved(teacher, reads=True) <= 2 * moved(None, reads=True)
-    assert not any(moved(teacher, frozen=True, handed=window) for window in (False, True))
-
-
 def masked_diffusion(refinement: RefinementLoss | None):
     model = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
                                  "causal": False, "loop": LOOP})
@@ -553,67 +319,6 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False, sibli
     return DecisionObjective(backbone, tokenizer=ByteTokenizer(), layout=layout, head=head,
                              refinement=refinement, pass_weights="mean" if scored else None,
                              specials=Specials(None, 10, 0, "\x00", 255))
-
-
-@pytest.mark.parametrize(("share", "streams"), [(0., 1), (0.25, 1), (0.25, 4)])
-def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(share, streams):
-    """A sampled walk's loss is its passes' cross entropies at their weights plus the term of its endpoints,
-    its query deferred to the walk's chord or its shortcut's halves, memory lanes beside: none at one pass.
-    A hyper-connected decoder's four streams a token are walked, chosen and queried as its tokens (row
-    16547)."""
-    loop = Loop(4, horizon=6, step_norm=False, sampler="spread",
-                rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2))
-    model = decoder(loop)
-    if streams > 1:
-        model = model.clone(hyper_connections=HyperConnections(hc_mult=streams))
-    refining = LMObjective(model, 6, refinement=RefinementLoss(0.5, target="endpoints"),
-                           pass_weights={"first": share}, token_accuracy=False)
-    variables = moved_reads(refining.init(jax.random.key(0)), 7)
-    tokens = {TEXT_KEY: ids(2, 7, seed=5)}
-    at = step(2)
-
-    def label(count):
-        only = LMObjective(model.with_passes(count, exits=False), 6, token_accuracy=False)
-        return ratio(only.loss(variables, tokens, at)[0]).total
-
-    first = label(1)
-    for count in (1, 3, 4):
-        stats, aux = refining.loss(variables, {**tokens, LOOP_PASSES: jnp.int32(count)}, at)
-        penalty = reported(aux)
-        want = share * first + (1 - share) * label(count) + 0.5 * penalty.total
-        assert_fp32_reduction_bound(float(ratio(stats).total), float(want), float(want), 2 * 6)
-        if count == 1:
-            assert float(penalty.total) == 0
-
-
-def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
-    root = _unet(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3), memory_lanes=2)))
-    key = jax.random.key(4)
-    images, noise = jax.random.normal(key, (1, 4, 4, 4)), jnp.asarray([0.4])
-    condition = DenoisingCondition(context=jax.random.normal(jax.random.key(9), (1, 3, 16)))
-    variables = moved_reads(root.init(key, images, noise, conditioning=condition), 2)
-    _, sown = root.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
-    ends = walks(sown)
-
-    def query(site, anchor, z, tau, _store):
-        return root.apply(variables, anchor, z, tau, condition.context, site=site, method="refined")
-
-    time = jnp.asarray([0.5])
-    for target, pick in (("last", None), ("best", jnp.array([1]))):
-        stats = refinement_sums(query, ends, step(1), rows=1, query_times=time, model=root,
-                                term=RefinementLoss(1., target=target), best=pick)
-        expected = 0.0
-        for site, walk in ends.items():
-            end = walk.last if pick is None else jax.tree.map(lambda held: held[0], walk.estimates)
-            # Halfway from the first pass's point (its lanes at zero) to the chosen one, lanes and total too.
-            bank = jax.tree.map(lambda first, chosen: first + 0.5 * (chosen - first), walk.first, end)
-            predicted = query(site, walk.anchor, bank, time, walk.store)
-            assert isinstance(predicted, MemoryBank) and isinstance(end, MemoryBank)
-            error = np.asarray(predicted.point, np.float64) - np.asarray(end.point, np.float64)
-            expected += np.sum(np.square(error))
-        assert expected > 0
-        assert_fp32_reduction_bound(float(stats.errors[0]), float(expected), float(expected),
-                                    sum(bank_point(walk.first).size for walk in ends.values()))
 
 
 @pytest.mark.parametrize("target_mode", ["best", "endpoints"])

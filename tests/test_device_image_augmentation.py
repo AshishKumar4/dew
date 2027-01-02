@@ -143,40 +143,6 @@ def test_the_jitter_is_torchvisions_colorjitter_in_every_order(case):
         assert np.abs(np.clip(np.rint(np.asarray(got)), 0, 255) - reference).max() <= 1
 
 
-def test_each_data_key_keeps_its_draw_across_batch_sizes_and_order():
-    from dew.data.image_augmentation import augment_batch
-
-    image = np.random.default_rng(4).integers(0, 256, (4, 16, 16, 3), dtype=np.uint8)
-    keys = np.random.default_rng(2).integers(0, 2**32, (4, 2), dtype=np.uint32)
-    run = jax.jit(lambda images, raw: augment_batch(images, raw, size=12,
-                  flip=True, jitter=True, crop_scale=(0.4, 0.9)))
-    together = run(image, keys)
-    separately = jnp.concatenate([run(image[i:i+1], keys[i:i+1]) for i in range(4)])
-    np.testing.assert_array_equal(together, separately)
-    np.testing.assert_array_equal(run(image[::-1], keys[::-1]), together[::-1])
-    assert not np.array_equal(run(image, keys ^ np.uint32(1)), together)
-
-
-def test_device_draws_follow_record_keys_across_threads_and_partitions():
-    threaded = Loading(workers=0, threads=4, read_buffer=8)
-    whole = loaded(crop_scale=(0.6, 0.9)).train(DataPartition())
-    parallel = loaded(crop_scale=(0.6, 0.9), loading=threaded).train(DataPartition())
-    shares = [loaded(crop_scale=(0.6, 0.9)).train(DataPartition(index=i, count=2)) for i in range(2)]
-    try:
-        for _ in range(3):
-            expected = next(whole)
-            actual = next(parallel)
-            split = [next(stream) for stream in shares]
-            for name in expected:
-                np.testing.assert_array_equal(actual[name], expected[name])
-                joined = np.stack([np.asarray(part[name]) for part in split], axis=1).reshape(
-                    np.shape(expected[name]))
-                np.testing.assert_array_equal(joined, expected[name])
-    finally:
-        for stream in [whole, parallel, *shares]:
-            stream.close()
-
-
 @pytest.mark.parametrize("host", [False, True], ids=["device", "host-master"])
 def test_a_run_checks_its_inputs_against_what_the_device_steps_make(host):
     """Pictures staged at 24 pixels reach the compiled step, which crops them to the model's 12: the

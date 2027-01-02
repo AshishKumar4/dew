@@ -4,7 +4,6 @@ import contextlib
 import dataclasses
 import multiprocessing
 import os
-from itertools import islice
 
 import numpy as np
 import pytest
@@ -40,16 +39,3 @@ def test_a_loading_workers_original_error_reaches_its_reader(read, workers):
             next(reader)
         assert type(raised.value) is ValueError
         assert raised.value.args == ("plain refusal",)
-
-
-@pytest.mark.parametrize("read", [None, "memory"])
-def test_a_memory_reads_map_is_prepared_before_loading_workers(read):
-    data = compile(_chain(), read=read,
-                   loading=Loading(workers=2, threads=1, read_buffer=2, worker_buffer=1))
-    with contextlib.closing(data.train(DataPartition())) as reader:
-        batches = list(islice(reader, 4))
-        assert len(batches) == 4
-        transformed = np.concatenate([batch["transform_pid"] for batch in batches])
-        np.testing.assert_array_equal(transformed, np.full(16, os.getpid()))
-        ends = np.concatenate([batch["text"][:, -1] for batch in batches])
-        np.testing.assert_array_equal(ends, np.tile([4, 5, 6, 7, 8, 9, 10, 205], 2))

@@ -74,4 +74,3 @@ def repeated_token_batch(vocabulary: int, rows: int, length: int, seed: int = 0)
     batch = token_rows(vocabulary, rows, length, seed=seed)
     while True:
         yield batch
-

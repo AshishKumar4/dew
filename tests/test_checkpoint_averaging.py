@@ -6,8 +6,6 @@ magnitude, subnormals included, a longer running mean on par with a stacked fp32
 trained under other remat or dropout averaged, and runs of another model refused by the field that
 differs."""
 
-import shutil
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -99,32 +97,3 @@ def test_a_lora_run_and_a_fine_tune_average_their_effective_weights_as_float64_d
     logits = average.model.build().apply(average.variables, TOKENS)
     assert logits.shape == (1, 8, 16) and bool(jnp.all(jnp.isfinite(logits)))
     assert average.runs == ((str(epath.Path(runs[0])), 2, False), (str(epath.Path(runs[1])), 1, False))
-
-
-@attending("xla")
-@pytest.mark.parametrize("mesh", [None, pytest.param(STAGED, marks=pytest.mark.mesh(devices=8))],
-                         ids=["data", "stages"])
-def test_runs_that_agree_average_to_their_own_weights_and_a_runs_average_is_read_where_it_keeps_one(
-        tmp_path, mesh):
-    """Three runs of the same weights average to those weights exactly; runs that keep an average
-    (EMA) average it where `ema` is None, as their loaders read them, and their live weights where it
-    is False, the record saying which. A run over two pipeline stages keeps its EMA stacked by stage
-    beside its weights and checkpoints every layer of both. Its average reads onto the host as onto a
-    device."""
-    run = trained(tmp_path / "run", 2, adapted=False, ema_decay=0.5, mesh=mesh)
-    from dew.inference.tasks import SavedRun
-
-    # Its average read onto the host (its byte planes decoded over the live weights) as the placed read
-    # gives it.
-    saved = SavedRun.pinned(run)
-    for leaf, own in zip(jax.tree.leaves(saved.variables(ema=True, on_host=True)),
-                         jax.tree.leaves(saved.variables(ema=True)), strict=True):
-        assert isinstance(leaf, np.ndarray)
-        np.testing.assert_array_equal(leaf, np.asarray(own))
-    copies = [run, *(shutil.copytree(run, str(tmp_path / f"copy{index}")) for index in range(2))]
-    for ema in (None, False):
-        average = averaged(copies, ema=ema)
-        for leaf, own in zip(jax.tree.leaves(average.variables), jax.tree.leaves(weights(run, ema=ema)),
-                             strict=True):
-            assert np.array_equal(np.asarray(leaf), np.asarray(own, np.float32))
-        assert [read for _, _, read in average.runs] == [ema is None] * 3

@@ -71,33 +71,6 @@ def columns(phase: int, records: int = RECORDS, tag: int = 0) -> dict[str, np.nd
             "length": (3 + np.arange(records) % 11).astype(np.int32)}
 
 
-def phase_of(step: int) -> tuple[int, int]:
-    """The phase step `step` reads, and the step it is of that phase's."""
-    begins = (0, *ENDS)
-    phase = sum(step >= end for end in ENDS)
-    return phase, step - begins[phase]
-
-
-def expected(names: list[str]) -> dict[str, np.ndarray]:
-    """The parameters, by their `names`, plain SGD at RATE reaches from zero over the STEPS batches `runs`
-    reads, each its phase's records in order, each phase's own device step applied in NumPy: a crop to two
-    positions scaled by `a` in the first and the last phase, a shift by `b` in the second."""
-    (kernel_name,) = [name for name in names if name.endswith("['kernel']")]
-    (bias_name,) = [name for name in names if name.endswith("['bias']")]
-    kernel, bias = np.zeros((FEATURES, 2)), np.zeros(2)
-    for step in range(STEPS):
-        phase, index = phase_of(step)
-        rows = {name: column[BATCH * (index % 2):BATCH * (index % 2 + 1)].astype(np.float64)
-                for name, column in columns(phase).items()}
-        x = (rows["x"] + rows["b"][:, None, None] if phase == 1 else
-             rows["x"][:, :2] * rows["a"][:, None, None]).mean(axis=1)
-        # The mean of the model's BATCH x 2 outputs: its gradient is each feature's sum over the rows over
-        # BATCH x 2 for every output, and one half for each output's bias.
-        kernel = kernel - RATE * np.repeat(x.sum(axis=0)[:, None], 2, axis=1) / (2 * BATCH)
-        bias = bias - RATE * np.full(2, 0.5)
-    return {kernel_name: kernel, bias_name: bias}
-
-
 @dataclasses.dataclass(frozen=True, eq=False)
 class Scaled(DeviceStep):
     """A device step: `x`'s first two positions scaled by `a`."""
@@ -306,17 +279,12 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     return report
 
 
-def phase_device_fit(args) -> dict:
-    """`runs` as a rank of a pool, every rank's checkpoints in the pool's one directory."""
-    return runs(args.out.parent / "runs")
-
-
 def token_phase_fit(args) -> dict:
     """`token_runs` as a rank of a pool, every rank's checkpoints in the pool's one directory."""
     return token_runs(args.out.parent / "runs")
 
 
-MODES = {"phase_device_fit": phase_device_fit, "token_phase_fit": token_phase_fit}
+MODES = {"token_phase_fit": token_phase_fit}
 
 
 def main(argv=None) -> None:

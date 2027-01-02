@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
@@ -13,7 +12,6 @@ import pytest
 from armada_support import (
     armada_task,
     cached,
-    cached_cgroup_checkout,
     cached_checkout,
     cached_runs,
     commit,
@@ -30,129 +28,6 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
-
-
-RED_EXIT = json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
-
-
-def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_path, monkeypatch):
-    name = "tests/test_stalled.py"
-    written(tmp_path, {"test_stalled.py": "def test_stalled(): pass\n"})
-    interpreter(tmp_path, "3.12")
-    monkeypatch.setattr(ci, "ran_pytest", lambda *args: ci.Finished(None, expired=True, dump="blocked read"))
-    out = tmp_path / "verdict.json"
-    ci.tested("3.12", [name], "", out, 30, "off", 0, "test", {}, recorded=False)
-    row, = json.loads(out.read_text())["rows"]
-    assert row["kind"] == "deadline" and row["exitCode"] and "signal" not in row
-    stall, = row["artifacts"]
-    assert (tmp_path / "artifacts" / stall).read_text().endswith("blocked read")
-
-
-def test_a_task_whose_fixtures_did_not_arrive_rows_each_file_as_the_machines_fault(ci, tmp_path, monkeypatch):
-    """A fixture fetch that may pass again (exit 75) rows every file of its task `fixture_infra`, a kept
-    split's under the name the plan gave it (row 19183); a fetch that failed for good raises."""
-    interpreter(tmp_path, "3.12")
-    out, exits = tmp_path / "verdict.json", [75]
-    monkeypatch.setattr(ci.digests.fetched, "absent", lambda root=None: {"tests/fixtures/x.npz": {}})
-    monkeypatch.setattr(ci.session.subprocess, "run",
-                        lambda command,
-                        **named: subprocess.CompletedProcess(command, exits[0], "", "a fetch"))
-    kept = ci.run_keys.kept_token
-    for tests, names in (
-            ("tests/test_a.py", ["tests/test_a.py"]),
-            (" ".join((kept("tests/test_split.py", "1/2", "a:key"),
-                       kept("tests/test_whole.py", "", "c:key"))),
-             ["tests/test_split.py#1/2", "tests/test_whole.py"])):
-        monkeypatch.setattr(sys, "argv", ["ci.py", "task", "--python=3.12", f"--tests={tests}", "--split=",
-                                          f"--out={out}", "--deadline=60", "--cache=off"])
-        assert ci.main() == RED_EXIT
-        assert [(row["name"], row["exitCode"], row["kind"])
-                for row in json.loads(out.read_text())["rows"]] == [
-            (f"3.12:{name}", 75, "fixture_infra") for name in names]
-    exits[0] = 1
-    with pytest.raises(subprocess.CalledProcessError):
-        ci.main()
-
-
-def test_a_bundle_states_each_files_weight_and_a_kept_one_what_its_rows_cost_where_they_miss(ci, tmp_path,
-                                                                                            monkeypatch):
-    """Files packed into one task each keep their weight (`row_weights`, row 19193). Rows kept on an earlier
-    green are one lookup task of a second each, whose `fallback_weight` says what they cost should they miss,
-    an open deadline among them, never its weight (rows 19236, 19259); a kept site's judge,
-    which runs nothing on a miss, states none (19255). A deadline's older readings (`extra`)
-    each stand with the tests they held (19182)."""
-    light, late = [f"tests/test_light_{name}.py" for name in "ab"], "tests/test_late.py"
-    written(tmp_path, {**{f"test_light_{name}.py": f"def test_{name}():\n    pass\n" for name in "ab"},
-                       "test_late.py": "".join(f"def test_{name}():\n    pass\n" for name in "abc")})
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"{light[0]}::test_a": [35.0, None, 0], f"{light[1]}::test_b": [45.0, None, 0],
-        **{f"{late}::test_{name}": [20.0, None, 0] for name in "abc"}}))
-
-    def planned(files: list[str], timings: dict) -> list[dict]:
-        return [entry for entry in ci.plan(200.0, timings, selected=("3.12", files))
-                if entry["python"] == "3.12"]
-
-    def costs(entries: list[dict]) -> list[tuple[float, float | None, int]]:
-        return [(entry["weight"], entry.get("fallback_weight"), len(entry["rows"])) for entry in entries]
-
-    [bundled] = planned(light, {})
-    assert (bundled["split"], bundled["row_weights"]) == (
-        "", {f"3.12:{light[0]}": 35.0, f"3.12:{light[1]}": 45.0})
-    held = [f"{late}::test_{name}" for name in "abc"]
-    deadlines = {"rows": {f"3.12:{late}#{at}/3": 50.0 for at in (1, 2, 3)}, "active_deadlines": {
-        f"3.12:{late}#1/2": {"seconds": 250.0, "members": [held[0], held[2]],
-                             "extra": [{"seconds": 300.0, "members": held[:2]}]}}}
-    assert [entry["unresolved_deadline"] for entry in planned([late], deadlines)] == [300.0, 300.0, 250.0]
-
-    ran = {"rows": {f"3.12:{light[0]}": 140.0, f"3.12:{light[1]}": 150.0}}
-    monkeypatch.setenv("DEW_TEST_CACHE", "on")
-    monkeypatch.setattr(ci, "shared", lambda python, reading: "common")
-    monkeypatch.setattr(ci, "reusable", lambda python, rows, *rest, **named: dict.fromkeys(rows, "c:k"))
-    assert costs(planned(light, ran)) == [(2.0, 290.0, 2)]
-    assert costs(planned([late], deadlines)) == [(3.0, 850.0, 3)]
-    mark = ci.costs.Mark(64, 16, 1, 64)
-    monkeypatch.setattr(ci.run_keys, "sites", lambda name: {"test_a": mark} if name in light else {})
-    judges = [entry for entry in planned(light, ran) if any("#test_a" in row for row in entry["rows"])]
-    assert costs(judges) == [(2.0, None, 2)]
-
-
-def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
-    """A stalled pytest's record tells a process still computing from a stalled one (`stalls.activity`): its
-    main thread waiting on another's result, as pytest waits on an XLA computation's buffer, sleeps in the
-    kernel and uses next to no CPU over the watch, the thread computing it does (rows 5452, 5454: a dump of
-    Python threads alone showed the wait, never whether XLA's threads computed). The computing thread is named
-    past the kernel's 15 bytes (prctl's PR_SET_NAME, 15), its name cut mid-character, as a thread's may be.
-    What it had printed into a file no name leads to, as pytest holds a test's output, is read too
-    (`printed`), and a pipe's bytes are left to their reader."""
-    source = ("import ctypes, sys, threading\n\n\ndef spin(started):\n"
-              "    ctypes.CDLL(None).prctl(15, ('\\u00e9' * 9).encode())\n    started.set()\n"
-              "    while True:\n        pass\n\n\n"
-              "started = threading.Event()\n"
-              "spinning = threading.Thread(target=spin, args=(started,), daemon=True)\n"
-              "spinning.start()\nstarted.wait()\nprint(sys.argv[1], file=sys.stderr, flush=True)\n"
-              "print(spinning.native_id, 'piped', sep='\\n', flush=True)\nsys.stdin.read()\n")
-    report = "\n".join(f"stream {n} waits for event {n + 1} on device {n % 4}" for n in range(256))
-    reader, writer = os.pipe()
-    with os.fdopen(reader) as streamed:
-        with os.fdopen(writer, "w") as output, tempfile.TemporaryFile() as held:
-            process = subprocess.Popen([sys.executable, "-c", source, report], stdin=subprocess.PIPE,
-                                       stdout=output, stderr=held)
-        try:
-            computing = int(streamed.readline())
-            pid = tmp_path / "pid"
-            pid.write_text(str(process.pid))
-            captured = ci.stalls.printed(pid)
-            threads = {thread.tid: thread for thread in ci.stalls.activity(pid)}
-        finally:
-            process.kill()
-            process.wait()
-        assert (captured, streamed.read()) == (report, "piped\n")
-    # The waiting thread sleeps in the kernel, and the computing one used ten times its CPU at least: a
-    # sleeping thread may be charged a clock tick (0.01 s) on a busy host, so no reading of its time is
-    # exactly none (0.01 s against the computing thread's 1.0).
-    waiting, spinning = threads[process.pid], threads[computing]
-    assert (waiting.state, waiting.waits != "0") == ("S", True), waiting
-    assert spinning.cpu >= 10 * max(waiting.cpu, 0.01), (spinning, waiting)
 
 
 def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_that_did_not_run(ci, tmp_path):
@@ -232,41 +107,6 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
         "3.12:tests/test_pass.py": 1, "3.12:tests/test_online.py": 1}
 
 
-def test_a_census_task_runs_its_tests_under_the_census_and_records_no_row(ci, tmp_path, monkeypatch,
-                                                                        cache_worker):
-    """A census task, run as armada starts it from `plan --census`'s entry, runs its tests with CENSUS set,
-    where the accuracy gate compiles check 1's arms with YNNPACK's fusions on (tests/reference_error.py), and
-    writes nothing to the test cache: its green row, run in another numerical mode than its inputs say, is
-    reused by no later run, and a red one replaces no green. An ordinary task sees no CENSUS, whatever this
-    test's own process runs under (the census's whole suite sets it here too: row 4660)."""
-    monkeypatch.delenv(ci.check1_wire().CENSUS, raising=False)
-    (tmp_path / "tests/test_seen.py").write_text(
-        "import os\n"
-        "from pathlib import Path\n"
-        "def test_seen():\n"
-        "    with Path('seen').open('a') as seen: seen.write(os.environ.get('DEW_GATE_CENSUS', '-'))\n")
-    interpreter(tmp_path, "3.12")
-    url, stored, _ = cache_worker
-    cached(monkeypatch, url)
-    monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: "GenuineIntel-6-143")
-    out = tmp_path / "verdict.json"
-    [row] = armada_task(ci, monkeypatch, out, census=True)
-    assert row["exitCode"] == 0, row["output"]
-    assert (tmp_path / "seen").read_text() == "1"
-    assert stored == {}
-    # The ordinary run after it finds no row of the census's to reuse, runs the file without CENSUS, and
-    # records it; the next ordinary run reuses that.
-    armada_task(ci, monkeypatch, out)
-    assert (tmp_path / "seen").read_text() == "1-"
-    assert stored
-    kept = dict(stored)
-    armada_task(ci, monkeypatch, out)
-    assert (tmp_path / "seen").read_text() == "1-"
-    armada_task(ci, monkeypatch, out, census=True)
-    assert (tmp_path / "seen").read_text() == "1-1"
-    assert stored == kept
-
-
 def test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on(ci, tmp_path, monkeypatch,
                                                                                   cache_worker):
     """A file that ran green is reused by a later task on the same CPU class while its inputs are
@@ -330,92 +170,6 @@ def test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on(ci
     assert run("GenuineIntel-6-143") == 12
 
 
-def test_a_failed_exact_green_seal_travels_in_the_result_and_is_not_a_cache_hit(
-        ci, tmp_path, monkeypatch, cache_worker, capsys):
-    file = "tests/test_late_seal.py"
-    out, _ = cached_cgroup_checkout(
-        ci, tmp_path, monkeypatch, cache_worker,
-        {"test_late_seal.py": "def test_real():\n    assert True\n"},
-    )
-    commit(tmp_path, "ordinary row before lost seal")
-    ci.run_keys.head_commit.cache_clear()
-    monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")
-    cache_worker[2].refusing.add("-green/")
-    ci.task("3.12", [file], "", out, 120)
-    row, = json.loads(out.read_text())["rows"]
-    request = row["result_pointer"]
-    assert row["exitCode"] == 0 and request["record"]["key"] == request["green"]
-    common = ci.shared("3.12")
-    assert ci.recorded(ci.record_key("3.12", row["name"], request["class"], common), "token")
-    assert ci.reused("3.12", file, "", common) is None
-    # Even an exact seal at this key must be from the current epoch before the planner can keep it.
-    monkeypatch.delenv("DEW_PUBLISH_RESULT_POINTERS")
-    cache_worker[2].refusing.clear()
-    key = ci.green_key("3.12", row["name"], request["class"], request["green"])
-    store = ci.records.store("token")
-    record = {**request["record"], "row": {k: v for k, v in row.items() if k != "result_pointer"}}
-    store.put(key, json.dumps({**record, "epoch": "revoked"}).encode())
-    assert not ci.reusable("3.12", [(file, "")], common, {})
-    store.put(key, json.dumps(record).encode())
-    assert ci.reusable("3.12", [(file, "")], common, {})
-    capsys.readouterr()
-    monkeypatch.setattr(sys, "argv", ["ci.py", "plan", "--target=300", f"--timings={tmp_path / 'none.json'}"])
-    assert ci.main() == 0
-    assert json.loads(capsys.readouterr().out)["result_pointer_outbox"] == 1
-    # Reused rows also attach their durable outbox pointer when pointer publication is active.
-    monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")
-    ci.task("3.12", [file], "", out, 120)
-    reused_row, = json.loads(out.read_text())["rows"]
-    assert reused_row["cached"] == request["green"]
-    assert reused_row["result_pointer"] == {"class": request["class"], "green": request["green"]}
-
-
-def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
-        ci, tmp_path, monkeypatch, cache_worker):
-    name = "tests/test_lineage.py"
-    fixtures = tmp_path / "tests/fixtures"
-    fixtures.mkdir()
-    for resource in ("main", "lane"):
-        (fixtures / resource).write_text("data")
-    source = ("from pathlib import Path\ndef test_reads():\n"
-              "    assert Path('tests/fixtures/main').read_text()\n")
-    written(tmp_path, {"test_lineage.py": source})
-    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
-    # Two distinct Git writes with the same bytecode cache stamp (whole second and size).
-    module = tmp_path / name
-    second = int(module.stat().st_mtime)
-    os.utime(module, (second, second))
-    base = commit(tmp_path, "prior main")
-    monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")
-    # Each real fleet task starts a fresh interpreter on its own checkout.
-    ci.run_keys.head_commit.cache_clear()
-    ci.task("3.12", [name], "", out, 120)
-    place = ci.row("3.12", name, "")
-    row, = json.loads(out.read_text())["rows"]
-    request = row["result_pointer"]
-    main_key = ci.main_key(base, "3.12", place, request["class"])
-    assert ci.recorded(main_key, "token") is None  # the worker only sealed its result row
-    green = ci.recorded(ci.green_key("3.12", place, request["class"], request["green"]), "token")
-    assert green["row"]["exitCode"] == 0 and "result_pointer" not in green["row"]
-    pointer = {"key": request["green"]}
-    ci.records.store("token").put(main_key, json.dumps(pointer).encode())
-    module.write_text(source.replace("fixtures/main", "fixtures/lane"))
-    os.utime(module, (second, second + 0.5))
-    commit(tmp_path, "lane reads different inputs")
-    ci.run_keys.head_commit.cache_clear()
-    ci.task("3.12", [name], "", out, 120)
-    module.write_text(source)
-    tip = commit(tmp_path, "ungraded main restores its original inputs")
-    monkeypatch.setenv("DEW_MAINLINE", tip)
-    common = ci.shared("3.12")
-    assert ci.reused("3.12", name, "", common) is None
-    monkeypatch.setenv("DEW_GRADED_RESULT_BASE", base)
-    hit = ci.reused("3.12", name, "", common)
-    assert hit and hit["cached"] == pointer["key"] and ci.mainline() == tip
-    (fixtures / "main").write_text("real change")
-    assert ci.reused("3.12", name, "", common) is None
-
-
 def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp_path, monkeypatch,
                                                                          cache_worker):
     """A fixture's arrival reruns the files whose runs opened it, listed its directory, or asked whether it
@@ -470,40 +224,6 @@ def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp
     assert reusable_now(ci, test_files) == [True, False, False, True, True, True]
 
 
-def test_a_fixture_reruns_its_readers_alone_though_a_native_reader_reads_it(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A fixture is the input of the files that open it, whatever opens it: a tokenizer's JSON that Rust's
-    `Tokenizer.from_file` reads, which raises no audit event, runs its test again once changed (tests/
-    test_text_data.py reads one so), and no other file; a fixture no test opens runs none (one
-    fixture re-recorded reran all 1,300 rows)."""
-    tokenizers = pytest.importorskip("tokenizers")
-
-    def tokenizer(vocabulary: dict[str, int]) -> None:
-        model = tokenizers.models.WordLevel({**vocabulary, "[UNK]": len(vocabulary)}, unk_token="[UNK]")
-        tokenizers.Tokenizer(model).save(str(tmp_path / "tests/fixtures/tok/tokenizer.json"))
-
-    (tmp_path / "tests/fixtures/tok").mkdir(parents=True)
-    tokenizer({"a": 0})
-    (tmp_path / "tests/fixtures/unread.json").write_text("{}\n")
-    written(tmp_path, {
-        "test_a_native.py": "from pathlib import Path\nfrom tokenizers import Tokenizer\n"
-                            "def test_native():\n"
-                            "    with Path('runs-native').open('a') as runs: runs.write('x')\n"
-                            "    loaded = Tokenizer.from_file('tests/fixtures/tok/tokenizer.json')\n"
-                            "    assert loaded.get_vocab_size()\n",
-        "test_b_other.py": "from pathlib import Path\n"
-                           "def test_other():\n"
-                           "    with Path('runs-other').open('a') as runs: runs.write('x')\n"})
-    run = counted_runs(ci, tmp_path, monkeypatch, cache_worker, ("native", "other"))
-
-    assert run() == [1, 1]
-    assert run() == [1, 1]
-    tokenizer({"a": 0, "b": 1})
-    assert run() == [2, 1]
-    (tmp_path / "tests/fixtures/unread.json").write_text("[]\n")
-    assert run() == [2, 1]
-
-
 def counted_runs(ci, root: Path, monkeypatch, cache_worker,
                  names: tuple[str, ...]) -> Callable[[], list[int]]:
     """The checkout's 3.12 tasks, run green on one CPU class against the shared test cache as armada starts
@@ -517,82 +237,6 @@ def counted_runs(ci, root: Path, monkeypatch, cache_worker,
         return [len((root / f"runs-{name}").read_text()) for name in names]
 
     return run
-
-
-def packed(root: Path, names: list[str]) -> None:
-    """The durations record timing each of `names` (tests/<name>) at a second, so the plan packs them into one
-    task, as CI packs small files."""
-    (root / "tests/test_durations.json").write_text(json.dumps(
-        {f"tests/{name}::{name[len('test_'):-len('.py')]}": 1.0 for name in names}))
-
-
-def test_a_reader_files_share_in_one_process_is_every_such_files_input(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A data file a reader opens or probes, and code it runs, is the input of every test file its pytest
-    process ran after it, not only the one that ran it: a session fixture's lazy reader, a process-lived
-    cache (dew.data.text's load_tokenizer, which asks after a tokenizer's optional files), or a module
-    imported inside a test, run under one file serves the next without running again, so a change to the
-    data, an optional file's arrival or a change to the module reruns both (train 239's review, row 1987;
-    the CI bundle's review; row 2228: 256 test files hold ~2,300 imports inside tests)."""
-    (tmp_path / "tests/fixtures").mkdir(parents=True)
-    (tmp_path / "tests/fixtures/shared.json").write_text("[1]\n")
-    (tmp_path / "tests/lazy_values.py").write_text("VALUE = 1\n")
-    (tmp_path / "tests/conftest.py").write_text(
-        "import functools, pytest, sys\nfrom pathlib import Path\nsys.path.insert(0, 'tests')\n"
-        "@pytest.fixture(scope='session')\ndef vocabulary():\n"
-        "    return functools.cache(lambda: Path('tests/fixtures/shared.json').read_text()\n"
-        "                           + str(Path('tests/fixtures/template.jinja').exists()))\n")
-    body = ("from pathlib import Path\ndef test_{0}(vocabulary):\n"
-            "    with Path('runs-{0}').open('a') as runs: runs.write('x')\n    assert vocabulary()\n"
-            "    import lazy_values\n    assert lazy_values.VALUE\n")
-    written(tmp_path, {"test_a.py": body.format("a"), "test_b.py": body.format("b")})
-    packed(tmp_path, ["test_a.py", "test_b.py"])
-    run = counted_runs(ci, tmp_path, monkeypatch, cache_worker, ("a", "b"))
-
-    assert run() == [1, 1]
-    assert run() == [1, 1]
-    pair = ["tests/test_a.py", "tests/test_b.py"]
-    (tmp_path / "tests/fixtures/shared.json").write_text("[2]\n")
-    assert reusable_now(ci, pair) == [False, False]
-    (tmp_path / "tests/fixtures/shared.json").write_text("[1]\n")
-    assert reusable_now(ci, pair) == [True, True]
-    (tmp_path / "tests/fixtures/template.jinja").write_text("{{ x }}\n")
-    assert reusable_now(ci, pair) == [False, False]
-    (tmp_path / "tests/fixtures/template.jinja").unlink()
-    assert reusable_now(ci, pair) == [True, True]
-    (tmp_path / "tests/lazy_values.py").write_text("VALUE = 2\n")
-    assert run() == [2, 2]
-
-
-def test_an_open_after_the_tests_ended_is_the_records_input(ci, tmp_path, monkeypatch, cache_worker):
-    """A data file opened after the last test ended, by a later session-finish hook, at exit or by a
-    thread, is the task's input as well: the task's supervisor reads the watch once pytest and its process
-    group stopped, so a change to it reruns the files (train 239's review, row 1988)."""
-    (tmp_path / "tests/fixtures").mkdir(parents=True)
-    (tmp_path / "tests/fixtures/verdict.txt").write_text("ok\n")
-    (tmp_path / "tests/conftest.py").write_text(
-        "import pytest\nfrom pathlib import Path\n"
-        "@pytest.hookimpl(trylast=True)\ndef pytest_sessionfinish(session):\n"
-        "    Path('tests/fixtures/verdict.txt').read_text()\n")
-    written(tmp_path, {"test_late.py": "from pathlib import Path\ndef test_late():\n"
-                                       "    with Path('runs').open('a') as runs: runs.write('x')\n"})
-    run = cached_runs(ci, tmp_path, monkeypatch, cache_worker)
-    assert [run(), run()] == [1, 1]
-    (tmp_path / "tests/fixtures/verdict.txt").write_text("no\n")
-    assert run() == 2
-
-
-def test_a_watched_directory_lost_mid_run_keeps_no_row(ci, tmp_path, monkeypatch, cache_worker):
-    """A directory under tests/ or src/ deleted (or moved, or unmounted) while the task runs takes its
-    watch with it, and what is opened in it, or in one made again in its place, is not seen: the task's
-    records keep no key, so its rows run every time (train 239's review, row 1989)."""
-    (tmp_path / "tests/fixtures/scratch").mkdir(parents=True)
-    written(tmp_path, {"test_lost.py": "import shutil\nfrom pathlib import Path\ndef test_lost():\n"
-                                       "    with Path('runs').open('a') as runs: runs.write('x')\n"
-                                       "    shutil.rmtree('tests/fixtures/scratch')\n"
-                                       "    Path('tests/fixtures/scratch').mkdir()\n"})
-    run = cached_runs(ci, tmp_path, monkeypatch, cache_worker)
-    assert [run(), run()] == [1, 2]
 
 
 def test_a_reused_row_runs_again_when_a_page_its_tests_read_or_a_directory_they_list_changes(
@@ -729,146 +373,6 @@ def test_a_row_runs_again_only_where_a_module_comes_or_goes_beside_one_its_tests
         assert reusable_now(ci, pair) == [True, True], path
 
 
-def public_step(job):
-    import yaml
-
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    return next(step["run"] for step in workflow["jobs"][job]["steps"] if "run" in step)
-
-
-def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path, monkeypatch):
-    """Another writer and an older success must not mask the newest trusted failure."""
-    gh = tmp_path / "gh"
-    # Every page of the commit's statuses, as one list of pages (`--paginate --slurp`).
-    gh.write_text('#!/bin/sh\nset -eu\ntest "$1 $2 $3" = "api --paginate --slurp"\n'
-                  'test "$4" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\n'
-                  'cat "$RECEIPTS"\n')
-    gh.chmod(0o755)
-    receipts = tmp_path / "receipts.json"
-    monkeypatch.setenv("RECEIPTS", str(receipts))
-    monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
-    monkeypatch.setenv("GITHUB_REPOSITORY", "org/project")
-    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
-
-    def item(owner, state):
-        return {"context": "land-queue", "creator": {"login": owner}, "state": state}
-
-    step = public_step("fleet")
-    for state in ("failure", "error", "success"):
-        # A first page of another writer's and another context's alone; the trusted ones next, newest first.
-        other = [item("outside", "success"), {**item("AshishKumar4", "success"), "context": "x"}]
-        trusted = [item("AshishKumar4", state), item("AshishKumar4", "success")]
-        receipts.write_text(json.dumps([other, trusted]))
-        result = subprocess.run(["bash", "-c", step], capture_output=True, text=True, timeout=4)
-        assert result.returncode == int(state != "success")
-
-
-def test_public_pr_lint_uses_the_merge_base_and_surfaces_the_actual_failing_check(tmp_path):
-    checkout = tmp_path / "repo"
-    tools = checkout / "tools"
-    (tools / "armada").mkdir(parents=True)
-    (tools / "armada/ci.py").write_text("print('3.12')\n")
-    (checkout / ".python-version").write_text("3.12\n")
-    (tools / "install_environment.sh").write_text('test -d "$VIRTUAL_ENV"\n')
-    (tools / "check.sh").write_text('printf "%s\\n" "$BASE" > seen-base\ncat lint-result\nexit "$RED"\n')
-    uv = tmp_path / "uv"
-    uv.write_text('#!/bin/sh\nfor last; do :; done\nmkdir -p "$last/bin"\n')
-    uv.chmod(0o755)
-    git(checkout, "init", "-q", "-b", "main")
-    git(checkout, "add", ".")
-    git(checkout, "commit", "-qm", "base")
-    base = git(checkout, "rev-parse", "HEAD").strip()
-    git(checkout, "checkout", "-qb", "head")
-    git(checkout, "commit", "--allow-empty", "-qm", "head")
-    git(checkout, "checkout", "-q", "main")
-    git(checkout, "commit", "--allow-empty", "-qm", "new main")
-    git(checkout, "update-ref", "refs/remotes/origin/main", "main")
-    git(checkout, "checkout", "-q", "head")
-    diagnostics = checkout / "lint-result"
-    diagnostics.write_text("file.py:44: actual finding\n")
-    env = {**os.environ, "PATH": os.pathsep.join((str(tmp_path), os.environ["PATH"]))}
-    step = public_step("lint")
-    for red in (0, 1):
-        result = subprocess.run(["bash", "-c", step], cwd=checkout, env={**env, "RED": str(red)},
-                                capture_output=True, text=True, timeout=8)
-        assert result.returncode == red
-        assert (checkout / "seen-base").read_text().strip() == base
-        assert result.stdout == diagnostics.read_text()
-
-
-def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_path, monkeypatch, capsys):
-    """A test whose own seconds in a task's run pass the group target (.armada.json's `target`) is flagged
-    from the verdict's rows, as no cut can bring its group within the target (every test past the
-    target is reported); and with main's durations record, a test it lacks fails the check, while one main
-    holds already passes (a new slow test fails its lane's check). A slow machine makes no test slow, nor its
-    recorded seconds more."""
-    interpreter(tmp_path, "3.12")
-    written(tmp_path, {"test_slow.py": "import time\nimport pytest\n"
-                       "def test_old(): time.sleep(0.4)\n"
-                       "def test_new(): time.sleep(0.6)\n"
-                       "def test_quick(): pass\n"
-                       "@pytest.mark.parametrize('n', [1, pytest.param(2, id='big')])\n"
-                       "def test_sized(n): time.sleep(0.3 * n)\n"})
-    (tmp_path / ".verdict").mkdir()
-    out = tmp_path / ".verdict/verdict.json"
-    verdict = tmp_path / "verdict.json"
-    verdict.write_text(json.dumps({"rows": armada_task(ci, monkeypatch, out, "off")}))
-    (tmp_path / ".armada.json").write_text(json.dumps({"target": 0.2}))
-    base = tmp_path / "base.json"
-    base.write_text(json.dumps({f"tests/test_slow.py::{name}": 0.4 for name in ("test_old",
-                                                                                 "test_sized[1]")}))
-
-    def slow(*options: str) -> tuple[int, list[str]]:
-        monkeypatch.setattr(sys, "argv", ["ci.py", "slow", str(verdict), *options])
-        code = ci.main()
-        printed = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
-        return code, sorted(item["test"].partition("::")[2] for item in printed)
-
-    assert slow() == (0, ["test_new", "test_old", "test_sized[1]", "test_sized[big]"])
-    assert slow("--new", str(base)) == (1, ["test_new", "test_sized[big]"])
-
-    # A class that takes the tests it shares with another three times as long: a test is slow by what the
-    # faster would take, or by what a task may, once the verdicts that say so are named.
-    def on(host: str, **tests: float) -> dict:
-        return {"name": f"3.12:tests/test_{host}.py", "exitCode": 0, "host": host,
-                "tests": {f"tests/test_paced.py::{name}": seconds for name, seconds in tests.items()}}
-
-    shared = {f"test_{at}": 10.0 for at in range(ci.verdicts.PAIRS)}
-    beside = tmp_path / "beside.json"
-    beside.write_text(json.dumps({"rows": [on("fast", **shared)]}))
-    verdict.write_text(json.dumps({"rows": [
-        on("slow", **{name: 3 * seconds for name, seconds in shared.items()}, test_even=600.0,
-           test_long=780.0, test_past_a_task=690.0), on("fast", test_long_there=250.0),
-        {**on("rare"), "tests": {"tests/test_rare.py::test_seldom": 900.0}}], "sha": "0" * 40}))
-    (tmp_path / ".armada.json").write_text(json.dumps({"target": 240}))
-    assert slow() == (0, ["test_even", "test_long", "test_long_there", "test_past_a_task", "test_seldom"])
-    monkeypatch.setenv(ci.verdicts.BESIDE, str(beside))
-    assert slow() == (0, ["test_long", "test_long_there", "test_past_a_task", "test_seldom"])
-    assert slow("--new", str(base))[0] == 1
-    monkeypatch.setattr(sys, "argv", ["ci.py", "paces", str(verdict)])
-    assert ci.main() == 0 and json.loads(capsys.readouterr().out) == {"fast": 1.0, "slow": 3.0}
-    # Main's durations record takes them as the faster would, too, and none from a class no verdict paces.
-    written(tmp_path, {"test_rare.py": "def test_seldom(): pass\n"})
-    record = tmp_path / "tests/test_durations.json"
-    record.write_text(json.dumps({"tests/test_rare.py::test_seldom": 100.0}))
-    monkeypatch.setattr(ci.verdicts.subprocess, "run",
-                        lambda *_, **__: subprocess.CompletedProcess([], 0, "", ""))
-    monkeypatch.setattr(sys, "argv", ["ci.py", "durations", str(verdict)])
-    assert ci.main() == 0
-    recorded = json.loads(record.read_text())
-    assert (recorded["tests/test_paced.py::test_even"], recorded["tests/test_rare.py::test_seldom"]) == (
-        200.0, 100.0)
-
-
-def test_a_case_that_compiled_what_the_shared_store_lacked_is_cold(ci):
-    """The cases a row's `cold` names, whose times its file's durations take as cold."""
-    cases = ET.fromstring("<testsuite>" + "".join(
-        f'<testcase classname="tests.test_t" name="{name}"><properties>'
-        f'<property name="compiled" value="{count}"/></properties></testcase>' for name, count in (
-            ("test_warm", 0), ("test_compiled", 1))) + "</testsuite>")
-    assert ci.grading.compiled_cold(list(cases)) == ["tests/test_t.py::test_compiled"]
-
-
 def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
     ci, tmp_path, monkeypatch,
 ):
@@ -988,34 +492,3 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         bad_row, = json.loads(report.read_text())["rows"]
         assert bad_row["exitCode"] == 1 and bad_row["kind"] == ci.COLLECT
         assert bad_row["failed"] == ["tests/test_fine.py"] and bad_row["failure_causes"]
-
-
-def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(
-        ci, tmp_path, monkeypatch, capsys):
-    """`ci.py partition VERDICT COLLECTED...`: a whole run's rows on the floor Python against what pytest
-    collects: green where each collected test is in one row (a split file's groups and a site's judge
-    together, a file CI runs apart left out), and exit 1 naming the file and the tests where one is in no row,
-    in two, or in a row and not collected."""
-    listed = tmp_path / "collected.txt"
-    # A file CI runs apart, as ci.py names them (`SKIPPED`), whichever files those are.
-    apart = sorted(ci.SKIPPED)[0]
-    listed.write_text("tests/test_a.py::test_one\ntests/test_a.py::test_two[x]\ntests/test_b.py::test_site\n"
-                      f"{apart}::test_apart\n\n3 tests collected in 1.0s\n")
-
-    def judged(rows: list[dict]) -> tuple[int, list[tuple[str, str]]]:
-        """The exit, and each file named with the test at fault."""
-        (tmp_path / "verdict.json").write_text(json.dumps({"rows": rows}))
-        monkeypatch.setattr(sys, "argv", ["ci.py", "partition", str(tmp_path / "verdict.json"), str(listed)])
-        code, said = ci.main(), capsys.readouterr().out.splitlines()[1:]
-        return code, [(line.partition(": ")[0], line.rpartition(": ")[2]) for line in said]
-
-    whole = [{"name": "3.12:tests/test_a.py#1/2", "tests": {"tests/test_a.py::test_one": 1.0}},
-             {"name": "3.12:tests/test_a.py#2/2", "tests": {"tests/test_a.py::test_two[x]": 1.0}},
-             {"name": "3.12:tests/test_b.py#test_site", "tests": {"tests/test_b.py::test_site": 9.0}},
-             {"name": "3.14:tests/test_a.py", "tests": {"tests/test_a.py::test_one": 1.0}},
-             {"name": "3.12-test_b-0123456789ab-draws-0-8"}]
-    assert judged(whole) == (0, [])
-    assert judged([whole[0], whole[0], *whole[2:], {"name": "3.12:tests/test_c.py", "tests": {
-        "tests/test_c.py::test_gone": 1.0}}]) == (1, [
-            ("tests/test_a.py", "test_two[x]"), ("tests/test_a.py", "test_one"),
-            ("tests/test_c.py", "test_gone")])

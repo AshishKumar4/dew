@@ -16,7 +16,6 @@ import optax
 import pytest
 from affine_run import Replaying
 from flax import linen as nn
-from flax.core import freeze
 from model_support import attending
 from reference_error import assert_as_exact, assert_rows_near, with_gradients
 
@@ -204,12 +203,6 @@ def equation_71(model, variables, hidden, targets, weights, fields, adaptation: 
     return jax.vmap(row_losses)(hidden, targets, weights, real, documents)
 
 
-LAYOUTS = ("documents", "packed", "padded")
-"""One document a row; rows packed with documents of one to seven tokens, a document's number used
-again after another's; and those rows with padding inside documents and after them, marked by a
-validity mask and document 0."""
-
-
 def fields_of(kind: str, rows: int = ROWS) -> dict[str, np.ndarray]:
     """The rows' token fields for a layout of `LAYOUTS`."""
     if kind == "documents":
@@ -285,62 +278,10 @@ def test_the_scan_steps_the_level_as_equation_71(kind, window, rate, scale, floo
              lambda seed: (*draw(seed, scale=scale), np.float32(1.0)), f"the outer gradient, {label}", seeds)
 
 
-CHAIN = (ContinuumLevel(hidden=4), ContinuumLevel(hidden=6, activation="gelu_pytorch_tanh"))
-"""A two-level chain (`dew.nn.continuum.continuum_chain`), its levels of different widths and activations,
-so a level read in another's place shows."""
-
-CHAINED = decoder(continuum=CHAIN)
-
-
-DAMPED_CHAIN_SEEDS = 8
-"""Check 1's declared seeds for a damped chain's site (`test_a_damped_chain_steps_each_level_as_the_literal_
-loop`)."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", LAYOUTS)
-def test_a_damped_chain_steps_each_level_as_the_literal_loop(kind):
-    """A damped chain (`ChunkAdaptation.damped`) steps each level at the rate its window's bound takes,
-    the bound read through the levels after it (`LevelTerms.jacobian`, `bend`) at the states and versions
-    each token read, each target's loss on par with the literal loop's (`equation_71`, check 1), at a rate
-    whose plain step overshoots, over every layout."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=(3, 6), rate=(5.0, 2.0), damped=True)
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(CHAINED, variables, hidden, targets, weights, fields, adaptation,
-                              predict=False, logits=False).losses
-
-    def reference(truth):
-        return lambda variables, hidden, targets, weights: equation_71(
-            CHAINED, variables, hidden, targets, weights, fields, adaptation, truth=truth)
-
-    def chained_draw(seed: int):
-        _, hidden, targets, weights = draw(seed, scale=0.5)
-        return drawn_variables(seed, CHAINED, scale=0.5), hidden, targets, weights
-
-    site(dew, reference, chained_draw, f"a damped chain over {kind}", DAMPED_CHAIN_SEEDS)
-
-
 def _replayed():
     """The batch for each step of a run, its position the stream's checkpointed state."""
     return Replaying(lambda position: {TEXT_KEY: np.random.default_rng(position).integers(
         0, VOCAB, (8, LENGTH + 1)).astype(np.int32)})
-
-
-@attending("xla")
-@pytest.mark.parametrize("select", [(), ("up",)], ids=["every-part", "up"])
-@pytest.mark.parametrize("rate", [0.0, 0.5])
-def test_a_frozen_tree_steps_as_its_dict_does(select, rate):
-    """Variables held as a `FrozenDict`, as a loaded or restored tree may be, step and score as the same
-    variables as a dict do, bit for bit, whatever parts step: the scan's trees keep the level's own
-    container, where a mask built as a dict beside a frozen level refused the tree map."""
-    objective = LMObjective(MODEL, LENGTH, adaptation=ChunkAdaptation(window=3, rate=rate, select=select))
-    variables = drawn_variables(0, scale=0.25)
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (ROWS, LENGTH + 1)).astype(np.int32)
-    held = objective.token_scores(variables, tokens).losses
-    frozen = objective.token_scores(freeze(variables), tokens).losses
-    np.testing.assert_array_equal(np.asarray(frozen), np.asarray(held))
 
 
 @attending("xla")

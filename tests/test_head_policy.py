@@ -3,8 +3,6 @@ builds it (`objective_cases.cases`), runs its model's head by `dew.objectives.lm
 moves and the step's program reports."""
 
 
-
-
 def test_an_objectives_copy_reading_its_head_holds_its_model_in_no_reading_of_the_original():
     """An LM objective's copy running a model of its own (`substituted`, as `PhasePasses.apart` makes) reads
     its head on its own (`output_table`): once the copy is gone, its model is too, the original's readings

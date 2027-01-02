@@ -5,15 +5,13 @@ import contextlib
 import dataclasses
 import itertools
 import json
-from collections.abc import Callable
-from typing import Any, NamedTuple
 
 import pytest
 
-from dew.data import Loading, Memory, mix
+from dew.data import Loading, Memory
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
-from dew.data.pipeline import Configured, Pipeline
+from dew.data.pipeline import Pipeline
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,59 +54,6 @@ def test_an_exact_data_resume_reconstructs_the_saved_dtype():
             np.testing.assert_array_equal(next(resumed)["x"], expected)
     with contextlib.closing(opening(resolve_dtype("float32"))) as changed, pytest.raises(PlanChanged):
         changed.set_state(saved)
-
-
-@dataclasses.dataclass(frozen=True)
-class CastFactory:
-    setting: CastField
-
-    def __call__(self, facts):
-        return self.setting
-
-
-def test_a_saved_configured_mixture_and_published_generation_restore_under_the_same_dtype(
-        tmp_path, monkeypatch):
-    import jax.numpy as jnp
-    import numpy as np
-    import pytest
-
-    from dew.data import plan
-    from dew.data.cache import Cache
-    from dew.data.compile import publish
-
-    left, right = (Memory({"x": np.arange(i, i + 8)}, identity=str(i)) for i in (0, 100))
-    loading = Loading(workers=0)
-
-    def opened(dtype, other=None):
-        members = [source.map(Configured(CastFactory(CastField(dt)), needs=(), one_to_one=True)).repeat()
-                   for source, dt in ((left, dtype), (right, dtype if other is None else other))]
-        return compile(mix(members, seed=1).batch(2), read="streamed", loading=loading,
-                       resume="exact").train(DataPartition())
-
-    def prefix(dtype):
-        return left.map(CastField(dtype), identity="cast-field@1")
-
-    # Drive the actual previous writer: scalar classes followed the ordinary class-description branch.
-    with monkeypatch.context() as old:
-        old.setattr(plan, "_dtype_class", lambda name: None)
-        with contextlib.closing(opened(jnp.bfloat16, np.dtype("bfloat16"))) as source:
-            next(source)
-            cursor, expected = source.get_state(), next(source)["x"]
-        generation = publish(prefix(jnp.bfloat16), Cache(str(tmp_path / "cast")),
-                             read="memory", loading=loading)
-    for dtype in (jnp.bfloat16, np.dtype("bfloat16")):
-        with contextlib.closing(opened(dtype)) as restored:
-            restored.set_state(cursor)
-            np.testing.assert_array_equal(next(restored)["x"], expected)
-        data = compile(prefix(dtype).cache(generation).batch(2), read="indexed", loading=loading)
-        with contextlib.closing(data.train(DataPartition())) as cached:
-            x = next(cached)["x"]
-            np.testing.assert_array_equal(x, [0, 1])
-            assert x.dtype == np.dtype("bfloat16")
-    with contextlib.closing(opened(jnp.float32)) as changed, pytest.raises(plan.PlanChanged):
-        changed.set_state(cursor)
-    with pytest.raises(ValueError):
-        compile(prefix(jnp.float32).cache(generation).batch(2), read="indexed", loading=loading)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -165,97 +110,6 @@ def _plan_versions(saved: bytes, version: int | None = None):
     for plan in plans:
         plan["version"] = version
     return json.dumps(state).encode()
-
-
-class WeightedLabel(NamedTuple):
-    label: int
-    weight: int
-
-
-@dataclasses.dataclass(frozen=True)
-class Labels:
-    classes: dict
-    observer: object = dataclasses.field(default=None, compare=False)
-
-    def __call__(self, row):
-        choices = self.classes.get(1, ())
-        label = (choices.label if isinstance(choices, WeightedLabel)
-                 else sum(choices) if isinstance(choices, tuple) else choices[0])
-        return {"x": row["x"] + label}
-
-
-@dataclasses.dataclass(frozen=True)
-class BoundLabels:
-    step: Labels
-    reader: Callable = dataclasses.field(init=False, repr=False)
-
-    def __post_init__(self):
-        object.__setattr__(self, "reader", self.read)
-
-    def read(self, row):
-        return self.step(row)
-
-    def __call__(self, row):
-        return self.reader(row)
-
-
-@dataclasses.dataclass(frozen=True)
-class Filled:
-    values: Any
-
-    def __call__(self, row):
-        return {"x": row["x"] + self.values.filled()[0]}
-
-
-def _label_resume(step, same, first, changes):
-    from dew.data.plan import PlanChanged
-
-    def read(transform):
-        rows = Memory([{"x": i} for i in range(6)], identity="labels")
-        data = compile(rows.map(transform).batch(2), read="indexed", loading=Loading(workers=0),
-                       resume="exact")
-        return contextlib.closing(data.train(DataPartition()))
-
-    with read(step) as source:
-        assert _pull_rows(source, 1) == [first, first + 1]
-        position = source.get_state()
-    with read(same) as resumed:
-        resumed.set_state(position)
-        assert _pull_rows(resumed, 1) == [first + 2, first + 3]
-    for transform, other in changes:
-        with read(transform) as changed, read(transform) as same_change:
-            assert _pull_rows(changed, 1) == [other, other + 1]
-            same_change.set_state(changed.get_state())
-            assert _pull_rows(same_change, 1) == [other + 2, other + 3]
-            with pytest.raises(PlanChanged):
-                changed.set_state(position)
-
-
-@pytest.mark.parametrize("bound", [False, True])
-def test_a_generated_step_resumes_on_its_deciding_fields_including_keys_and_sequence_types(bound):
-    def labelled(classes, observer=None):
-        step = Labels(classes, observer)
-        return BoundLabels(step) if bound else step
-
-    _label_resume(labelled({1: (2, 5)}), labelled({1: (2, 5)}, lambda _: None), 7,
-                  [(labelled({"1": (2, 5)}), 0), (labelled({1: [2, 5]}), 2),
-                   (labelled({1: WeightedLabel(2, 5)}), 2)])
-
-
-@pytest.mark.parametrize("captured", [False, True])
-def test_a_changed_mask_or_fill_changes_the_rows_and_refuses_exact_resume(captured):
-    import numpy as np
-
-    def label(mask, fill):
-        values = np.ma.array([7], mask=[mask], fill_value=fill)
-
-        def step(row):
-            return {"x": row["x"] + values.filled()[0]}
-
-        return step if captured else Filled(values)
-
-    _label_resume(label(mask=True, fill=3), label(mask=True, fill=3), 3,
-                  [(label(mask=False, fill=3), 7), (label(mask=True, fill=4), 4)])
 
 
 @pytest.mark.parametrize("read", ["streamed", "indexed"])

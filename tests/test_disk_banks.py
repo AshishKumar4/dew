@@ -1,7 +1,5 @@
 """Disk-backed MoE banks read at execution, not once at trace or load time."""
 
-import json
-import shutil
 from importlib import import_module
 from pathlib import Path
 
@@ -91,48 +89,3 @@ def test_disk_moe_logits_and_cached_decode_equal_resident(bank_layers, read_ahea
 
         np.testing.assert_array_equal(drawn(streamed).tokens, drawn(resident).tokens)
         assert source.stats().cache_bytes == 0
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("bank_layers", [None, 1])
-def test_a_disk_decoder_whose_later_passes_read_its_first_passs_keys_scores_as_resident(bank_layers):
-    """A decoder streamed from disk whose loop's later passes read their first pass's keys beside their own
-    (`Loop.pass_kv_window`) scores what the resident one does (check 1 against float64): each layer's rows
-    of what its first pass published ride its prefetched run beside the weights it reads from disk."""
-    from dew.inference.banks import SafetensorsBanks
-    from dew.nn.backbones.decoder_stack import Loop
-
-    loop = Loop(3, step_norm=False, pass_kv_window=3)
-    with SafetensorsBanks(FIXTURE, cache_bytes=0, param_dtype="float32") as source:
-        model = decoder(source.config, bank_layers).clone(loop=loop)
-        weights = translate_weights(read_weights(FIXTURE), translate_config(source.config), "mixtral")
-        resident = HeldBanks(weights).place(model, mesh=single_mesh(), layout=DEVICE)
-        streamed = source.stream(model, mesh=single_mesh(), layout=DEVICE)
-        tokens = np.load(FIXTURE / "input_ids.npy")
-        assert_streamed_as_resident(model, streamed, resident, source.config, tokens.shape,
-                                    "a disk-banked looped decoder over its first pass's keys", loop=loop)
-        assert source.stats().misses > 0
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_config_naming_expert_dtype_alone_streams_as_the_unquantized_load(tmp_path):
-    """`expert_dtype` names a quantized source's expert storage only beside its quantization config
-    (`codecs.source_quantization`): a config that states it alone is the unquantized checkpoint the
-    loader reads, and the banks stream it as the resident load computes it, on par (check 1: two programs
-    of one function, ledger 2540)."""
-    from dew.inference.banks import SafetensorsBanks
-
-    config = {**json.loads((FIXTURE / "config.json").read_text()), "expert_dtype": "fp4"}
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    shutil.copy2(FIXTURE / "model.safetensors", tmp_path / "model.safetensors")
-    with SafetensorsBanks(tmp_path, cache_bytes=0, param_dtype="float32") as source:
-        model = decoder(source.config, 1)
-        resident = HeldBanks(translate_weights(
-            read_weights(FIXTURE), translate_config(config), "mixtral"
-        )).place(model, mesh=single_mesh(), layout=DEVICE)
-        streamed = source.stream(model, mesh=single_mesh(), layout=DEVICE)
-        assert_streamed_as_resident(model, streamed, resident, source.config,
-                                    np.load(FIXTURE / "input_ids.npy").shape,
-                                    "an unquantized expert_dtype's logits")

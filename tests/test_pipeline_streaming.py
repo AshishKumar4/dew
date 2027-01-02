@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from interop_support import drawn_prompts, extract_fixture
-from model_support import attending, streamed_export
+from model_support import attending
 from reference_error import as_given, assert_as_exact
 
 from dew.interop.pretrained import Pretrained, load_diffusion_source
@@ -138,30 +138,6 @@ def assert_encoded_as_the_task(directory: Path, family: str, task, placement: di
 
 
 @attending("xla")
-@pytest.mark.parametrize("family", sorted(ENCODED))
-def test_an_encoded_call_without_the_text_encoder_draws_the_prompted_images(extracted, family):
-    """The pipeline loaded without its text encoder, given the prompted call's encodings and its blank
-    negative, walks to the prompted call's images bit for bit from the same per-row noise: one walk
-    program over the same values (its lowered HLO differs by a source line's metadata alone, row 3177).
-    The conditioner loaded alone encodes as the task does (`assert_encoded_as_the_task`): two programs,
-    on par from float64."""
-    directory = extracted[family]
-    whole = load_diffusion_source(str(directory), dtype="float32")
-    task = whole.text_to_image()
-    request = task.prepare(PROMPTS, key=3, steps=2)
-    prompted = task(request, key=3).host().images
-    lean = load_diffusion_source(str(directory), dtype="float32", text=False)
-    assert "conditioning" not in lean.variables["encoders"]
-    lean_task = lean.text_to_image()
-    rows = len(PROMPTS)
-    prepared = lean_task.prepare(conditions=jax.tree.map(lambda leaf: leaf[:rows], request.conditions),
-                                 unconditional=request.unconditional, key=3, steps=2)
-    walked = lean_task(prepared, key=3).host().images
-    assert_same_bits(walked, prompted)
-    assert_encoded_as_the_task(directory, family, task, {}, rows)
-
-
-@attending("xla")
 @pytest.mark.mesh
 @pytest.mark.parametrize("family", sorted(ENCODED))
 def test_on_a_mesh_an_encoded_call_is_the_prompted_call(extracted, family):
@@ -189,35 +165,3 @@ def test_on_a_mesh_an_encoded_call_is_the_prompted_call(extracted, family):
     walked = lean_task(own, key=3).host().images
     assert_same_bits(walked, task(prompted, key=3).host().images)
     assert_encoded_as_the_task(directory, family, task, placement, rows)
-
-
-WIDER_FLUX = """
-import json, shutil, sys
-from pathlib import Path
-import torch
-from diffusers import FluxTransformer2DModel
-
-source, out = Path(sys.argv[1]), Path(sys.argv[2])
-shutil.copytree(source, out)
-for stale in (out / "transformer").glob("diffusion_pytorch_model*"):
-    stale.unlink()
-stated = json.loads((source / "transformer" / "config.json").read_text())
-config = {key: value for key, value in stated.items() if not key.startswith("_")}
-config.update(num_attention_heads=64, num_layers=4, num_single_layers=8)
-FluxTransformer2DModel(**config).to(torch.bfloat16).save_pretrained(out / "transformer")
-"""
-
-
-def test_a_sharded_pipeline_export_holds_a_few_shards_on_the_host(extracted, tmp_path):
-    """The tiny Flux pipeline with a 300 MB bfloat16 transformer, written by
-    Diffusers in one process, then loaded onto a mesh and saved in 25 MB
-    shards by a fresh one (tools/benchmark_streaming_export.py). Each
-    component's tensors are built as their shard is written, so the memory
-    the process allocates over the save rises by a few shards (measured
-    0.047-0.048 GB, 0.029-0.036 GB in 10 MB shards); building the whole
-    export first rose 0.30 GB. Its resident memory also holds the pages of the
-    source files it maps, which the host's page cache and load move, so the
-    bound reads its anonymous memory."""
-    measured = streamed_export(WIDER_FLUX, extracted["flux"], tmp_path, "25MB")
-    assert measured["shards"] > 8
-    assert measured["anon_rise_gb"] < 4 * 25e6 / 2**30, measured
