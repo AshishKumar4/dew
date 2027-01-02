@@ -12,7 +12,7 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from run_kinds import MostlyKept, trained
+from run_kinds import MostlyKept, prepared_run, trained
 
 from dew.config import ModelConfig
 from dew.data import Files, Loading, Phase, Steps, phases
@@ -126,9 +126,10 @@ def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed_and_refu
 
     The run then resumes with its loop's passes recomputed in the backward (`Loop.remat`), memory alone, and
     its θ stated to start elsewhere (`Loop.theta_init`), which the checkpoint's θ replaces (row 15398): the
-    resume takes it and trains on through the phase from the checkpoint's θ, where a change of what the run
-    computes (its phases' passes) it refuses (row 5558). One stopped run serves both: its resume's lowering is
-    refused before it trains."""
+    resume takes it, the model its step declares run as the run places its loop (the Dec. 29 receipt: the
+    resumed model ran the saved loop's placement), and trains on through the phase from the checkpoint's θ,
+    where a change of what the run computes (its phases' passes) it refuses (row 5558). One stopped run
+    serves both: its resume's lowering is refused before it trains."""
     from dew.nn.kernels import compiling
     from dew.nn.kernels.options import program_digest
     from dew.training.targets import AheadTarget
@@ -144,6 +145,8 @@ def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed_and_refu
     assert untuned == (program_digest(refused.lowered),)
 
     recomputed = run(tmp_path, STEPS, data, dataclasses.replace(LOOP, remat=True, theta_init=0.5))
+    resuming = prepared_run(recomputed, tmp_path, trainer={"name": "stopped", "steps": 4})
+    assert resuming.objective.model.backbone.loop.remat is True
     again, _ = trained(recomputed, tmp_path, "stopped", trainer={"steps": 4, "checkpoint_final": True})
     assert int(again.step) == 4
     assert not np.any(theta(again) == 0.5)

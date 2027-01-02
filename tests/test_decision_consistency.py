@@ -116,6 +116,24 @@ def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_and_step
     assert int(trainer.fit(data, steps=3, log_every=100).step) == 3
 
 
+def test_a_groups_members_are_shown_in_orders_no_other_member_of_it_shows():
+    """A consistency group's members, a noul and its negation, are drawn together (`TWIN_ORDERS`): every
+    training row shows them in two orders of their canonical options, either order first as often, where
+    members drawn apart showed one order in half of them."""
+    head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
+    objective = DecisionObjective(tiny_backbone().clone(max_seq_len=LAYOUT.max_len), tokenizer=TOKENIZER,
+                                  specials=SPECIALS, layout=LAYOUT, head=head, consistency=0.5)
+    reader = decision_rows([NEGATED] * 8, None, objective=objective.data(), tokens=LAYOUT.max_len)
+    firsts = []
+    for batch in itertools.islice(reader.train(DataPartition()), 64):
+        groups, canonical = np.asarray(batch["groups"]).reshape(-1), np.asarray(batch["canonical"])
+        rows = canonical.reshape(len(groups), -1)[groups >= 0]
+        shown = [tuple(int(key) for key in row[:2]) for row in rows]
+        assert len(shown) == 2 and shown[0] != shown[1], shown
+        firsts.append(shown[0])
+    assert 16 <= firsts.count((0, 1)) <= 48, firsts
+
+
 @attending("xla")
 def test_a_consistency_window_runs_each_microbatch_once_at_its_commit(tmp_path):
     """A consistency decision objective's label and consistency terms (`Weighted`) state their masses from

@@ -34,6 +34,7 @@ from dew.decision.layout import Bounds, Layout, SegmentLayout, Specials, default
 from dew.decision.model import BackboneContext, DecisionModel, PassLogits
 from dew.decision.questions import KINDS, Score
 from dew.decision.rows import (
+    TWIN_ORDERS,
     ConfigureLayout,
     DecisionIds,
     Fit,
@@ -1033,7 +1034,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         training = ConfigureLayout(layout, self.tokenizer, self.specials, self.shuffle_options,
                                    self.none_of_the_above, train=True, context_length=self.context_length,
                                    grouped=grouped, none_of_the_above_options=self.none_of_the_above_options,
-                                   context_encoder=configured)
+                                   context_encoder=configured, twins=TWIN_ORDERS if grouped else None)
         evaluating = dataclasses.replace(training, train=False)
         fit = Fit(layout, self.tokenizer, self.specials, self.model.head, self.context_length, grouped,
                   bounds, self.none_of_the_above, self.context_window,

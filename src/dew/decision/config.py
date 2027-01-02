@@ -384,7 +384,7 @@ class DecisionRunConfig(DecoderRunConfig):
             # Resumed, the run trains the model and task its own step declares, its tokenizer the copy it
             # holds: its source neither read nor exported (row 15383).
             return self._prepared(self.objective.build(
-                backbone=Decide.resumed(own, self._layer_remat()), **self.exit_settings(),
+                backbone=self.placed(Decide.resumed(own, self._layer_remat())), **self.exit_settings(),
                 context_trained=self.context_text_trained), release=False, assumed=frozenset())
         derived: dict[str, object] = dict(self._context_derived(dtype))
         from dew.decision.slot_source import reads_blocks

@@ -5,6 +5,8 @@ fields a row carries (`TRAINING_FIELDS`); `DecisionObjective.data` assembles the
 import collections
 import dataclasses
 import hashlib
+import math
+import random
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar, TypeGuard
@@ -117,18 +119,17 @@ class Encoding:
         return min(row.length, laid(drop=True, names=shorter))
 
     def _rows(self, example: Example, asked: Mapping[str, Question], rng: np.random.Generator | None,
-              tokens: np.ndarray | None) -> list[Encoded]:
+              tokens: np.ndarray | None, twins: "tuple[_TwinOrders, GroupOf] | None" = None) -> list[Encoded]:
         """The rows of `asked` as this read lays them out, a choice's options in a fresh order where it
-        shuffles them."""
-        orders = (
-            {
-                name: [int(slot) for slot in rng.permutation(len(question.options))]
-                for name, question in asked.items()
-                if isinstance(question, Choice)
-            }
-            if rng is not None and self.shuffle
-            else None
-        )
+        shuffles them: a consistency group's member's drawn with its group's (`twins`, `_TwinOrders`)."""
+        orders = None
+        if rng is not None and self.shuffle:
+            orders = {}
+            for name, question in asked.items():
+                if isinstance(question, Choice):
+                    drawn = None if twins is None else twins[0].order(twins[1], name, question, rng)
+                    orders[name] = (drawn if drawn is not None
+                                    else [int(slot) for slot in rng.permutation(len(question.options))])
         return self.layout.rows(self.tokenizer, self.specials, example.state, asked, orders=orders,
                                 tokens=None if tokens is None else tokens.tolist(), request=example.questions)
 
@@ -141,13 +142,19 @@ class Encoding:
 
     def __call__(self, example: Example, names: Sequence[str], rng: np.random.Generator | None,
                  tokens: np.ndarray | None = None, group_of: "GroupOf | None" = None,
-                 admitted: Mapping[str, int] | None = None) -> Batch:
+                 admitted: Mapping[str, int] | None = None, twins: "_TwinOrders | None" = None) -> Batch:
         """The row of `example`'s questions `names` as this read lays it out: a "none of the above" this
         read draws stands where its row is one a run trains on (`Layout.refusal`) and cuts no more of its
         state than Fit admitted it with (`admitted`, `FittedRow.cuts`), the cuts its data report counted;
         a draw that would leave its row unfit, its options alike or its state cut further lays the
-        questions out as Fit admitted them (`drawn_refusal`)."""
+        questions out as Fit admitted them (`drawn_refusal`). Where its rows carry their groups
+        (`grouped`), a group's members' orders are drawn together, over the unit's rows (`twins`), else
+        over this one's (`_TwinOrders`)."""
         labels = example.labels()
+        groups = (group_of or _own_groups(example)) if self.grouped else None
+        if groups is not None and rng is not None and twins is None:
+            twins = _TwinOrders()
+        joint = None if groups is None or twins is None else (twins, groups)
         # A packed joint row asks its questions in the request's order, as its writer does.
         if rng is not None and self.shuffle and self.layout.joint and not self.layout.packed:
             names = [names[int(index)] for index in rng.permutation(len(names))]
@@ -174,7 +181,7 @@ class Encoding:
             asked[name] = question
             if gold is not None:
                 golds[name] = gold
-        rows = self._rows(example, asked, rng, tokens)
+        rows = self._rows(example, asked, rng, tokens, joint)
         # A drawn row the layout refuses (a schema past the context, `Layout.refusal`) has no context to
         # resolve; one it admits is read with its context, whose cut it may deepen (`drawn_refusal`).
         rows = rows if dropped and any(self.layout.refusal(row, self.context_length) is not None
@@ -187,7 +194,7 @@ class Encoding:
             asked = {name: example.questions[name] for name in names}
             golds = {name: example.distribution(name) for name in names if name in labels}
             dropped = {}
-            rows = self._contexted(example, self._rows(example, asked, rng, tokens))
+            rows = self._contexted(example, self._rows(example, asked, rng, tokens, joint))
         if len(rows) != 1:
             # A row over one state that its options' drawn order splits, their lines read as other tokens
             # (`SegmentLayout.shared_state`), is laid out in their own order, as Fit admitted it.
@@ -213,9 +220,10 @@ class Encoding:
             **{field.name: field.empty(questions, self.width) for field in TRAINING_FIELDS
                if field.when == "trained"},
         }
-        if self.grouped:
-            row["groups"], row["canonical"] = _grouped(group_of or _own_groups(example), encoded, asked,
-                                                       dropped, self.width)
+        if joint is not None:
+            joint[0].shown(groups, encoded, asked)
+        if groups is not None:
+            row["groups"], row["canonical"] = _grouped(groups, encoded, asked, dropped, self.width)
             # A row of its own is a unit of one row (`_unit`).
             row["row"] = np.zeros(len(row["tokens"]), np.int32)
             row["question_row"] = np.zeros(questions, np.int32)
@@ -308,6 +316,91 @@ def _grouped(group_of: GroupOf, encoded: Encoded, asked: Mapping[str, Question],
             if key is not None and key in mapped:
                 canonical[slot, shown] = keys.index(mapped[key])
     return groups, canonical
+
+
+TWIN_ORDERS = "unshown-arrangements"
+"""How a training read draws the option orders of a consistency group's members (`_TwinOrders`), which a run
+whose rows carry their groups states (`ConfigureLayout.twins`). A behaviour change of it is a new value
+(docs/design/data.md, the rules)."""
+
+
+class _TwinOrders:
+    """A unit's draws of its consistency groups' members' option orders: each member's order of its options'
+    canonical keys drawn uniformly among those no member of its group shows yet, as the unit lays them out
+    (`shown`), or among them all once every one is shown, and its options of one key in a fresh order among
+    themselves; a member's shown order the one its row lays out, a draw its row discarded none."""
+
+    def __init__(self):
+        self.seen: dict[int, set[tuple[str, ...]]] = collections.defaultdict(set)
+
+    def order(self, group_of: GroupOf, name: str, question: Choice, rng: np.random.Generator
+              ) -> list[int] | None:
+        """Member `name`'s option slots in a drawn order; None for a question in no group."""
+        found = group_of(name)
+        if found is None:
+            return None
+        group, mapped = found
+        keys = [mapped.get(option, option) for option in question.options]
+        slots = {key: [int(slot) for slot in rng.permutation([at for at, held in enumerate(keys)
+                                                              if held == key])]
+                 for key in sorted(set(keys))}
+        return [slots[key].pop() for key in _unshown(keys, self.seen[group], rng)]
+
+    def shown(self, group_of: GroupOf, encoded: Encoded, asked: Mapping[str, Question]) -> None:
+        """Record each grouped question's order as `encoded` lays it out."""
+        for laid in encoded.questions:
+            found = group_of(laid.name)
+            if found is not None:
+                options = asked[laid.name].options
+                self.seen[found[0]].add(tuple(found[1].get(options[at], options[at]) for at in laid.order))
+
+
+def _unshown(keys: Sequence[str], seen: Collection[tuple[str, ...]], rng: np.random.Generator
+             ) -> tuple[str, ...]:
+    """An arrangement of the multiset `keys` drawn uniformly among those `seen` holds none of, or among them
+    all where it holds every one: a rank among the arrangements not seen, in their lexicographic order,
+    passed over each seen one's rank at or below it (`_ranked`, `_arranged`)."""
+    counts = collections.Counter(keys)
+    taken = sorted({_ranked(held, counts) for held in seen if collections.Counter(held) == counts})
+    total = _arrangements(counts)
+    taken = [] if len(taken) == total else taken
+    rank = random.Random(int(rng.integers(2**63))).randrange(total - len(taken))
+    for held in taken:
+        if held <= rank:
+            rank += 1
+    return _arranged(rank, counts)
+
+
+def _arrangements(counts: collections.Counter) -> int:
+    """The distinct arrangements of a multiset of `counts`."""
+    return math.factorial(counts.total()) // math.prod(math.factorial(count) for count in counts.values())
+
+
+def _ranked(arrangement: Sequence[str], counts: collections.Counter) -> int:
+    """`arrangement`'s rank among its multiset's (`counts`) in lexicographic order."""
+    left, rank = collections.Counter(counts), 0
+    for key in arrangement:
+        for smaller in sorted(held for held in left if held < key and left[held]):
+            left[smaller] -= 1
+            rank += _arrangements(left)
+            left[smaller] += 1
+        left[key] -= 1
+    return rank
+
+
+def _arranged(rank: int, counts: collections.Counter) -> tuple[str, ...]:
+    """The arrangement of the multiset `counts` of lexicographic `rank` (`_ranked`'s inverse)."""
+    left, arranged = collections.Counter(counts), []
+    for _ in range(counts.total()):
+        for key in sorted(held for held in left if left[held]):
+            left[key] -= 1
+            below = _arrangements(left)
+            if rank < below:
+                arranged.append(key)
+                break
+            rank -= below
+            left[key] += 1
+    return tuple(arranged)
 
 
 def draws_none(question: Question, fewest: int) -> TypeGuard[Choice]:
@@ -660,11 +753,13 @@ def _unit_row(encoded: Sequence[Batch]) -> Batch:
 
 
 def _encoded_unit(encoding: "Encoding", unit: FittedUnit, rng: np.random.Generator | None) -> Batch:
-    """A unit's rows encoded each as `encoding` encodes a row, its groups numbered in the unit."""
+    """A unit's rows encoded each as `encoding` encodes a row, its groups numbered in the unit, their members'
+    orders drawn together over its rows (`_TwinOrders`)."""
     def group_of(index: int) -> GroupOf:
         return lambda name: unit.grouped.group_of(index, name)
-    return _unit_row([encoding(row.example, row.names, rng, row.tokens, group_of(index), admitted=row.cuts)
-                      for index, row in unit.rows])
+    twins = _TwinOrders()
+    return _unit_row([encoding(row.example, row.names, rng, row.tokens, group_of(index), admitted=row.cuts,
+                               twins=twins) for index, row in unit.rows])
 
 
 @dataclass(frozen=True)
@@ -733,6 +828,9 @@ class ConfigureLayout:
     """The fewest options a choice holds to draw a "none of the above" (`Encoding`)."""
     context_encoder: ContextReader | None = field(default=None, repr=False, metadata={ADDED: True})
     """The encoder a run configures for its context (`Encoding.context_encoder`)."""
+    twins: str | None = field(default=None, repr=False, metadata={ADDED: True})
+    """How its training rows draw their consistency groups' members' option orders (`TWIN_ORDERS`) where
+    they carry their groups (`grouped`), which a position's plan records: None where they carry none."""
 
     def __call__(self, metadata: Mapping[str, object]) -> LayoutRows | EvaluateRows:
         width = option_width(record(metadata["slots"], "decision slots"), self.none_of_the_above,

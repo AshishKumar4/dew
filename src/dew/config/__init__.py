@@ -116,6 +116,7 @@ from dew.training.tracker import RunJournal, Tracker, Trackers, WandbTracker
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
+    from flax import linen as nn
 
     from dew.inference.tasks import ResumedStep
     from dew.interop import Pretrained
@@ -2246,8 +2247,7 @@ class DecoderRunConfig(RunConfig):
         plan's choice, and its θ's start (`Loop.theta_init`), which the checkpoint's θ replaces, as the
         default (row 17557: a run stating its loop's block gathered resumed none read where it lay), whether
         the loop lives on the run or on its bound `model`."""
-        runs = {field.name: field.default for field in dataclasses.fields(Loop)
-                if field.metadata.get(_records.RUNS)}
+        runs = {field.name: field.default for field in _placing_fields()}
 
         def _norm_loop(value):
             if isinstance(value, Loop):
@@ -2263,6 +2263,27 @@ class DecoderRunConfig(RunConfig):
         if isinstance(model, ModelConfig) and model.fields.get("loop") is not None:
             model = model.with_fields(loop=_norm_loop(model.fields["loop"]))
         return dataclasses.replace(self, loop=loop, model=model)
+
+    def placed(self, model: "nn.Module") -> "nn.Module":
+        """`model`, the one a run's own resumed step declares (`resumed_own`), its loop run as this run places
+        it: each field of the run's loop that says how its passes run and not what they compute (`Loop`'s
+        `dew._records.RUNS` ones: their recompute, the block read gathered, sharded or where it lies) over the
+        step's own, as a fresh run's loop sets them (`looped`), and as `check_resume` and a resume's compiled
+        plan read them; every other field the step's, which `check_resume` holds the run to. As it is where
+        the run states no loop."""
+        from dew.nn.protocols import Looped
+
+        if not isinstance(self.loop, Loop):
+            return model
+
+        def changed(base):
+            if not isinstance(base, Looped) or base.loop is None:
+                raise ValueError(f"the run places a loop its resumed step's {type(base).__name__} runs none "
+                                 "of")
+            return base.with_loop(dataclasses.replace(base.loop, **{
+                field.name: getattr(self.loop, field.name) for field in _placing_fields()}))
+
+        return rewrapped(model, changed)
 
     def looped(self, start: "Pretrained") -> "Pretrained":
         """`start` with its block run as the run asks: under the run's loop (`loop`), at the run's pass
@@ -2296,6 +2317,12 @@ class DecoderRunConfig(RunConfig):
         # loop now runs (`dew.lora._View`, `rewrapped`) and bound again to it (`Pretrained.with_model`; row
         # 15727: a clone of the adapted class planned off the old base).
         return start.with_model(rewrapped(model, changed), key=self.trainer.key)
+
+
+def _placing_fields() -> tuple[dataclasses.Field, ...]:
+    """The fields of `Loop` that say how its passes run, memory alone, and not what they compute
+    (`dew._records.RUNS`), which a run resuming its own step places as it asks (`DecoderRunConfig.placed`)."""
+    return tuple(field for field in dataclasses.fields(Loop) if field.metadata.get(_records.RUNS))
 
 
 REMOVED = "removed"
