@@ -62,7 +62,7 @@ from .kernels.formats import (
 from .numerics import LowPrecision, refuse_recipe
 from .parameters import drawn_types, stored_param
 from .precision import accumulated, biased, float32_dot_general, plainly_summed
-from .sharding import contracted_alike, declared, whole_first
+from .sharding import contracted_alike, declared, stored_paths, whole_first
 
 QWIX = importlib.util.find_spec("qwix") is not None
 """Whether Qwix is installed (`dew.quantization`'s extra), whose rules a layer's product may fall under."""
@@ -101,33 +101,20 @@ def storage_reads(model: nn.Module, variables: Mapping, *inputs, **apply) -> Map
     token embedding's, an n-gram table's). The sites a frozen storage can hold each as its reader takes it
     (`dew.quantization.frozen_storage`), the model's own declarations, whatever its leaves are named. A read
     within a scanned run of layers (a stack's or a loop's, `layers_1_2`) is each member layer's, at the path
-    its tree stores it (`_stored_paths`)."""
+    its tree stores it (`_read_through`)."""
     held: dict[tuple[str, ...], str] = {}
     with scoped(_READS, held):
         jax.eval_shape(functools.partial(model.apply, **apply), variables, *inputs)
-    return {stored: reader for path, reader in held.items() for stored in _stored_paths(path)}
-
-
-def _stored_paths(path: tuple[str, ...]) -> list[tuple[str, ...]]:
-    """The stored paths of a leaf a forward read at `path`, its module path as the forward ran it: each
-    scanned run's name in it (`layer_names.run_members`: `layers_1_2` runs layers 1 and 2, stacked) as each
-    member's, every other name as it is."""
-    from dew.nn.backbones.layer_names import run_members
-
-    if not path:
-        return [()]
-    head, tails = path[0], _stored_paths(path[1:])
-    run = run_members(head)
-    heads = [head] if run is None or len(run[1]) == 1 else [f"{run[0]}{member}" for member in run[1]]
-    return [(name, *tail) for name in heads for tail in tails]
+    return held
 
 
 def _read_through(module: nn.Module, name: str, reader: str) -> None:
     """Note `module`'s leaf `name` as `reader` reads it, where a storage inventory is taken
-    (`storage_reads`)."""
+    (`storage_reads`), at each stored path the module runs as (`sharding.stored_paths`: a scanned run's,
+    a periodic run's position's or a pipeline stage's each layer's)."""
     held, scope = _READS.get(), module.scope
     if held is not None and scope is not None:
-        held[(*scope.path, name)] = reader
+        held.update({(*path, name): reader for path in stored_paths(tuple(scope.path))})
 
 
 def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):

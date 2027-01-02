@@ -2443,13 +2443,16 @@ def placed(mixer: MixerBase | None, placement: str) -> MixerBase | None:
     return None if mixer is None else mixer.placed(placement)
 
 
-def placed_fields(member: type, fields: Mapping[str, object]) -> Mapping[str, object]:
+def placed_fields(member: type, fields: Mapping[str, object], *, resolved: bool = True
+                  ) -> Mapping[str, object]:
     """`fields`, a record of the fields of a model `member` by name, with each attention kind a decoder's
-    states (its `mixer`, each of its `kinds`') stating the placement it computes (`placed`) under the
-    decoder's `position_embedding`, each read as the reading it runs under reads it (a saved record's at
-    the placement it was saved under, `dew._records.SAVED_DEFAULT`); as they are where `member` places no
-    tokens of its own (no `position_embedding`: no decoder). A resume compares a checkpoint's model and its
-    own by these (`dew.training.startup`)."""
+    states (its `mixer`, each of its `kinds`') read as the reading it runs under reads it (a saved record's at
+    the placement it was saved under, `dew._records.SAVED_DEFAULT`) and written whole: where `resolved`,
+    stating the placement it computes (`placed`) under the decoder's `position_embedding`, as a resume
+    compares a checkpoint's model and its own (`dew.training.startup`); else stating every field as it reads
+    it, one following its decoder's placement stating so (None), as a record written now states it, which an
+    override of the decoder's placement then places (`RunConfig.override`, row 21902). As they are where
+    `member` places no tokens of its own (no `position_embedding`: no decoder)."""
     from dew._members import declared_type, record_class
     from dew.registry import read_arguments, to_record
 
@@ -2465,10 +2468,10 @@ def placed_fields(member: type, fields: Mapping[str, object]) -> Mapping[str, ob
     mixer, kinds = read.get("mixer"), read.get("kinds")
     placing: dict[str, object] = {}
     if isinstance(mixer, MixerBase):
-        placing["mixer"] = mixer.placed(placement)
+        placing["mixer"] = mixer.placed(placement) if resolved else mixer
     # An export's read-back states its kinds resolved, a tuple of them, placed where it reads them.
     if isinstance(kinds, Mapping):
-        placing["kinds"] = {name: dataclasses.replace(kind, mixer=placed(kind.mixer, placement))
-                            for name, kind in kinds.items()}
+        placing["kinds"] = {name: dataclasses.replace(kind, mixer=placed(kind.mixer, placement)) if resolved
+                            else kind for name, kind in kinds.items()}
     return {**fields, **{name: to_record(value, declared_type(held, name))
                          for name, value in placing.items()}}

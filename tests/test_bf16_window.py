@@ -250,6 +250,35 @@ def test_frozen_storage_windows_a_delta_nets_joined_gates_and_packed_input_maps(
                                       np.asarray(layer.apply(variables, x)).view(np.uint16))
 
 
+@pytest.mark.parametrize("types", [("full_attention",) * 4, ("sliding_attention", "full_attention") * 2],
+                         ids=["one scanned run", "a periodic run"])
+def test_frozen_storage_windows_the_layers_a_scanned_stack_runs(types):
+    """`quantization.frozen_storage` windows each layer's feed-forward kernels where a scanned stack runs them
+    (`layer_scan="scanned"`): one run of every layer (`layers_0_3`), or a periodic run's positions
+    (`layers_0_3/layers_0`, sliding and full attention alternating), each read at the layers it runs as
+    (`sharding.stored_paths`); the windowed decoder computes what it computed, bit for bit (row 21903)."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.layer_plan import LayerKind
+
+    kinds = {"sliding_attention": LayerKind(window=4)} if "sliding_attention" in types else None
+    model = CausalTransformer(vocab_size=64, emb_features=128, num_layers=4, num_heads=4, mlp_features=256,
+                              max_seq_len=16, dtype=jnp.bfloat16, layer_types=types, kinds=kinds)
+    tokens = jnp.asarray(np.random.default_rng(21903).integers(0, 64, (2, 8)), jnp.int32)
+    with generation.chosen(layer_scan="scanned"):
+        drawn = nn.unbox(model.init(jax.random.key(0), tokens))
+        params = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: leaf.astype(jnp.bfloat16) if "mlp" in jax.tree_util.keystr(path) else leaf,
+            drawn["params"])
+        sites = [f"layers_{layer}/mlp/{name}" for layer in range(4)
+                 for name in ("gate_proj", "up_proj", "down_proj")]
+        variables = {**drawn, "params": params}
+        windowed = quantization.frozen_storage(model, variables, tokens, windows=sites)
+        np.testing.assert_array_equal(np.asarray(model.apply(windowed, tokens), np.float32),
+                                      np.asarray(model.apply(variables, tokens), np.float32))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_kernel_one_process_splits_by_its_columns_is_windowed_where_it_lives():
     """A Dense's bfloat16 kernel a one-process mesh splits by its columns over two devices is windowed where

@@ -2313,10 +2313,12 @@ class ModelConfig(Bound):
 
     @property
     def field_records(self) -> dict[str, JSON]:
-        """`Bound.field_records`, a model's fields as its class says it computes where it says so
-        (`dew._computing.ComputesAs`: a decoder's attention kinds at the placement they resolve to, a
-        parallel layer's each branch's): a record written now reads back as the model it states, never at
-        the placement an earlier default left unsaid (`_records.SAVED_DEFAULT`, row 21899)."""
+        """`Bound.field_records`, a model's fields stated whole where its class says so
+        (`dew._computing.ComputesAs`, unresolved: a decoder's attention kinds each stating every field, one
+        following the decoder's placement, a parallel layer's branch's too, stating so as None): a record
+        written now reads back as the model it states, never at the placement an earlier default left unsaid
+        (`_records.SAVED_DEFAULT`, row 21899), and a point overriding the decoder's placement places those
+        kinds as it says (row 21902)."""
         from dew._computing import ComputesAs
 
         records = super().field_records
@@ -2324,7 +2326,7 @@ class ModelConfig(Bound):
         if not isinstance(held, ComputesAs):
             return records
         return {name: json_value(value, f"{self.name}'s {name}")
-                for name, value in held.computing_record(records).items()}
+                for name, value in held.computing_record(records, resolved=False).items()}
 
     @classmethod
     def from_model(cls, model) -> Self:
