@@ -1967,7 +1967,7 @@ def restored(template, record):
 def _mxfp8_quantize_as(cls: type[MxFp8], x: jax.Array, live: jax.Array | None, *, transpose: bool,
                        rounded: jnp.dtype | None, tiled: bool) -> MxFp8:
     """`MxFp8.quantized` body shared by the module-level `functools.partial` span and subclasses."""
-    from dew.nn.kernels import mx_quantize
+    from dew.nn.kernels import mx_quantize, selection
 
     whole = tiled and whole_scale_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
     launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded,
@@ -1975,7 +1975,8 @@ def _mxfp8_quantize_as(cls: type[MxFp8], x: jax.Array, live: jax.Array | None, *
     if launched is not None:
         codes, scales = launched
         return cls(codes, *laid(scales, tiled, whole))
-    return cls._arithmetic(x, transpose=transpose, live=live, rounded_to=rounded, tiled=tiled)
+    return selection.portable(mx_quantize.QUANTIZE, functools.partial(
+        cls._arithmetic, x, transpose=transpose, live=live, rounded_to=rounded, tiled=tiled))
 
 
 def _mxfp8_quantize(x: jax.Array, live: jax.Array | None, *, transpose: bool, rounded: jnp.dtype | None,
@@ -1988,7 +1989,7 @@ def _nvfp4_quantize_as(cls: type[NvFp4Block], x: jax.Array, tensor_scale: jax.Ar
                        live: jax.Array | None, *, transpose: bool, tiled: bool,
                        slices: tuple[int, ...]) -> NvFp4Block:
     """`NvFp4Block.quantized` body shared by the module-level `functools.partial` span and subclasses."""
-    from dew.nn.kernels import nvfp4_quantize
+    from dew.nn.kernels import nvfp4_quantize, selection
 
     whole = tiled and whole_scale_tiles(x, formats_of.NVFP4.depth, transpose=transpose,
                                        copies=len(slices) or 1)
@@ -2007,7 +2008,8 @@ def _nvfp4_quantize_as(cls: type[NvFp4Block], x: jax.Array, tensor_scale: jax.Ar
     def restore(codes, scales):
         return bits.decoded(codes, bits.E2M1) * jnp.expand_dims(scales.astype(blocks.dtype), axis)
 
-    terms, scale = bits.nvfp4_slices(blocks, tensor_scale, slices, encode=encode, restore=restore)
+    terms, scale = selection.portable(nvfp4_quantize.QUANTIZE, functools.partial(
+        bits.nvfp4_slices, blocks, tensor_scale, slices, encode=encode, restore=restore))
     codes, scales = terms[0]
     shape = list(x.shape)
     if len(terms) > 1:

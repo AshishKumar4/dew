@@ -140,7 +140,7 @@ from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
 from .kernels.grouped_rows import Gather
 from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
-from .kernels.selection import select
+from .kernels.selection import portable, select
 from .numerics import projection_role, recipe_role
 from .own_experts import own_projects
 from .parameters import stored_param
@@ -550,11 +550,16 @@ class Router(nn.Module):
                     self.group_mask(selection)
             self._sown(logits, scores, indices)
             return weights * self.routed_scaling_factor, indices, (counts[0] if counts else None)
-        scores = form.scores(logits)
-        indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
-                                 (*scores.shape[:-1], self.top_k), routes)
-        self._sown(logits, scores, indices)
-        weights = form.weighed(logits, scores, bias, indices)
+
+        def chosen(logits):
+            scores = form.scores(logits)
+            indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
+                                     (*scores.shape[:-1], self.top_k), routes)
+            self._sown(logits, scores, indices)
+            return form.weighed(logits, scores, bias, indices), indices
+
+        # The router's portable arm (`portable`): XLA's scores, choice and weights.
+        weights, indices = portable(ROUTER, chosen, logits)
         return weights * self.routed_scaling_factor, indices, None
 
     @property

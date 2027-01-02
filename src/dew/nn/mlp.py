@@ -35,7 +35,7 @@ from .activations import (
 from .blocks import normal_kernel
 from .flops import projection_flops
 from .gated_mlp import gated_mlp, named_gated_product, separate_activation
-from .joined import plain_denses, projections_of, side_by_side, squared_dense
+from .joined import apart, plain_denses, projections_of, side_by_side, squared_dense
 from .kernels import fused_gemm
 from .kernels.generation import INHERENT, Choice, kernel_named
 from .kernels.projections import planned_chain
@@ -405,7 +405,8 @@ class GatedMLP(nn.Module):
         rows = named_gated_product(hidden) if gated else hidden
         if squares and (out := squared_dense(self.down_proj, rows, Residual.DOWN_PROJ, squares)) is not None:
             return out
-        return scaled(checkpoint_name(self.down_proj(rows), Residual.DOWN_PROJ), self.down_multiplier)
+        out = apart(self.down_proj, rows) if squares else self.down_proj(rows)
+        return scaled(checkpoint_name(out, Residual.DOWN_PROJ), self.down_multiplier)
 
     def _gate_up(self, x):
         """The packed projection's gate and up as one `[..., 2, H]` output, gate first, else None."""

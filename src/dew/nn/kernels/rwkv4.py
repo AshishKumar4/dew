@@ -134,7 +134,8 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
 
         case = channel_case(key, value, *given, starts=starts, wkv4=True, spec=plan)
         chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
-        return _per_product(chosen, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
+        return _per_product(WKV4, chosen, run, time_decay, time_first, key, value, state, starts,
+                            parameters=(0, 1))
 
     return on_operands_mesh(chosen_walk, *(operand for operand, _ in named))
 

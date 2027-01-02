@@ -73,11 +73,12 @@ def test_attention_over_a_groups_selection_holds_check_1_against_its_dense_mask(
 
 def test_nsa_attention_holds_check_1_against_its_branches_written_out():
     """NSA's attention (`nsa_attention`): the compressed branch (each compressed key `length` keys every
-    `stride`, read once a query reaches its last), the selected blocks its weights pick (through the
-    template's indexed form) and the sliding window over its own keys and values, gated, on par with the
-    branches written out over dense masks (check 1), the output and every gradient."""
+    `stride`, read once a query reaches its last), the selected blocks its weights pick beside its own
+    (through the template's indexed form) and the sliding window over its own keys and values, gated, on par
+    with the branches written out over dense masks (check 1), the output and every gradient."""
     rows, queries, heads, groups, width, stride, length, block, window = 1, 128, 4, 2, 32, 8, 16, 16, 32
-    compressed = (queries - length) // stride + 1
+    compressed = queries // stride
+    geometry = block_sparse.nsa_geometry(queries, stride=stride, length=length, block=block, window=window)
 
     draw = _drawn(rows, queries, heads, groups, width)
 
@@ -87,11 +88,11 @@ def test_nsa_attention_holds_check_1_against_its_branches_written_out():
     window_key, window_value = (jax.random.normal(stream, (rows, queries, groups, width), jnp.bfloat16)
                                 for stream in streams[3:])
     gates = jax.nn.sigmoid(jax.random.normal(streams[2], (rows, queries, heads, 3)))
-    settings = {"stride": stride, "length": length, "block": block, "top_k": 2, "window": window}
 
     def ours(query, key, value):
         return block_sparse.nsa_attention(query, key, value, compressed_key, compressed_value, gates,
-                                          window_key=window_key, window_value=window_value, **settings)
+                                          geometry, stride=stride, length=length, top_k=2,
+                                          window_key=window_key, window_value=window_value)
 
     def compressed_weights(query, dtype):
         # The compressed branch's weights over the compressed keys each query reaches, in `dtype`.
@@ -107,11 +108,11 @@ def test_nsa_attention_holds_check_1_against_its_branches_written_out():
         wide = jnp.promote_types(query.dtype, jnp.float32)
         cmp = jnp.einsum("bghqc,bcgd->bqghd", compressed_weights(query, wide), compressed_value.astype(wide))
         selected = block_sparse.nsa_selection(compressed_weights(query.astype(jnp.float32), jnp.float32),
-                                              stride=stride, length=length, block=block, top_k=2,
-                                              queries=queries)
+                                              geometry, top_k=2)
         index = jnp.arange(queries)
-        dense = jnp.any((index[None, None, None, None, :] // block == selected[..., None])
-                        & (selected[..., None] >= 0), axis=-2) & (index[None, :] <= index[:, None])
+        own = index[None, :] // block == index[:, None] // block
+        dense = ((jnp.any((index[None, None, None, None, :] // block == selected[..., None])
+                          & (selected[..., None] >= 0), axis=-2) | own) & (index[None, :] <= index[:, None]))
         held = jnp.repeat(dense, per, axis=1)
         chosen = scaled_dot_product_attention(query, key, value, mask=held, implementation="xla")
         sliding = scaled_dot_product_attention(query, window_key, window_value, causal=True,
@@ -122,3 +123,29 @@ def test_nsa_attention_holds_check_1_against_its_branches_written_out():
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(reference)), draw,
                     "NSA attention's three branches gated", seeds=SEEDS)
+
+
+def test_a_block_mask_reads_as_the_dense_mask_it_states():
+    """A caller's block mask as key runs (`block_mask_runs`, `AttentionMetadata.key_runs`): the attention over
+    them, the output and every gradient, on par with the reference over the dense mask the blocks state
+    (check 1), every stated block read: a query block of every other block (as many runs as a row holds),
+    one of every block (one run) and drawn ones."""
+    rows, queries, heads, groups, width, block = 1, 128, 4, 2, 32, 16
+    blocks = queries // block
+    drawn = np.random.default_rng(3).random((rows, blocks, blocks)) < 0.4
+    drawn[0, 0] = np.arange(blocks) % 2 == 0
+    drawn[0, 1] = True
+    drawn[:, :, 0] = True
+    mask = jnp.asarray(drawn)
+    runs = block_sparse.block_mask_runs(mask, block, block, queries=queries, keys=queries)
+    assert runs.shape == (rows, queries, blocks // 2, 2)
+    dense = jnp.asarray(np.repeat(np.repeat(drawn, block, axis=1), block, axis=2))[:, None]
+
+    def ours(query, key, value):
+        return scaled_dot_product_attention(query, key, value, key_runs=runs)
+
+    def reference(query, key, value):
+        return scaled_dot_product_attention(query, key, value, mask=dense, implementation="xla")
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(reference)),
+                    _drawn(rows, queries, heads, groups, width), "a block mask's key runs", seeds=SEEDS)

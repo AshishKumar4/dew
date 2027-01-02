@@ -54,6 +54,7 @@ from .derivatives import straight_through
 from .documents import document_windows
 from .flops import real_lengths
 from .joined import members_apart
+from .kernels import selection
 from .norms import RMSNorm
 from .paged_entries import PagedEntries, window_slice
 from .precision import at_least_fp32, float32_dot_general, widened
@@ -70,6 +71,7 @@ from .sharding import (
     typed_mesh,
 )
 from .sparse_selection import (
+    INDEXER_SCORES,
     _pool_on_shards,
     compact_selected_entries,
     held_scores,
@@ -246,10 +248,15 @@ def _scores(spec, query, block_keys: jax.Array | PagedEntries, indexer, *, live=
     observed = not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
     if summed is not None and not observed:
         return summed, None
-    taken, held = taken_keys(block_keys, live=live, offset=offset, window_count=window_count)
-    agreements = index_agreements(query, taken)
-    written = held_scores(agreements, held, scale)
-    return (written if summed is None else straight_through(written, summed)), agreements
+
+    def written(query, block_keys):
+        # XLA's agreements and their sums, the scores' portable arm (`selection.portable`).
+        taken, held = taken_keys(block_keys, live=live, offset=offset, window_count=window_count)
+        agreements = index_agreements(query, taken)
+        return held_scores(agreements, held, scale), agreements
+
+    scores, agreements = selection.portable(INDEXER_SCORES, written, query, block_keys)
+    return (scores if summed is None else straight_through(scores, summed)), agreements
 
 
 def _sown(indexer, scores, agreements, complete, budget: int) -> None:

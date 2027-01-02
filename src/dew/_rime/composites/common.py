@@ -754,7 +754,7 @@ NO_FUSION = "rime_no_fusion"
 rewriting it, where it reads "1". A Rime launch the call itself chose within (`_emitted`) reads "0"."""
 
 
-def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
+def xla_passthrough[*Ts, T](fn: Callable[[*Ts], T], *args: *Ts) -> T:
     """`fn(*args)`, a forced-XLA call, each operation it lowers marked `NO_FUSION`
     (`jax.experimental.xla_metadata.set_xla_metadata`, a frontend attribute its derivatives' operations take
     too): Rime's Stage 5 fusion leaves it XLA's under any jit, transform and mesh, its operations plain HLO

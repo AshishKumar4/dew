@@ -323,6 +323,20 @@ def _named(op: Op, named: str | None) -> str | None:
                 None)
 
 
+def portable[*Ts, T](by: Op | Route, fn: Callable[[*Ts], T], *args: *Ts, named: str | None = None) -> T:
+    """`fn(*args)`, an op's portable arm: where the call (`named`) or the run (`generation.chosen`,
+    `Op.named_from`) names the op's XLA kernel, or its route (`by`, decided earlier) states that it did
+    (`Route.forced`), each operation it lowers, its derivatives' and its mapped bodies' too, marked as Rime's
+    Stage 5 fusion leaves it (`composites.common.xla_passthrough`), so the named op runs as XLA writes it
+    while every other operation of the program fuses as it would, and a Rime launch it chose within stays
+    Rime's; as written elsewhere."""
+    if (_named(by, named) if isinstance(by, Op) else by.forced) != 'xla':
+        return fn(*args)
+    from dew._rime.composites.common import xla_passthrough
+
+    return xla_passthrough(fn, *args)
+
+
 def select[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple[str, ...] = ()) -> Route:
     """The kernel `op` runs for `case` on the target, reported as its route: `named` (or the kernel
     `chosen` names) where it takes the case, else the op's preference (`preferred`, or the first of its

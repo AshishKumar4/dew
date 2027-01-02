@@ -371,49 +371,10 @@ def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
     return None if devices is None or next(iter(devices)).platform != "gpu" else devices
 
 
-def args_target_gpu(leaves: Sequence, shardings: tuple = ()) -> bool:
-    """Whether dynamic call `leaves` and `shardings` (already unwrapped via `unlaid`) target a GPU,
-    matching `restarts.place` (`uncommitted` arrays skipped, `Tracer` checked before `jax.Array`,
-    `AbstractMesh` and trace contexts routed through `generation.backend()`)."""
-    from jax._src import core as jax_core, mesh as mesh_lib
-    from jax.sharding import AbstractMesh, NamedSharding
-
-    saw_abstract = False
-    for leaf in leaves:
-        if isinstance(leaf, jax_core.Tracer):
-            sharding = jax.typeof(leaf).sharding
-        elif isinstance(leaf, jax.Array):
-            if not leaf.committed:
-                continue
-            sharding = leaf.sharding
-        elif isinstance(leaf, jax.ShapeDtypeStruct):
-            sharding = leaf.sharding
-        else:
-            continue
-        if isinstance(sharding, NamedSharding) and isinstance(sharding.mesh, AbstractMesh):
-            saw_abstract = True
-            continue
-        if isinstance(sharding, jax.sharding.Sharding):
-            for dev in sharding.device_set:
-                return dev.platform == "gpu"
-    for held in jax.tree.leaves(shardings):
-        if isinstance(held, NamedSharding) and isinstance(held.mesh, AbstractMesh):
-            saw_abstract = True
-            continue
-        if isinstance(held, jax.sharding.Sharding):
-            for dev in held.device_set:
-                return dev.platform == "gpu"
-    if not saw_abstract and jax_core.trace_state_clean():
-        around = mesh_lib.get_concrete_mesh()
-        if around is not None and not around.empty:
-            return next(iter(around.devices.flat)).platform == "gpu"
-    return generation.backend() == "gpu" and generation.xla_lowers()
-
-
 def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:
     """XLA receives the jit's embedded options followed by explicit per-compile `options`
     (last-value-wins per `pxla.MeshComputation.compile`), with any active ambient scope
-    (`options.effective_compiler_options`) overriding embedded non-explicit keys and unioning
+    (`options.compiler_options`) overriding embedded non-explicit keys and unioning
     `DISABLED_PASSES` / `BACKEND_OPTIONS`. A lowered module alone omits all three."""
     from dew.nn.kernels import options as kernel_options
 
@@ -421,7 +382,7 @@ def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
     embedded = {} if computation is None else dict(computation._compiler_options_kvs)
     explicit = options or {}
     values = {**embedded, **explicit}
-    ambient = kernel_options.effective_compiler_options(gpu=target_devices(lowered) is not None)
+    ambient = kernel_options.compiler_options()
     return kernel_options.merged(values, ambient, explicit) if ambient else values
 
 
@@ -731,14 +692,14 @@ def offline(devices: Sequence) -> bool:
         _KERNELS_READ.get() or (deviceless(device) and not _FOR_DEVICES.get()))
 
 
-def _effective_setting(name: str, options: jax.stages.CompilerOptions | None = None, *, gpu: bool = True):
+def _effective_setting(name: str, options: jax.stages.CompilerOptions | None = None):
     """Effective value of XLA option `name` across explicit/embedded `options`, active `compiled_with`,
     and `XLA_FLAGS`."""
     from dew.nn.kernels import options as kernel_options
 
     if options is not None and name in options:
         return options[name]
-    ambient = kernel_options.effective_compiler_options(gpu=gpu)
+    ambient = kernel_options.compiler_options()
     if name in ambient:
         return ambient[name]
     return xla_flag(name)
@@ -746,7 +707,7 @@ def _effective_setting(name: str, options: jax.stages.CompilerOptions | None = N
 
 def _autotune_level(options: jax.stages.CompilerOptions | None = None) -> str | None:
     """Normalized string value of effective `xla_gpu_autotune_level`, or None if unset."""
-    value = _effective_setting("xla_gpu_autotune_level", options, gpu=True)
+    value = _effective_setting("xla_gpu_autotune_level", options)
     return None if value is None else str(value)
 
 
@@ -795,7 +756,7 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     from dew.nn.kernels import options as kernel_options
 
     devices = target_devices(lowered)
-    ambient = kernel_options.effective_compiler_options(gpu=devices is not None)
+    ambient = kernel_options.compiler_options()
     effective = overrides(lowered, options)
     if ambient:
         options = {

@@ -113,29 +113,13 @@ def _run_passes() -> dict[str, Option]:
     return {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else {}
 
 
-def effective_compiler_options(*, gpu: bool = False) -> dict[str, Option]:
-    """Complete effective XLA compiler options for the current scope: the active `compiled_with` options
-    (`compiler_options()`), plus `RIME_FUSION_PASS` disabled on GPU targets when any active kernel choice
-    forces `'xla'`. Returns `{}` when none apply so default compile and dispatch keys stay unchanged."""
-    values = compiler_options()
-    if gpu and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
-        values = without_pass(values, RIME_FUSION_PASS)
-    return values
-
-
-def rime_passes_disabled() -> str | None:
-    """The effective disabled HLO pass list for the current GPU compile scope, or None."""
-    value = effective_compiler_options(gpu=True).get(DISABLED_PASSES)
-    return str(value) if value else None
-
-
 def compiler_options() -> dict[str, Option]:
     """The XLA options a program Dew compiles takes beyond its target's (`compiling.targeted`), for its
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, save those the run's XLA_FLAGS
     sets itself (`run_flag`; Dew's own policy sets none of them there), but for the passes a block disables
     (`DISABLED_PASSES`), which join the run's own (`without_pass`: a block compiling as XLA writes it,
-    Rime's passes off). Explicit `xla` kernel choices disable `RIME_FUSION_PASS` in `compiling.targeted`
-    while keeping `RIME_COMPOSITE_PASS` active. JAX takes compiler options on a program's outermost jit
+    Rime's passes off). A kernel choice naming XLA disables no pass: the op it names marks its own operations
+    (`selection.portable`). JAX takes compiler options on a program's outermost jit
     alone, so a module's own jitted method runs under its calling program's options. It reads no device: a
     process may form a program's options before joining its peers (`jax.distributed.initialize`)."""
     scoped = [{name: value for name, value in opened.items()
@@ -1086,30 +1070,20 @@ class OuterProgram:
             self._flying.clear()
             self._kept.clear()
 
-    def _targets_gpu(self, args: tuple, kwargs: dict) -> bool:
-        from dew.nn.kernels import compiling
-
-        _, dynamic, named = self._arguments(args, kwargs)
-        shardings = tuple(unlaid(self.arguments.get(k)) for k in ("in_shardings", "out_shardings"))
-        return compiling.args_target_gpu(jax.tree.leaves((dynamic, named)), shardings)
-
-    def _effective_arguments(self, *, exported: bool = False, gpu: bool | Callable[[], bool] = False) -> dict:
+    def _effective_arguments(self, *, exported: bool = False) -> dict:
         if exported:
             return {name: unlaid(value) if name == "in_shardings" else value
                     for name, value in self.arguments.items() if name.startswith(("static_", "in_"))}
-        want_gpu = rime_passes_disabled() and (gpu() if callable(gpu) else gpu)
-        ambient = effective_compiler_options(gpu=True) if want_gpu else compiler_options()
-        if not ambient:
+        if not (ambient := compiler_options()):
             return self.arguments
         return {**self.arguments, "compiler_options": merged(self.arguments.get("compiler_options"), ambient)}
 
-    def _jitted(self, *, gpu: bool | Callable[[], bool] = False) -> jax.stages.Wrapped:
-        return jax.jit(_fresh(self.function), **self._effective_arguments(gpu=gpu))
+    def _jitted(self) -> jax.stages.Wrapped:
+        return jax.jit(_fresh(self.function), **self._effective_arguments())
 
-    def jitted(self, function: Callable, *, exported: bool = False,
-               gpu: bool | Callable[[], bool] = False) -> jax.stages.Wrapped:
+    def jitted(self, function: Callable, *, exported: bool = False) -> jax.stages.Wrapped:
         return jax.jit(functools.wraps(self.function)(function),
-                       **self._effective_arguments(exported=exported, gpu=gpu))
+                       **self._effective_arguments(exported=exported))
 
     @contextlib.contextmanager
     def _captured_options(self, ambient: Mapping[str, Option] | None = None):
@@ -1172,7 +1146,7 @@ class OuterProgram:
         def traced_by(*, fresh: bool = False):
             nonlocal made
             if fresh:
-                made = (self._jitted(gpu=lambda: self._targets_gpu(args, kwargs)), refusals._snapshot())
+                made = (self._jitted(), refusals._snapshot())
             with refusals.reading(made[1], frozen=frozen and not fresh) as read:
                 reads.append(read)
                 return made[0].trace(*args, **kwargs)
@@ -1259,7 +1233,7 @@ class OuterProgram:
         if staged():
             return self._held_call(("nested",), self._nested, args, kwargs)
         if not jax_core.trace_state_clean():
-            ambient = effective_compiler_options(gpu=True)
+            ambient = compiler_options()
             mode: Hashable = ("eager",) if not ambient else (
                 "eager", tuple(sorted((k, repr(v)) for k, v in ambient.items())),
             )
@@ -1844,7 +1818,7 @@ class OuterProgram:
             key = None if unheld else self._held_key(args, kwargs)
             held = None if key is None else self._held_jit(key)
             marks = route_marks()
-            jit = held if held is not None else self._jitted(gpu=lambda: self._targets_gpu(args, kwargs))
+            jit = held if held is not None else self._jitted()
             outcome, reads = _read_by(functools.partial(
                 self._traced, (jit, snapshot), args, kwargs, frozen=held is not None))
             if isinstance(outcome, refusals.ReadingRefused):
@@ -1908,7 +1882,7 @@ class OuterProgram:
         from dew.nn.sharding import link_context
 
         policy = compiler_policy(self.options)
-        ambient = effective_compiler_options(gpu=True)
+        ambient = compiler_options()
         links = link_context()
         if not ambient and not links:
             return jax_config.trace_context(), policy

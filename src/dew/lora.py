@@ -1292,12 +1292,15 @@ class _Branch:
             # A row of the base model alone computes with any adapter's factors and keeps the base's output.
             own = jnp.maximum(rows, 0)
             per_row = (-1, *(1,) * (output.ndim - 1))
-            adapted = output + _low_rank(module, x, a[own], b[own], scale[own].reshape(per_row), axes,
-                                         rowwise=True)
+            update = functools.partial(_low_rank, rowwise=True)
+            adapted = output + selection.portable(low_rank.LOW_RANK, update, module, x, a[own], b[own],
+                                                  scale[own].reshape(per_row), axes)
             return jnp.where((rows >= 0).reshape(per_row), adapted, output)
         if self.dropout and module.has_rng("dropout"):
             x = Dropout(self.dropout, deterministic=False)(x)
-        return output + _low_rank(module, x, a, b, _scale(target, self.rslora), axes, rowwise=False)
+        # The update apart, the adapted projection's portable arm (`selection.portable`).
+        return output + selection.portable(low_rank.LOW_RANK, functools.partial(_low_rank, rowwise=False),
+                                           module, x, a, b, _scale(target, self.rslora), axes)
 
     def _fused(self, module: nn.Module, x: jax.Array, target: Target,
                factors: tuple[jax.Array, jax.Array]) -> jax.Array | None:

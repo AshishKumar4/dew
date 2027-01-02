@@ -141,30 +141,24 @@ def _check_exit_coda_rng_keys_across_drivers() -> None:
         assert_rows_near(a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1]), "dropout grad",
                          scaled=1e-5)
 
-    # A dropout-enabled LoRA adapter targeting an exit-coda projection on a dropout-free loop block must
-    # preserve native Linen scan RNG splitting (`pass_rngs is None`) for exact resume compatibility.
+    # A dropout-enabled LoRA adapter on a dropout-free loop block draws each pass's key by the pass's place
+    # among the passes (row 21945), so its run computes alike whether its count is fixed or traced.
     from dew.lora import LoRA
-    from dew.nn.backbones import looping
 
     plain_model = CausalTransformer(
         vocab_size=32, emb_features=32, num_layers=7, num_heads=2, mlp_features=64, max_seq_len=16,
         loop=loop, dtype="float32", dropout_rate=0.0, attention_dropout_rate=0.0)
     plain_tree = nn.unbox(plain_model.init(jax.random.key(0), ids))
     adapted = LoRA(rank=2, modules=("q_proj",), dropout=0.2).apply(plain_model, plain_tree, key=0)
-    seen_pass_rngs: list[object] = []
-    orig_opened = looping._Passes.opened
 
-    def _spy_opened(self, module, x, passes=None):
-        out = orig_opened(self, module, x, passes)
-        seen_pass_rngs.append(self.pass_rngs)
-        return out
+    def adapted_out(passes):
+        extra = {} if passes is None else {"loop_passes": passes}
+        return adapted.model.apply(adapted.variables, ids, train=True, rngs={"dropout": jax.random.key(7)},
+                                   **extra)
 
-    looping._Passes.opened = _spy_opened
-    try:
-        adapted.model.apply(adapted.variables, ids, train=True, rngs={"dropout": jax.random.key(7)})
-    finally:
-        looping._Passes.opened = orig_opened
-    assert seen_pass_rngs == [None], seen_pass_rngs
+    fixed, traced = (np.asarray(each) for each in (adapted_out(None), jax.jit(adapted_out)(jnp.int32(8))))
+    assert_rows_near(fixed.reshape(-1, fixed.shape[-1]), traced.reshape(-1, traced.shape[-1]),
+                     "adapter dropout out", scaled=1e-5)
 
 
 def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monkeypatch):

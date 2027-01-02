@@ -4,6 +4,8 @@ other (api03), and a block naming them runs them."""
 
 
 
+import pytest
+
 from dew import kernels
 from dew.nn.kernels import generation
 
@@ -118,6 +120,59 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     (exp_mod,) = hlo.compiled_modules(exp_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
     assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm103"])
+def test_a_run_naming_one_op_xla_leaves_that_op_xla_and_every_other_fusing_as_before(target):
+    """A run-wide choice of XLA for one op (`kernels.use(rms_norm="xla")` around the compile) keeps that op,
+    forward and backward, on XLA's arithmetic, its operations marked for Rime's Stage 5 fusion to leave
+    (`selection.portable`), while every other kernel stays Rime's (an sm90's plain product beside it, which
+    its Stage 5 takes); and a choice no op of the program reads (`ssd="xla"`, no scan) compiles the program as
+    no choice does."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn import norms
+    from dew.nn.kernels import lowered as lowered_mod, options
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus(target, 1)), ("data",))
+    whole = NamedSharding(mesh, PartitionSpec())
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
+    scale = jax.ShapeDtypeStruct((256,), jnp.bfloat16, sharding=whole)
+    w = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
+
+    def normed(x, scale):
+        return jnp.sum(norms.rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                            scale_after_cast=False, fp32_statistics=True).astype(jnp.float32))
+
+    def step(x, scale, w):
+        return jax.grad(normed, argnums=(0, 1))(x, scale), x @ w
+
+    def compiled(**named):
+        with compiling_for(target, mesh), kernels.use(**named):
+            lowered = jax.jit(step).lower(x, scale, w)
+            (module,) = hlo.compiled_modules(options.program(step).compiled(x, scale, w))
+        ops = list(hlo.instructions(module))
+        return lowered, ops, sum(op.custom_call_target == "__rime$kernel" for op in ops)
+
+    plain, plain_ops, plain_kernels = compiled()
+    launched = [call.name for call in lowered_mod.kernel_calls(plain) if call.name.startswith("row_norm")]
+    assert {"row_norm_fwd", "row_norm_bwd"} <= set(launched), launched
+    assert not any(op.opcode == "rsqrt" for op in plain_ops)
+    _, named_ops, named_kernels = compiled(rms_norm="xla")
+    # The named norm is XLA's both ways, its launches gone; every other kernel still Rime's: an sm90's
+    # product, which its Stage 5 takes (an sm103's at this shape it leaves to XLA with no choice named).
+    assert any(op.opcode == "rsqrt" for op in named_ops)
+    assert plain_kernels - len(launched) <= named_kernels < plain_kernels, (named_kernels, plain_kernels,
+                                                                           launched)
+    assert target != "sm90" or named_kernels > 0
+    _, unread_ops, _ = compiled(ssd="xla")
+    assert (sorted((op.opcode, op.custom_call_target or "") for op in unread_ops)
+            == sorted((op.opcode, op.custom_call_target or "") for op in plain_ops))
 
 
 def test_explicit_tp_xla_passthrough_and_gemm_t():

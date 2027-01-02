@@ -432,8 +432,17 @@ def projected_output(projection: nn.Module, x: jax.Array, name, squares):
     epilogue (`squared_dense`), else the projection's own output (checkpointed under `name` when given)."""
     if squares and (out := squared_dense(projection, x, name, squares)) is not None:
         return out
-    out = projection(x)
+    out = apart(projection, x) if squares else projection(x)
     return out if name is None else checkpoint_name(out, name)
+
+
+def apart[T](projection: Callable[[jax.Array], T], x: jax.Array) -> T:
+    """`projection(x)`, the stored stage's portable arm where a norm reads its rows' squares
+    (`fused_gemm.EPILOGUE`): the product apart from the norm, as XLA writes it where the run names XLA
+    (`selection.portable`)."""
+    from .kernels import fused_gemm, selection
+
+    return selection.portable(fused_gemm.EPILOGUE, projection, x)
 
 
 def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], jax.Array],

@@ -206,14 +206,12 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
 
 def _xla_norm[T](implementation: str, call: Callable[..., T],
                  *operands: jax.typing.ArrayLike | None) -> T:
-    """Keep an explicit XLA norm choice off Stage 5 `rime.row_norm_fwd` recognition on XLA CUDA targets."""
-    from .kernels import generation, selection
+    """`call(*operands)`, the norm's portable arm, as XLA writes it where the call or the run names XLA
+    (`selection.portable`)."""
+    from .kernels import selection
 
-    if implementation == 'xla' or selection.forced(generation.Choice.RMS_NORM) == 'xla':
-        from dew._rime.composites.common import xla_passthrough
-
-        return xla_passthrough(call, *operands)
-    return call(*operands)
+    return selection.portable(norm_swiglu.NORM, call, *operands,
+                              named=None if implementation == 'auto' else implementation)
 
 
 def _xla_bound_norm(implementation: str, portable: Callable, inputs: tuple, epsilon, scale, *,

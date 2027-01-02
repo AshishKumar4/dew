@@ -310,7 +310,7 @@ class KimiDeltaAttention(nn.Module):
                                       key_heads=self.num_heads, widths=(self.head_dim,) * 3, parts=heads,
                                       conv_dtype=projected.dtype if ported else wide, rule=rule,
                                       chunk_size=self.chunk_size, output=hooks.output, dtype=normed_dtype,
-                                      **weight, **({'z': gate} if normed else {}))
+                                      weight=weight.get('weight'), z=gate if normed else None)
         else:
             out = held_scan(self, projected, taps, None, scan,
                             (self.num_heads, self.head_dim, self.head_dim), decode=decode, coordinates=tokens,

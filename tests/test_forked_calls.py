@@ -88,11 +88,12 @@ own row computes it, at its row's documents' times the layer's work, so its deco
 where they are packed (`prefix_sharing_refusal`)."""
 
 
-def hybrid_model(mixer: str, attention: dict | None = None, *, unfolded: bool = False) -> CausalTransformer:
+def hybrid_model(mixer: str, attention: dict | None = None, *, unfolded: bool = False,
+                 **fields) -> CausalTransformer:
     """A hybrid stack at toy size: a recurrent `mixer`, whose memory and conv tail are each row's own
-    state (`RECURRENT`'s, or with `unfolded` the memory `UNFOLDED` holds), then full attention, the standard
-    layer's or the `attention` mixer's."""
-    fields = {"memory": UNFOLDED[mixer]} if unfolded else RECURRENT[mixer]
+    state (`RECURRENT`'s, or with `unfolded` the memory `UNFOLDED` holds, either with `fields` over them),
+    then full attention, the standard layer's or the `attention` mixer's."""
+    fields = {**({"memory": UNFOLDED[mixer]} if unfolded else RECURRENT[mixer]), **fields}
     return CausalTransformer(
         vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8, mlp_features=32,
         max_seq_len=WIDTH, dtype="float32", layer_types=("linear_attention", "full_attention"),
@@ -135,6 +136,7 @@ MODELS = {
     "windowed attention": lambda: attention_model(layer_types=("windowed", "windowed"),
                                                   kinds={"windowed": LayerKind(window=4)}),
     **{f"{mixer} hybrid": lambda mixer=mixer: hybrid_model(mixer) for mixer in RECURRENT},
+    "deltaproduct hybrid": lambda: hybrid_model("gated_delta_net", num_householder=2),
     "kimi linear": lambda: hybrid_model("kimi_delta_attention", {"class": "mla", "fields": MLA}),
     "indexed mla": lambda: attention_model(
         mixer={"class": "mla", "fields": {**MLA, "index_n_heads": 2, "index_head_dim": 12,
@@ -145,9 +147,10 @@ MODELS = {
     "unfolded memory hybrid": lambda: hybrid_model("memory", unfolded=True),
 }
 """The decoders whose every layer reads forks: attention, windowed attention, each recurrent mixer beside
-attention, a latent attention beside Kimi's delta attention, a routed feed-forward, a looped stack whose
-every pass reads the forks, engram's n-gram lookups, each token's n-grams its chain's, and a memory that
-unfolds them (`UNFOLDED`), whose rows are laid whole where they are packed (`UNSHARED`)."""
+attention (a gated DeltaProduct's two updates a token among them), a latent attention beside Kimi's delta
+attention, a routed feed-forward, a looped stack whose every pass reads the forks, engram's n-gram lookups,
+each token's n-grams its chain's, and a memory that unfolds them (`UNFOLDED`), whose rows are laid whole
+where they are packed (`UNSHARED`)."""
 
 UNSHARED = frozenset({"unfolded memory hybrid"})
 """The decoders of `MODELS` whose rows an objective lays whole (`prefix_sharing_refusal`), each computing a

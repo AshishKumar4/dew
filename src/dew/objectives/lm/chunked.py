@@ -755,12 +755,16 @@ def _bounded_head(hidden, table, targets, excluded, chunks: int, tile: tuple[int
     """`_forward`'s outputs behind a backward that recomputes its logits a tile at a time
     (`_bounded_head_bwd`), a launch of the tiled forward itself (`bind`), whose forward mode and higher orders
     are JAX's of it."""
+    from dew.nn.kernels import linear_ce, selection
+
     statics = (chunks, tile, precision, predict, temperature, picked, group, gather)
     primal = functools.partial(_bounded_head_impl, *statics)
-    return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient", meaning=primal),
-                Realization(primal, launch=True, primal=primal,
-                            forward=functools.partial(_bounded_head_fwd, *statics),
-                            pulled=functools.partial(_bounded_head_bwd, *statics)))(
+    # The head's XLA program, its loss's portable arm (`selection.portable`) both ways.
+    return selection.portable(linear_ce.LINEAR_CE_OP, bind(
+        Statement("test_the_lm_heads_hold_every_order_of_their_gradient", meaning=primal),
+        Realization(primal, launch=True, primal=primal,
+                    forward=functools.partial(_bounded_head_fwd, *statics),
+                    pulled=functools.partial(_bounded_head_bwd, *statics))),
         hidden, table, targets, excluded, softcap, columns)
 
 
@@ -1467,12 +1471,16 @@ def _fused(hidden, table, labels, weights, columns, z_loss: float, cap, chunk: i
     and scaled by its cotangent in reverse (`_fused_bwd`), a launch (`bind`) whose forward mode and higher
     orders are JAX's of the sum with the weights and the per-token terms carrying no derivative, as in
     reverse (`_fused_moved`)."""
+    from dew.nn.kernels import linear_ce, selection
+
     statics = (z_loss, cap, chunk, precision, predict, temperature, excluded, probability, gather)
     fused = functools.partial(_fused_impl, *statics)
-    return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient",
-                          meaning=functools.partial(_fused_moved, *statics)),
-                Realization(fused, launch=True, primal=fused, forward=functools.partial(_fused_fwd, *statics),
-                            pulled=functools.partial(_fused_bwd, *statics)))(
+    # Its chunks' XLA program, the loss's portable arm (`selection.portable`) both ways.
+    return selection.portable(linear_ce.LINEAR_CE_OP, bind(
+        Statement("test_the_lm_heads_hold_every_order_of_their_gradient",
+                  meaning=functools.partial(_fused_moved, *statics)),
+        Realization(fused, launch=True, primal=fused, forward=functools.partial(_fused_fwd, *statics),
+                    pulled=functools.partial(_fused_bwd, *statics))),
         hidden, table, labels, weights, columns)
 
 

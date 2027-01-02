@@ -57,7 +57,17 @@ from . import generation, recurrence, recurrence_algebra as algebra, recurrence_
 from .forked_documents import Forked, entry_write, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_mainloop import Tiles, Transition, chunk_operands, grouped, walk_once, xla_mainloop
-from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, select, select_held, selected
+from .selection import (
+    Kernel,
+    KernelRefused,
+    Op,
+    Refusal,
+    Requirement,
+    portable,
+    select,
+    select_held,
+    selected,
+)
 from .ssd import (
     MIN_CHUNK,
     forked_rotations,
@@ -83,7 +93,7 @@ def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: i
                            starts=None, max_segments: int | None = None, decay_bound: float | None = None,
                            firsts=None, loads=None, stores=None, held: int = 0,
                            output: norms.OutputNorm | None = None, z=None, weight=None, dtype=None,
-                           valid=None):
+                           valid=None, substeps: int = 1):
     """`torch_chunk_gated_delta_rule` (modeling_qwen3_next.py:374-453) with one log decay per head, `g` `[B,
     S, H]`, or `chunk_kimi_delta_attention` (modeling_glm5_next.py:482-578) with one per key dimension, `[B,
     S, H, Dk]`: the delta rule's row of the chunked op (`chunk`), its queries scaled by `Dk^-1/2`. Its queries
@@ -105,10 +115,11 @@ def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: i
     `output`, where given, is the mixer's gated norm after the rule (`recurrence.Hooks.output`), its gate `z`
     `[B, S, Hv, Dv]` and `weight` `[Dv]`, the output then normed in `dtype` (`chunk`'s epilogue): a gated
     delta net's or Kimi delta attention's own. `valid` `[B, S]`, where given, marks the tokens present, a
-    padded one keeping the memory (`Chunk.valid`).
+    padded one keeping the memory (`Chunk.valid`). `substeps` are a token's delta-rule updates, a
+    DeltaProduct's (`recurrence.Hooks.substeps`): its keys, values and write gates theirs in turn.
     """
     hooks = recurrence.Hooks(decay='vector' if g.ndim == 4 else 'scalar', scale=key.shape[-1] ** -0.5,
-                             decay_bound=decay_bound, output=output)
+                             decay_bound=decay_bound, output=output, substeps=substeps)
     return chunk(hooks, Chunk(query, key, value, log_decay=g, beta=beta, state=state, starts=starts,
                               firsts=firsts, loads=loads, stores=stores, held=held, z=z, weight=weight,
                               valid=valid),
@@ -171,9 +182,9 @@ class Chunk(recurrence.Gated):
     adds: jax.Array | None = None
     valid: jax.Array | None = None
     """`[B, S]` bool, None where every token is real: a padded token's decays (its value decay's too) and
-    write gate none, as the hooks form them (`recurrence.Hooks.gates`) or as given, so it leaves the memory as
-    it came; a hook whose transition has more (an erase of its own, turns, substeps, a coupled momentum)
-    refuses it."""
+    write gates none, each of its updates' (`recurrence.Hooks.substeps`), as the hooks form them
+    (`recurrence.Hooks.gates`) or as given, so it leaves the memory as it came; a hook whose transition has
+    more (an erase of its own, turns, a coupled momentum) refuses it."""
     held: int = dataclasses.field(default=0, metadata={'static': True})
     leaves: bool = dataclasses.field(default=False, metadata={'static': True})
     lane: int = dataclasses.field(default=0, metadata={'static': True})
@@ -241,7 +252,7 @@ def _read_checked(hooks: recurrence.Hooks, operands: Chunk) -> dict:
         raise ValueError(f"a {hooks.decay} decay is {ranks[hooks.decay]}-dimensional, [B, S, Hv"
                          f"{', Dk' * (hooks.decay == 'vector')}], not {given['log_decay'].shape}")
     tokens = given['query'].shape[1]
-    stepped = {name: given[name].shape[1] for name in ('key', 'value', 'beta') if name in given}
+    stepped = {name: given[name].shape[1] for name in STEPPED if name in given}
     held = {name: given[name].shape[1] for name in ('log_decay', 'z')
             if name in given and given[name].ndim > 1}
     for name in ('starts', 'valid'):
@@ -276,12 +287,12 @@ def _prologue_of(hooks: recurrence.Hooks, operands: Chunk, dtype) -> tuple:
     given = _read_checked(hooks, operands)
     valid = None if operands.valid is None else jnp.asarray(operands.valid, bool)
     if valid is not None:
-        if hooks.erase != 'tied' or hooks.turns or hooks.coupled is not None or hooks.substeps > 1:
+        if hooks.erase != 'tied' or hooks.turns or hooks.coupled is not None:
             raise ValueError(f"a padded token keeps the memory through its decay, write gate and value decay "
                              f"alone (`Chunk.valid`): {hooks}'s transition has more")
         if (slope := given.get('log_decay')) is not None and slope.ndim == 1:
             given = {**given, 'log_decay': jnp.broadcast_to(slope, given['value'].shape[:3])}
-        given = _padded_zero(given, valid)
+        given = _padded_zero(given, valid, hooks.substeps)
     query, key, value = given['query'], given['key'], given['value']
     dtype = jnp.result_type(query, key, value) if dtype is None else jnp.dtype(dtype)
     work = at_least_fp32(jnp.result_type(query, key, value))
@@ -300,7 +311,8 @@ def _prologue_of(hooks: recurrence.Hooks, operands: Chunk, dtype) -> tuple:
     if valid is not None:
         # A padded token's exp(0) decay and zero write leave its memory unchanged.
         g = jnp.where(valid.reshape(*valid.shape, *(1,) * (g.ndim - 2)), g, 0.0)
-        beta = jnp.where(valid[..., None], beta, 0.0)
+        # Each update's own write gate: a padded token's every update (`Hooks.substeps`) writes none.
+        beta = jnp.where(jnp.repeat(valid, hooks.substeps, axis=1)[..., None], beta, 0.0)
     return given, query, key, value, g, beta, scale, dtype, work
 
 
@@ -310,15 +322,22 @@ PADDED = ('query', 'key', 'value',
 and every gate's entry a row's (`recurrence.Gated`'s `ROW` fields: the epilogue's gate among them, whose
 infinity met the norm weight's zero cotangent as NaN)."""
 
+STEPPED = ('key', 'value', 'beta')
+"""The operands a token holds one of an update (`Hooks.substeps`, `[B, S m, ...]`), every other a token's."""
 
-def _padded_zero(given: dict, valid) -> dict:
-    """`given` with every token operand (`PADDED`) of a padded token (`valid` `[B, S]` False) zero, before
-    any gate is formed or product taken: a padded key of `2^70` overflowed its pair's product, `inf * 0` NaN
-    through the chunk's inverse into the live memory."""
-    def kept(x):
-        return jnp.where(valid.reshape(*valid.shape, *(1,) * (x.ndim - 2)), x, jnp.zeros((), x.dtype))
 
-    return {name: kept(x) if name in PADDED else x for name, x in given.items()}
+def _padded_zero(given: dict, valid, substeps: int) -> dict:
+    """`given` with every token operand (`PADDED`) of a padded token (`valid` `[B, S]` False; each of its
+    `substeps` updates' where the operand is an update's, `STEPPED`) zero, before any gate is formed or
+    product taken: a padded key of `2^70` overflowed its pair's product, `inf * 0` NaN through the chunk's
+    inverse into the live memory."""
+    updates = jnp.repeat(valid, substeps, axis=1)
+
+    def kept(x, held):
+        return jnp.where(held.reshape(*held.shape, *(1,) * (x.ndim - 2)), x, jnp.zeros((), x.dtype))
+
+    return {name: kept(x, updates if name in STEPPED else valid) if name in PADDED else x
+            for name, x in given.items()}
 
 
 def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurrence.CHUNK_SIZE,
@@ -362,8 +381,10 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     # readout names it (`_read_state`); the portable math as the decayed query's read of the state entering
     # the token, `(g q)^T S`, exactly the state after the update less the token's write.
     apart = hooks.apart
+    op = GATED_DELTA
     if hooks.rated and not hooks.delta and not hooks.l2norm and hooks.scale is None and readout:
         # Each of its routes adds the skip, the port in its kernels.
+        op = SCAN
         out, final = _rated_scan(hooks, query, key, value, g, beta, given, state, starts, firsts, chunk_size,
                                  work, dtype, max_segments=max_segments, forked=forked,
                                  normed=hooks.output if stride == 1 else None)
@@ -374,8 +395,10 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
                                  normed=hooks.output if stride == 1 else None, stride=stride)
     if hooks.output is not None and stride == 1:
         return out, final
-    # The kernels' outputs each token's (`_on_kernels`); the epilogue in work, the output rounded once.
-    return recurrence.normed(hooks, out, given, work, dtype=dtype, axes=HEADS), final
+    # The kernels' outputs each token's (`_on_kernels`); the epilogue in work, the output rounded once, the
+    # op's own as its kernels are (`portable`).
+    return portable(op, functools.partial(recurrence.normed, hooks, dtype=dtype, axes=HEADS), out, given,
+                    work), final
 
 
 def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, erase: tuple, max_segments,
@@ -473,9 +496,10 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     deferred = Deferred(3, GATED_DELTA.bound(training_kernel))
     if normed is None:
         # The skip's `D` (operand 5) is the call's parameter.
-        return _per_product(kernel_of, run, *operands, *walked, parameters=(5,), deferred=deferred)
-    return _normed(hooks, normed, kernel_of, run, operands, walked, given['z'], given['weight'], work=work,
-                   dtype=dtype, deferred=deferred)
+        return _per_product(GATED_DELTA, kernel_of, run, *operands, *walked, parameters=(5,),
+                            deferred=deferred)
+    return _normed(hooks, normed, GATED_DELTA, kernel_of, run, operands, walked, given['z'], given['weight'],
+                   work=work, dtype=dtype, deferred=deferred)
 
 
 def _on_port(hooks: recurrence.Hooks, kernel: str, tokens: tuple, turn, starts, firsts, carried, *, scale,
@@ -547,7 +571,7 @@ def _forward_as(forward: str, kernel_of: Callable[..., str], product: str) -> st
     return forward if product == 'forward' else kernel_of(product)
 
 
-def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[..., str], run,
+def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, op: Op, kernel_of: Callable[..., str], run,
             operands: tuple, walked: tuple, gate, weight, *, work, dtype, parameters: tuple = (5,),
             deferred: "Deferred"):
     """`_on_kernels`' call whose output leaves through the epilogue's gated norm `norm` (`hooks.output`): the
@@ -561,9 +585,10 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
     # The forward's kernel chosen once, its route reported once, whichever rule traces it.
     forward = kernel_of('forward')
     chosen = functools.partial(_forward_as, forward, kernel_of)
-    out, final = _per_product(chosen, run, *operands, *walked, parameters=parameters, deferred=deferred)
+    out, final = _per_product(op, chosen, run, *operands, *walked, parameters=parameters, deferred=deferred)
     read = recurrence_output(out.astype(norm.read_in or work))
-    normalized = recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype, axes=HEADS)
+    normalized = portable(op, functools.partial(recurrence.normed, hooks, dtype=dtype, axes=HEADS), read,
+                          {'z': gate, 'weight': weight}, work)
     return placed_like(normalized, out), final
 
 
@@ -1128,9 +1153,9 @@ class Deferred(NamedTuple):
     training: Callable[[bool], str | KernelRefused]
 
 
-def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tuple[int, ...],
+def _per_product(op: Op, kernel_of: Callable[..., str], run, *operands, parameters: tuple[int, ...],
                  deferred: Deferred | None = None):
-    """`run(kernel, *operands)` on the kernel a selector gives each product (`kernel_of('forward')`,
+    """`run(kernel, *operands)` on the kernel `op`'s selector gives each product (`kernel_of('forward')`,
     `kernel_of('training')`), bound as a launch of the portable math (`run('xla', ...)`,
     `derivatives.bind`): the forward's kernel where no derivative is taken, the training kernel's
     forward and its own pullback in reverse mode, and the portable tangent, in the kernels' dtypes, in
@@ -1149,7 +1174,8 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     still, its refusal raised where the pullback runs, never in a forward or its tangent."""
     forward = kernel_of('forward')
     if forward == 'xla' and _portable_training(kernel_of):
-        return run(forward, *operands)
+        # The op's portable arm, as XLA writes it where the call or the run names it (`portable`).
+        return portable(op, run, forward, *operands)
     # Operands varied alike: a varying cast's transpose sums a replicated operand's cotangent over the map.
     leaves, structure = jax.tree.flatten(operands)
     operands = jax.tree.unflatten(structure, varied_alike(leaves))
@@ -1171,7 +1197,7 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
 
     # The routes return the same typed output and state, so differentiating the portable walk
     # needs no extra trace of the launch to recover its result types.
-    portable = functools.partial(run, 'xla')
+    walked_portably = functools.partial(run, 'xla')
 
     def opened(*operands, live):
         # Reverse mode over the leaves a derivative perturbs alone (`live`), their cotangents placed back.
@@ -1191,13 +1217,14 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
         formed = with_gradients_formed_at(tuple(jax.tree.unflatten(structure, leaves)), parameters)
         return tuple(jax.tree.leaves(formed))
 
-    chunked = bind(Statement("test_the_chunked_op_holds_every_order", meaning=portable),
+    chunked = bind(Statement("test_the_chunked_op_holds_every_order", meaning=walked_portably),
                    Realization(primal, launch=True, forward=opened, pulled=pulled, primal=primal,
                                nested=False, live_forward=True))
     return chunked(*operands)
 
 
-def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chunk_size: int):
+def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chunk_size: int,
+                    substeps: int = 1):
     """The memory this shard of a sequence the mesh axis `axis` splits enters its slice with, `[B, Hv, Dk,
     Dv]` in at least fp32, inside a `shard_map` that holds `axis` manual: fla's context-parallel
     summary-then-states (fla/ops/cp/chunk_delta_h.py, fla-core 0.5.2). A delta rule's slice is affine in
@@ -1212,7 +1239,8 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     `starts`) enters from zero. `rule(query, key, value, g, beta, state, *, starts)` returns `(output, final
     memory)`; `chunk_size` its chunk, the transfer's too: not `rule`'s final memory from `[0 | I]` with
     values `[v | 0]`, which in fp32 operands costs several passes and in the layer's bf16 rounds its identity
-    block's products to bf16."""
+    block's products to bf16. A token's `substeps` updates (`Hooks.substeps`, `key`, `value` and `beta`
+    theirs in turn) transfer the memory in the steps the chunked op lays them in (`_substeps_laid`)."""
     batch, _, heads, columns = value.shape
     width = key.shape[-1]
     wide = at_least_fp32(value.dtype)
@@ -1225,6 +1253,8 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
         # Two shards from zero: E_0 = 0 and E_1 = F_0 @ 0 + Z_0 = Z_0 (no transfer F).
         memory = jax.lax.ppermute(write.astype(wide), axis, [(0, 1)])
         return jnp.where(begins[:, None, None, None], 0.0, memory)
+    if substeps > 1:
+        query, g, starts, _, _ = _substeps_laid(substeps, query, g, starts, None, None)
     span = algebra.Span(transferred(query, key, value, g, beta, starts, chunk_size=chunk_size),
                         write.astype(wide))
     memory = algebra.entering(span, axis, None)
@@ -1689,9 +1719,10 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     # The log decay (operand 3), the rate's and the step's, the reverse mode's kernel is chosen by.
     deferred = Deferred(3, SCAN.bound(training_kernel))
     if normed is None:
-        return _per_product(kernel_of, run, *operands, *walked, parameters=(5, 6), deferred=deferred)
-    return _normed(hooks, normed, kernel_of, run, operands, walked, given['z'], given['weight'], work=work,
-                   dtype=dtype, parameters=(5, 6), deferred=deferred)
+        return _per_product(SCAN, kernel_of, run, *operands, *walked, parameters=(5, 6),
+                            deferred=deferred)
+    return _normed(hooks, normed, SCAN, kernel_of, run, operands, walked, given['z'], given['weight'],
+                   work=work, dtype=dtype, parameters=(5, 6), deferred=deferred)
 
 @dataclasses.dataclass(frozen=True)
 class ScanCase:

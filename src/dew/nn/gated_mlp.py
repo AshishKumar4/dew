@@ -31,7 +31,7 @@ from dew.nn import activations, precision_values
 from dew.nn.copies import read_narrow
 from dew.nn.dense import _rounds_once
 from dew.nn.derivative_kinds import FieldHook
-from dew.nn.joined import Leaves, Projections, projection_requirements, projections_of
+from dew.nn.joined import Leaves, Projections, apart, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections, selection
 from dew.nn.kernels._gemm import sides as hook_sides
 from dew.nn.kernels._gemm.hooks import ColumnLocal
@@ -899,13 +899,13 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: activ
 
 def _down_product(rows, matrix, bias, precision, interpret, squares, **options):
     """The same rounded down projection."""
-    if squares:
-        stored = projections.squared_product(rows, matrix, None, squares, precision=precision,
-                                             interpret_on_cpu=interpret, epilogue=bias, **options)
-        if stored is not None:
-            return stored
-    return gemm.gemm(rows, matrix, epilogue=bias, out_dtype=rows.dtype, precision=precision,
-                     interpret_on_cpu=interpret, **options)
+    product = functools.partial(gemm.gemm, rhs=matrix, epilogue=bias, out_dtype=rows.dtype,
+                                precision=precision, interpret_on_cpu=interpret, **options)
+    if not squares:
+        return product(rows)
+    stored = projections.squared_product(rows, matrix, None, squares, precision=precision,
+                                         interpret_on_cpu=interpret, epilogue=bias, **options)
+    return apart(product, rows) if stored is None else stored
 
 
 def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array],

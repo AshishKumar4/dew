@@ -41,7 +41,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
 from dew.nn.kernels.row_maps import mesh_anchor, whole_rows, whole_rows_plan
-from dew.nn.kernels.selection import Kernel, Op, Requirement, select
+from dew.nn.kernels.selection import Kernel, Op, Requirement, portable, select
 from dew.nn.precision import EXACT_FLOAT32, exact_float32, precision_names, rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
@@ -552,9 +552,8 @@ def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: f
     read, operands, lead = _prepared(values, at, queries, starts, bias, known, valid, kind=kind, eps=eps,
                                      scaled=scaled, stream=stream, shifted=shifted)
     case = MixedCase(_dtypes(values), rime_common.launch(functools.partial(_launch, read), *operands))
-    run = (_launched(read) if select(MIXED_SOURCES, case).kernel == 'rime'
-           else functools.partial(_reference, read))
-    out = run(*operands)
+    out = (_launched(read)(*operands) if select(MIXED_SOURCES, case).kernel == 'rime'
+           else portable(MIXED_SOURCES, functools.partial(_reference, read), *operands))
     return tuple(each.reshape(*lead, read.width) for each in out)
 
 

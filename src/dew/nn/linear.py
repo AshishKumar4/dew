@@ -74,7 +74,7 @@ from .kernels import generation, recurrence_algebra
 from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.row_maps import mesh_anchor
-from .kernels.selection import Kernel, Op, Requirement, select
+from .kernels.selection import Kernel, Op, Requirement, portable, select
 from .norms import RmsRead, gated_rms_normalized
 from .parameters import stored_param
 from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general
@@ -190,8 +190,9 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
                     pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype)
                 out = out[0] if parts is None else out
             else:
-                out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
-                                            parts=parts, dtype=dtype)
+                out = portable(short_conv.CONV, functools.partial(
+                    short_conv.xla_conv1d, valid=valid, segments=segments, parts=parts, dtype=dtype),
+                    x, kernel, activation, bias)
     # The conv's output, which a remat policy may keep (`dew.nn.residuals.RESIDUALS`).
     return jax.tree.map(lambda piece: checkpoint_name(piece, Residual.CONV), out)
 
@@ -1157,8 +1158,25 @@ def sequence_halo(mixed, valid, segments, width: int):
     return jnp.where((halo_documents == first)[:, :, None], halo, 0)
 
 
+def _head_major(x, updates: int, width: int | None):
+    """`x` `[..., updates H width]`, a DeltaProduct's `updates` a token laid update-major (fla's `(n h d)`),
+    laid head-major, `(h n d)`: each head's updates together, so a split of the last axis takes whole
+    heads'."""
+    return jnp.swapaxes(x.reshape(*x.shape[:-1], updates, -1, width or 1), -3, -2).reshape(x.shape)
+
+
+def _updates_in_turn(x, updates: int, width: int | None):
+    """A head-major `x` `[B, S, H updates width]` (`_head_major`'s) as the chunked op takes a token's updates
+    (`Hooks.substeps`): in turn on the tokens' axis, `[B, S updates, H, width]` (`[B, S updates, H]` where
+    `width` is None, a write gate's)."""
+    batch, length = x.shape[:2]
+    held = x.reshape(batch, length, -1, updates, width or 1)
+    laid = jnp.swapaxes(held, 2, 3).reshape(batch, length * updates, held.shape[2], held.shape[4])
+    return laid[..., 0] if width is None else laid
+
+
 def split_delta_rule(mixed, g, beta, segments, starts, valid, taps, *, widths, parts, conv_dtype, rule,
-                     chunk_size: int, epilogue: Mapping | None = None):
+                     chunk_size: int, epilogue: Mapping | None = None, substeps: int = 1):
     """A delta-rule mixer's conv and rule over this shard's slice of whole training sequences and of its
     heads, inside a `shard_map` that holds the sequence axis manual (`sequence_delta_rule`): the conv with
     its halo (`sequence_conv`, its `parts` the queries', keys' and values' channels and l2-normed widths,
@@ -1169,23 +1187,27 @@ def split_delta_rule(mixed, g, beta, segments, starts, valid, taps, *, widths, p
     (`Chunk.valid`), its output named as `held_scan`'s. Its `epilogue` (the gated norm's `output`, `z`,
     `weight` and `dtype`, `chunk_gated_delta_rule`'s), where given, the run from that memory takes, its
     output normed by the op, which names the output its norm reads (`recurrence_chunk.chunk`); the slice's
-    summary from zero reads the final memory alone."""
+    summary from zero reads the final memory alone. A DeltaProduct's keys, values and write gates (its
+    `substeps` a token, head-major here, `sequence_delta_rule`'s) reach the rule each update in turn on the
+    tokens' axis, as the unsplit layer lays them (`Hooks.substeps`)."""
     from .kernels.recurrence_chunk import entering_memory
 
-    query, key, value = (piece.reshape(*piece.shape[:2], -1, width) for piece, width in
-                         zip(sequence_conv(mixed, taps, None, segments, valid, parts=parts, dtype=conv_dtype),
-                             widths, strict=True))
+    convolved = sequence_conv(mixed, taps, None, segments, valid, parts=parts, dtype=conv_dtype)
+    query, key, value = (_updates_in_turn(piece, 1 if at == 0 else substeps, width)
+                         for at, (piece, width) in enumerate(zip(convolved, widths, strict=True)))
+    beta = _updates_in_turn(beta, substeps, None)
     # The shard's padded tokens keep the memory in its runs alike, as the unsplit op's (`Chunk.valid`).
     rule = functools.partial(rule, valid=valid)
     state = entering_memory(rule, query, key, value, g, beta, starts, axis=SEQUENCE_AXIS,
-                            chunk_size=chunk_size)
+                            chunk_size=chunk_size, substeps=substeps)
     out, _ = rule(query, key, value, g, beta, state, starts=starts, **(epilogue or {}))
     return out if epilogue else recurrence_output(out)
 
 
 def sequence_delta_rule(mixed, taps, g, beta, coordinates, valid, *, shards: int, key_heads: int, widths,
                         parts: Pieces, conv_dtype, rule, chunk_size: int,
-                        output: norms.OutputNorm | None = None, z=None, weight=None, dtype=None):
+                        output: norms.OutputNorm | None = None, z=None, weight=None, dtype=None,
+                        substeps: int = 1):
     """A delta-rule mixer's conv and rule (`split_delta_rule`) on shards that split the rows, the sequence and
     the heads (`over_sequence`, the split dividing its `key_heads`): each of `parts`' channels of `mixed`
     `[B, S, C]` and of the conv's `taps` `[C, K]` an operand split by its heads, the queries', keys' and
@@ -1197,10 +1219,18 @@ def sequence_delta_rule(mixed, taps, g, beta, coordinates, valid, *, shards: int
     `chunk_gated_delta_rule`'s) each shard's rule takes in its epilogue, as the unsplit layer's chunked op
     does, so each shard's launches are the unsplit layer's over its slice: the gate split as the values are,
     the weight every shard's, its gradient the shards' sum as the map's boundary sums a replicated
-    operand's."""
+    operand's. A DeltaProduct's `substeps` keys, values and write gates a token, laid update-major (fla's
+    `(n h d)`), are laid head-major for the split (`_head_major`), each head's updates on its shard."""
     edges = np.cumsum([width for width, _ in parts])[:-1]
     count = len(parts)
     rule = functools.partial(rule, chunk_size=chunk_size)
+    pieces, held = jnp.split(mixed, edges, axis=-1), jnp.split(taps, edges, axis=0)
+    # The queries a token's once, its keys' and values' pieces (and their taps) and write gates `substeps`.
+    pieces = [piece if at == 0 else _head_major(piece, substeps, width)
+              for at, (piece, width) in enumerate(zip(pieces, widths, strict=True))]
+    held = [tap if at == 0 else _head_major(tap.T, substeps, width).T
+            for at, (tap, width) in enumerate(zip(held, widths, strict=True))]
+    beta = _head_major(beta, substeps, 1)
 
     def local(*operands):
         pieces, (g, beta, segments, starts, valid, z), (*held, weight) = (
@@ -1210,16 +1240,16 @@ def sequence_delta_rule(mixed, taps, g, beta, coordinates, valid, *, shards: int
         epilogue = None if output is None else {'output': output, 'z': z, 'weight': weight, 'dtype': dtype}
         return split_delta_rule(jnp.concatenate(pieces, axis=-1), g, beta, segments, starts, valid,
                                 jnp.concatenate(held, axis=0), widths=widths, parts=mine,
-                                conv_dtype=conv_dtype, rule=rule, chunk_size=chunk_size, epilogue=epilogue)
+                                conv_dtype=conv_dtype, rule=rule, chunk_size=chunk_size, epilogue=epilogue,
+                                substeps=substeps)
 
-    tokens = (*jnp.split(mixed, edges, axis=-1), g, beta, coordinates.segments, coordinates.starts, valid,
+    tokens = (*pieces, g, beta, coordinates.segments, coordinates.starts, valid,
               None if output is None else z)
     # The pieces, `g`, `beta` and the norm's gate hold their heads at 2, the taps at 0.
     at = (dict.fromkeys((*range(count + 2), len(tokens) - 1), 2)
           | dict.fromkeys(range(len(tokens), len(tokens) + count), 0))
-    return over_sequence(local, shards, tokens,
-                         (*jnp.split(taps, edges, axis=0), None if output is None else weight),
-                         heads=Heads(beta.shape[2], key_heads, at))
+    return over_sequence(local, shards, tokens, (*held, None if output is None else weight),
+                         heads=Heads(g.shape[2], key_heads, at))
 
 
 def _masked_conv1d(x, kernel, valid, state=None, bias=None, segments=None, parts=None, dtype=None,
@@ -1292,9 +1322,11 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
                                                   ('skip', skip)) if operand is not None}
     specs = {name: (P(heads) if name in PER_HEAD else three if operand.ndim == 3 else two)
              for name, operand in given.items()}
+    # The step's XLA reference the decode's portable arm (`portable`).
+    stepped = functools.partial(recurrence.step, hooks, kernel=kernel)
     if active is None:
         def local_unmasked(held, given):
-            out, _, final = recurrence.step(hooks, recurrence.Step(held, **given), kernel=kernel)
+            out, _, final = portable(DELTA_DECODE, stepped, recurrence.Step(held, **given))
             return out, final
 
         return manual_map(local_unmasked, (memory, specs), (three, memory))(state, given)
@@ -1302,7 +1334,7 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
     active = jnp.asarray(active, bool)
 
     def local(held, active, given):
-        out, _, final = recurrence.step(hooks, recurrence.Step(held, active=active, **given), kernel=kernel)
+        out, _, final = portable(DELTA_DECODE, stepped, recurrence.Step(held, active=active, **given))
         return out, final
 
     return manual_map(local, (memory, P(rows), specs), (three, memory))(state, active, given)
@@ -2246,17 +2278,17 @@ class GatedDeltaNet(nn.Module):
         # and keys (`l2norm`).
         stored, conv = self._stored(operand)
         shards = sequence_split(decode, tokens)
-        if self.householders > 1 and (forked or shards > 1):
-            raise NotImplementedError(f"a DeltaProduct's {self.householders} updates a token over forks or a "
-                                      "split sequence: its chunked op takes the call's rows whole")
         if shards > 1:
-            rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments)
-            # Each shard's rule gates and norms its output in its epilogue, as the unsplit op does.
+            rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,
+                                     substeps=self.householders)
+            # Each shard's rule gates and norms its output in its epilogue, as the unsplit op does; a
+            # DeltaProduct's updates in turn on each shard's tokens.
             out = sequence_delta_rule(mixed, self.conv1d()[0], g, beta, tokens, valid, shards=shards,
                                       key_heads=self.num_k_heads, widths=widths, parts=heads,
                                       conv_dtype=operand if ported else wide, rule=rule,
                                       chunk_size=self.chunk_size, output=hooks.output, dtype=normed_dtype,
-                                      **weight, **({'z': gate} if normed else {}))
+                                      substeps=self.householders, weight=weight.get('weight'),
+                                      z=gate if normed else None)
         else:
             out = held_scan(self, mixed, self.conv1d()[0], None, scan,
                             (self.num_v_heads, self.head_k_dim, self.head_v_dim), decode=decode,

@@ -50,7 +50,7 @@ from ..sharding import (
     typed_mesh,
     widened_whole,
 )
-from . import generation
+from . import generation, selection
 from .generation import INHERENT, Choice
 from .row_maps import mesh_anchor, shard_spec, whole_rows, whole_rows_plan
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select
@@ -812,11 +812,8 @@ def swiglu(gate, up, portable, *, axes=None, implementation=None):
     product promoted and each gradient its operand's), where `implementation` resolves it (`swiglu_kernel`;
     None, the launch itself), else `portable(gate, up)`, its arithmetic in XLA."""
     if implementation is not None and swiglu_kernel(implementation, gate, up, axes=axes) == 'xla':
-        if implementation == 'xla' or forced(Choice.SWIGLU) == 'xla':
-            from dew._rime.composites.common import xla_passthrough
-
-            return xla_passthrough(portable, gate, up)
-        return portable(gate, up)
+        return selection.portable(SWIGLU, portable, gate, up,
+                                  named=None if implementation == 'auto' else implementation)
 
     def rows(value):  # each shard's `[..., H]` as the launch's `[rows, H]`
         return value.reshape(-1, value.shape[-1])
@@ -839,11 +836,8 @@ def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
     """`swiglu` of one packed projection's `[..., 2, H]` output, read and written in its packed layout."""
     specs = _packed_specs(axes, gate_up)
     if implementation is not None and _packed_choice(implementation, gate_up, specs) == 'xla':
-        if implementation == 'xla' or forced(Choice.SWIGLU) == 'xla':
-            from dew._rime.composites.common import xla_passthrough
-
-            return xla_passthrough(portable, gate_up)
-        return portable(gate_up)
+        return selection.portable(SWIGLU, portable, gate_up,
+                                  named=None if implementation == 'auto' else implementation)
 
     def rows(gate_up):  # each shard's `[..., 2, H]` as the launch's `[rows, 2 * H]`
         return gate_up.reshape(math.prod(gate_up.shape[:-2]), 2 * gate_up.shape[-1])

@@ -1210,7 +1210,8 @@ def _nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None 
     case = PackedCase.of(lhs, matrix.words, matrix.scales, group_sizes, gather, layer, NVFP4_READ, past=past,
                          declared=packed_declared(precision, out_dtype))
     bank = matrix if layer is None else matrix.layer(layer, case.groups)
-    if selection.select(NVFP4, case).kernel == PACKED.name:
+    route = selection.select(NVFP4, case)
+    if route.kernel == PACKED.name:
         words, scales = jnp.asarray(matrix.words), jnp.asarray(matrix.scales)
         sizes = _packed_sizes(group_sizes, gather, rows=lhs)
         first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
@@ -1222,8 +1223,9 @@ def _nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None 
         # The declared arithmetic's operands are the rows as given and the matrix's values, its tensor scale
         # and the decode's owed 2^8 in them (`NvFp4.values`), frozen, decoded inside the product and its
         # derivative (row 21626): the ordinary product under the declaration, no factor after its sums.
-        return declared_product(lhs, bank, _packed_sizes(group_sizes, gather), gather, out_dtype=out_dtype,
-                                precision=precision, interpret_on_cpu=interpret_on_cpu)
+        return selection.portable(route, functools.partial(
+            declared_product, out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu),
+            lhs, bank, _packed_sizes(group_sizes, gather), gather)
     else:
         held = lhs
         # Each product of two bfloat16 values is exact in fp32, so the default precision is the exact
@@ -1233,8 +1235,9 @@ def _nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None 
     # The frozen tensor scale (a matrix's, its columns', a group's: each row its group's, in `factored`) and
     # the owed 2^8.
     scale = jax.lax.stop_gradient(jnp.asarray(bank.scale, jnp.float32))
-    return factored(product, operands, scale, held, groups=group_sizes,
-                    owed=bits.NVFP4_OWED).astype(out_dtype)
+    # The decoded product, the op's portable arm, as XLA writes it where the call or the run names XLA.
+    return selection.portable(route, functools.partial(
+        factored, groups=group_sizes, owed=bits.NVFP4_OWED), product, operands, scale, held).astype(out_dtype)
 
 
 def wide_transpose(cotangent: jax.Array, matrices: jax.Array, sizes: jax.Array | None, *,
@@ -1348,7 +1351,7 @@ def _abstract(*arrays) -> tuple:
 def _scaled_run(route: generation.Route, launch: Callable, portable: Callable, *operands):
     """A scaled call of `operands` on its `route`: Rime's `launch` where the route names one of Rime's
     kernels, else `portable`, XLA's."""
-    return launch(*operands) if _rime_scaled(route) else portable(*operands)
+    return launch(*operands) if _rime_scaled(route) else selection.portable(route, portable, *operands)
 
 
 NO_PROGRAM: tuple[None, Callable[[tuple], tuple]] = (None, lambda sides: ())
@@ -2384,41 +2387,48 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
     if entrywise and (found := pulled.launched(prologue, dtype, d_operand, lhs, arrays, group_sizes)):
         return found[0], tuple(found[1:])
-    routed = routed_rows(group_sizes, lhs.shape[0])
-    nonempty = jnp.sum(group_sizes) > 0
-    independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
-    from ..contracted import as_cotangent_placement, select_placed
+    def pulled_back():
+        # XLA's pullback, the prologue pullback's portable arm (`selection.portable`).
+        routed = routed_rows(group_sizes, lhs.shape[0])
+        nonempty = jnp.sum(group_sizes) > 0
+        independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
-    def kept(array, axis):
-        # An axis of no rows (a call of none, row 7610) holds no row to keep and none to take in its place.
-        if not independent or array.shape[axis] <= 1:
-            return array
-        shape = [1] * array.ndim
-        shape[axis] = array.shape[axis]
-        return select_placed(routed.reshape(shape), array, jax.lax.slice_in_dim(array, 0, 1, axis=axis))
+        from ..contracted import as_cotangent_placement, select_placed
 
-    rows_at = tuple(axes.index('rows') if 'rows' in axes else None for axes in axes_of)
-    inputs = (kept(lhs, 0), *(array if axis is None else kept(array, axis)
-                              for array, axis in zip(arrays, rows_at, strict=True)))
+        def kept(array, axis):
+            # An axis of no rows (a call of none, row 7610) holds no row to keep and none to take in its
+            # place.
+            if not independent or array.shape[axis] <= 1:
+                return array
+            shape = [1] * array.ndim
+            shape[axis] = array.shape[axis]
+            return select_placed(routed.reshape(shape), array, jax.lax.slice_in_dim(array, 0, 1, axis=axis))
 
-    def multiplied(x, *sides):
-        # A groups axis's value at each row, kept as a row operand's is; its transpose sums each group's rows.
-        sides = tuple(kept(side, axes.index(GROUPS)) if GROUPS in axes else side
-                      for side, axes in zip(hook_sides.rows(sides, axes_of, group_sizes, lhs.shape[0]),
-                                            axes_of, strict=True))
-        if isinstance(prologue, ScaledRows):
-            return prologue.wide(x, *sides)
-        return prologue(x.astype(dtype), *sides).astype(dtype)
+        rows_at = tuple(axes.index('rows') if 'rows' in axes else None for axes in axes_of)
+        inputs = (kept(lhs, 0), *(array if axis is None else kept(array, axis)
+                                  for array, axis in zip(arrays, rows_at, strict=True)))
 
-    out, pull = jax.vjp(multiplied, *inputs)
-    d_in = as_cotangent_placement(d_operand.astype(out.dtype if isinstance(prologue, ScaledRows) else dtype),
-                                  out)
-    d_lhs, *d_sides = pull(select_placed(routed[:, None], d_in))
-    mask = routed[:, None] & nonempty if independent else nonempty
-    d_lhs = select_placed(mask, d_lhs)
-    d_sides = [d if d.dtype == jax.dtypes.float0 else select_placed(nonempty, d) for d in d_sides]
-    return d_lhs, tuple(d_sides)
+        def multiplied(x, *sides):
+            # A groups axis's value at each row, kept as a row operand's is; its transpose sums each group's
+            # rows.
+            sides = tuple(kept(side, axes.index(GROUPS)) if GROUPS in axes else side
+                          for side, axes in zip(hook_sides.rows(sides, axes_of, group_sizes, lhs.shape[0]),
+                                                axes_of, strict=True))
+            if isinstance(prologue, ScaledRows):
+                return prologue.wide(x, *sides)
+            return prologue(x.astype(dtype), *sides).astype(dtype)
+
+        out, pull = jax.vjp(multiplied, *inputs)
+        d_in = as_cotangent_placement(
+            d_operand.astype(out.dtype if isinstance(prologue, ScaledRows) else dtype), out)
+        d_lhs, *d_sides = pull(select_placed(routed[:, None], d_in))
+        mask = routed[:, None] & nonempty if independent else nonempty
+        d_lhs = select_placed(mask, d_lhs)
+        d_sides = [d if d.dtype == jax.dtypes.float0 else select_placed(nonempty, d) for d in d_sides]
+        return d_lhs, tuple(d_sides)
+
+    return selection.portable(pulled.PULLED, pulled_back)
 
 
 def _as_cotangent(cotangent, operand):

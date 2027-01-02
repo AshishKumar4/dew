@@ -27,7 +27,8 @@ from .derivatives import Realization, Statement, bind
 from .kernels import formats
 from .kernels.combined import Combined, combined_dtype, summed_routes, weighted
 from .kernels.grouped_rows import Gather, gather_rows, rows_taken_oob
-from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
+from .kernels.routed import ROUTED, gather_dot, gather_sum, routed_kernel, routes_summed
+from .kernels.selection import portable
 from .precision import at_least_fp32, rounded_operand, widened
 from .sharding import (
     checked,
@@ -348,9 +349,13 @@ def _combined_pulled(saved, operands, cotangent, live, *, padded: bool = False) 
             table = _combined_table(projected, inverse, (rows, top_k), rest[1] if padded else None)
             if routed_kernel(projected, table, against=cotangent, output=weights.dtype) == 'rime':
                 return gather_dot(projected, table, cotangent, dtype=weights.dtype)
-            slots = (rows_taken_oob(projected, table.ravel()).reshape(rows, top_k, projected.shape[-1])
-                     if padded else projected[inverse].reshape(rows, top_k, projected.shape[-1])).astype(wide)
-            return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
+
+            def dotted(projected, summed):
+                slots = (rows_taken_oob(projected, table.ravel()) if padded
+                         else projected[inverse]).reshape(rows, top_k, projected.shape[-1]).astype(wide)
+                return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
+
+            return portable(ROUTED, dotted, projected, summed)
         if index == init_index:
             # The initial term's, the token's own.
             return cotangent.astype(operands[init_index].dtype)
@@ -404,13 +409,12 @@ def _slot_sums(projected: jax.Array, weights: jax.Array, rows: jax.Array, table:
 def _slot_sums_value(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array
                      ) -> jax.Array:
     """`_slot_sums`' value: delegates to `rime.gather_row` (`gather_sum`, whose built-in bounds check drops
-    sentinel slots >= `projected.shape[0]` without copying a zero row) when `ROUTED` chooses `'rime'`."""
-    del rows
+    sentinel slots >= `projected.shape[0]` without copying a zero row) when `ROUTED` chooses `'rime'`, else
+    its meaning, the routed sum's portable arm."""
     slot_weights = jnp.append(weights, jnp.zeros((), weights.dtype))[table]
     if routed_kernel(projected, table, slot_weights, output=projected.dtype) == 'rime':
         return gather_sum(projected, table, slot_weights, dtype=projected.dtype)
-    held = jnp.concatenate([projected, jnp.zeros((1, projected.shape[-1]), projected.dtype)])
-    return weighted(held, table, slot_weights)
+    return portable(ROUTED, _slot_sums_meaning, projected, weights, rows, table)
 
 
 def _slot_sums_meaning(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array

@@ -18,7 +18,7 @@ from dew.nn.sharding import launched_whole
 
 from . import generation
 from .generation import INHERENT
-from .selection import Kernel, Op, Requirement, select
+from .selection import Kernel, Op, Requirement, portable, select
 
 
 @dataclasses.dataclass(frozen=True)
@@ -136,10 +136,15 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
     product's (`gemm.gemm`'s `gathered`)."""
     if routed_kernel(cotangent, table, output=dtype) == 'rime':
         return gather_sum(cotangent, table, dtype=dtype)
-    # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
-    wide = at_least_fp32(dtype, cotangent.dtype)
-    slots = rows_taken_oob(cotangent, table.ravel()).astype(wide)
-    return jnp.sum(slots.reshape(*table.shape, cotangent.shape[-1]), axis=1).astype(dtype)
+
+    def summed(cotangent, table):
+        # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the
+        # sum.
+        wide = at_least_fp32(dtype, cotangent.dtype)
+        slots = rows_taken_oob(cotangent, table.ravel()).astype(wide)
+        return jnp.sum(slots.reshape(*table.shape, cotangent.shape[-1]), axis=1).astype(dtype)
+
+    return portable(ROUTED, summed, cotangent, table)
 
 
 def tokens_summed(rows: jax.Array, tokens: jax.Array, gather: jax.Array,
