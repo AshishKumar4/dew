@@ -552,7 +552,6 @@ class Pretrained(decoders.ReleaseRecord):
         `gguf_file` names a GGUF file in the repo or directory. Its metadata is the config, its
         block-quantized tensors are dequantized to float32 (`dew.interop.gguf`), and its tokenizer is the
         processor when the repo ships no tokenizer.
-
         `single_file` selects an original diffusion checkpoint, converted through Diffusers' key maps
         (`dew.interop.single_file`); `dduf_file` selects a packed diffusion pipeline (`dew.interop.dduf`).
         Both load through the ordinary directory pipeline after conversion. `fallback="torchax"` selects the
@@ -564,7 +563,6 @@ class Pretrained(decoders.ReleaseRecord):
         `tokenizer-compat/` provides a standard tokenizer, it takes precedence without running code. True
         also grants the source trust on subsequent loads in this process. None, the default, follows the
         process's grants (`trust=(name,)` or `--trust name`). False never runs it.
-
         Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of another, naming its kind.
 
         `text_only=True` loads a multimodal wrapper's language model alone, as its text family's own

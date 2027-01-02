@@ -159,7 +159,7 @@ def _pass_ends(loader: Loader, accumulation: int) -> int | PassEnds:
     return PassEnds(records, stages, loader.tail)
 
 
-def pass_point[Every](value: Every, loader: Loader, accumulation: int, *,
+def pass_point[Every: Cadence | str | datetime.timedelta](value: Every, loader: Loader, accumulation: int, *,
                       name: str) -> Every | int | str | Counted | PassEnds:
     """`value`, a cadence, with a pass of `loader` as the run counts it: the steps of one, whole updates of
     `accumulation` each, or each pass's end where they take unlike steps (`PassEnds`), or the source examples

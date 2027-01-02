@@ -837,8 +837,8 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
     count of passes before its first draw, each draw reporting it; puts both to sleep once a rollout is
     admitted (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw
     an engine says two versions drew, at another count of passes than it was sent for, or with a lost
-    log-probability (-9999) is refused. A draw at another count of passes waits for the sessions ended before it
-    to be let go, as it does for their draws."""
+    log-probability (-9999) is refused. A draw at another count of passes waits for the sessions ended before
+    it to be let go, as it does for their draws."""
     from dew.inference.rollouts import VLLMGenerateServer
     from dew.sampling.text import Sampling
 

@@ -12,7 +12,7 @@ import math
 import os
 import threading
 import warnings
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import astuple, dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
@@ -2341,10 +2341,12 @@ def laid_out(batch: Mapping[str, object], max_segments: int, *, spans_in_context
     says (`Layout.attention`), its documents' chains at most `fork_depth` long and each row's read
     together where `joint_forks` (`dew.decision.shared_state.fork_depth`, `Forks.joint`); NumPy arrays
     where `on_host`, which its caller places."""
-    def array(name: str) -> Any:
-        return host_array(batch[name]) if on_host else jnp.asarray(batch[name])
+    read: Callable[..., Any] = host_array if on_host else jnp.asarray
 
-    def given(name: str) -> Any:
+    def array(name: str) -> jax.Array:
+        return read(batch[name])
+
+    def given(name: str) -> jax.Array | None:
         return array(name) if name in batch else None
 
     questions: dict[str, Any] = {field.name: array(field.name) if field.when == "always"

@@ -142,7 +142,7 @@ from dew.training._fit import (
 from dew.training._windows import resumed_stepping
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs, saves_landed
 from dew.training.budget import Horizon, Pause, Plateau
-from dew.training.cadence import AtSteps, Counted
+from dew.training.cadence import Cadence, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
 from dew.training.contest import admitted, challenger_compiled, contested, contests_ended, placing, unproven
 from dew.training.cooldown import Cooldowns, check_branches
@@ -1349,8 +1349,8 @@ class Trainer(Generic[Loss, Effects]):
         examples: int | None = None,
         max_tokens: int | None = None,
         log_every: int | str | Counted = 100,
-        eval_every: int | str | Counted | AtSteps | None = None,
-        checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None = None,
+        eval_every: Cadence | str = None,
+        checkpoint_every: Cadence | str | datetime.timedelta = None,
         checkpoint_final: bool = True,
         metrics: Sequence[Metric] = (),
         preview: bool = False,
@@ -2200,8 +2200,7 @@ class Trainer(Generic[Loss, Effects]):
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))
-        due = evaluation_due and checkpoints is not None
-        winners = ranked_candidates(checkpoints, ranking) if due else ()
+        winners = () if checkpoints is None or not evaluation_due else ranked_candidates(checkpoints, ranking)
         if not run.stopped and scores and scoring.stops and plan.plateaued(run, scores):
             self._take(plan, run, interval, state, unlogged=True)
             run.stopped = True

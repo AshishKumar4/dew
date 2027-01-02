@@ -213,18 +213,19 @@ def _loads_from_the_hub(tmp_path, trained) -> None:
 def _serves_with_its_table_on_the_host(tmp_path, trained) -> None:
     """The native release `tmp_path`'s cache holds, its dense weights placed under the axes its decoder
     declares, keeps the token table its layout names in host memory, its `trained` rows there."""
-    from flax.traverse_util import flatten_dict, unflatten_dict
-
+    from dew.inference import TextGeneration
     from dew.inference.loading import pipeline
     from dew.training import Layout, MeshSpec
 
     (record,) = (tmp_path / "cache").rglob("dew_release.json")
     task = pipeline(str(record.parent), mesh=MeshSpec(), layout=Layout(
         min_shard=1, tolerance=1.0, host_parameters=("params/embed_tokens/embedding",)))
-    hosted = {path: leaf for path, leaf in flatten_dict(task.variables["params"]).items()
+    assert isinstance(task, TextGeneration)
+    hosted = {jax.tree_util.keystr(path): leaf
+              for path, leaf in jax.tree_util.tree_leaves_with_path(task.variables["params"])
               if leaf.sharding.memory_kind == "pinned_host"}
-    assert [*hosted] == [("embed_tokens", "embedding")]
-    leaves_alike(unflatten_dict(hosted), {"embed_tokens": trained["embed_tokens"]})
+    assert [*hosted] == ["['embed_tokens']['embedding']"]
+    leaves_alike(hosted, trained["embed_tokens"])
 
 
 @attending("xla")

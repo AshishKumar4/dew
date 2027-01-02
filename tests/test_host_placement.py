@@ -694,17 +694,15 @@ def test_a_source_loads_with_its_token_table_in_host_memory():
 def test_a_boxed_tree_names_its_own_token_table_for_host_memory():
     """A model's own draw, whose boxes carry its axes, places the table `Layout.host_parameters` names in
     host memory with no table of axes beside it, and a layer's weights are refused as a source's are."""
-    from flax.traverse_util import flatten_dict
-
     from dew.inference.loading import place
 
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
                          mlp_features=32, max_seq_len=8, dtype="float32")
     boxed = jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    table = ("params", "embed_tokens", "embedding")
-    placed = place(boxed, MeshSpec(), dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
-    assert [path for path, leaf in flatten_dict(nn.unbox(placed)).items()
-            if leaf.sharding.memory_kind == "pinned_host"] == [table]
+    layout = dataclasses.replace(DEVICE, host_parameters=("params/embed_tokens/embedding",))
+    placed = jax.tree_util.tree_leaves_with_path(nn.unbox(place(boxed, MeshSpec(), layout)))
+    assert [jax.tree_util.keystr(path) for path, leaf in placed
+            if leaf.sharding.memory_kind == "pinned_host"] == ["['params']['embed_tokens']['embedding']"]
     with pytest.raises(ValueError):
         place(boxed, MeshSpec(), dataclasses.replace(DEVICE, host_parameters=("params/layers_*",)))
 

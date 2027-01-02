@@ -1981,7 +1981,7 @@ class VLLMGenerateServer(_RequestServer):
             try:
                 self._released(named)
             except Exception as error:  # No caller is left to raise it to, and the next session's turn comes.
-                _log.warning("%s: %s", type(error).__name__, error)
+                _log.warning("%s: %s", type(error).__name__, str(error))
             finally:
                 with interrupts_held(), self._changed:
                     self._ended.popleft()

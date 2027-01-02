@@ -64,9 +64,9 @@ PASSES = {
     "a ramp, each pass dropping its short batch": (80, True, "after", 4, [3, 5, 7, 8]),
     "each pass dropping its short batch": (80, False, "after", 3, [2, 4, 6, 8]),
 }
-"""Reads of rows in batches of 32: how many rows, whether a ramp reads the first 32 in batches of 16, whether the
-order repeats before its batch, its leftover rows leading the next pass, or after it, the step a run of it stops
-at, and the steps its passes, then the run, end at."""
+"""Reads of rows in batches of 32: how many rows, whether a ramp reads the first 32 in batches of 16, whether
+the order repeats before its batch, its leftover rows leading the next pass, or after it, the step a run of it
+stops at, and the steps its passes, then the run, end at."""
 
 
 @pytest.mark.parametrize("case", PASSES)
