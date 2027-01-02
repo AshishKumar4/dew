@@ -157,22 +157,31 @@ def test_a_server_prepares_one_width_after_another(caplog):
 class Room:
     """Requests to a server on a device that states less memory than their steps take at once: the server's
     cache and slots, `between`, two admissions, each a count of rows by a width, whose mean bytes the device
-    holds, and whether it compiles every program it runs, those an earlier test's compiled let go first."""
+    holds, whether it compiles every program it runs, those an earlier test's compiled let go first, and the
+    slots of a row."""
 
     requests: tuple[tuple[str, int], ...]
     between: tuple[tuple[int, int], tuple[int, int]]
     slots: int = 8
     cache: DenseKV | PagedKV = dataclasses.field(default_factory=DenseKV)
     unshared: bool = False
+    capacity: int = 1024
 
 
 LONG = (("1234567" * 80, 6), *((str(digit) * 40, 9) for digit in range(1, 5)))
 BRIEF = (("1234567" * 20, 6), ("89" * 20, 9))
+OUTGROWING = "1234567" * 8, "89" * 28
 ROOMS = {
     "a long prompt": Room(LONG, ((1, 560), (1, 64))),
     "a long prompt, paged": Room(LONG, ((1, 560), (1, 64)), cache=PagedKV(page_size=64)),
     "below a tile": Room(BRIEF, ((0, 0), (1, 64)), slots=2),
     "below a tile, paged": Room(BRIEF, ((0, 0), (1, 64)), slots=2, cache=PagedKV(page_size=16, pages=64)),
+    # Two rows outgrow their pool, and the one preempted replays in a step narrower than the widest a replay
+    # could take, which has no room (row 21954), or in pieces.
+    "a replay": Room(tuple((prompt, 200) for prompt in OUTGROWING), ((1, 384), (1, 256)), slots=2,
+                     cache=PagedKV(page_size=64, pages=6, prefix_cache=False), unshared=True, capacity=384),
+    "a replay in pieces": Room(tuple((prompt, 420) for prompt in OUTGROWING), ((1, 512), (1, 256)), slots=2,
+                               cache=PagedKV(page_size=64, pages=10, prefix_cache=False), unshared=True),
     "two of six": Room(tuple((str(1 + at) * 40, 4) for at in range(6)), ((2, 40), (4, 40)), slots=6),
     # Its room is judged by a step of two rows, which then serves the last eight (row 20157: whose keys'
     # program compiled as it first ran).
@@ -186,12 +195,13 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
     """On a device with room for less than its prompts' step takes, a server prepared for them prefills a
     prompt too long for it in the pieces it has room for, below the 64 tokens a prompt is padded to and down
     to a token (row 19425), and as many short ones together as fit, whether its slots are a power of two or
-    not: no admission passes its room, no step compiles to serve them or to find what does not fit, and every
-    request draws what it draws alone."""
-    room, lone = ROOMS[name], task(Sampling(), capacity=1024)
+    not: no admission passes its room, no step compiles to serve them, to replay one preempted or to find
+    what does not fit, and every request draws what it draws alone."""
+    room = ROOMS[name]
+    lone = task(Sampling(), capacity=room.capacity)
     if room.unshared:
         options.release()
-    serving = functools.partial(Server.from_task, lone, slots=room.slots, capacity=1024,
+    serving = functools.partial(Server.from_task, lone, slots=room.slots, capacity=room.capacity,
                                 admission=room.slots, cache=room.cache)
     roomy = serving()
     limit = (admission_bytes(roomy, 1, 64) - 1 if "tile" in name
@@ -202,6 +212,7 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
         with compiled_while(Server, "step") as compiled:
             tickets = served(server, room.requests)
     assert not compiled, compiled
+    assert bool(server.preempted) == ("replay" in name)
     assert_drawn_alone(tickets, lone, room.requests)
     ran = sizes_run(server)
     assert all(sum(server.programs.over.placed[size][0]) <= limit for size in ran)

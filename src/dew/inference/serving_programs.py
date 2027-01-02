@@ -876,6 +876,22 @@ class Programs:
             with self.context():
                 self.compile([self._call(size, whole)])
 
+    def covering(self, ready: list[AdmittedSize], reached: Iterable[AdmittedSize], *, splits: bool
+                 ) -> list[AdmittedSize]:
+        """Of the admissions `reached`, the fewest sizes to compile, the widest first and each at its fewest
+        rows, so that none of their prompts waits beside the programs `ready`, which they join: those with
+        room for that many rows (`fitting`) that no other takes (`StepSizes.taken`). One with no room takes
+        nothing, so the narrower it would have taken are tried in turn. Every process tries them in one
+        order, as each may compile."""
+        fewest = {size[1:]: size for size in sorted(reached, reverse=True)}
+        lacking = []
+        for size in sorted(fewest.values(), reverse=True, key=lambda size: (
+                size.piece.width, size.piece.slots, size.piece.continues, not size.alone, size)):
+            if not self.sizes.taken(size, ready, splits=splits) and self.fitting([size])[0] is not None:
+                ready.append(size)
+                lacking.append(size)
+        return lacking
+
     def _spare(self, *, apart: bool) -> int:
         """The bytes this process's devices have to give now, the least of any (`least_spare`), those of the
         mesh the prompts prefill on where `apart`."""
