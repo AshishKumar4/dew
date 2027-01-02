@@ -41,7 +41,7 @@ from dew.nn.kv_cache import pooled_as
 from dew.nn.precision import widened
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
-from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState, in_shard, where_they_lie
+from dew.sampling.decoding import Finish, Finished, Kept, LogitsChain, StepState, in_shard, where_they_lie
 from dew.sampling.guided import Grammar
 from dew.sampling.trees import DraftTree, TreeBlock, TreeDraft, TreeShape
 
@@ -289,7 +289,7 @@ class Strategy(Protocol):
 
     def __call__(self, state: DecoderState, start: StepState, ops: DecodeOps,
                  transform: Callable[[StepState, jax.Array], jax.Array],
-                 stopping: Callable[[StepState, jax.Array], Finish],
+                 stopping: Finished,
                  budget: int, n: int, /) -> Draws: ...
 
 
@@ -555,9 +555,10 @@ class Beam(Regrouping):
     """Runs deterministic beam search over one shared prefill.
 
     The bookkeeping follows `_beam_search` in Transformers 5.16.1. Each step
-    scores every live beam's continuations and keeps the best `keep` of
-    them, `max(2, 1 + stop_ids) * width`, so that `width` live beams always
-    remain. `stop_ids` is the number of tokens that can end a beam. The kept
+    scores every live beam's continuations and keeps the best `kept` of
+    them, `max(2, 1 + stops) * width`, so that `width` live beams always
+    remain: `stops` the token ids the request's criteria end a beam on
+    (`dew.sampling.decoding.Finished.ending_ids`, its EOS ids). The kept
     continuations that a stopping criterion ended move into the completed
     set, with their score divided by their generated length raised to
     `length_penalty`, and the search continues with the rest.
@@ -594,7 +595,6 @@ class Beam(Regrouping):
     width: int = struct.field(pytree_node=False, default=1)
     length_penalty: float = struct.field(pytree_node=False, default=1.0)
     early_stopping: bool | str = struct.field(pytree_node=False, default=False)
-    stop_ids: int = struct.field(pytree_node=False, default=1)
     boundaries: bool = struct.field(pytree_node=False, default=False)
 
     def __post_init__(self) -> None:
@@ -602,17 +602,15 @@ class Beam(Regrouping):
             raise ValueError("beam width must be a positive integer")
         if self.early_stopping not in (True, False, "never"):
             raise ValueError("early_stopping is True, False or 'never'")
-        if type(self.stop_ids) is not int or self.stop_ids < 0:
-            raise ValueError("stop_ids counts the tokens that can end a beam")
 
-    @property
-    def keep(self) -> int:
-        """The number of continuations a step keeps, as `beams_to_keep` upstream."""
-        return max(2, 1 + self.stop_ids) * self.width
+    def kept(self, stops: int) -> int:
+        """The number of continuations a step keeps, as `beams_to_keep` upstream, where `stops` token ids
+        end a beam."""
+        return max(2, 1 + stops) * self.width
 
     def __call__(self, state: DecoderState, start: StepState, ops: DecodeOps,
                  transform: Callable[[StepState, jax.Array], jax.Array],
-                 stopping: Callable[[StepState, jax.Array], Finish],
+                 stopping: Finished,
                  budget: int, n: int) -> Draws:
         if n > self.width:
             raise ValueError(f"beam search returns at most its width; asked for {n} of {self.width}")
@@ -662,7 +660,7 @@ def _completed(done: Completed, search: Beam, top, extending, position: int, *,
     join at all. `early_stopping` True stops recording once every slot is
     full, and a prompt that is no longer worth extending records nothing.
     """
-    prompts, width, keep = done.score.shape[0], search.width, search.keep
+    (prompts, keep), width = best.shape, search.width
     normalized = best / jnp.power(position + 1.0, search.length_penalty)
     blocked = jnp.all(done.flag, axis=-1, keepdims=True) & (search.early_stopping is True)
     normalized = normalized + (blocked | ~extending).astype(jnp.float32) * DEAD
@@ -696,15 +694,14 @@ class _BeamCarry(NamedTuple):
 
 def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
                  transform: Callable[[StepState, jax.Array], jax.Array],
-                 stopping: Callable[[StepState, jax.Array], Finish],
-                 budget: int, n: int, search: Beam) -> Draws:
+                 stopping: Finished, budget: int, n: int, search: Beam) -> Draws:
     """`Beam`'s scan: one step per position, keeping `width` live beams.
 
     The carry is the model state, the beams' `StepState`, each beam's running
     score, the tokens and raw log probabilities drawn so far, whether the
     prompt is still worth extending, and the completed set.
     """
-    prompts, width, keep = start.rows, search.width, search.keep
+    prompts, width, keep = start.rows, search.width, search.kept(stopping.ending_ids)
     penalty, never = search.length_penalty, search.early_stopping == "never"
     real = jnp.repeat(start.active, width)
     # The request's own budget, which the scan's `budget` trips can exceed:

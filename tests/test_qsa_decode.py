@@ -229,6 +229,20 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
                            **{"budget": 8, **given})
 
 
+def _indexer_calls(model, params, tokens) -> int:
+    """The times `model`'s full forward over `tokens` runs a QSA indexer."""
+    ran = []
+
+    def counting(call, args, kwargs, context):
+        if isinstance(context.module, QSAIndexer) and context.method_name == "__call__":
+            ran.append(context.module.path)
+        return call(*args, **kwargs)
+
+    with nn.intercept_methods(counting):
+        jax.eval_shape(model.apply, params, tokens)
+    return len(ran)
+
+
 @attending("reference")
 def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
     """`Loop.share_selection`: a looped QSA block's indexers run once a layer, as in one pass, over the same
@@ -259,17 +273,7 @@ def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
         return np.asarray(jax.jit(looped(loop, budget).apply)(params, tokens))
 
     def indexed(loop: Loop) -> int:
-        """The times a full pass runs an indexer."""
-        ran = []
-
-        def counting(call, args, kwargs, context):
-            if isinstance(context.module, QSAIndexer) and context.method_name == "__call__":
-                ran.append(context.module.path)
-            return call(*args, **kwargs)
-
-        with nn.intercept_methods(counting):
-            jax.eval_shape(looped(loop).apply, params, tokens)
-        return len(ran)
+        return _indexer_calls(looped(loop), params, tokens)
 
     assert indexed(shared) == indexed(dataclasses.replace(own, steps=1)) < indexed(own)
     assert_rows_near(scored(shared, 24), scored(own, 24), "a loop within its budget", scaled=1e-5)
@@ -290,6 +294,37 @@ def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
 
     with pytest.raises(ValueError):
         decoder(loop=shared).init(jax.random.key(0), tokens)
+
+
+@attending("reference")
+def test_a_loops_parallel_qsa_branch_reads_the_selection_its_first_pass_chose():
+    """`Loop.share_selection` over parallel layers (`ParallelMixer`) whose QSA branch runs beside attention:
+    the branch's indexer runs once a layer, as in one pass, its selection published under its own name
+    beneath its layer's (`ParallelMixer.pass_selection_names`), and the loop computes what it computes
+    without it where every query sees no more keys than its budget, where a parallel layer shared no
+    selection and a loop of it sharing one was refused (the Pass-1 audit's trait forwarding)."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    own = Loop(3, step_norm=False)
+    shared = dataclasses.replace(own, share_selection=True)
+
+    def looped(loop: Loop, budget: int = QSA_FIELDS["indexer_budget"]):
+        branches = [{"name": "attention", "mixer": {"class": "attention", "fields": {}}},
+                    {"name": "qsa", "mixer": {"class": "qsa_attention",
+                                              "fields": {**QSA_FIELDS, "indexer_budget": budget}}}]
+        return decoder(mixer=mixers.build("parallel", branches=branches), loop=loop, max_seq_len=64)
+
+    params = initialized(looped(own))
+    tokens = jax.random.randint(jax.random.key(1), (2, 24), 1, looped(own).vocab_size)
+
+    def scored(loop: Loop, budget: int) -> np.ndarray:
+        return np.asarray(jax.jit(looped(loop, budget).apply)(params, tokens))
+
+    def indexed(loop: Loop) -> int:
+        return _indexer_calls(looped(loop), params, tokens)
+
+    assert indexed(shared) == indexed(dataclasses.replace(own, steps=1)) < indexed(own)
+    assert_rows_near(scored(shared, 24), scored(own, 24), "a parallel loop within its budget", scaled=1e-5)
 
 
 @attending("reference")

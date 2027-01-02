@@ -430,6 +430,8 @@ class MultiHeadLatentAttention(LinearProducts):
     scale_offset: bool = False
     scale_after_cast: bool = False
     attention_bias: bool = False
+    output_bias: bool | None = None
+    """Whether `o_proj` adds a bias; None follows `attention_bias` (`MixerContext.output_bias`)."""
     index_topk: int | None = None
     index_n_heads: int | None = None
     index_head_dim: int | None = None
@@ -536,7 +538,8 @@ class MultiHeadLatentAttention(LinearProducts):
             self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             use_bias=False, dtype=self.dtype, precision=self.precision,
             name='kv_b_proj', dot_general=float32_dot_general, kernel_axes=('kvlora', 'attention'))
-        self.o_proj = dense(self.emb_features, name='o_proj', kernel_axes=('attention', 'embed'))
+        self.o_proj = dense(self.emb_features, name='o_proj', kernel_axes=('attention', 'embed'),
+                            use_bias=self.attention_bias if self.output_bias is None else self.output_bias)
         if self.output_gate:
             self.g_proj = Dense(self.num_heads * self.v_head_dim, use_bias=False,
                                 dtype=self.dtype, precision=self.precision, name='g_proj',
@@ -1262,12 +1265,13 @@ class MultiHeadLatentAttention(LinearProducts):
 
 def latent_refusals(ctx: MixerContext) -> Mapping[str, object]:
     """What a latent attention does not run of its layer's context: the
-    attention policies it is asked (`MixerContext.policies`), the standard
-    attention's value norm, keys as values, score scale and partial rotation;
+    attention policies it is asked (`MixerContext.policies`) but its output bias, which it takes
+    (`MixerContext.output_bias`), the standard attention's value norm, keys as values, score scale and
+    partial rotation;
     a dense layer takes its window and chunk. Its cache takes the layer's layout (`kv_cache`), paged or
     quantized, over its latents or its expanded keys."""
     return {
-        **ctx.policies(),
+        **{name: asked for name, asked in ctx.policies().items() if name != "o_proj_bias"},
         "v_norm": ctx.v_norm,
         "k_eq_v": ctx.k_eq_v,
         "attention_scale": ctx.attention_scale,
@@ -1364,6 +1368,7 @@ class MLAMixer(MixerBase):
             scale_after_cast=(ctx.scale_after_cast if self.latent_scale_after_cast is None
                               else self.latent_scale_after_cast),
             attention_bias=ctx.attention_bias,
+            output_bias=ctx.output_bias,
             index_topk=None if ctx.kv_shared else self.index_topk,
             index_n_heads=None if ctx.kv_shared else self.index_n_heads,
             index_head_dim=None if ctx.kv_shared else self.index_head_dim,

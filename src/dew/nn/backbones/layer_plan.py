@@ -213,6 +213,10 @@ class LayerSpec:
     """The name the layer's first pass publishes its sparse selection under, its later ones reading it there
     (`Loop.share_selection`, `dew.nn.qsa.pass_selection`), where it is in a looped block sharing it and of a
     kind that does (`MixerBase.shares_pass_selection`); None for the rest."""
+    pass_selection_names: tuple[str, ...] = ()
+    """The names the layer's mixers publish their first pass's selection under
+    (`MixerBase.pass_selection_names` of `pass_selection`'s): its name, or a parallel layer's QSA branches'
+    each beneath it."""
     pass_kv: tuple[str, int] | None = None
     """The name the layer's first pass publishes its keys and values under, its later ones reading them there
     beside their own of their window, and that window (`Loop.pass_kv_window`, `decoder_stack.PASS_KV`), where

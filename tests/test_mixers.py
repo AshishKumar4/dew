@@ -527,3 +527,71 @@ def test_a_blocks_call_stating_its_keys_validity_alone_hides_those_keys(span):
     hidden = call(key_valid=valid)
     assert hidden.tobytes() == call(pairwise_mask=seen).tobytes()
     assert hidden.tobytes() != call().tobytes()
+
+
+@pytest.mark.parametrize("placement", ["alibi", "learned"])
+def test_attention_named_without_a_placement_places_tokens_as_its_decoders_position_embedding(placement):
+    """A decoder naming attention without a placement of its own (`AttentionMixer()`), as its mixer or a
+    layer kind's, computes what the decoder naming none computes: ALiBi's bias on unrotated heads, or a
+    learned table and no rotation, as its `position_embedding` places its tokens
+    (`AttentionMixer.positions`), where the kind's own two False defaults rotated the heads and dropped the
+    bias (the Pass-1 audit's positional override)."""
+    from dew.nn.mixers import AttentionMixer
+
+    implicit = tiny(position_embedding=placement)
+    tokens = jax.random.randint(jax.random.key(1), (2, 12), 1, VOCAB)
+    variables = implicit.init(jax.random.key(0), tokens)
+    want = np.asarray(implicit.apply(variables, tokens))
+    kinds = {"full_attention": LayerKind(mixer=AttentionMixer())}
+    for named in (tiny(position_embedding=placement, mixer=AttentionMixer()),
+                  tiny(position_embedding=placement, kinds=kinds)):
+        np.testing.assert_array_equal(np.asarray(named.apply(variables, tokens)), want)
+
+
+def test_a_latent_attention_asked_no_output_bias_beside_biased_projections_draws_none():
+    """A latent attention decoder asking biased projections (`attention_bias`) and an unbiased output
+    (`o_proj_bias=False`) draws its latent projections' biases and none of its output's
+    (`MixerContext.output_bias`), where an explicit False read as unset biased the output."""
+    from model_support import decoder
+
+    model = decoder("mla").clone(attention_bias=True, o_proj_bias=False)
+    params = jax.eval_shape(model.init, jax.random.key(0), jnp.ones((1, 4), jnp.int32))["params"]
+    names = {"/".join(key.key for key in path if isinstance(key, jax.tree_util.DictKey))
+             for path, _ in jax.tree_util.tree_leaves_with_path(params)}
+    assert any(name.endswith("kv_a_proj_with_mqa/bias") for name in names), sorted(names)
+    assert any(name.endswith("o_proj/kernel") for name in names), sorted(names)
+    assert not any(name.endswith("o_proj/bias") for name in names), sorted(names)
+
+
+def test_a_lightning_layers_rates_follow_its_decoders_own_depth():
+    """A four-layer decoder of lightning layers naming no stack of their own rates each layer by its place
+    among its decoder's four (`MixerContext.num_layers`), as one stating four does, where the kind's own
+    default of two gave every layer past the second the last rate; a stated stack holding fewer layers than
+    the decoder is refused."""
+    fields, model_fields = KIND_FIELDS["lightning_attention"]
+
+    def built(**stack):
+        mixer = mixers.build("lightning_attention", **fields, **stack)
+        return tiny(num_layers=4, mixer=mixer, **model_fields)
+
+    tokens = jax.random.randint(jax.random.key(1), (2, 12), 1, VOCAB)
+    variables = built().init(jax.random.key(0), tokens)
+    np.testing.assert_array_equal(np.asarray(built().apply(variables, tokens)),
+                                  np.asarray(built(num_hidden_layers=4).apply(variables, tokens)))
+    with pytest.raises(ValueError):
+        built(num_hidden_layers=2).init(jax.random.key(0), tokens)
+
+
+def test_a_block_sparse_kind_naming_no_selection_it_runs_is_refused():
+    """A block-sparse kind naming no selection it runs (NSA's, or a misspelling), or setting a field its
+    selection reads none of (MSA's index width under MoBA, InfLLM-V2's dense cut under MSA), is refused,
+    its kind's value or its layer built directly, where it ran MoBA or ignored the field silently."""
+    from dew.nn.block_sparse import BlockSparseSelfAttention
+
+    for stated in ({"selection": "nsa"}, {"selection": "MoBA"}, {"index_width": 32},
+                   {"selection": "msa", "dense_below": 16}):
+        with pytest.raises(ValueError):
+            mixers.build("block_sparse_attention", **stated)
+    context = MixerContext(emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=32)
+    with pytest.raises(ValueError):
+        BlockSparseSelfAttention(ctx=context, selection="nsa").init(jax.random.key(0), jnp.ones((1, 8, 32)))

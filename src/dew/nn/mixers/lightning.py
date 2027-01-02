@@ -266,10 +266,11 @@ def _sequence_memory(query, key, value, log_decay, starts, *, chunk_size: int, m
 @dataclasses.dataclass(frozen=True)
 class LightningAttentionMixer(MixerBase):
     """The `lightning_attention` kind: MiniMax's linear-attention layer in a stack of
-    `num_hidden_layers`, whose place in it sets its heads' rates (`LightningAttention`), by the
-    reference's names; `hidden_act` the projection's activation and `block_size` the chunk the
-    recurrence runs in, which changes no value but its rounding. The heads and their width are the
-    context's: the layer's attention geometry, without its key/value heads, rotary or window."""
+    `num_hidden_layers` (None: its decoder's, `MixerContext.num_layers`), whose place in it sets its
+    heads' rates (`LightningAttention`), by the reference's names; `hidden_act` the projection's activation
+    and `block_size` the chunk the recurrence runs in, which changes no value but its rounding. The heads
+    and their width are the context's: the layer's attention geometry, without its key/value heads, rotary
+    or window."""
 
     residuals = (Residual.CONTEXT, Residual.SCAN)
     reads_depth = True
@@ -279,9 +280,21 @@ class LightningAttentionMixer(MixerBase):
     # Each document from the memory its parent leaves (`dew.nn.linear.forked_scan`).
     reads_forks = True
 
-    num_hidden_layers: int = 2
+    num_hidden_layers: int | None = None
     hidden_act: str = 'silu'
     block_size: int = CHUNK_SIZE
+
+    def _layers(self, ctx: MixerContext) -> int:
+        """The stack whose places set the layer's rates: `num_hidden_layers`, else its decoder's, which a
+        stated one covers; a place past it would take the last place's rate."""
+        layers = ctx.num_layers if self.num_hidden_layers is None else self.num_hidden_layers
+        if layers is None:
+            raise ValueError("a lightning layer's rates follow its place in a stack of num_hidden_layers "
+                             "layers, which it states where no decoder's stack holds it")
+        if ctx.num_layers is not None and layers < ctx.num_layers:
+            raise ValueError(f"a lightning layer's rates follow its place in its decoder's {ctx.num_layers} "
+                             f"layers, which num_hidden_layers={layers} holds too few of")
+        return layers
 
     def build(self, ctx: MixerContext):
         if not ctx.causal:
@@ -293,7 +306,7 @@ class LightningAttentionMixer(MixerBase):
             num_heads=ctx.num_heads,
             head_dim=ctx.head_dim,
             slopes=lightning_slopes(ctx.num_heads),
-            layers=self.num_hidden_layers,
+            layers=self._layers(ctx),
             activation=self.hidden_act,
             chunk_size=self.block_size,
             dtype=ctx.dtype,

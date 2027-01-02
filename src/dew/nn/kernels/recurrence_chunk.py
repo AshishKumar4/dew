@@ -1196,7 +1196,7 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     return chunked(*operands)
 
 
-def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chunk_size: int, state=None):
+def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chunk_size: int):
     """The memory this shard of a sequence the mesh axis `axis` splits enters its slice with, `[B, Hv, Dk,
     Dv]` in at least fp32, inside a `shard_map` that holds `axis` manual: fla's context-parallel
     summary-then-states (fla/ops/cp/chunk_delta_h.py, fla-core 0.5.2). A delta rule's slice is affine in
@@ -1205,8 +1205,9 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     `rule`'s final memory over its slice from zero in the layer's own operands (at the pass's own distance
     from float64), and `F` its transfer (`transferred`), zero where that document starts inside the slice.
     The summaries are each shard's span (`recurrence_algebra.Span`), whose exclusive prefix over `axis`
-    (`recurrence_algebra.entering`) from the row's `state` (zero where None) on the first shard is the memory
-    each enters, `E_r = F_{r-1} E_{r-1} + Z_{r-1}`; a slice that starts a document (its first token's
+    (`recurrence_algebra.entering`) from zero on the first shard is the memory each enters,
+    `E_r = F_{r-1} E_{r-1} + Z_{r-1}` (a split sequence enters from none: a cached decode runs whole,
+    `linear.sequence_split`); a slice that starts a document (its first token's
     `starts`) enters from zero. `rule(query, key, value, g, beta, state, *, starts)` returns `(output, final
     memory)`; `chunk_size` its chunk, the transfer's too: not `rule`'s final memory from `[0 | I]` with
     values `[v | 0]`, which in fp32 operands costs several passes and in the layer's bf16 rounds its identity
@@ -1219,13 +1220,13 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     begins = (jnp.zeros((batch,), bool) if starts is None else jnp.asarray(starts[:, 0], bool)) & (shard > 0)
     zero = rows_like(jnp.zeros((batch, heads, width, columns), wide), value)
     _, write = rule(query, key, value, g, beta, zero, starts=starts)
-    if shards == 2 and state is None:
-        # Two shards with zero initial state: E_0 = 0 and E_1 = F_0 @ 0 + Z_0 = Z_0 (no transfer F).
+    if shards == 2:
+        # Two shards from zero: E_0 = 0 and E_1 = F_0 @ 0 + Z_0 = Z_0 (no transfer F).
         memory = jax.lax.ppermute(write.astype(wide), axis, [(0, 1)])
         return jnp.where(begins[:, None, None, None], 0.0, memory)
     span = algebra.Span(transferred(query, key, value, g, beta, starts, chunk_size=chunk_size),
                         write.astype(wide))
-    memory = algebra.entering(span, axis, None if state is None else state.astype(wide))
+    memory = algebra.entering(span, axis, None)
     return jnp.where(begins[:, None, None, None], 0.0, memory)
 
 

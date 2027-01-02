@@ -188,11 +188,25 @@ class ParallelMixer(MixerBase):
     def reads_pass_kv(self) -> bool:
         return any(branch.mixer.reads_pass_kv for branch in self.branches)
 
+    @property
+    def shares_pass_selection(self) -> bool:
+        return any(branch.mixer.shares_pass_selection for branch in self.branches)
+
+    def pass_selection_names(self, name: str) -> tuple[str, ...]:
+        """Each branch's selections under the layer's `name` (`_branch_names`): two QSA branches publish
+        their first pass's apart, and each later pass reads its own."""
+        return self._branch_names(name, lambda mixer, held: mixer.pass_selection_names(held))
+
     def pass_kv_names(self, name: str) -> tuple[str, ...]:
-        """Each branch's names under the layer's `name`, its own beneath it by its branch's name (`branched`),
-        so two attention branches publish their first pass's keys apart and each later pass reads its own."""
+        """Each branch's keys under the layer's `name` (`_branch_names`): two attention branches publish
+        their first pass's apart, and each later pass reads its own."""
+        return self._branch_names(name, lambda mixer, held: mixer.pass_kv_names(held))
+
+    def _branch_names(self, name: str, names: Callable[[MixerBase, str], tuple[str, ...]]) -> tuple[str, ...]:
+        """What each branch's mixer publishes for a loop's later passes (`names` of it and a name), under
+        the layer's `name` with its own beneath it by its branch's name (`branched`)."""
         return tuple(held for branch in self.branches
-                     for held in branch.mixer.pass_kv_names(branched(name, branch.name)))
+                     for held in names(branch.mixer, branched(name, branch.name)))
 
     @property
     def keeps_triton_gemm(self) -> bool:
@@ -279,11 +293,12 @@ def branched(name: str, branch: str) -> str:
 
 
 def _branch_context(ctx: MixerContext, branch: ParallelBranch) -> MixerContext:
-    """The layer's context `ctx` as `branch` builds over it: a loop's first pass's keys its own (`branched`)
-    where it reads them, none where it reads none."""
-    if ctx.pass_kv is None:
-        return ctx
-    own = branch.mixer.reads_pass_kv
-    return dataclasses.replace(ctx, pass_kv=branched(ctx.pass_kv, branch.name) if own else None,
-                               pass_kv_window=ctx.pass_kv_window if own else None)
+    """The layer's context `ctx` as `branch` builds over it: a loop's first pass's keys and selection its
+    own (`branched`) where it reads them, none where it reads none."""
+    keys, selects = branch.mixer.reads_pass_kv, branch.mixer.shares_pass_selection
+    return dataclasses.replace(
+        ctx, pass_kv=branched(ctx.pass_kv, branch.name) if keys and ctx.pass_kv is not None else None,
+        pass_kv_window=ctx.pass_kv_window if keys else None,
+        pass_selection=(branched(ctx.pass_selection, branch.name)
+                        if selects and ctx.pass_selection is not None else None))
 

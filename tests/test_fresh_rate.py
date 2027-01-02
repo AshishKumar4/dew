@@ -74,6 +74,36 @@ def test_a_trainer_given_a_config_steps_its_objectives_fresh_modules_at_their_gr
     compared(base, RATE)
 
 
+def test_a_distillations_student_trains_the_modules_its_source_drew_fresh_in_the_fresh_group():
+    """A distillation whose student's source drew a cross-attention block beside its loaded backbone
+    draws it fresh as its student does (`DistillationObjective.fresh_modules`, `fresh_trained`), so a
+    trainer over it steps the block in the fresh group and none of the teacher's parameters there, where
+    the distillation declared none and stepped the block at the base rate (the Pass-1 audit's wrapper
+    capability)."""
+    from test_decision_context import LLAMA
+
+    from dew.interop import Pretrained
+    from dew.objectives import DistillationObjective
+    from dew.objectives.distillation import TEACHER
+    from dew.objectives.lm import LMObjective
+    from dew.training import Trainer
+
+    source = Pretrained.load(LLAMA, dtype="float32").with_cross_attention(
+        CrossAttention((0,), 8), key=0, frozen=False)
+    student = LMObjective(source, 8, ema_decay=None)
+    distilled = DistillationObjective(student, LMObjective(Pretrained.load(LLAMA, dtype="float32"), 8,
+                                                           ema_decay=None))
+    assert student.fresh_modules() and distilled.fresh_modules() == student.fresh_modules()
+    assert distilled.fresh_trained() == student.fresh_trained()
+    trainer = Trainer(distilled, OptimConfig(optimizer=Adam(), lr=RATE), key=0)
+    trainer._horizon(4)
+    params = jax.eval_shape(lambda: distilled.init(jax.random.key(0)))["params"]
+    labels = labelled(trainer._config.param_groups, params)
+    crossed = {label for path, label in labels.items() if crossing(path) and path[0] != TEACHER}
+    assert crossed == {"fresh"}, crossed
+    assert not {label for path, label in labels.items() if path[0] == TEACHER} & {"fresh"}
+
+
 def groups(root, name: str) -> tuple[ParamGroup, ...]:
     """The param groups the run `name` under `root` records."""
     from dew.config import RunConfig

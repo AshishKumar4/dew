@@ -109,6 +109,24 @@ def test_a_convolution_no_rule_quantizes_computes_as_unwrapped_and_as_qwix_does(
         np.testing.assert_array_equal(jax.jit(served.apply)(served_variables, x), plain[0])
 
 
+def test_a_model_under_a_qwix_quantization_refuses_a_second_provider_however_it_is_asked():
+    """Qwix keeps one provider a model, a second replacing the first and every wrapper made over it: a
+    decoder quantized for training (`Quantization.apply`) or for serving (`quantize_for_serving`) refuses
+    another quantization by either route (`quantize_with`, the one that installs a provider), where serving
+    installed its provider over a quantized model unchecked (the Pass-1 audit's serving PTQ)."""
+    pytest.importorskip("qwix")
+    model = tiny()
+    ids = jnp.asarray(token_batch()["text"][:, :SEQ_LEN])
+    variables = initialized(model, ids)
+    spec = Quantization()
+    served, served_variables = quantize_for_serving(model, variables, spec, ids)
+    for quantized, held in ((spec.apply(model), variables), (served, served_variables)):
+        with pytest.raises(ValueError):
+            quantize_for_serving(quantized, held, spec, ids)
+        with pytest.raises(ValueError):
+            spec.apply(quantized)
+
+
 QUANTIZED_PROGRAMS_SEEDS = 8
 """Two programs of one quantized decoder's logits (`assert_quantized_alike`), whose errors from float64 pair
 draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""

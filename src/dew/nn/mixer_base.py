@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -84,6 +84,14 @@ class MixerContext:
     """The value heads' width; None is `head_dim`. A narrower value is cached
     at its own width and widened only inside the kernel."""
     causal: bool = True
+    position_embedding: Literal['rotary', 'learned', 'alibi'] = 'rotary'
+    """How the model places its tokens (`CausalTransformer.position_embedding`): rotating each layer's
+    queries and keys, a learned table added to its embeddings, or ALiBi's bias on each layer's logits. A
+    kind follows it where it states no placement of its own (`AttentionMixer.positions`)."""
+    num_layers: int | None = None
+    """The layers of the model's stack (`CausalTransformer.num_layers`), which a kind whose arithmetic
+    follows a layer's place in it reads as its extent (`LightningAttentionMixer.num_hidden_layers`); None
+    outside a stack."""
     rope_theta: float = 10000.0
     """The kind-resolved rotary base; a kind's rope scaling transforms it."""
     rope_scaling: Scaling | None = None
@@ -115,7 +123,7 @@ class MixerContext:
     attention_bias: bool = False
     """The q/k/v biases, as config.attention_bias in HF."""
     o_proj_bias: bool | None = None
-    """None follows attention_bias; Qwen2 biases q/k/v only."""
+    """None follows attention_bias; Qwen2 biases q/k/v only (`output_bias`)."""
     attention_scale: float | None = None
     """None is the kernel's own 1/sqrt(head_dim)."""
     value_scale: float | None = None
@@ -201,13 +209,19 @@ class MixerContext:
             "attention_sinks": self.attention_sinks,
             "value_scale": self.value_scale is not None,
             "key_multiplier": self.key_multiplier is not None,
-            "o_proj_bias": bool(self.o_proj_bias),
+            "o_proj_bias": self.output_bias,
             "attention_dropout_rate": bool(self.attention_dropout_rate),
             "narrow_rotary_tables": self.narrow_rotary_tables,
             "ngpt": self.ngpt is not None,
             "output_gate_activation": self.output_gate_activation != 'sigmoid',
             "value_experts": self.value_experts is not None,
         }
+
+    @property
+    def output_bias(self) -> bool:
+        """Whether the projection back to the residual stream adds a bias: `o_proj_bias` where it is
+        stated, a `False` among them, else the q/k/v projections' (`attention_bias`)."""
+        return self.attention_bias if self.o_proj_bias is None else self.o_proj_bias
 
     def refuse(self, kind: str, asked: Mapping[str, object], why: str) -> None:
         """Raise `MixerRefused` naming every entry of `asked` this layer sets (a
@@ -275,6 +289,12 @@ class MixerBase:
     reads_pass_kv = False
     """Whether the mixer this kind builds publishes its keys on a loop's first pass and reads them on its
     later ones beside its own where the context names them (`MixerContext.pass_kv`, `PassKV`): attention's."""
+
+    def pass_selection_names(self, name: str) -> tuple[str, ...]:
+        """The names the mixer this kind builds publishes its first pass's selection under for its later
+        passes, its layer's being `name` (`MixerContext.pass_selection`): that name where it shares it
+        (`shares_pass_selection`), none else; a parallel layer's each branch's own (`ParallelMixer`)."""
+        return (name,) if self.shares_pass_selection else ()
 
     def pass_kv_names(self, name: str) -> tuple[str, ...]:
         """The names the mixer this kind builds publishes its first pass's keys under for its later passes,

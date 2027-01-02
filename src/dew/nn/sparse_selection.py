@@ -24,12 +24,12 @@ from dew._rime import rows_dispatch
 from dew._rime.composites import attention as rime_attention, common as rime_common
 from dew._rime.composites.common import _take_optional
 from dew.mesh import logical_spec, whole_along
-from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
+from dew.nn.attention import AttentionImpl, KeyBits, scaled_dot_product_attention
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
+from dew.nn.kernels.generation import INHERENT, Choice, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
 from dew.nn.paged_entries import PagedEntries, shards_are_groups, whole_pool_table, window_slice
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum, widened
@@ -1026,22 +1026,19 @@ def _row_runs(selected, bounds, slots, own=None, *, causal: bool):
     return jax.lax.stop_gradient(runs)
 
 
-class IndexedCall(NamedTuple):
-    """`selected_attention`'s one call of the attention's indexed form (`indexed_call`): its query, keys and
-    values a selection a row (`[B * R, S, h, D]`), its keyword arguments (`key_runs` among them) and its
-    output's layout back, `[B, Q, R * h, Dv]`."""
-
-    query: jax.Array
-    key: jax.Array
-    value: jax.Array
-    call: dict
-    laid: Callable[[jax.Array], jax.Array]
-
-
-def indexed_call(query, key, value, selected, bounds, *, own=None, slots=None, key_valid=None,
-                 causal: bool = True, **options) -> IndexedCall:
-    """`selected_attention`'s call prepared once (`IndexedCall`), for a caller reading its route ahead of
-    its dispatch (`indexed_route`, `indexed_attention`; MSA's teacher)."""
+def selected_attention(query, key, value, selected, bounds, *, own=None, slots=None, key_valid=None,
+                       causal: bool = True, implementation: AttentionImpl = 'auto', **options):
+    """Attention whose each query reads the entries its selection names (`selected` `[B, R, Q, S]`, a
+    selection a GQA group's or a query head's, `selected_runs` over `bounds`) and its `own` run `[B, Q, 2]`
+    where given, each of the `R` selections a row of the call's batch (the key runs are a row's), the call's
+    real keys alone where `key_valid` `[B, K]` marks them (a run spans a hole the validity hides): `query`
+    `[B, Q, R * h, D]`, `key` and `value` `[B, K, G, D]` with `R` a multiple of `G` (a head's selection
+    reads its group's keys), out `[B, Q, R * h, Dv]`, through the attention launch's indexed form
+    (`scaled_dot_product_attention`'s `key_runs`), its route decided and reported where its dispatch decides
+    it. `options` are the call's other arguments, its `sinks` (a head's `[R * h]`, or a query's own
+    `[B, Q, R * h]`) laid at each selection's row, `scale_logits` among them (MSA's, whose teacher forms its
+    logits as every route does, `block_sparse.msa_scores`). A call whose queries are its keys (`slots` None)
+    states its causality to the kernel too; a cache call's runs alone end each query's keys."""
     rows, queries, heads, _ = query.shape
     groups = selected.shape[1]
     per = heads // groups
@@ -1068,43 +1065,8 @@ def indexed_call(query, key, value, selected, bounds, *, own=None, slots=None, k
         # queries are (`batched`): `[B * R, Q, h]`.
         spread = jnp.broadcast_to(sinks, (rows, queries, heads)) if sinks.ndim == 1 else sinks
         options = {**options, "sinks": batched(spread[..., None], per)[..., 0]}
-    call = dict(causal=causal and slots is None, key_runs=runs, key_valid=rowed(key_valid), **options)
-
-    def laid(out):
-        out = out.reshape(rows, groups, queries, per, -1).transpose(0, 2, 1, 3, 4)
-        return out.reshape(rows, queries, heads, -1)
-
-    return IndexedCall(batched(query, per), batched(key, 1), batched(value, 1), call, laid)
-
-
-def selected_attention(query, key, value, selected, bounds, *, own=None, slots=None, key_valid=None,
-                       causal: bool = True, implementation: AttentionImpl = 'auto', **options):
-    """Attention whose each query reads the entries its selection names (`selected` `[B, R, Q, S]`, a
-    selection a GQA group's or a query head's, `selected_runs` over `bounds`) and its `own` run `[B, Q, 2]`
-    where given, each of the `R` selections a row of the call's batch (the key runs are a row's), the call's
-    real keys alone where `key_valid` `[B, K]` marks them (a run spans a hole the validity hides): `query`
-    `[B, Q, R * h, D]`, `key` and `value` `[B, K, G, D]` with `R` a multiple of `G` (a head's selection
-    reads its group's keys), out `[B, Q, R * h, Dv]`, through the attention launch's indexed form
-    (`scaled_dot_product_attention`'s `key_runs`). `options` are the call's other arguments, its `sinks` (a
-    head's `[R * h]`, or a query's own `[B, Q, R * h]`) laid at each selection's row. A call whose
-    queries are its keys (`slots` None) states its causality to the kernel too; a cache call's runs alone
-    end each query's keys."""
-    return indexed_attention(indexed_call(query, key, value, selected, bounds, own=own, slots=slots,
-                                          key_valid=key_valid, causal=causal, **options), implementation)
-
-
-def indexed_attention(prepared: IndexedCall, implementation: AttentionImpl = 'auto', *,
-                      route: Route | None = None) -> jax.Array:
-    """A prepared indexed call (`indexed_call`) dispatched on `implementation`, or on its decided `route`
-    as it is (`indexed_route`), its route reported there: `[B, Q, R * h, Dv]`."""
-    return prepared.laid(scaled_dot_product_attention(prepared.query, prepared.key, prepared.value,
-                                                      implementation=implementation, route=route,
-                                                      **prepared.call))
-
-
-def indexed_route(prepared: IndexedCall) -> Route:
-    """The route a prepared indexed call takes under 'auto', decided where its dispatch decides it, at a
-    sequence exchange's instance's geometry (`attention.dispatched_route`), reported nowhere: what a caller
-    runs it on (`indexed_attention`'s `route`, which reports it) and hands to a computation beside it
-    (MSA's teacher, `block_sparse.msa_scores`), one decision whole (train 1430's review)."""
-    return dispatched_route(prepared.query, prepared.key, prepared.value, **prepared.call)
+    out = scaled_dot_product_attention(batched(query, per), batched(key, 1), batched(value, 1),
+                                       implementation=implementation, causal=causal and slots is None,
+                                       key_runs=runs, key_valid=rowed(key_valid), **options)
+    out = out.reshape(rows, groups, queries, per, -1).transpose(0, 2, 1, 3, 4)
+    return out.reshape(rows, queries, heads, -1)

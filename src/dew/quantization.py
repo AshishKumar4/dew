@@ -284,18 +284,8 @@ class QuantizedClass(Protocol):
 def _qwix_wrapped(model: nn.Module, provider: QuantizationProvider, wrapper: Quantization) -> nn.Module:
     """`model` with the matmuls of its `entry_methods` under Qwix's `provider`, in
     the class Qwix makes for the call, which names `wrapper` and the class it
-    wraps (`dew.registry.WrapperClass`) for the model's record.
-
-    Qwix holds one provider per model: it makes its class over the class the
-    model's last Qwix call wrapped (qwix/_src/model.py:116-119), so a second
-    call would drop the first quantization and every wrapper made over it,
-    an adapter included. A model that already computes under Qwix, through
-    Dew or a direct `qwix.quantize_model` call (`qwix.is_quantized`), is
-    refused.
-    """
-    if _qwix().is_quantized(model):
-        raise ValueError(f"{type(model).__name__} already computes under a Qwix quantization, which a "
-                         f"second one would replace; quantize the model once")
+    wraps (`dew.registry.WrapperClass`) for the model's record (`quantize_with`,
+    which refuses a model already under Qwix)."""
     wrapped = _quantized(model, provider, wrapper)
     layer: Any = type(wrapped)
     layer._dew_wrapped = type(model)
@@ -324,7 +314,16 @@ def quantize_with(model: nn.Module, provider: QuantizationProvider, *,
     thread tracing it forms (`dew.nn.precision.accumulated`) and no other thread's, and its traces
     stay apart from the plain model's. `key` is the caller's, opaque; `policy` is the `Quantization`
     the provider follows, whose rules a layer reads (`quantized_products`), or None for a provider whose
-    rules Dew does not know."""
+    rules Dew does not know.
+
+    Qwix holds one provider per model: it makes its class over the class the model's last Qwix call
+    wrapped (qwix/_src/model.py:116-119), so a second call would drop the first quantization and every
+    wrapper made over it, an adapter included. A model that already computes under Qwix, through Dew
+    (training's `Quantization.apply`, serving's `quantize_for_serving`) or a direct `qwix.quantize_model`
+    call (`qwix.is_quantized`), is refused, whichever route installs the second provider."""
+    if _qwix().is_quantized(model):
+        raise ValueError(f"{type(model).__name__} already computes under a Qwix quantization, which a "
+                         f"second one would replace; quantize the model once")
     quantized = _qwix().quantize_model(model, provider, methods=methods)
     layer = type(quantized)
     trace = QuantizedTrace((type(provider).__name__, provider) if key is None else key, policy)

@@ -40,9 +40,6 @@ from dew.nn.sparse_selection import (
     SELECTING,
     block_maxima,
     block_runs,
-    indexed_attention,
-    indexed_call,
-    indexed_route,
     selected_attention,
     selection_mask,
     top_k_selection,
@@ -506,6 +503,29 @@ def masked_selection(mask: jax.Array, block_q: int, *, queries: int, most: int) 
     return jnp.repeat(chosen, block_q, axis=1)[:, :queries]
 
 
+BLOCK_SELECTIONS = ("moba", "infllm", "msa")
+"""The block selections a block-sparse layer runs (`BlockSparseSelfAttention.selection`): MoBA's, InfLLM-V2's
+and MSA's."""
+
+_VARIANT_FIELDS = {"index_width": ("msa", 64), "dense_below": ("infllm", INFLLM_DENSE_BELOW)}
+"""The fields one selection alone reads, by name: the selection and the field's default, which any other
+leaves it at."""
+
+
+def refuse_selection(held) -> None:
+    """Raise `ValueError` for a block-sparse layer or kind `held` whose `selection` is none of
+    `BLOCK_SELECTIONS`, or that sets a field its selection does not read (`_VARIANT_FIELDS`): it would run
+    another selection, or ignore the field, silently."""
+    if held.selection not in BLOCK_SELECTIONS:
+        raise ValueError(f"block_sparse_attention selects by one of {BLOCK_SELECTIONS}, got "
+                         f"{held.selection!r}")
+    stray = sorted(name for name, (reader, default) in _VARIANT_FIELDS.items()
+                   if held.selection != reader and getattr(held, name) != default)
+    if stray:
+        read = "; ".join(f"{name}, {_VARIANT_FIELDS[name][0]}'s alone" for name in stray)
+        raise ValueError(f"block_sparse_attention's {held.selection} selection reads no {read}")
+
+
 class BlockSparseSelfAttention(CausalSelfAttention):
     """`CausalSelfAttention` whose each query reads its own chunk and the earlier chunks of its document its
     selection picks (`selection`: MoBA's, `moba_selection`), `top_k` of them with its own, a chunk `block`
@@ -526,6 +546,10 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     """Its selection gates on its heads normed and rotated (`moba_gate`, InfLLM's and MSA's), so its call
     takes them so (`CausalSelfAttention.prologued`)."""
 
+    def setup(self):
+        refuse_selection(self)
+        super().setup()
+
     def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
                   prologues=None, gate=None):
         """`_selection_attended`'s attention, its output gate applied
@@ -536,18 +560,14 @@ class BlockSparseSelfAttention(CausalSelfAttention):
 
     def _selection_attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
                             prologues=None):
-        """The attention over each query's selected chunks (`selected_attention`), its selection MoBA's over
-        the call's keys in each document's chunks (`moba_chunks`): an uncached call's its own tokens, by
-        their documents and validity; a cached call's its cache's filled slots (`cached_validity`), its
-        queries at the slots they were written to. The kernel reads the call's real keys alone, so a chunk
-        whose run spans a key the call hides reads none of it. The gate's selection is sown (`SELECTIONS`)
-        for a caller that opens the collection: its scores, the windows each query may take, its budget.
-        `sinks` (a head's, or a query's own projected) join each query's softmax over its selection. Its heads
-        come normed and rotated (`prologued`), so it is given no `prologues`."""
+        """The attention over each query's selected blocks, by its `selection` (`BLOCK_SELECTIONS`:
+        `_moba`, `_infllm`, `_msa`). `sinks` (a head's, or a query's own projected) join each query's
+        softmax over its selection. Its heads come normed and rotated (`prologued`), so it is given no
+        `prologues`."""
         del positions, train
         assert prologues is None, "a block-selected call's heads are taken normed and rotated"
         query, key, value = masking.query, masking.key, masking.value
-        rows, keys = key.shape[:2]
+        keys = key.shape[1]
         groups = masking.groups
         if (bias is not None or masking.runs is not None or masking.window is not None
                 or groups.block_groups is not None or groups.image_groups is not None
@@ -558,10 +578,19 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         if not self.is_initializing() and self.is_mutable_collection(QK):
             raise ValueError(f"{self.name}: QK-Clip's logit maxima are a dense call's, which block-selected "
                              "attention forms none of")
-        if self.selection == "infllm":
-            return checkpoint_name(self._infllm(query, key, value, masking, append, sinks), Residual.CONTEXT)
-        if self.selection == "msa":
-            return checkpoint_name(self._msa(query, key, value, masking, append, hidden), Residual.CONTEXT)
+        attended = {"moba": lambda: self._moba(query, key, value, masking, append, sinks),
+                    "infllm": lambda: self._infllm(query, key, value, masking, append, sinks),
+                    "msa": lambda: self._msa(query, key, value, masking, append, hidden)}
+        return checkpoint_name(attended[self.selection](), Residual.CONTEXT)
+
+    def _moba(self, query, key, value, masking, append, sinks):
+        """MoBA's attention over each query's selected chunks (`selected_attention`), its selection over the
+        call's keys in each document's chunks (`moba_chunks`): an uncached call's its own tokens, by their
+        documents and validity; a cached call's its cache's filled slots (`cached_validity`), its queries at
+        the slots they were written to. The kernel reads the call's real keys alone, so a chunk whose run
+        spans a key the call hides reads none of it. The gate's selection is sown (`SELECTIONS`) for a
+        caller that opens the collection: its scores, the windows each query may take, its budget."""
+        rows, keys = key.shape[:2]
         if append is None:
             documents = masking.documents
             if isinstance(documents, CrossDocuments):
@@ -577,11 +606,11 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         gate, keep = moba_gate(query, key, chunks, self.block)
         sow_selection(self, gate, None, keep[:, None], self.top_k - 1)
         selected = moba_selection(gate, keep, self.top_k)
-        return checkpoint_name(selected_attention(
+        return selected_attention(
             query, key, value, selected, window_runs(chunks.windows), own=chunks.own, slots=slots,
             key_valid=valid, sinks=sinks, dtype=self.ctx.dtype,
             precision=self.ctx.precision, force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-            wide_logits=self.ctx.wide_logits, softcap=self.ctx.attn_logit_softcap), Residual.CONTEXT)
+            wide_logits=self.ctx.wide_logits, softcap=self.ctx.attn_logit_softcap)
 
 
     def _causal_implies_right_padding(self, metadata, causal: bool) -> bool:
@@ -634,27 +663,19 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         # Its selection as the gate reads every one (`selection_margins`): each query's blocks by their pooled
         # scores among those it takes by score, at the slots its forced own block leaves.
         sow_selection(self, pooled, None, taken, min(self.top_k, pooled.shape[-1]) - 1)
-        # Its indexed call prepared once and its route decided once where its dispatch decides it (the
-        # selector's, at a sequence exchange's instance's geometry), the call run on that decision and its
-        # teacher forming its logits as that route does (`msa_scores`), on any mesh.
-        bounds = block_runs(key.shape[1], self.block)
-        options = {"dtype": self.ctx.dtype, "precision": self.ctx.precision,
-                   "force_fp32_for_softmax": self.ctx.force_fp32_for_softmax,
-                   "wide_logits": self.ctx.wide_logits, "softcap": self.ctx.attn_logit_softcap,
-                   "scale_logits": True}
-        prepared = indexed_call(query, key, value, selected, bounds, **options)
-        if self.is_initializing() or not self.is_mutable_collection(INDEXER_COLLECTION):
-            # No teacher reads the route: the call decides it at its dispatch alone, never traced ahead.
-            return indexed_attention(prepared)
-        route = indexed_route(prepared)
-        # Its indexer's loss per query, as an objective training an indexer reads it
-        # (`IndexerTraining`, `mla.indexer_kl`'s collection).
-        teacher = msa_scores(self.ctx.dtype, self.ctx.precision, wide_logits=self.ctx.wide_logits)
-        self.sow(INDEXER_COLLECTION, "kl", msa_query_kls(
-            scores, query, key, selected, block=self.block, scale=query.shape[-1] ** -0.5,
-            teacher=teacher))
-        # jax.nn's form (`scale_logits`), the one every route forms its logits in, on its decided route.
-        return indexed_attention(prepared, route=route)
+        if not self.is_initializing() and self.is_mutable_collection(INDEXER_COLLECTION):
+            # Its indexer's loss per query, as an objective training an indexer reads it (`IndexerTraining`,
+            # `mla.indexer_kl`'s collection), its teacher forming its logits as every route does
+            # (`msa_scores`), whichever its dispatch decides.
+            teacher = msa_scores(self.ctx.dtype, self.ctx.precision, wide_logits=self.ctx.wide_logits)
+            self.sow(INDEXER_COLLECTION, "kl", msa_query_kls(
+                scores, query, key, selected, block=self.block, scale=query.shape[-1] ** -0.5,
+                teacher=teacher))
+        # jax.nn's form (`scale_logits`), the one every route forms its logits in.
+        return selected_attention(
+            query, key, value, selected, block_runs(key.shape[1], self.block), dtype=self.ctx.dtype,
+            precision=self.ctx.precision, force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
+            wide_logits=self.ctx.wide_logits, softcap=self.ctx.attn_logit_softcap, scale_logits=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -679,6 +700,10 @@ class BlockSparseAttentionMixer(AttentionMixer):
     reads_forks = False
     drops_attention = False
     reads_pass_kv = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        refuse_selection(self)
 
     def mixed_refusal(self, ctx: MixerContext) -> str | None:
         return ("block-selected attention reads each query's blocks as key runs, which a mixed serving step "
@@ -726,7 +751,8 @@ class BlockSparseAttentionMixer(AttentionMixer):
             raise ValueError(f"InfLLM-V2's selection forces each query's first and own blocks, and top_k "
                              f"counts them: a top_k of {INFLLM_INITIAL + INFLLM_LOCAL} or more, not "
                              f"{self.top_k}")
-        if self.alibi or self.bidirectional_images or self.bidirectional_blocks:
+        _, alibi = self.positions(ctx.position_embedding)
+        if alibi or self.bidirectional_images or self.bidirectional_blocks:
             raise ValueError("block_sparse_attention adds no ALiBi bias and reads no image or block whole")
         ctx.refuse("block_sparse_attention", {
             "attention_dropout_rate": ctx.attention_dropout_rate,
@@ -734,5 +760,4 @@ class BlockSparseAttentionMixer(AttentionMixer):
             "kv_shared": ctx.kv_shared,
         }, "each query head's selection is a row of its call, whose dropout draws a head's across rows, "
            "and it reads its document's blocks from their start, no window, chunk or other layer's keys")
-        kind = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
-        return functools.partial(BlockSparseSelfAttention, ctx=ctx, **kind)
+        return functools.partial(BlockSparseSelfAttention, ctx=ctx, **self.fields_of(ctx))

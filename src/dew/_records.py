@@ -428,7 +428,8 @@ DECODED_REMOVED: Mapping[str, Mapping[str, frozenset[str] | None]] = {
     "dew.kernels:Kernels": RETIRED_KERNELS,
     "dew.config.trainer:Diagnostics": {"tune_kernels": None},
     "dew.config.trainer:TrainerConfig": {"checkpoint_faults": None,
-                                         "checkpoint_codec": frozenset({"planes"})}}
+                                         "checkpoint_codec": frozenset({"planes"})},
+    "dew.sampling.strategies:Beam": {"stop_ids": None}}
 """The fields a saved record's class lost since, or the values of them it no longer takes, that the decoder
 reads out of a saved record wherever its field's type reads the class (`saved_fields`, `retired`): a run's
 kernels retired since (`RETIRED_KERNELS`), which only a field typed as kernel choices holds, never data that
@@ -436,7 +437,8 @@ looks like them; a trainer's `checkpoint_faults`, which every run's record held,
 until a save its storage fails never ended a run (row 21655), so a run saved before reads as one saved now
 (row 21719: a saved run's load and its named resume refused it); its `checkpoint_codec` "planes", an alias of
 the default "plane" it no longer takes; a run's `tune_kernels`, which timed each launch's one config (row
-21124). A live record holding one is refused.
+21124); a beam search's `stop_ids`, which its request's EOS ids state (`decoding.Finished.ending_ids`). A
+live record holding one is refused.
 `REMOVED_FIELDS` stay `earlier_fields`' alone."""
 
 

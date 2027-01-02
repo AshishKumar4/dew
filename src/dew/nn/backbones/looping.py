@@ -104,7 +104,6 @@ from ..pass_rules import (
 from ..precision import at_least_fp32
 from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_body, scan_counts
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, VisitDrafting
-from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
 from .decoder_stack import WRITTEN, ExitingPass, Loop, PassStack, PassView, SharedPassView
 from .layer_names import group_layers
@@ -1004,16 +1003,17 @@ def _block_imports(model, span: tuple[int, int]) -> dict[str, tuple[int, ...] | 
     names: what a refined query of the block reads from its walk's store (`refined`). Each its own entry, None
     beside it: a sharing layer's provider's keys where the provider lies before the block (under their layer
     type, `kv_store_key`), a key no layer of the block before it writes (`MixerBase.publications`), a layer's
-    first pass's selection (`pass_selection`); or each layer's row of one name (`LayerSpec.pass_names`, a
-    first pass's keys, `PassPublished`), the layers reading it beside it, a row each. A block whose layers
-    read only what they write (a whole stack's provider and the layer sharing its keys) imports none."""
+    first pass's selection (`LayerSpec.pass_selection_names`); or each layer's row of one name
+    (`LayerSpec.pass_names`, a first pass's keys, `PassPublished`), the layers reading it beside it, a row
+    each. A block whose layers read only what they write (a whole stack's provider and the layer sharing
+    its keys) imports none."""
     first, end = span
     providers, types = model.kv_sharing, model.per_layer_types
     written, keyed, rows = set[str](), set[str](), dict[str, list[int]]()
     for layer in range(first, end):
         spec = model.specs[layer]
         reads, writes = _layer_publications(spec, model.mixer)
-        keyed |= {*(reads - written), *(() if spec.pass_selection is None else (spec.pass_selection,)),
+        keyed |= {*(reads - written), *spec.pass_selection_names,
                   *((types[layer],) if providers.get(layer, first) < first else ())}
         for name in spec.pass_names:
             rows.setdefault(name, []).append(layer)
@@ -1670,7 +1670,8 @@ class _Passes:
         loop = self.loop
         if self.left is None:
             return
-        names = [*(map(pass_selection, range(*self.span)) if loop.share_selection else ()),
+        specs = self.model.specs
+        names = [*(name for layer in range(*self.span) for name in specs[layer].pass_selection_names),
                  *((name for spec in self.model.specs for name in spec.pass_kv_names)
                    if loop.pass_kv_window is not None else ())]
         handed = {name: self.left[name] for name in names if name in self.left}

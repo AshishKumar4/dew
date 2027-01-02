@@ -1040,6 +1040,9 @@ class CausalTransformer(LinearProducts):
                 streams=layer_streams(self.hyper_connections, index, self.num_layers, self.loop is not None),
                 messaged=self._messaged(index), pass_rows=self._pass_rows(index),
                 differential=self._differential(index), pass_selection=selection(index, layer_type),
+                pass_selection_names=(
+                    () if selection(index, layer_type) is None
+                    else (kinds[layer_type].mixer or mixer_spec).pass_selection_names(pass_selection(index))),
                 pass_kv=first_keys(index, layer_type), pass_kv_names=(
                     () if first_keys(index, layer_type) is None
                     else (kinds[layer_type].mixer or mixer_spec).pass_kv_names(PASS_KV)))
@@ -2454,10 +2457,10 @@ class CausalTransformer(LinearProducts):
 
     @property
     def layer_mixer(self) -> MixerBase:
-        """The mixer a layer whose kind names none builds: the model's own, else
-        attention rotated or not by its position embedding."""
-        return self.mixer if self.mixer is not None else AttentionMixer(
-            nope=self.position_embedding != 'rotary', alibi=self.position_embedding == 'alibi')
+        """The mixer a layer whose kind names none builds: the model's own, else attention, which places its
+        tokens as the model's position embedding does (`MixerContext.position_embedding`), as every kind
+        naming no placement of its own does (`AttentionMixer.positions`)."""
+        return self.mixer if self.mixer is not None else AttentionMixer()
 
     @property
     def declared_mixers(self) -> tuple[MixerBase, ...]:

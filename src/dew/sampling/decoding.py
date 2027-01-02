@@ -1430,19 +1430,34 @@ class Finishing(NamedTuple):
         return cls(ending, tuple(as_pytree(stop) for stop in criteria if isinstance(stop, Truncates)))
 
 
-def finish(stopping: Finishing) -> Callable[[StepState, jax.Array], Finish]:
-    """The criteria as one callable: which rows any of them finished, and which one that ends a row
-    finished, each combined with OR."""
+@dataclasses.dataclass(frozen=True)
+class Finished:
+    """A request's criteria (`Finishing`) as one callable (`finish`): which rows any of them finished, and
+    which one that ends a row finished, each combined with OR."""
 
-    def finished(state: StepState, tokens: jax.Array) -> Finish:
+    stopping: Finishing
+
+    def __call__(self, state: StepState, tokens: jax.Array) -> Finish:
         ended = cut = jnp.zeros(tokens.shape, bool)
-        for stop in stopping.ending:
+        for stop in self.stopping.ending:
             ended = ended | stop(state, tokens)
-        for stop in stopping.truncating:
+        for stop in self.stopping.truncating:
             cut = cut | stop(state, tokens)
         return Finish(ended | cut, ended)
 
-    return finished
+    @property
+    def ending_ids(self) -> int:
+        """How many token ids end a row outright: each end-of-sequence criterion's (`EndOfSequence.eos`),
+        as Transformers counts a beam search's EOS ids (`beams_to_keep`, `dew.sampling.strategies.Beam`);
+        a criterion reading what a row holds (stop strings, a caller's own) counts none."""
+        return sum(int(jnp.size(stop.eos)) for stop in self.stopping.ending
+                   if isinstance(stop, EndOfSequence))
+
+
+def finish(stopping: Finishing) -> Finished:
+    """The criteria as one callable: which rows any of them finished, and which one that ends a row
+    finished, each combined with OR (`Finished`)."""
+    return Finished(stopping)
 
 
 def reads_history(transforms: Sequence[LogitsTransform], stopping: Finishing, *, rows: Iterable[int],

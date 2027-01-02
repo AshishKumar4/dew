@@ -51,8 +51,7 @@ penalty that rewards, ignores and punishes length."""
 
 
 def _searched(pretrained, ids, eos: int, pad: int, penalty, early, *, boundaries: bool = False):
-    search = Beam(width=WIDTH, length_penalty=penalty, early_stopping=early, stop_ids=1,
-                  boundaries=boundaries)
+    search = Beam(width=WIDTH, length_penalty=penalty, early_stopping=early, boundaries=boundaries)
     return generate(pretrained.model, pretrained.variables, jnp.asarray(ids, jnp.int32), NEW_TOKENS,
                     key=jax.random.key(0),
                     sampling=Sampling(eos_token_ids=eos, pad_token_id=pad, strategy=search), n=WIDTH)
@@ -216,3 +215,25 @@ def test_a_split_pools_rows_regroup_on_the_device_that_holds_their_pages(model):
     moved = [shapes for _, shapes in collectives(compiled)
              if any(math.prod(shape) >= page for shape in shapes)]
     assert not moved, moved
+
+
+def test_a_beam_search_keeps_its_width_of_continuations_past_its_requests_eos_ids(model):
+    """A beam search keeps `max(2, 1 + stops) * width` continuations a step, `stops` the token ids its
+    request's criteria end a beam on (`decoding.Finished.ending_ids`): under three EOS ids that outrank a
+    step's two ordinary continuations, a width of two carries both on, its second beam the second token's,
+    where a search counting one stop kept four, three of them EOS, and carried the first alone (the Pass-1
+    audit's beam expansion). Each later step draws one token surely, so the longer beams outscore an end:
+    the forced scores are log probabilities, as the search reads a transform's (`_beam_candidates`)."""
+    eos, first, second, later = (1, 2, 3), 4, 5, 6
+
+    def forcing(state, log_probs):
+        held = jnp.full(log_probs.shape, -1e9, log_probs.dtype)
+        opening = held.at[:, list(eos)].set(5.0).at[:, first].set(4.9).at[:, second].set(4.8)
+        forced = jnp.where((state.step == 0)[:, None], opening, held.at[:, later].set(100.0))
+        return jax.nn.log_softmax(forced, axis=-1)
+
+    decoder, params = model
+    found = generate(decoder, params, jnp.asarray([[7, 8, 9]], jnp.int32), 4, key=jax.random.key(0),
+                     sampling=Sampling(eos_token_ids=eos, pad_token_id=0, logits=(forcing,),
+                                       strategy=Beam(width=2, early_stopping="never")), n=2)
+    assert [int(token) for token in np.asarray(found.tokens)[:, 3]] == [first, second]

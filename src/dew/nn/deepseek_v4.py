@@ -1207,7 +1207,7 @@ class DeepseekV4Mixer(MixerBase):
                              "picks a call's factors by how far its tokens reach, which the compressed "
                              "entries and the drafter, rotated at their windows' and context's own places, "
                              "do not see")
-        ctx.refuse("deepseek_v4", ctx.policies(),
+        ctx.refuse("deepseek_v4", {**ctx.policies(), "attention_bias": ctx.attention_bias},
                    "its attention keeps sinks of its own, softmaxes in fp32 and projects out through "
                    "grouped low-rank heads, without a softcap, value scale, bias or dropout")
         return functools.partial(

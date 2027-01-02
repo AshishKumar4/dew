@@ -99,8 +99,8 @@ def _kinds_written(model: CausalTransformer) -> Mapping[str, object]:
             f"the kinds chunk at {sorted(chunks)}, and Llama 4's config carries one "
             "attention_chunk_size")
     types = model.per_layer_types
-    rotated = [name for name in types if not _mixer(model, name).nope]
-    unrotated = [name for name in types if _mixer(model, name).nope]
+    rotated = [name for name in types if not _unrotated(model, name)]
+    unrotated = [name for name in types if _unrotated(model, name)]
     tuning = _mixer(model, unrotated[0]).temperature_tuning if unrotated else None
     return {'attention_chunk_size': chunks.pop() if chunks else None,
             'use_qk_norm': bool(rotated) and model.kind_of(rotated[0]).qk_norm,
@@ -139,7 +139,7 @@ def _moe_layers(hf_config: Mapping[str, object], used: set[str], record: Decoder
 
 LLAMA4_CONFIG = ConfigLayout(
     ConfigPart(_no_rope_layers, lambda model: {
-        'no_rope_layers': [int(not _mixer(model, name).nope) for name in model.per_layer_types]}),
+        'no_rope_layers': [int(not _unrotated(model, name)) for name in model.per_layer_types]}),
     # The dense layers take intermediate_size_mlp; the experts and the shared expert take
     # intermediate_size. The released Scout spells its llama3 ramp flat (rope_theta beside rope_scaling);
     # a config transformers wrote nests both. Either way the ramp is the model's, and every rotated layer
@@ -158,6 +158,13 @@ LLAMA4_CONFIG = ConfigLayout(
 """Llama 4's text config, both ways: chunked rotated local layers surround global layers with no rope;
 every interleaved layer is routed and carries a shared expert, the remaining layers take the wider dense
 MLP."""
+
+
+def _unrotated(model: CausalTransformer, layer_type: str) -> bool:
+    """Whether the kind `layer_type` rotates none of its queries and keys, as its mixer places its tokens
+    against the model's (`AttentionMixer.positions`)."""
+    nope, _ = _mixer(model, layer_type).positions(model.position_embedding)
+    return nope
 
 
 def _mixer(model: CausalTransformer, layer_type: str) -> AttentionMixer:

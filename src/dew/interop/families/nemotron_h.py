@@ -90,9 +90,11 @@ def matches(model: CausalTransformer) -> bool:
                 return False
         elif name in ("mlp", "moe") and isinstance(mixer, MLPMixer) and mixer.activation == "relu2":
             continue
-        elif name != "full_attention" or not isinstance(mixer, AttentionMixer) or dataclasses.replace(
-                mixer, bidirectional_blocks=False) != AttentionMixer(nope=True):
-            # A block-bidirectional override is the config's own (`modeling_overrides`).
+        elif name != "full_attention" or not isinstance(mixer, AttentionMixer) or (
+                mixer.positions(model.position_embedding) != (True, False) or dataclasses.replace(
+                    mixer, bidirectional_blocks=False, nope=None, alibi=None) != AttentionMixer()):
+            # Unrotated attention without ALiBi, however a record states its placement; a block-bidirectional
+            # override is the config's own (`modeling_overrides`).
             return False
     return True
 

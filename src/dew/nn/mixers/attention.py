@@ -383,9 +383,8 @@ class CausalSelfAttention(nn.Module):
             self.gate_proj = dense(projections['gate_proj'][1], name='gate_proj', use_bias=False,
                                    kernel_axes=ATTENTION_AXES['gate_proj'])
         self.o_proj = dense(projections['o_proj'][1], name='o_proj', kernel_axes=ATTENTION_AXES['o_proj'],
-                            use_bias=(
-            self.ctx.attention_bias if self.ctx.o_proj_bias is None else self.ctx.o_proj_bias),
-            **normal_kernel(self.ctx.init_std if self.ctx.output_init_std is None
+                            use_bias=self.ctx.output_bias,
+                            **normal_kernel(self.ctx.init_std if self.ctx.output_init_std is None
                             else self.ctx.output_init_std))
         if self.qk_norm_after_rotary and (not self.ctx.qk_norm or self.ctx.qk_norm_scope != 'head'
                                           or self.nope or self.ctx.kv_shared or self.ctx.ngpt is not None):
@@ -2320,8 +2319,12 @@ class AttentionMixer(MixerBase):
     bidirectional_images: bool = False
     bidirectional_blocks: bool = False
     mrope_section: tuple[int, int, int] | None = None
-    nope: bool = False
-    alibi: bool = False
+    nope: bool | None = None
+    """Whether the layer rotates none of its queries and keys (a NoPE layer's, Llama 4's every fourth);
+    None follows the model's position embedding (`positions`)."""
+    alibi: bool | None = None
+    """Whether the layer adds ALiBi's bias to its logits; None follows the model's position embedding
+    (`positions`)."""
     exclusive_self_attention: bool = False
     gate_projection: Literal['query', 'own', 'head'] = 'query'
     qk_norm_weight: bool = True
@@ -2348,9 +2351,26 @@ class AttentionMixer(MixerBase):
         return super().fork_refusal()
 
     def mixed_refusal(self, ctx: MixerContext) -> str | None:
+        _, alibi = self.positions(ctx.position_embedding)
         return mixed_attention_refusal(
-            ctx, alibi=self.alibi, relative_bias=self.relative_bias is not None,
+            ctx, alibi=alibi, relative_bias=self.relative_bias is not None,
             projected_sinks=self.projected_sinks, short_convs=self.short_convs is not None)
+
+    def positions(self, placed: str) -> tuple[bool, bool]:
+        """Whether the layer rotates none of its queries and keys (`nope`) and whether it adds ALiBi's bias
+        (`alibi`): each as the kind states it, else as the model places its tokens (`placed`, its
+        `MixerContext.position_embedding`: rotary rotates them, ALiBi biases the logits, a learned table
+        does neither), so a kind naming neither places its tokens as the model does."""
+        return (placed != 'rotary' if self.nope is None else self.nope,
+                placed == 'alibi' if self.alibi is None else self.alibi)
+
+    def fields_of(self, ctx: MixerContext, *, without: frozenset[str] = frozenset()) -> Mapping[str, object]:
+        """This kind's fields as `CausalSelfAttention`'s, by name, but those `without`, its positions
+        resolved against the model's (`positions`)."""
+        nope, alibi = self.positions(ctx.position_embedding)
+        fields = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)
+                  if field.name not in without}
+        return {**fields, "nope": nope, "alibi": alibi}
 
     def __post_init__(self):
         if self.temperature_tuning is not None:
@@ -2367,9 +2387,7 @@ class AttentionMixer(MixerBase):
         return self.bidirectional_blocks
 
     def build(self, ctx: MixerContext) -> Callable[..., nn.Module]:
-        # This kind's fields are CausalSelfAttention's own, by name.
-        kind = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
-        return functools.partial(CausalSelfAttention, ctx=ctx, **kind)
+        return functools.partial(CausalSelfAttention, ctx=ctx, **self.fields_of(ctx))
 
 
 
@@ -2403,8 +2421,6 @@ class QSAAttentionMixer(AttentionMixer):
     reads_pass_kv = False
 
     def build(self, ctx: MixerContext) -> Callable[..., nn.Module]:
-        own = {field.name for field in dataclasses.fields(QSA)}
-        kind = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)
-                if field.name not in own}
+        own = frozenset(field.name for field in dataclasses.fields(QSA))
         qsa = QSA(**{name: getattr(self, name) for name in own})
-        return functools.partial(QSASelfAttention, ctx=ctx, qsa=qsa, **kind)
+        return functools.partial(QSASelfAttention, ctx=ctx, qsa=qsa, **self.fields_of(ctx, without=own))

@@ -631,7 +631,6 @@ def _source_strategy(config: Mapping[str, object], generation_config: Mapping[st
             if penalty is None
             else _records.number(penalty, "length_penalty"),
             early_stopping=early is True if isinstance(early, bool) else "never",
-            stop_ids=len(eos_ids(config, generation_config)),
         )
     if not speculating:
         return None
@@ -702,8 +701,6 @@ def unconfigured(sampling: Sampling) -> list[str]:
         dropped += [what for what, held in (
             ("a search of one beam", strategy.width == 1),
             ("a beam search drawn at a positive temperature", sampling.temperature > 0),
-            ("a beam search stopping on other than its policy's EOS ids",
-             strategy.stop_ids != len(sampling.stops)),
             ("a beam search's boundaries", strategy.boundaries)) if held]
     return dropped
 

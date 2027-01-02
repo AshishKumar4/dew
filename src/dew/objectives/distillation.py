@@ -518,20 +518,6 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
     untraced: ClassVar[Mapping[str, str]] = {
         "_projection_shapes": "a function of its feature pairs and the modules its programs run, which the "
                               "key holds"}
-    undelegated: ClassVar[Mapping[str, str]] = {
-        "complete_variables": "its draw (`init`) is each model's own, the student's and the teacher's `init`",
-        "fresh_variables": "its draw (`init`) is each model's own, the student's and the teacher's `init`",
-        "predict": "it scores through both models inside its own loss, and no run reads it as a model",
-        "final_states": "it scores through both models inside its own loss, and no run reads it as a model",
-        "output_table": "it scores through both models inside its own loss, and no run reads it as a model",
-        "predicts_by_head": "it scores through both models inside its own loss, and no run reads it as one",
-        "scored_units": "its loss mixes two models' terms, which credit no unit of the student's alone",
-        "task_settings": "its record is the student's own (`inference_record`), its task's settings among it",
-        "unfuse_head": "its loss scores the student through `predict` and a tiled full KL through "
-                       "`head_distillation`, neither taking a head's gradient in its forward: no rung of it "
-                       "moves a program"}
-    """The capabilities of the objective protocol its student or teacher states that it answers by no
-    delegation, each with the reason, every other one delegated or composed (row 17565)."""
 
     def __init__(
         self,
@@ -667,6 +653,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         self.ema = None if averaged is None else replace(
             averaged, select=lambda path, _avg=averaged: path[0] != TEACHER and _avg.follows(path))
         self.__dict__.pop("_projection_shapes", None)
+
+    def fresh_modules(self) -> tuple[str, ...]:
+        """The modules the student draws fresh beside its loaded base (`Objective.fresh_modules`), at the
+        paths its tree keeps here, beside the teacher's under `teacher`: a run trains them in the fresh
+        group its student would (`fresh_trained`), none of the teacher's or of the feature projections
+        among them."""
+        return self.student.fresh_modules()
 
     def data(self, tokenizer: Tokenizer | None = None) -> ObjectiveData:
         """The student's record and batch steps: the teacher scores the batch the student reads."""
