@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -35,7 +35,6 @@ from dew.nn.kernels import assembled, compiling, refusals
 from dew.nn.kernels.generation import device_target
 from dew.nn.kernels.options import compiler_options
 from dew.objectives.base import Objective
-from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.room import placeable, placed_beside
@@ -129,6 +128,16 @@ if TYPE_CHECKING:
     from dew.training.trainer import StepFn
 
 _log = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class PricedHead(Protocol):
+    """An objective that prices the one vocabulary head it tiles: a `HeadedObjective`, or one that trains
+    another's head as its own (`PPOObjective`, its actor's)."""
+
+    def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool, itemsize: int, *,
+                     product: jax.lax.PrecisionLike | None) -> int | None: ...
+
 
 def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: Layout,
                rollout: Rollout | None) -> str | None:
@@ -1719,7 +1728,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         took as it traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles
         no head, no step was lowered there, or its trace stated no one product (no table, two, or none
         observed)."""
-        if (not isinstance(self.objective, HeadedObjective) or candidate is None
+        if (not isinstance(self.objective, PricedHead) or candidate is None
                 or candidate.head_product is None):
             return None
         return functools.partial(self.objective.tiled_logits, product=candidate.head_product)

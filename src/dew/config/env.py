@@ -167,9 +167,9 @@ class EpisodesConfig:
     training (`act`), flown `steps` steps from fresh episodes of `env`, the run's own where None, each
     environment's first episode scored, logged as `<split>/return` and `<split>/steps`, and for each
     observation view in `reached` its mean at each first episode's last step (a race's gates `passed`),
-    `<split>/<view>`. A JAX `Env` is flown in one program; a `Simulator` from the host, and only one the
-    record names for the split: the run's own simulator holds the rollout's environments mid episode,
-    which a flight would move."""
+    `<split>/<view>`. A JAX `Env` is flown in one program, a `Simulator` from the host. The run's own
+    simulator holds the rollout's environments mid episode, so each validation puts it back where it stood
+    (`dew.rl.simulator.Rewindable`); one that cannot be is refused, and the record names another (`env`)."""
 
     steps: int
     env: EnvConfig | None = None

@@ -100,6 +100,12 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
                 ns_group=None, base=None, resumed=None)
             copy_bytes = search.gathered_copy(candidate)
             assert copy_bytes is not None and copy_bytes > 0, copy_bytes
+            # Its tiled head is priced as its actor's own, by the product the head took as the step traced.
+            product = jax.lax.Precision.HIGHEST
+            priced = search.tiled(dataclasses.replace(candidate, head_product=product))
+            assert priced is not None
+            assert priced((8, 32), (4, 32), False, 4) == ppo.actor.tiled_logits(
+                (8, 32), (4, 32), False, 4, product=product) is not None
 
         trainer_g._compiler.climb_to({"loop_gathered": True})
         assert trainer_g._compiler.stated_gathering(trainer_g._stepping(), state_g.variables) is True

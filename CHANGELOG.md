@@ -22,6 +22,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   landed later raised, and a waiter on its rollout never returned.
 - `FlowRollout` marks the samples of filler rows, as `NFTRollout` does, so the reward a step logs leaves them
   out. Only process 0 copies every sample of a pool home, each process its own rows of the walks.
+- A PPO run's fit plan prices its actor's vocabulary head tiled, as a GRPO run's does. It priced none.
 - Raw likelihoods a server or an episode reports keep the width they were computed at, fp64 for an fp64 model.
 - Requests that name their own `loop_passes` keep a paged server's steps as narrow as its busy rows.
 - verl rows keep which of a session's calls recorded their expert routing. A call that recorded none read back
