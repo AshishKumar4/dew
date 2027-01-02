@@ -984,6 +984,7 @@ def mode_inference_pipeline(args) -> dict:
         padded_one = images.prepare(prompts[:1], steps=3, key=5)
         # All ranks compile the slice of the global noise array. Only one supplies it.
         short = dataclasses.replace(prepared, noise=prepared.noise[:, :-1])
+        unlike = jax.random.key(5, impl="unsafe_rbg" if rank == 1 else "rbg")
         calls = {
             "prompts": lambda: images.prepare([] if rank == 1 else prompts, steps=3, key=5),
             "guidance": lambda: images(prompts, steps=3, key=5, guidance="invalid" if rank == 1 else 3.0),
@@ -992,6 +993,9 @@ def mode_inference_pipeline(args) -> dict:
             "prepared": lambda: images(short if rank == 1 else prepared, steps=3, key=5),
             "prepared_rows": lambda: images(dataclasses.replace(padded_one, rows=rank + 1), steps=3, key=5),
             "request_kind": lambda: images(prepared if rank == 1 else prompts, steps=3, key=5),
+            # Keys of the same words, which their implementations draw and fold apart.
+            "prepared_key": lambda: images.prepare(prompts, steps=3, key=unlike),
+            "called_key": lambda: images(prompts, steps=3, key=unlike),
             "budget": lambda: dataclasses.replace(text, max_new_tokens=None if rank == 1 else 4)(requests,
                                                                                                  key=5),
             # Alike requests, one on one rank and two on the other: a walk, and one mapped over two.

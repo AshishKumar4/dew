@@ -370,7 +370,7 @@ def test_a_task_of_no_conditions_prepares_as_many_samples_as_its_arrays_hold():
         return np.linspace(-1, 1, count * 6, dtype=np.float32).reshape(count, *shape)
 
     def noised(**arrays):
-        return np.asarray(task.prepare(conditions={}, key=0, **arrays).initial_state)
+        return np.asarray(task.prepare(conditions={}, key=0, **arrays).noise)
 
     np.testing.assert_array_equal(noised(initial=held(1)[0]), held(1))
     np.testing.assert_array_equal(noised(initial=held(4)), held(4))
@@ -383,9 +383,9 @@ def test_a_task_of_no_conditions_prepares_as_many_samples_as_its_arrays_hold():
 @attending("reference")
 def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_served_beside(tmp_path):
     """Two requests of one prompt and steps whose keys are of two PRNG implementations, or both RBG's, queued
-    together, each draw what their lone calls draw; one of more prompts than a pass holds is refused as it is
-    submitted, the queue served all the same; and a guide that is a weaker model alone walks prepared
-    conditions without an unconditional branch."""
+    together, each draw what their lone calls draw, where two of Philox's share one pass; one of more prompts
+    than a pass holds is refused as it is submitted, the queue served all the same; and a guide that is a
+    weaker model alone walks prepared conditions without an unconditional branch."""
     from dew.inference import ScoringServer
     from dew.inference.images import ImageRequest
     from dew.sampling import DDIM
@@ -404,16 +404,29 @@ def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_ser
         np.testing.assert_array_equal(future.result().host().images, alone)
     assert not np.array_equal(*(future.result().host().images for future in futures))
 
-    # An RBG's draws mapped over two keys are the first's alone, so a stochastic walk shows a pass of both.
+    # An RBG's draws mapped over two keys are the first's alone. Over one noise, the draws between a
+    # stochastic walk's first step and its last, which draws none, are what parts two requests.
     solver = DDIM(eta=1.0)
-    stochastic = ScoringServer.from_task(*pipe.scoring(images=2, solver=solver))
+    stochastic = ScoringServer.from_task(*pipe.scoring(images=2, solver=solver, steps=4))
+
+    def asked(keys):
+        return [stochastic.submit(ImageRequest("a bird", key, prepare_key=1)) for key in keys]
+
     pair = [jax.random.key(seed, impl="rbg") for seed in (5, 6)]
-    for ordered in (pair, pair[::-1]):
-        futures = [stochastic.submit(ImageRequest("a bird", key, steps=2)) for key in ordered]
+    noised = pipe.prepare(["a bird"], key=1, steps=4)
+    walked = [pipe(noised, key=key, steps=4, solver=solver).host().images for key in pair]
+    assert not np.array_equal(*walked)
+    for order in ([0, 1], [1, 0]):
+        futures = asked(pair[index] for index in order)
         stochastic.run()
-        for key, future in zip(ordered, futures, strict=True):
-            np.testing.assert_array_equal(future.result().host().images,
-                                          pipe(["a bird"], key=key, steps=2, solver=solver).host().images)
+        for index, future in zip(order, futures, strict=True):
+            np.testing.assert_array_equal(future.result().host().images, walked[index])
+
+    # Another implementation's draws map over its keys, so two requests of one share a pass, each its own.
+    futures = asked(jax.random.key(seed, impl="philox4x32") for seed in (5, 6))
+    stochastic.step()
+    assert all(future.done() for future in futures)
+    assert not np.array_equal(*(future.result().host().images for future in futures))
 
     prepared = dataclasses.replace(pipe.prepare(["a bird"], key=1, steps=2), unconditional=None)
     guided = dataclasses.replace(pipe, variables={**pipe.variables, "guide": {
