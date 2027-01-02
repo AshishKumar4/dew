@@ -16,6 +16,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - An image server refuses a request of more prompts than a pass holds (`TextToImage.scoring(images=...)`) as it
   is submitted, and serves a request whose key is an RBG's in a pass of its own, since its draws mapped over
   several keys are the first's alone.
+- A Philox or threefry4x32 key draws wherever a typed key does. With the compilation cache on, the program it
+  was handed to raised `KeyError`.
 - `Autoguidance` and `prepare(conditions={})` need no unconditional branch. The latter prepares as many samples
   as its arrays hold, one for one sample's shape.
 - `fallback="torchax"` refuses a config that names a class in another repository before it builds any class.
