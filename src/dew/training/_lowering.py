@@ -27,6 +27,7 @@ import io
 import json
 import logging
 import math
+import weakref
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -34,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 import jax
+from jax.sharding import Mesh
 
 from dew._coordination import agreed, agreed_outcome, agreed_same
 from dew._files import Entries, local_directory, swapped
@@ -178,6 +180,18 @@ class LaunchedStep(NamedTuple):
 
     routes: tuple[Route, ...]
     launches: tuple[tuple[ProgramRole, Produced[tuple[Launched, ...] | None]], ...]
+    programs: tuple[tuple[ProgramRole, weakref.ref[jax.stages.Compiled]], ...] = ()
+    """The programs themselves, which the run may release meanwhile."""
+
+    def exchanges(self, mesh: Mesh) -> JSON:
+        """What one call of each of its programs exchanges between the devices of `mesh`, by its role
+        (`Exchanged.record`), as its plan prices them (`repricing.program_exchanges`); None for one released
+        or whose compile states none of it."""
+        from dew.training.repricing import program_exchanges
+
+        read = {role: None if (program := held()) is None else program_exchanges(program, mesh)
+                for role, held in self.programs}
+        return {role: None if found is None else found.record() for role, found in read.items()}
 
     def report(self) -> KernelReport | None:
         """Its `KernelReport` over every role's launches (`launched_report`), each waited for; None where a
@@ -195,7 +209,8 @@ def launched_step(planned: Planned | None, executable: jax.stages.Compiled) -> L
     routes = () if planned is None else planned.candidate.kernels.routes
     programs: tuple[tuple[ProgramRole, jax.stages.Compiled], ...] = (
         (("step", executable),) if planned is None else planned.inventory())
-    launched = LaunchedStep(routes, tuple((role, launching(each)) for role, each in programs))
+    launched = LaunchedStep(routes, tuple((role, launching(each)) for role, each in programs),
+                            tuple((role, weakref.ref(each)) for role, each in programs))
     for role, launches in launched.launches:
         launches.add_done_callback(functools.partial(_logged, routes, role))
     return launched

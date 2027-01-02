@@ -257,10 +257,12 @@ class ReadTimed:
 class ProfileTraced:
     """The directory a fit's profile window (`dew.training.ProfileWindow`) wrote and the steps it traced, and
     the step its last step ran, by the signature it was compiled for (`StepCompiled.signature`), compiled
-    for it or earlier."""
+    for it or earlier. Of a window that exported its reports over several devices, `exchanges` is what that
+    step's programs exchange, as its plan reads them (`dew.training._lowering.LaunchedStep.exchanges`)."""
     directory: str
     steps: int
     signature: str | None = None
+    exchanges: JSON = None
 
 
 @dataclasses.dataclass(frozen=True)

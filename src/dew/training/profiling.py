@@ -11,11 +11,12 @@ import functools
 import gzip
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dew._coordination import agreed, agreed_count, from_every_process
+from dew._records import JSON, listed, number, record
 from dew.telemetry import profile as telemetry_profile
 from dew.telemetry.instrumentation import BOUND_MARKS, logged_utilization
 from dew.telemetry.records import ProfileTraced, Record, StepCompiled, StepLaunched, reported_number
@@ -250,17 +251,18 @@ def _exported_under(profiler: "Profiler", run: "FitRun") -> None:
 
 def reported_window(report: Callable[[Record, int], None], note: Callable[[str], None],
                     profiled: tuple[int, int, str, str | None] | None,
-                    error: BaseException | None, unexported: str | None = None) -> BaseException | None:
+                    error: BaseException | None, unexported: str | None = None, *,
+                    exchanges: Callable[[], JSON] = lambda: None) -> BaseException | None:
     """Report a fit's window that stopped, `profiled` its steps traced, the step it stopped at and the
     directory its capture is in, once every rank's export is written and the pool agreed the run's
-    outcome (`dew.training._written.reported_outcome`), whatever that outcome: its record (`report`) and
-    its note on process zero (`note`). Returns the run's `error`, or a failed report as the error of a run
-    that had none, noted on one that had."""
+    outcome (`dew.training._written.reported_outcome`), whatever that outcome: its record
+    (`report`, with what its step's `exchanges` reads) and its note on process zero (`note`). Returns the
+    run's `error`, or a failed report as the error of a run that had none, noted on one that had."""
     if profiled is None:
         return error
     traced, step, directory, program = profiled
     try:
-        report(ProfileTraced(directory, traced, program), step)
+        report(ProfileTraced(directory, traced, program, exchanges()), step)
         wrote = (f"Wrote profile for {traced} steps to {directory}" if unexported is None else
                  f"Captured {traced} steps to {directory}, not exported whole: {unexported}")
         agreed("profile announcement", lambda: note(wrote))
@@ -269,6 +271,21 @@ def reported_window(report: Callable[[Record, int], None], note: Callable[[str],
             return failure
         error.add_note(f"Reporting the profile window failed: {failure!r}")
     return error
+
+
+def _scheduled(held: JSON) -> str:
+    """One program's exchanges (`Exchanged.record`) as the report's line says them."""
+    if held is None:
+        return "unread: its compile states no schedule"
+
+    def said(entry: Mapping[str, JSON]) -> str:
+        if entry["runs"] is None:
+            return f"{entry['kind']}, an unstated number of times"
+        whole, beside = (number(entry[name], name) / 1e6 for name in ("bytes", "overlappable"))
+        return f"{entry['runs']} {entry['kind']}, {whole:.1f} MB, {beside:.1f} MB of it beside compute"
+
+    entries = listed(held, "exchanges", read=record, what="a list of collectives")
+    return "; ".join(map(said, entries)) or "none"
 
 
 def traced_steps(capture: Path) -> tuple[int, ...]:
@@ -360,6 +377,10 @@ class ProfileReport:
     """Device time covered by transfers to or from host memory, counting concurrent copies once."""
     exposed_host_copy_ms: float | None = None
     """The part of `compute_ms` spent only on host copies, with no other kernel or collective running."""
+    exchanges: JSON = None
+    """What one call of each of the step's programs exchanges between its devices, by its role, as its compile
+    schedules them (`ProfileTraced.exchanges`): beside `exposed_communication_ms`, which the trace measured,
+    the collectives the schedule leaves compute to hide. None over one device."""
 
     @classmethod
     def read(cls, directory: Path, name: str, window: Path, *, warmup: int, steps: int) -> "ProfileReport":
@@ -385,7 +406,8 @@ class ProfileReport:
         # The program the window ran: the one its last step ran, by its batch signature's digest
         # (`ProfileTraced.signature`), compiled then or earlier, a signature read again after another's
         # reusing its program (row 6822).
-        program = next((entry.get("signature") for entry in reversed(journal.records(ProfileTraced))), None)
+        window_record = next(reversed(journal.records(ProfileTraced)), {})
+        program = window_record.get("signature")
         ran = [entry for entry in compiled if program is not None and entry.get("signature") == program]
         plan = ran[-1].get("plan") if ran else None
         # What it launched where the run's end recorded it (`StepLaunched`), else its plan's candidates.
@@ -413,7 +435,7 @@ class ProfileReport:
                      host_idle_ms=figures["host_idle_ms"],
                      flops=logged.get("train/flops"), mfu=logged.get("train/mfu"),
                      hfu=hfu, tokens_per_s=logged.get("train/tokens_per_s"), device=device, kernels=kernels,
-                     hfu_bound=hfu_bound)
+                     hfu_bound=hfu_bound, exchanges=window_record.get("exchanges"))
         return dataclasses.replace(report, losses=report.step_losses())
 
     def step_losses(self) -> tuple[tuple[str, float], ...]:
@@ -473,6 +495,8 @@ class ProfileReport:
             lines.append(f"  work          {self.flops / 1e12:10.4f} TFLOP a step{rated}")
         if self.tokens_per_s is not None:
             lines.append(f"  tokens        {self.tokens_per_s:10.1f} real tokens a second")
+        lines += [f"  collectives   {role}: {_scheduled(held)}" for role, held in
+                  record(self.exchanges or {}, "exchanges").items()]
         lines.append("  checkpoints, validation and logging: none inside the window")
         if self.kernels is not None:
             lines.append(f"  {kernel_summary(self.kernels)}")

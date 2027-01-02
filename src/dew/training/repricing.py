@@ -147,7 +147,7 @@ def floor(executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: 
     here); None where its count, its exchanges or `target`'s rates are unread."""
     peak, rate = _fastest(executable, target), target.memory_rate
     counted = counting(executable).result()
-    read = _exchanged(executable, mesh)
+    read = program_exchanges(executable, mesh)
     if not peak or not rate or counted is None or read is None:
         return None
     phases: dict[str, list[tuple[WeightGather, tuple[str, ...]]]] = {}
@@ -175,7 +175,7 @@ def _fastest(executable: jax.stages.Compiled, target: GpuTarget) -> float | None
     return max(peaks[each.arithmetic] for each in launched if each.arithmetic is not None)
 
 
-def _exchanged(executable: jax.stages.Compiled, mesh: Mesh) -> Exchanged | None:
+def program_exchanges(executable: jax.stages.Compiled, mesh: Mesh) -> Exchanged | None:
     """What a call of `executable` over `mesh` exchanges (`exchanged`): nothing over one device, whose
     program runs no collective, its module unread (row 21328: a Rime compile, which holds no module, was
     priced as none and its search repriced nothing)."""
@@ -284,13 +284,13 @@ def staged(programs: Sequence[tuple[jax.stages.Compiled, float]], target: GpuTar
            ) -> Staged | None:
     """The update of a step over `mesh` whose loader batch calls `programs` so (`update_seconds`), the
     first its microbatch's, as their compiles state it (`Staged`), what each program exchanges
-    (`_exchanged`) at the calls a batch makes of it, read as a microbatch's share (the microbatch's own
+    (`program_exchanges`) at the calls a batch makes of it, read as a microbatch's share (the microbatch's own
     calls a batch, its split, the unit its update is priced in, `Updated`): a prepare's once a batch, a
     commit's once an update (row 21446: a commit's folds of its handed copies' partial sums, a reduce-scatter
     and an all-reduce, were priced as none); None where a program's count or what it exchanges is unread,
     or its device states no memory rate."""
     seconds = update_seconds(programs, target)
-    reads = [(_exchanged(program, mesh), calls) for program, calls in programs]
+    reads = [(program_exchanges(program, mesh), calls) for program, calls in programs]
     if seconds is None or not target.memory_rate:
         return None
     split = programs[0][1]

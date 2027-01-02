@@ -31,6 +31,7 @@ import numpy as np
 
 from dew._coordination import Produced, begun_behind
 from dew._interrupts import interrupts_held
+from dew._records import JSON
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,
@@ -1987,7 +1988,7 @@ class WeightGather(NamedTuple):
     makes of it (its loops' trips, as stated or counted; a loop bounded by its counter beside another
     predicate, or a conditional's branch, at fewest none; a loop whose trips are unread at most infinitely
     many), whether the launches its schedule places between its start and completion may hide it
-    (`collective_overlap`: an asynchronous gather with a launch between; neither one run as one op nor one
+    (`_beside_launches`: an asynchronous gather with a launch between; neither one run as one op nor one
     completed as it starts), and its device groups (`hlo.collective_groups`, every device where it states
     none)."""
 
@@ -2029,6 +2030,27 @@ class Exchanged(NamedTuple):
     others: list[Exchange]
     unweighed: list[WeightGather]
 
+    @property
+    def every(self) -> list[WeightGather | Exchange]:
+        """Each of them, whatever it carries."""
+        return [*self.gathers, *self.unweighed, *self.others]
+
+    def record(self) -> list[dict[str, JSON]]:
+        """Each kind of collective a call runs, by kind, as a run records it: its `runs`, the `bytes` of their
+        results a device holds, and of those the `overlappable` ones, whose schedule places a launch between
+        their start and completion. The schedule's opportunity: a trace alone measures what ran beside what.
+        None where the program states no count of runs (a conditional's, an unread loop's, Rime's plan's)."""
+        def entry(kind: str, held: list[WeightGather | Exchange]) -> dict[str, JSON]:
+            if any(fewest != most for fewest, most in (each.runs for each in held)):
+                return {"kind": kind, "runs": None, "bytes": None, "overlappable": None}
+            moved = [(each.runs[0] * each.bytes, each.hidden) for each in held]
+            return {"kind": kind, "runs": int(sum(each.runs[0] for each in held)),
+                    "bytes": int(sum(size for size, _ in moved)),
+                    "overlappable": int(sum(size for size, hidden in moved if hidden))}
+
+        kinds = sorted({each.kind for each in self.every})
+        return [entry(kind, [each for each in self.every if each.kind == kind]) for kind in kinds]
+
 
 def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
                      ) -> list[WeightGather] | None:
@@ -2045,7 +2067,7 @@ def exchanged(source: str | Iterable[str] | jax.stages.Compiled, weights: Origin
     call's, a generic async op's, a conditional's branches (each bound to its own operand) and a loop's
     body, whose parameter's elements the loop carries unchanged hold what its operand's do (`_looped`), each
     collective of a body run as many times as its loops' trips (`_call_counts`, `_bounded_calls`), each
-    hidden where its schedule starts it apart from its completion with a launch between (`_in_flight`):
+    hidden where its schedule starts it apart from its completion with a launch between (`_beside_launches`):
     the module read and its instructions walked once for all. A Rime compile, which holds no module, its
     plan's (`_rime_exchanged`). None for a module of no entry computation."""
     if isinstance(source, jax.stages.Compiled) and hlo.rime_compiled(source):
@@ -2057,8 +2079,7 @@ def exchanged(source: str | Iterable[str] | jax.stages.Compiled, weights: Origin
     computations, entry = _described(module, instructions)
     if entry is None:
         return None
-    hidden = {(each.computation, each.name) for each in _in_flight(instructions, hlo.scheduled(module))
-              if each.asynchronous and each.launches}
+    hidden = _beside_launches(instructions, hlo.scheduled(module))
     found: list[WeightGather] = []
     unweighed: list[WeightGather] = []
     others: list[Exchange] = []
@@ -2181,25 +2202,6 @@ def _looped(computations: Mapping[str, _Computation], caller: _Computation, loop
     return lambda number, element: element is not None and kept(element) and entering(number, element)
 
 
-class Overlap(NamedTuple):
-    """A collective and the launches scheduled between its start and completion in one computation.
-    The schedule shows opportunities for overlap. A device trace measures what actually overlaps."""
-
-    kind: str
-    computation: str
-    name: str
-    traced: frozenset[Traced]
-    bytes: int
-    asynchronous: bool
-    kernels: int
-    work: float | None
-    buffers: tuple[int, ...] = ()
-
-    @property
-    def overlapped(self) -> bool:
-        return self.kernels > 0
-
-
 _UNLAUNCHED = frozenset({"parameter", "constant", "get-tuple-element", "tuple", "bitcast", "after-all",
                          "partition-id", "replica-id", "opt-barrier"})
 
@@ -2210,64 +2212,23 @@ def _launches(op: str) -> bool:
     return op not in _UNLAUNCHED and collective(op) is None and not op.endswith(("-start", "-done"))
 
 
-class _InFlight(NamedTuple):
-    """A collective a module's schedule runs (`_in_flight`): its computation, its name, its kind
-    (`trace.COLLECTIVES`), whether it runs as a start and a completion, the name of the instruction holding
-    its result (a generic async pair's wrapped root, a native pair's completion, one op's itself) and the
-    launches its schedule places between its start and its completion (`_launches`), none for one op."""
-
-    computation: str
-    name: str
-    kind: str
-    asynchronous: bool
-    held: str
-    launches: list[str]
-
-
-def _in_flight(instructions: Sequence[hlo.Instruction], schedule: Mapping[str, Sequence[str]]
-               ) -> Iterator[_InFlight]:
-    """Each collective a module's `schedule` runs (`hlo.scheduled`) outside a generic async op's wrapped
-    computation (`_InFlight`), read from its `instructions` (`hlo.instructions`), each op as it runs
-    (`_opcodes`: a generic async op's its wrapped op's)."""
+def _beside_launches(instructions: Sequence[hlo.Instruction], schedule: Mapping[str, Sequence[str]]
+                     ) -> set[tuple[str, str]]:
+    """The collectives, by computation and name, that a module's `schedule` (`hlo.scheduled`) starts apart
+    from their completion with a launch between (`_launches`), read from its `instructions`, each op as it
+    runs (`_opcodes`: a generic async op's its wrapped op's)."""
     from dew.telemetry.benchmark import _opcodes
 
     ops = _opcodes(instructions)
     operands = {op.name: op.operands for op in instructions}
-    roots = {op.computation: op.name for op in instructions if op.root}
-    wrapped = {op.name: roots[body] for op in instructions if op.opcode == "async-start"
-               for body in op.called}
+    found = set()
     for computation, order in schedule.items():
-        if roots.get(computation) in wrapped.values():
-            continue
         ends = {operand: index for index, name in enumerate(order) if ops[name].endswith("-done")
                 for operand in operands[name]}
-        for index, name in enumerate(order):
-            op = ops[name]
-            kind = collective(op)
-            if kind is None or op.endswith("-done"):
-                continue
-            end = ends.get(name, index)
-            yield _InFlight(computation, name, kind, op.endswith("-start"), wrapped.get(name, order[end]),
-                            [other for other in order[index + 1:end] if _launches(ops[other])])
-
-
-def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tuple[Overlap, ...]:
-    """Read the scheduled collectives of an executable once each (`_in_flight`). The called root of a
-    generic async pair identifies its operation and result buffers. Native pairs report sizes at
-    completion."""
-    parsed = hlo_module(source)
-    if parsed is None:
-        return ()
-    module = hlo.walk(parsed)
-    described = hlo_instructions(module)
-    found = []
-    for each in _in_flight(list(hlo.instructions(module)), hlo.scheduled(module)):
-        work = [described[other].flops for other in each.launches]
-        completed = described[each.held]
-        found.append(Overlap(each.kind, each.computation, each.name,
-                             described[each.name].traced | completed.traced, sum(completed.buffers),
-                             each.asynchronous, len(work), _summed(work), completed.buffers))
-    return tuple(found)
+        found |= {(computation, name) for index, name in enumerate(order)
+                  if ops[name].endswith("-start") and collective(ops[name]) is not None
+                  and any(_launches(ops[other]) for other in order[index + 1:ends.get(name, index)])}
+    return found
 
 
 RIME_FLOPS = ("hardware_flops", "bounded_flops", "unsized_launches")

@@ -125,7 +125,8 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monk
 @pytest.mark.parametrize("length", [{"epochs": 1}, {"steps": 3, "max_tokens": 1}])
 def test_a_run_of_any_length_is_profiled_over_the_profiles_own_steps(tmp_path, length):
     """`RunConfig.profile` runs its warmup and captured steps whatever the run's own length is stated in: its
-    epochs, or its steps capped at tokens one step would pass."""
+    epochs, or its steps capped at tokens one step would pass. Over several devices its report says what the
+    step's compile exchanges between them, as the planner prices it."""
     from run_kinds import decision
 
     from dew.config import TrainerConfig
@@ -136,6 +137,9 @@ def test_a_run_of_any_length_is_profiled_over_the_profiles_own_steps(tmp_path, l
     report = run.profile(steps=1, warmup=2, directory=str(tmp_path / "profile"))
     assert report is not None and report.step_ms > 0
     assert (report.warmup, report.steps) == (2, 1) and not (tmp_path / "runs").exists()
+    assert isinstance(report.exchanges, dict) and report.text()
+    reduced = {entry["kind"]: entry for entry in report.exchanges["step"]}["all-reduce"]
+    assert reduced["runs"] > 0 and 0 <= reduced["overlappable"] <= reduced["bytes"] > 0
 
 
 def test_a_profiled_runs_cleanup_removes_its_raw_traces_whole_and_chunked(tmp_path):
