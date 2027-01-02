@@ -22,7 +22,7 @@ import jax
 import optax
 
 from dew.distributed.held_rows import HeldRows
-from dew.nn.host_memory import global_norm, held, lying, on_host
+from dew.nn.host_memory import global_norm, held, held_norm, lying, on_host
 from dew.optim import _widened
 
 type Update = Callable[..., tuple]
@@ -70,10 +70,13 @@ def split(update: Update, gradient, state, params, extras: tuple, *, widening: b
     host apart from the leaves on the device, and its updates and new state those of the two calls merged:
     each subtree laid out as `params` takes each call's own leaves, any other node the device's call's. An
     optimizer that clips by Dew's clip first (`widening`, `dew.optim.widens`) clips both by the norm of the
-    whole gradient widened as that clip reads it, held for them (`held`)."""
+    whole gradient widened as that clip reads it, held for them (`held`): the step's own where it holds
+    that, else taken here."""
     kept = hosted(params)
     apart = tuple(not keep for keep in kept)
-    norm = global_norm(jax.tree.map(lying(_widened), gradient, params)) if widening else None
+    norm = held_norm() if widening else None
+    if widening and norm is None:
+        norm = global_norm(jax.tree.map(lying(_widened), gradient, params))
 
     def called(trees: tuple, extras: tuple, norm: jax.Array | None) -> tuple:
         # `update` of the leaves `trees` (gradient, state, parameters) view, clipped by `norm` where held.

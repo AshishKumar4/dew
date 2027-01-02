@@ -610,6 +610,22 @@ def asked(source: Source, keys: Iterable[str]) -> Mapping[str, object]:
 
 
 @runtime_checkable
+class CountsField(Protocol):
+    """A source that names the token field the valid targets it states count."""
+
+    @property
+    def counted(self) -> str | None: ...
+
+
+def counted_field(source: Source) -> str | None:
+    """The token field whose next tokens `source`'s stated valid targets count: the one it or the store under
+    its views names (`CountsField`), else "text"."""
+    if isinstance(source, CountsField):
+        return source.counted
+    return counted_field(source.source) if isinstance(source, View) else "text"
+
+
+@runtime_checkable
 class PositionedShards(Protocol):
     """A store whose stream can number its rows as its indexed read does, in shards of other bounds than
     its own (a text store's offset index, `dew.data.sources.Files.positioned_manifest`)."""

@@ -57,8 +57,6 @@ from dew.checkpoints._planes import (
     on_host_memory,
     open_validated_plane_stores,
     place_plane_slice,
-    plane_names_for,
-    plane_store_prefix,
     read_json_manifest,
     read_plane_slice,
     write_plane_arrays,
@@ -556,19 +554,9 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
             futures.append(future.CommitFutureAwaitingContractedSignals(
                 plane_commit, name="serialize_plane_arrays"))
         if recording:
-            manifest_entries = [
-                (entry.param, {
-                    "format": "zipnn_v1",
-                    "prefix": plane_store_prefix(entry.param.name),
-                    "dtype": entry.dtype.name,
-                    "shape": list(entry.shape),
-                    "chunks": list(entry.shard_shape),
-                    "planes": list(plane_names_for(entry.dtype)),
-                    "compressed": {k: bool(v) for k, v in entry.compress_map.items()},
-                }) for entry in plane_entries
-            ]
             futures.append(future.CommitFutureAwaitingContractedSignals(
-                write_planes_manifest(manifest_entries), name="serialize_planes_manifest"))
+                write_planes_manifest([(entry.param, entry.descriptor()) for entry in plane_entries]),
+                name="serialize_planes_manifest"))
         return futures
 
     async def metadata(self, infos):

@@ -495,7 +495,7 @@ class StepSizes:
             widths.update(width for width in padded_counts(limit, limit) if width >= minimum)
         return sorted(widths)
 
-    def _least(self, needed: Held, compiled: Iterable[Iterable[Sequence[int]]]) -> Held:
+    def _least(self, needed: Held, compiled: Iterable[Iterable[tuple[int, int, int, bool]]]) -> Held:
         """What a step reads and runs: what its rows take, `needed`, where every process has `compiled` that
         step or its steps are `repeatable`, else the least one compiled that holds it, the `whole` one last,
         whose compile chose the layout or stated the step's workspace (`Programs.terms`) before any ran: a row

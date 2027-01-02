@@ -4,7 +4,7 @@ records."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Literal
 
 import grain.python as grain
@@ -49,8 +49,11 @@ class ValidTargets:
     measured: bool = True
 
     def __call__(self, element: Batch) -> int:
-        """The record's targets the loss scores, by the LM objective's own rule (`scored_targets`)."""
-        if self.measured and "_dew_valid_targets" in element:
+        """The record's targets the loss scores, by the LM objective's own rule (`scored_targets`): those it
+        carries where they were counted from `field`, or from one a step took away and named nothing for."""
+        counted = counted_from(element)
+        own = counted == self.field or self.field not in element or (counted and counted not in element)
+        if self.measured and "_dew_valid_targets" in element and own:
             return int(element["_dew_valid_targets"])
         from dew.layout import scored_targets
 
@@ -61,6 +64,11 @@ class ValidTargets:
                                   None if segments is None else np.asarray(segments)[None],
                                   roles=roles, role=self.role,
                                   blocks=None if blocks is None else np.asarray(blocks)[None]).sum())
+
+
+def weighed_field(tokens: Callable[[Batch], int]) -> str | None:
+    """The token field a mixture weighs its members by (`Mixture.tokens`); None for another kind of count."""
+    return tokens.field if isinstance(tokens, ValidTargets) else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,6 +112,18 @@ from (`recounted`)."""
 
 def _bound(row: Batch) -> tuple[str, ...]:
     return tuple(row.get(_BOUND, _COUNTED))
+
+
+def counted_from(row: Batch) -> str:
+    """The token field a row's carried targets were counted from, as the row names it now; empty where a
+    projection dropped it (`rebound`)."""
+    return _bound(row)[0]
+
+
+def count_of(targets: int, field: str) -> Batch:
+    """What a row carries of its every target of the token `field`, `targets` of them."""
+    bound = {} if field == "text" else {_BOUND: tuple(name.replace("text", field, 1) for name in _COUNTED)}
+    return {"_dew_valid_targets": targets, **bound}
 
 
 def rebound(element: Batch, kept: Collection[str], renamed: Mapping[str, str]) -> Batch:

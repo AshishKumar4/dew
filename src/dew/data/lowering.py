@@ -172,6 +172,7 @@ from dew.data.pipeline import (
     member_record,
     members_held,
     namespaced,
+    run_step,
 )
 from dew.data.plan import DRAW_RULES, PASSES, STREAM_PASSES, Manifest
 from dew.data.readers import WorkerMirrors
@@ -296,7 +297,7 @@ def _outputs(
     where the read knows it (row 4117).
     """
     try:
-        return _made(stage, position, value, rng, counts=counts)
+        return run_step(_made, stage, position, value, rng, counts=counts)
     except Exception as error:
         at = position if position is not None else _position(value)
         error.add_note(f"in data step {_identity(stage).name}"
@@ -2490,7 +2491,7 @@ class _Batched:
         if any(EXAMPLES_CONSUMED in row for row in payload):
             # A row a run bounded in examples reads without a count of its own consumes none.
             payload = [{EXAMPLES_CONSUMED: np.uint64(0), **row} for row in payload]
-        batch = (stacked(payload, self.batch_fn) if self.batch_fn is not None
+        batch = (run_step(stacked, payload, self.batch_fn) if self.batch_fn is not None
                  else stacked(payload, functools.partial(record_batch, shared=self.shared)))
         if not any(DRAWN in row for row in rows):
             return batch

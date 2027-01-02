@@ -13,6 +13,7 @@ backend is imported when the first value is logged into it.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import hashlib
@@ -534,28 +535,15 @@ def _(value: TextSamples, prefix: Path) -> list[Path]:
     return [path]
 
 
-@write_artifact.register
-def _(value: Representations, prefix: Path) -> list[Path]:
-    return _arrays(prefix, features=value.features, labels=value.labels)
-
-
-@write_artifact.register
-def _(value: TokenScores, prefix: Path) -> list[Path]:
-    return _arrays(prefix, losses=value.losses, weights=value.weights)
-
-
-def _arrays(prefix: Path, **arrays) -> list[Path]:
-    """`arrays`, brought home, saved together under `prefix` as one .npz preview."""
+@write_artifact.register(Representations)
+@write_artifact.register(TokenScores)
+@write_artifact.register(Decisions)
+def _(value: Representations | TokenScores | Decisions, prefix: Path) -> list[Path]:
+    """Every array the artifact holds, brought home and saved together under `prefix` as one .npz preview."""
     path = _named(prefix, '.npz')
-    np.savez(path, allow_pickle=False, **{name: _home(array) for name, array in arrays.items()})
+    np.savez(path, allow_pickle=False, **{field.name: _home(array) for field in dataclasses.fields(value)
+                                          if (array := getattr(value, field.name)) is not None})
     return [path]
-
-
-@write_artifact.register
-def _(value: Decisions, prefix: Path) -> list[Path]:
-    classes = {} if value.classes is None else {"classes": value.classes}
-    return _arrays(prefix, probabilities=value.probabilities, options=value.options, labels=value.labels,
-                   targets=value.targets, ordinal=value.ordinal, scored=value.scored, **classes)
 
 
 def mlflow_name(name: str) -> str:
@@ -596,6 +584,7 @@ class MLflowTracker(_OwnedTracker):
         self._status = 'FINISHED'
         # Each name MLflow holds, by the name logged under it (`mlflow_name`).
         self._names: dict[str, str] = {}
+        self._reported: collections.Counter[str] = collections.Counter()
 
     @property
     def run(self) -> tuple[MlflowClient, str]:
@@ -631,17 +620,26 @@ class MLflowTracker(_OwnedTracker):
             raise ValueError(f"metrics {owner!r} and {name!r} both reach MLflow as {held!r}; rename one")
         return held
 
+    def _place(self, name: str) -> str:
+        """Where the run keeps what it reports as `name`, numbered past the first, which a step's second
+        split or a second fit's record would replace."""
+        earlier = self._reported[name]
+        self._reported[name] += 1
+        return f'{name}-{earlier}' if earlier else name
+
     def artifact(self, value: Reported, step: int) -> None:
         client, run = self.run
         if isinstance(value, RECORD_TYPES):
             client.log_dict(run, {'step': step, 'value': tracker_json(value)},
-                            f'records/{type(value).__name__}-{step}.json')
+                            f"{self._place(f'records/{type(value).__name__}-{step}')}.json")
             if isinstance(value, FitEnded):
                 self._status = value.terminal_status
             return
         with tempfile.TemporaryDirectory() as directory:
-            for path in write_artifact(value, Path(directory) / f'preview-{step}'):
-                client.log_artifact(run, str(path), f'previews/step-{step}')
+            paths = write_artifact(value, Path(directory) / f'preview-{step}')
+            place = self._place(f'previews/step-{step}')
+            for path in paths:
+                client.log_artifact(run, str(path), place)
 
     def close(self) -> None:
         if self._closed:

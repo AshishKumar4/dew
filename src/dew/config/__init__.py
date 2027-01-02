@@ -1833,8 +1833,8 @@ class RunConfig:
             def publish_checkpoint() -> None:
                 """Upload the checkpoint the run ended on, where a tracker takes one."""
                 if trainer.wandb is not None and trainer.wandb.publish and wandb_tracker is not None:
-                    # fit wrote the step it ended on, so that checkpoint is the run's.
-                    dew.io.publish(checkpoints.path(int(state.step)), _artifact_name(name),
+                    # `state` holds the best model's step where the trainer restored it.
+                    dew.io.publish(checkpoints.path(max(checkpoints.committed())), _artifact_name(name),
                                    tracker=wandb_tracker)
 
             agreed("checkpoint publishing", publish_checkpoint)

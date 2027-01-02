@@ -655,16 +655,13 @@ class Files(Dataset):
         if read != "indexed" or self.kind == "files":
             return True
         if self.kind == "array_record":
-            if self.committed is not None:
+            # A lone shard's count is read off the mirrored copy its records are (`ArrayRecords.reader`);
+            # several need theirs stated, or opened where they lie: a local path, a GCS URL or a copy on
+            # this host checked against its producer's declaration (`Declared.leased`; row 9052).
+            if self.committed is not None or len(self.paths) == 1:
                 return True
-            for url in self.paths:
-                fs, _ = Store(url, self.storage_options).resolve()
-                # ArrayRecord's own reader opens a local path or a GCS URL, and a shard its producer
-                # declared from a checked copy on this host (`ArrayRecords.reader`, `Declared.leased`;
-                # row 9052).
-                if not (local(fs) or on_gcs(fs) or url in self.declared):
-                    return False
-            return True
+            return all(url in self.declared or local(fs) or on_gcs(fs) for url in self.paths
+                       for fs, _ in (Store(url, self.storage_options).resolve(),))
         if self.where is not None:
             return False
         if self.kind in ("arrow", "parquet"):
@@ -726,8 +723,17 @@ class Files(Dataset):
         return url.rsplit(".", 1)[0] + ".index.npy"
 
     def can_provision(self, read: Read) -> bool:
-        return (read == "indexed" and self.where is None
+        able = (read == "indexed" and self.where is None
                 and self.kind in ("array_record", "jsonl", "text", "csv"))
+        return able and (self.kind in ("jsonl", "text", "csv") or self._directory() is not None)
+
+    def _directory(self) -> str | None:
+        """The directory its URL names, as its filesystem does, which a manifest is written in; None for a
+        glob, a list of files or one file."""
+        if not isinstance(self.url, str) or any(mark in self.url for mark in "*?["):
+            return None
+        fs, directory = Store(self.url, self.storage_options).resolve()
+        return directory if fs.isdir(directory) else None
 
     def preparation_bytes(self) -> int:
         """The files' bytes, which an offset index or an ArrayRecord's count reads whole."""
@@ -757,12 +763,10 @@ class Files(Dataset):
     def _provision_arrayrecord(self) -> Files:
         from .records import ArrayRecords
 
-        if not isinstance(self.url, str) or any(mark in self.url for mark in "*?["):
+        directory = self._directory()
+        if directory is None:
             raise ValueError("ArrayRecord provisioning needs one directory URL")
-        root = Store(self.url, self.storage_options)
-        fs, directory = root.resolve()
-        if not fs.isdir(directory):
-            raise ValueError("ArrayRecord provisioning needs its containing directory URL")
+        root = Store(str(self.url), self.storage_options)
         files = []
         for url in self.paths:
             filesystem, path = Store(url, self.storage_options).resolve()

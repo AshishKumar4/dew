@@ -79,26 +79,23 @@ def user_module(path: Path) -> types.ModuleType:
 def chain_of(named: str, branch: Literal["train", "validation"], trust: tuple[str, ...] = ()):
     """The chain `named` names as a `dew.data.compile` pipeline: a Python file's `data`, or with
     `branch="validation"` its `validation` (each a chain, or a function returning one); a chain's
-    record (a local `.json` file `dew.data.records` reads, importing what `trust` names); or a store's URL
-    (`dew.data.sources.source`), a remote one whatever its suffix (an `s3://` JSON file is records the
-    store reads, not a chain's record on this disk). Raises ValueError for a file that holds no such chain,
-    or a store asked for its validation."""
+    record (a local `.json` file `dew.data.records` reads, importing what `trust` names); or a store's path or
+    URL (`dew.data.sources.source`), a JSON file of rows among them. Raises ValueError for a file that holds
+    no such chain, or a store asked for its validation."""
     from dew._files import is_uri
     from dew.data import records
     from dew.data.pipeline import Dataset
     from dew.data.sources import source
 
     path = Path(named)
-    if is_uri(named):
-        if branch == "validation":
-            raise ValueError(f"{named} is a store, which holds no validation chain; name a Python file's")
-        chain = source(named)
-    elif path.suffix == ".py":
+    written = (json.loads(path.read_text()) if path.suffix == ".json" and path.is_file() and not is_uri(named)
+               else None)
+    if path.suffix == ".py" and not is_uri(named):
         module = user_module(path)
         held = getattr(module, "data" if branch == "train" else "validation", None)
         chain = held() if callable(held) and not isinstance(held, Dataset) else held
-    elif path.suffix == ".json":
-        chain = records.decode(json.loads(path.read_text()), trust=trust)
+    elif records.recorded(written):
+        chain = records.decode(written, trust=trust)
     elif branch == "validation":
         raise ValueError(f"{named} is a store, which holds no validation chain; name a Python file's")
     else:
