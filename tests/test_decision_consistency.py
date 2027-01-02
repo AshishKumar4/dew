@@ -133,24 +133,30 @@ def test_a_groups_members_are_shown_in_orders_no_other_member_of_it_shows(none):
     six as often, where members drawn apart showed one order in a sixth of the rows. A "none of the above"
     drawn in place of a member's right option stands for it there as in its loss's slots
     (`_canonical_keys`): such a member and one asked as it is show two orders too."""
-    layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [TWINS])
+    # Room for a row whose questions each take a drawn option more, which a read then lays out as drawn.
+    layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [TWINS], rows=2)
     head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
     objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
                                   specials=SPECIALS, layout=layout, head=head, consistency=0.5,
                                   none_of_the_above=none)
     reader = decision_rows([TWINS] * 8, None, objective=objective.data(), tokens=layout.max_len)
-    firsts = []
+    firsts, beside = [], 0
     for batch in itertools.islice(reader.train(DataPartition()), 192 if none else 96):
-        groups, canonical = np.asarray(batch["groups"]).reshape(-1), np.asarray(batch["canonical"])
-        rows = canonical.reshape(len(groups), -1)[groups >= 0]
-        # Each member's slots over the group's three options: one beside them, none of the above added
-        # beside every option, maps to none, and its member's order is no arrangement of those three.
-        shown = [tuple(int(key) for key in row[:3]) for row in rows if row[3] < 0 and min(row[:3]) >= 0]
-        assert len(rows) == 2 and (len(shown) == 2 or none), shown
+        groups = np.asarray(batch["groups"]).reshape(-1)
+        canonical = np.asarray(batch["canonical"]).reshape(len(groups), -1)[groups >= 0]
+        counts = np.asarray(batch["options"]).reshape(len(groups), -1).sum(axis=1)[groups >= 0]
+        # The members over the group's three options, each mapped (a drawn none of the above standing for
+        # the option it replaced among them); one added beside every option maps to none.
+        shown = [tuple(int(key) for key in row[:3]) for row, count in zip(canonical, counts, strict=True)
+                 if count == 3 and min(row[:3]) >= 0]
+        assert len(canonical) == 2 and (len(shown) == 2 or none), shown
         assert len(shown) < 2 or shown[0] != shown[1], shown
+        beside += int(max(counts) > 3)
         if not none:
             firsts.append(shown[0])
-    if not none:
+    if none:
+        assert beside, "the read draws its none of the above"
+    else:
         assert len(set(firsts)) == 6 and max(firsts.count(order) for order in set(firsts)) <= 32, firsts
 
 
