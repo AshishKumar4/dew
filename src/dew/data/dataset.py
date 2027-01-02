@@ -1600,7 +1600,92 @@ def phase_at(ends: Sequence[int | None], at: int) -> int:
     return next((index for index, end in enumerate(ends) if end is None or at < end), len(ends))
 
 
-class PhasedStream(Cursored):
+class _PhaseClock:
+    """The clock both readers of phases keep alike (`PhasedStream`, the records of one global order;
+    `StepPhases`, the steps of each phase's own stream), in `unit`s (`_count`): each phase but the last ends
+    at a count (`_ends`), or on the committed-token clock (`_tokens`) where the run's commits reach its tokens
+    (`ending`, `_end`); a position's finished phases held to this run's (`_held`); its stages, which refuse a
+    phase beginning inside an update before the first batch (`_stepped`, `PhaseStaging.aligned`)."""
+
+    unit: ClassVar[Literal["record", "step"]]
+    _ends: list[int | None]
+    _tokens: tuple[int | None, ...] | None
+    _staging: PhaseStaging | None
+    set_state: Callable[[bytes], None]
+    get_state: Callable[[], bytes]
+
+    def _clocked(self, ends: Sequence[int | None], tokens: Sequence[int | None] | None,
+                 staging: PhaseStaging | None) -> None:
+        if tokens is None:
+            phase_ends(ends, self.unit)
+        elif any(end is not None for end in ends) or len(tokens) != len(ends):
+            raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
+                             f"it has no end in {self.unit}s until the run reaches it")
+        self._ends, self._staging = list(ends[:-1]), staging
+        self._tokens = None if tokens is None else tuple(tokens)
+
+    @property
+    def _count(self) -> int:
+        raise NotImplementedError
+
+    def _end(self, phase: int) -> None:
+        raise NotImplementedError
+
+    def _phase_identities(self) -> list[str]:
+        raise NotImplementedError
+
+    @property
+    def stages(self) -> tuple[Stage, ...]:
+        """Its phases' batches on the step clock, each from where it begins (`PhaseStaging`); none on the
+        token clock, whose phases begin where the run's commits reach them."""
+        return () if self._staging is None else self._staging.stages
+
+    def _stepped(self) -> int:
+        if self._staging is not None:
+            self._staging.aligned()
+        return phase_at(self._ends, self._count)
+
+    def _held(self, ends: Sequence[int], tokens: Sequence[int], count: int) -> list[int | None]:
+        """The ends a restore of a position that finished phases at `ends`, at committed `tokens`, having read
+        `count`, holds its phases to: this run's on the step clock; on the token clock those the saved
+        commits reached, each at this run's tokens, rising within `count`, and none past them."""
+        if self._tokens is None:
+            if tokens:
+                raise _position.PlanChanged(("phases.tokens",), f"the saved run's commits ended its phases "
+                                            f"at {list(tokens)} committed tokens, this run's at {self.unit}s")
+            return list(self._ends)
+        if len(ends) > len(self._ends) or list(tokens) != list(self._tokens[:len(ends)]):
+            # It reads on where the saved run's commits reached the phases' tokens, which a phase ending at
+            # other tokens would read on from as though the run had reached them.
+            raise _position.PlanChanged(("phases.tokens",), f"the saved run finished {len(ends)} phases at "
+                                        f"{list(tokens)} committed tokens, and this run's end at "
+                                        f"{list(self._tokens)}; a phase the run has read cannot change")
+        if any(later < earlier for earlier, later in itertools.pairwise((0, *ends, count))):
+            raise ValueError(f"saved phase ends {list(ends)} are not {self.unit}s rising to the {count} the "
+                             "run read: the position was written by dew and is damaged")
+        return [*ends, *[None] * (len(self._ends) - len(ends))]
+
+    def ending(self, state: bytes) -> bytes:
+        """`state`, a position of this run on the committed-token clock, with the phase it stands in ended
+        where it stands and the next opened there: where the run's commits reached the phase's tokens, which
+        the trainer reads (`dew.training._fit.phases_ended`)."""
+        if self._tokens is None:
+            raise ValueError("phases on the step clock end at the steps they were written with")
+        self.set_state(state)
+        phase = phase_at(self._ends, self._count)
+        if phase >= len(self._ends):
+            raise ValueError("the last phase runs on; it has no end to reach")
+        self._end(phase)
+        return self.get_state()
+
+    def identity(self) -> str:
+        # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
+        ends = (f"{self.unit}s {list(self._ends)}" if self._tokens is None
+                else f"committed tokens {list(self._tokens)}")
+        return "; ".join([*self._phase_identities(), f"phases ending at {ends}"])
+
+
+class PhasedStream(_PhaseClock, Cursored):
     """Reads one global order per phase (`GlobalReader`), switching at step or committed-token boundaries.
 
     Phase `k` starts at record zero when the global count reaches phase `k - 1`'s end. Saved positions
@@ -1612,6 +1697,7 @@ class PhasedStream(Cursored):
     start (`DataPartition.ramp`, `stages_from`)."""
 
     ends: Ends = "never"
+    unit = "record"
 
     def __init__(self, phases: Sequence[tuple[Callable[
                      [tuple[int, ...], tuple[Stage, ...], tuple[int, ...], tuple[frozenset[str], ...]],
@@ -1621,17 +1707,10 @@ class PhasedStream(Cursored):
                  ramp: Sequence[Stage] | None = None,
                  order_records: Callable[[tuple[int, ...], tuple[int, ...], tuple[frozenset[str], ...]],
                                          int | None] | None = None):
-        ends = [end for _, end in phases]
         if len(batches) != len(phases):
             raise ValueError(f"phases need one batch each: {len(phases)} phases and {len(batches)} batches")
-        self.batches, self._staging = tuple(batches), staging
-        if tokens is None:
-            phase_ends(ends, "record")
-        elif any(end is not None for end in ends) or len(tokens) != len(ends):
-            raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, "
-                             "so it has no end in records until the run reaches it")
-        self._tokens = None if tokens is None else tuple(tokens)
-        self._ends: list[int | None] = ends[:-1]
+        self.batches = tuple(batches)
+        self._clocked([end for _, end in phases], tokens, staging)
         self._open = [open_phase for open_phase, _ in phases]
         self._streams: dict[int, GlobalReader] = {}
         self._ramp: tuple[Stage, ...] = ()
@@ -1676,12 +1755,6 @@ class PhasedStream(Cursored):
                 self._stream(index)
 
     @property
-    def stages(self) -> tuple[Stage, ...]:
-        """Its phases' batches on the step clock, each from the record it begins a stage at (`PhaseStaging`);
-        none on the token clock."""
-        return () if self._staging is None else self._staging.stages
-
-    @property
     def staged_at(self) -> tuple[int, ...]:
         """The records each later phase begins its stage at as a batch ramp cuts the run (`ramp`), which the
         ramp's stages state beside its rows' (`RampedStream.stages`)."""
@@ -1690,6 +1763,10 @@ class PhasedStream(Cursored):
 
     def __iter__(self) -> Iterator[Batch]:
         return self
+
+    @property
+    def _count(self) -> int:
+        return self._records
 
     def _shift(self, phase: int) -> int:
         """The records of `phase` its order's own reader was opened past (`_shifts`, a restart's), 0 for
@@ -1735,10 +1812,7 @@ class PhasedStream(Cursored):
             self._streams.pop(later).close()
 
     def __next__(self) -> Batch:
-        if self._staging is not None:
-            # Refused at its first batch where a phase begins inside an update.
-            self._staging.aligned()
-        phase = phase_at(self._ends, self._records)
+        phase = self._stepped()
         if phase != self._current:
             if self._current is not None:
                 self._streams[self._current].close()
@@ -1800,7 +1874,8 @@ class PhasedStream(Cursored):
         from dew.data.plan import staged_by, unnamed
 
         saved = _position.read(state)
-        ends, shifts = self._restored_ends(saved), saved.shifted
+        ends = self._held([end for _, end in saved.completed], saved.tokens, saved.records)
+        shifts = saved.shifted
         without = {index: unnamed(plan) for index, plan in enumerate(self._read_plans(saved))}
         staged: dict[int, GlobalReader] = {}
 
@@ -1824,30 +1899,6 @@ class PhasedStream(Cursored):
         if self._tokens is None:  # Every phase of the step clock open, as the run opened them.
             for index in range(len(self._open)):
                 self._stream(index)
-
-    def _restored_ends(self, saved: _position.Global) -> list[int | None]:
-        """The ends a restore of `saved` reads by: this run's on the step clock; on the token clock, those its
-        commits reached and none past them, refused where its phases ended at other tokens."""
-        ends = list(self._ends)
-        if self._tokens is None:
-            return ends
-        if len(saved.completed) > len(ends):
-            raise _position.PlanChanged(("phases",), f"the saved run finished {len(saved.completed)} phases, "
-                                        f"and this run has {len(ends) + 1}")
-        finished = self._tokens[:len(saved.completed)]
-        if saved.tokens != finished:
-            # Its records end where the saved run's commits reached the phases' tokens, which a phase ending
-            # at other tokens would read on from as though the run had reached them.
-            raise _position.PlanChanged(("phases.tokens",),
-                                        f"the saved run finished its phases at {list(saved.tokens)} "
-                                        f"committed tokens, and this run's end at {list(finished)}; a phase "
-                                        "the run has read cannot change under it")
-        for index in range(len(ends)):
-            end = saved.completed[index][1] if index < len(saved.completed) else None
-            if end is not None and end < self._start(index, ends):
-                raise ValueError(f"phase {index} cannot end at record {end}, before it starts")
-            ends[index] = end
-        return ends
 
     @staticmethod
     def _unread(saved: _position.Global) -> bool:
@@ -1997,26 +2048,13 @@ class PhasedStream(Cursored):
         finally:
             reader.close()
 
-    def ending(self, state: bytes) -> bytes:
-        """`state`, a position of this run on the committed-token clock, with the phase it stands in
-        ended where it stands and the next opened there: where the run's commits reached the phase's
-        tokens, which the trainer reads (`dew.training.Trainer.fit`)."""
-        if self._tokens is None:
-            raise ValueError("phases on the step clock end at the steps they were written with")
-        self.set_state(state)
-        phase = phase_at(self._ends, self._records)
-        if phase >= len(self._ends):
-            raise ValueError("the last phase runs on; it has no end to reach")
+    def _end(self, phase: int) -> None:
         self._resolve(phase, self._records)
-        return self.get_state()
 
-    def identity(self) -> str:
+    def _phase_identities(self) -> list[str]:
         # A phase on the token clock opens where the run reaches it: the pool agrees on those open (the
-        # trainer agrees again as it opens a later one) and on where every phase ends.
-        ends = (f"records {list(self._ends)}" if self._tokens is None
-                else f"committed tokens {list(self._tokens)}")
-        return "; ".join([*(self._streams[index].identity() for index in sorted(self._streams)),
-                          f"phases ending at {ends}"])
+        # trainer agrees again as it opens a later one).
+        return [self._streams[index].identity() for index in sorted(self._streams)]
 
     def close(self) -> None:
         if self._current is not None:
@@ -2024,7 +2062,7 @@ class PhasedStream(Cursored):
         self._current = None
 
 
-class StepPhases(Forwarding):
+class StepPhases(_PhaseClock, Forwarding):
     """Reads phases on the step clock one after another, each its own stream, opened at the step the
     phase before it ends: a read per share among them, cut per share where its order is (a stream batched
     by its tokens after steps that drop rows), whose records no global count places. Phase `p` reads
@@ -2061,6 +2099,7 @@ class StepPhases(Forwarding):
     """The `phases` rule a read of phases that share a corpus records in its position (docs/design/data.md,
     the rules): a later phase continues a shared corpus from the stamped draws the run trained
     (`_Frontier`). A plan of 13 reads no such phases (`dew.data.compile`)."""
+    unit = "step"
 
     def __init__(self, readers: Sequence[Callable[[], Iterator[Batch]]], ends: Sequence[int | None], *,
                  batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
@@ -2070,17 +2109,13 @@ class StepPhases(Forwarding):
         if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
             raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
                              f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
-        if tokens is not None and (len(tokens) != len(ends) or any(end is not None for end in ends)):
-            raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
-                             "it has no end in steps until the run reaches it")
-        self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
-        self._statements = [functools.cache(statement) for statement in stated]
-        self._tokens = None if tokens is None else tuple(tokens)
-        self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
             raise ValueError("phases on the step clock stage the run (`PhaseStaging`), on the token clock "
                              "none, beginning where the run's commits reach them")
-        self._staging = staging
+        self._clocked(ends, tokens, staging)
+        self._make, self._opened = list(readers), opened
+        self._statements = [functools.cache(statement) for statement in stated]
+        self.batches = tuple(batches)
         self._readers: dict[int, Iterator[Batch]] = {}
         self._steps = 0
         self._current: int | None = None
@@ -2099,10 +2134,8 @@ class StepPhases(Forwarding):
         return self
 
     @property
-    def stages(self) -> tuple[Stage, ...]:
-        """Each phase's batch from its first step (`PhaseStaging`), as `PhasedStream`'s; none on the token
-        clock."""
-        return () if self._staging is None else self._staging.stages
+    def _count(self) -> int:
+        return self._steps
 
     @property
     def in_process(self) -> bool:
@@ -2149,10 +2182,7 @@ class StepPhases(Forwarding):
         return bool(phase) and phase != self._current and self._steps == self._ends[phase - 1]
 
     def __next__(self) -> Batch:
-        if self._staging is not None:
-            # Refused at its first batch where a phase begins inside an update.
-            self._staging.aligned()
-        phase = phase_at(self._ends, self._steps)
+        phase = self._stepped()
         batch = dict(next(self._stream(phase)))
         self._steps += 1
         draws = batch.pop(DRAWS, None)
@@ -2265,7 +2295,7 @@ class StepPhases(Forwarding):
         read_by(json_value(version, "the saved phases' plan version"))
         staged_by(place.stages)
         identities = [saved_identity(held) for held in place.identities]
-        held = self._held_ends(ends, steps, tokens)
+        held = self._held(ends, tokens, steps)
         if phase >= len(self._make) or ends != held[:phase] or not self._read_alike(identities, phase):
             raise _position.PlanChanged(
                 ("phases",), f"the saved run finished phases ending at steps {ends}, and this run's phases "
@@ -2326,28 +2356,6 @@ class StepPhases(Forwarding):
                 closed(self._readers.pop(phase))
             raise
 
-    def _held_ends(self, ends: list[int], steps: int, tokens: list[int]) -> list[int | None]:
-        """The ends a restore of a position that finished phases at `ends`, in steps, having read `steps`,
-        holds its phases to: on the step clock this run's, the saved run's commits having ended none
-        (`tokens`); on the token clock those the saved run's commits reached, each by the tokens this run ends
-        it at, rising within the steps it read, and none past them, which this run reaches as it reads."""
-        if self._tokens is None:
-            if tokens:
-                raise _position.PlanChanged(("phases.tokens",), f"the saved run's commits ended its phases "
-                                            f"at {tokens} committed tokens, and this run's end at steps")
-            return self._ends
-        finished = list(self._tokens[:len(ends)])
-        if tokens != finished:
-            # Its steps end where the saved run's commits reached the phases' tokens, which a phase ending at
-            # other tokens would read on from as though the run had reached them.
-            raise _position.PlanChanged(("phases.tokens",), f"the saved run finished its phases at {tokens} "
-                                        f"committed tokens, and this run's end at {finished}; a phase the "
-                                        "run has read cannot change under it")
-        if any(later < earlier for earlier, later in itertools.pairwise((0, *ends, steps))):
-            raise ValueError(f"saved phase ends {ends} are not steps rising to the {steps} the run read: the "
-                             "position was written by dew and is damaged")
-        return [*ends, *[None] * (len(self._ends) - len(ends))]
-
     def _read_alike(self, saved: Sequence[str], phase: int) -> bool:
         """Whether the phases a position finished before `phase`, by their identities there (`saved`), are
         this run's."""
@@ -2357,26 +2365,13 @@ class StepPhases(Forwarding):
         """Phase `phase`'s plan identity (`Loader.stated`)."""
         return self._statements[phase]()[0]
 
-    def identity(self) -> str:
-        # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
-        ends = (f"steps {list(self._ends)}" if self._tokens is None
-                else f"committed tokens {list(self._tokens)}")
-        return "; ".join([*(self._identity(index) for index in range(len(self._make))),
-                          f"phases ending at {ends}"])
+    def _phase_identities(self) -> list[str]:
+        return [self._identity(index) for index in range(len(self._make))]
 
-    def ending(self, state: bytes) -> bytes:
-        """`state`, a position of this run on the committed-token clock, with the phase it stands in ended at
-        the steps it read and the next opened there, each corpus the ended phase shares carried from the
-        draws trained to that step (`_Frontier`), none read past it: where the run's commits reached the
-        phase's tokens, which the trainer reads (`dew.training._fit.phases_ended`)."""
-        if self._tokens is None:
-            raise ValueError("phases on the step clock end at the steps they were written with")
-        self.set_state(state)
-        phase = self._phase()
-        if phase >= len(self._ends):
-            raise ValueError("the last phase runs on; it has no end to reach")
+    def _end(self, phase: int) -> None:
+        # Each corpus the ended phase shares carried from the draws trained to that step (`_Frontier`), none
+        # read past it.
         self._ends[phase] = self._steps
-        return self.get_state()
 
     @property
     def ends(self) -> Ends:
