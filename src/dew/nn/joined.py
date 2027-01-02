@@ -44,6 +44,7 @@ from dew.nn.dense import (
     _promoted_read,
     _rounds_once,
     column_product,
+    held_matrix,
     intercepting,
     observed,
 )
@@ -147,10 +148,11 @@ def _leaves(projections: Sequence[Dense], depth: int | None) -> Leaves | None:
     """`projections`' leaves (`Leaves`) where each holds its kernel, and its bias where it takes one, of the
     shapes its own call declares them (`Dense._linear`'s params: `[depth, features]`, `depth` its input's
     width where given, and `[features]`), else None: its own call reports the tree's error, which a read of
-    its leaves would pass by (a missing bias left out, a one-wide one broadcast)."""
+    its leaves would pass by (a missing bias left out, a one-wide one broadcast), and its own call reads a
+    kernel its storage holds packed (`held_matrix`: a frozen storage's window)."""
     kernels, stored = [], []
     for projection in projections:
-        kernel = projection.get_variable('params', 'kernel')
+        kernel = held_matrix(projection, 'kernel')
         bias = projection.get_variable('params', 'bias') if projection.use_bias else None
         if kernel is None or (projection.use_bias and bias is None):
             return None
@@ -184,7 +186,8 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *
                     "projection's own call", row=INHERENT, kind='handoff'),
         Requirement('kernel', lambda case: of(case).held,
                     "a projection holds no kernel or bias of the width its own call declares, whose error "
-                    "its own call reports", row=INHERENT, kind='handoff'),
+                    "its own call reports, or its storage holds its kernel packed, which its own call reads",
+                    row=INHERENT, kind='handoff'),
         Requirement('observed', lambda case: not of(case).observed,
                     f"a caller reads a projection's own output as Flax captures it "
                     f"(`capture_intermediates`), which {stands_in} does not make", row=INHERENT,

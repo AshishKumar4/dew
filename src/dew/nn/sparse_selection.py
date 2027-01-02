@@ -861,11 +861,11 @@ def _rime_declined(case: SparseCase, sm: str) -> str | None:
     from dew.nn import attention_rime
     from dew.nn.attention import products_precision
 
-    return attention_rime.decode_declined(
-        sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
-        jnp.dtype(case.dtypes[0]).name, 1, value_dtype=jnp.dtype(case.dtypes[0]).name, softcap=False,
-        sinks=False, spans=False, in_key=True,
-        precision=products_precision(case.dtypes[0], case.precision))
+    dtype = jnp.dtype(case.dtypes[0]).name
+    return attention_rime.decode_declined(sm, attention_rime.DecodeStep(
+        rows=case.rows, queries=1, keys=case.top_k, heads=case.heads, kv_heads=1,
+        head_dim=case.rank + case.rope, value_dim=case.rank, dtype=dtype, value_dtype=dtype,
+        precision=products_precision(case.dtypes[0], case.precision), page_size=1, in_key=True))
 
 
 

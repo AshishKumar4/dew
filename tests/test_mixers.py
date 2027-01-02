@@ -630,6 +630,10 @@ def test_a_named_resume_compares_decoders_by_the_placement_their_attention_compu
     assert not _model_changes(ModelConfig.read(saved, dtypes=False), saved, now)
     learned = model({}, "learned")
     assert _model_changes(ModelConfig.read(learned, dtypes=False), learned, learned)
+    # A run's own record states the placement its kinds compute (`ModelConfig.field_records`), so a run
+    # stating its kind by a bare record resumes itself, a parallel layer's branch alike (row 21899).
+    current = ModelConfig.read(learned, dtypes=False).record()
+    assert not _model_changes(ModelConfig.read(current, dtypes=False), current, current)
 
 
 def test_a_decoders_export_reads_back_an_attention_kind_by_the_placement_it_computes():

@@ -71,7 +71,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.activations import logistic, silu
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, holds_group
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.joined import (
     concatenated_dense,
@@ -609,7 +609,7 @@ class GatedResidual(nn.Module):
                           name='hc_norm')
         up_proj = dense(hc * width, name='input_mix_weight_up')
         rank = self.projections()['input_mix_weight_down'][1]
-        if self.injects and self.has_variable('params', 'down_inject_proj'):
+        if self.injects and holds_group(self, 'down_inject_proj'):
             group = self._down_group()
             down_projs: tuple[Dense, ...] = (dense(sum(group.widths), name=group.packed),)
         else:

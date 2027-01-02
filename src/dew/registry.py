@@ -2311,6 +2311,21 @@ class ModelConfig(Bound):
         """Read back the record `RunConfig.to_dict` writes for this field."""
         return from_record(cls, values, dtypes=False)
 
+    @property
+    def field_records(self) -> dict[str, JSON]:
+        """`Bound.field_records`, a model's fields as its class says it computes where it says so
+        (`dew._computing.ComputesAs`: a decoder's attention kinds at the placement they resolve to, a
+        parallel layer's each branch's): a record written now reads back as the model it states, never at
+        the placement an earlier default left unsaid (`_records.SAVED_DEFAULT`, row 21899)."""
+        from dew._computing import ComputesAs
+
+        records = super().field_records
+        held = record_class(self.member)
+        if not isinstance(held, ComputesAs):
+            return records
+        return {name: json_value(value, f"{self.name}'s {name}")
+                for name, value in held.computing_record(records).items()}
+
     @classmethod
     def from_model(cls, model) -> Self:
         """Return the module's class bound to its constructor fields, and each wrapper its class was made

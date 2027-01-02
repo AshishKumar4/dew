@@ -102,6 +102,23 @@ def test_a_saved_recipe_stating_its_scaling_apart_reads_as_its_one_delayed_value
         assert from_record(LowPrecision, record).delayed == delayed
     with pytest.raises(ValueError):
         from_record(LowPrecision, record)
+    # A saved run's numerics stating it so read as the recipe they stated where a loader reads its run
+    # (`SavedRun.precision`) and where a resume compares them with its own (`numerics_differs`), which a
+    # change of the scaling refuses (row 21897).
+    from dew.inference.tasks import SavedRun
+    from dew.registry import to_record
+    from dew.training.startup import numerics_differs
+
+    numerics = Numerics(low_precision=LowPrecision(recipe="nvfp4", delayed=delayed))
+    written = to_record(numerics, Numerics)
+    assert isinstance(written, dict) and isinstance(written["low_precision"], dict)
+    saved = {**written, "low_precision": {**{key: value for key, value in written["low_precision"].items()
+                                             if key != "delayed"}, **stated}}
+    assert SavedRun("", {"precision": saved}, 0).precision == numerics
+    changed = LowPrecision(recipe="nvfp4", delayed=DelayedScaling(32) if delayed is None else None)
+    for now, differs in ((numerics, False), (Numerics(low_precision=changed), True)):
+        with generation.run_precision(now):
+            assert bool(numerics_differs({"numerics": saved})) is differs, now
     with pytest.raises(ValueError):
         LowPrecision(recipe="mxfp8", delayed=DelayedScaling())
     with pytest.raises(ValueError):

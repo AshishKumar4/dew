@@ -2256,13 +2256,18 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
                           wide_logits=wide_logits, named=implementation, filled=filled, in_key=in_key,
                           prologues=prologues, output_hook=output_hook, key_sources=key_sources)
     chosen = select if published else decided
-    if not (decodes(case) and implementation in ('auto', 'cudnn', 'xla')):
+    # A decode step by its geometry (`decodes`), whatever kernel names it: the decode selector's for auto,
+    # cuDNN and xla, and for another kernel where its decode route takes the step (Rime's decode launches for
+    # a named rime, as an auto call's), else the attention's.
+    named = next((kernel for kernel in DECODE.kernels if kernel.name == implementation), None)
+    if not (decodes(case) and (implementation in ('auto', 'cudnn', 'xla')
+                               or (named is not None and named.refused(case) is None))):
         return chosen(ATTENTION, case, None if implementation == 'auto' else implementation)
     if implementation == 'xla':
         # An explicit xla's decode step: xla's lowering of it, a decode choice `chosen` names overriding it;
         # what xla hands off, XLA's walk of it blockwise where its scores would not fit, else the reference.
         return chosen(DECODE, case, preference=('xla', BLOCKWISE.name, 'reference'))
-    return chosen(DECODE, case, {'auto': None, 'cudnn': 'cudnn'}[implementation])
+    return chosen(DECODE, case, None if implementation == 'auto' else implementation)
 
 
 def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, segment_ids, lengths, starts,

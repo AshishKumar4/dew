@@ -15,7 +15,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import TENSOR_AXIS
-from dew.nn.dense import Dense, _promoted_read
+from dew.nn.dense import Dense, _promoted_read, holds_group
 from dew.nn.dropout import Dropout
 from dew.nn.residuals import Residual, chain_names, gate_up_apart
 
@@ -442,7 +442,7 @@ class GatedMLP(nn.Module):
     def _packed(self) -> bool:
         """Whether one `gate_up_proj` holds the gate and up projections: the
         layer's own layout, or a server's packing of the two."""
-        return self.packed or self.has_variable('params', 'gate_up_proj')
+        return self.packed or holds_group(self, 'gate_up_proj')
 
     def _group(self) -> ProjectionGroup:
         """A gated MLP's gate and up projections, packed as `gate_up_proj`."""

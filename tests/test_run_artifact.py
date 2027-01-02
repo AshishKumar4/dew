@@ -65,6 +65,39 @@ def test_an_adapted_run_records_its_base_and_adapter_and_loads_what_it_trained(t
                                   np.asarray(objective.model.apply(state.variables, tokens)))
 
 
+def test_a_saved_adapter_stating_its_trained_tensors_paths_joined_reads_back_as_the_adapter():
+    """A run's model record written when its adapter's whole-trained tensors each stated its paths `/`-joined
+    (`_records._adapter`) reads back as the adapter it states where a loader reads the run (`saved_model`)
+    and where a resume compares it with its own record (`differing_records`): one adapter, no change
+    (row 21898)."""
+    from dew.inference.tasks import saved_model
+    from dew.interop.streaming import WeightLayout
+    from dew.lora import LoRA
+    from dew.registry import ModelConfig, to_record
+    from dew.training.startup import differing_records
+
+    base = model()
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(
+        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
+    head = WeightLayout("lm_head.weight", (("params", "lm_head", "kernel"),), (16, 16), (1, 0))
+    record = ModelConfig.from_model(adapter.model).record()
+    [wrapper] = record["wrappers"]
+    current = to_record(head, WeightLayout)
+    assert isinstance(wrapper, dict) and isinstance(wrapper["fields"], dict) and isinstance(current, dict)
+    paths = current["paths"]
+    assert isinstance(paths, list)
+    earlier = {**{key: value for key, value in current.items() if key != "name"},
+               "paths": ["/".join(map(str, path)) for path in paths if isinstance(path, list)]}
+
+    def trained(entry: dict) -> dict:
+        fields = {**wrapper["fields"], "trained": {head.name: entry}}
+        return {**record, "wrappers": [{**wrapper, "fields": fields}]}
+
+    saved, now = trained(earlier), trained(current)
+    assert saved_model({"model": saved}, None).record() == saved_model({"model": now}, None).record()
+    assert not differing_records({"model": saved}, {"model": now}, None, None)
+
+
 def fitted(model: CausalTransformer, directory: Path, *, steps: int = 1, keep: Keep | None = None,
            variables: Variables | None = None) -> TrainState:
     """`model` fitted to `steps` by plain LM training on token rows from `variables`, its own draw by default,

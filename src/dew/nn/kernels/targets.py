@@ -137,15 +137,18 @@ _NATIVE_SCALAR_FIELDS = frozenset({
 _GPU_TARGET_PICKLE_VERSION = 1
 
 
-def _restore_gpu_target(version: int, state: object) -> GpuTarget:
-    """Reconstruct a `GpuTarget` from a versioned, module-independent pure-Python state dict."""
-    if version != _GPU_TARGET_PICKLE_VERSION or not isinstance(state, dict):
+def _restore_gpu_target(version: int, state: Mapping[str, object]) -> GpuTarget:
+    """A `GpuTarget` its pickle states (`GpuTarget.__reduce__`): Rime's versioned state of its handle
+    (`TargetHandle.to_state_dict`), read by Rime's reader, which refuses a state of another schema. The one
+    record that keeps a target past its process, a step compiled ahead (`dew.training.ahead`), refuses one
+    saved by a Dew of other fields (`ahead._same_fields`), as it does every one that pickled a target
+    otherwise."""
+    if version != _GPU_TARGET_PICKLE_VERSION:
         raise ValueError(
             f"unsupported serialized GpuTarget format version {version} "
             f"(expected {_GPU_TARGET_PICKLE_VERSION}): compile it ahead again"
         )
-    normalized = state if "schema_version" in state else {"schema_version": 1, **state}
-    return GpuTarget._from_handle(_facts.TargetHandle.from_state_dict(normalized))
+    return GpuTarget._from_handle(_facts.TargetHandle.from_state_dict(state))
 
 
 class GpuTarget(_facts.TargetView):
@@ -267,34 +270,6 @@ class GpuTarget(_facts.TargetView):
             _restore_gpu_target,
             (_GPU_TARGET_PICKLE_VERSION, self._native_target.to_state_dict()),
         )
-
-    def __setstate__(self, state: dict) -> None:
-        if "_native_target" in state:
-            handle = state["_native_target"]
-        else:
-            handle = _facts.TargetHandle(
-                state["generation"],
-                state["device_kind"],
-                state.get("shared_limit"),
-                state.get("dense_peaks") or None,
-                list(state.get("aliases", ())),
-                state.get("multiprocessors"),
-                state.get("clock_hz"),
-                state.get("memory_bandwidth"),
-                state.get("memory"),
-                state.get("l2_bytes"),
-                state.get("l2_partitions"),
-                state.get("measured") or None,
-                state.get("clocked") or None,
-                state.get("int8_triton_gemm", False),
-                state.get("triton_gemm_fusions", True),
-                state.get("dot_merger", False),
-                state.get("vmem_rate"),
-                state.get("compile_topology"),
-                state.get("host_links") or None,
-            )
-        object.__setattr__(self, "_native_target", handle)
-        object.__setattr__(self, "_views", {})
 
     def __eq__(self, other) -> bool:
         if not isinstance(other, GpuTarget):

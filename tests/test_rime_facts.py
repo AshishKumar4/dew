@@ -307,6 +307,7 @@ def test_a_target_with_overrides_round_trips_through_a_records_json_with_its_pro
         assert isinstance(stored, dict) and "state" in stored and "args" not in stored, stored
         read = value_json.decoded(stored)
         assert read == target and handle(read).to_state_dict() == handle(target).to_state_dict()
+        assert handle(pickle.loads(pickle.dumps(target))).to_state_dict() == handle(target).to_state_dict()
         earlier = {**{key: value for key, value in stored.items() if key != "state"},
                    "args": value_json.encoded(handle(target).__reduce__()[1])}
         assert value_json.decoded(earlier) == target

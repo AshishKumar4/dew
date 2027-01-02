@@ -219,6 +219,37 @@ def test_frozen_storage_windows_a_kernel_its_forward_multiplies_through_the_pack
                                   np.asarray(module.apply(variables, x)).view(np.uint16))
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["joined gates", "packed input maps"])
+def test_frozen_storage_windows_a_delta_nets_joined_gates_and_packed_input_maps(packed):
+    """`quantization.frozen_storage` windows a gated delta net's bfloat16 gates, whose products its forward
+    joins (`dew.nn.joined`, `dense.held_matrix`: each Dense's storage its own, joined or apart), and its input
+    maps packed as one projection (`in_proj_all`), which the layer finds again where its storage holds it
+    packed (`dense.holds_group`); the windowed layer computes what it computed, bit for bit, its gates then
+    each its own call's (rows 21900, 21901)."""
+    from flax import linen as nn
+
+    from dew.nn.linear import GatedDeltaNet
+
+    layer = GatedDeltaNet(emb_features=128, num_k_heads=2, num_v_heads=4, head_k_dim=32, head_v_dim=32,
+                          dtype=jnp.bfloat16)
+    x = jnp.asarray(np.random.default_rng(21900).normal(size=(2, 16, 128)), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))["params"]
+    maps = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+    if packed:
+        joined = jnp.concatenate([params[name]["kernel"] for name in maps], axis=-1)
+        params = {**{name: leaf for name, leaf in params.items() if name not in maps},
+                  "in_proj_all": {"kernel": joined}}
+    sites = ["in_proj_all"] if packed else ["in_proj_b", "in_proj_a"]
+    params = {name: {**leaf, "kernel": leaf["kernel"].astype(jnp.bfloat16)} if name in sites else leaf
+              for name, leaf in params.items()}
+    variables = {"params": params}
+    windowed = quantization.frozen_storage(layer, variables, x, windows=sites)
+    assert all(site not in windowed["params"] for site in sites), windowed["params"].keys()
+    with generation.chosen(delta_gates="apart"):
+        np.testing.assert_array_equal(np.asarray(layer.apply(windowed, x)).view(np.uint16),
+                                      np.asarray(layer.apply(variables, x)).view(np.uint16))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_kernel_one_process_splits_by_its_columns_is_windowed_where_it_lives():
     """A Dense's bfloat16 kernel a one-process mesh splits by its columns over two devices is windowed where

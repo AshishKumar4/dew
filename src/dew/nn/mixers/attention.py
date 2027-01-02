@@ -52,7 +52,7 @@ from dew.nn.attention_terms import (
 )
 from dew.nn.blocks import normal_kernel
 from dew.nn.cross_attention import sow_context_logits, with_context_logits
-from dew.nn.dense import Dense, column_product, intercepting, observed, watched_or_owned
+from dew.nn.dense import Dense, column_product, holds_group, intercepting, observed, watched_or_owned
 from dew.nn.dex import DEX_COLLECTION, DexStart, LayerDex, annealed, differential
 from dew.nn.documents import CrossDocuments, cached_documents, cached_segments
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
@@ -527,7 +527,7 @@ class CausalSelfAttention(nn.Module):
         return differenced(attention, reference.strength)
 
     def _packed(self) -> bool:
-        return self.packed or self.has_variable('params', 'qkv_proj')
+        return self.packed or holds_group(self, 'qkv_proj')
 
     @property
     def value_dim(self) -> int:
