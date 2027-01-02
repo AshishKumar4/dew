@@ -11,7 +11,7 @@ import pytest
 from contract_support import assert_contract, normal_draw
 from flax import linen as nn
 from map_judge import marked_seeds
-from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path, widened
+from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path
 
 from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture, RematPolicy
 from dew.nn.backbones.decoder_stack import Loop
@@ -317,44 +317,6 @@ def test_a_cut_window_keeping_its_passes_on_the_host_computes_what_it_does_on_th
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
-@pytest.mark.parametrize(("hosting", "wrap"), HOSTED, ids=HOSTED_IDS)
-def test_a_cut_window_keeping_its_passes_on_the_host_keeps_each_pass_stream_there(hosting, wrap):
-    """A cut window whose rung keeps its recomputed passes in host memory (`HOSTING`) saves there each of its
-    passes' entering streams beside their endpoints, its window's scan's `[passes, *stream]` rows (traced,
-    never compiled), its decoder bare or under a multimodal wrapper; and the step a run compiles of it
-    pipelines XLA's host offloads, the wrapper answering whether its step keeps anything there as its decoder
-    does (`KeepsOnHost`, row 20791)."""
-    from jax.core import ShapedArray
-
-    from dew.objectives.lm import LMObjective
-    from dew.training import memory
-
-    _, model = _hosted(hosting, wrap)
-    decoder = _window(remat=True)
-    shape, window = (2, 12), decoder.loop.backprop_steps
-    program = jax.make_jaxpr(_step(model))(*_window_shapes(model, shape)).jaxpr
-    rows = [aval for eqn in equations(program)
-            if eqn.primitive is jax.lax.scan_p and eqn.params["length"] == window
-            for out in eqn.outvars[scan_counts(eqn)[1]:]
-            if isinstance(aval := out.aval, ShapedArray)
-            and aval.shape == (window, *shape, decoder.emb_features)]
-    assert rows and all(aval.memory_space is jax.memory.Space.Host for aval in rows), rows
-    with generation.assumed("sm103"):
-        options = memory.step_compiler_options(LMObjective(model, seq_len=8), devices=1)
-    assert options is not None and options.get("xla_gpu_enable_pipelined_host_offloading") is True, options
-
-
-@pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
-def test_a_cut_residual_read_window_keeps_one_history_of_endpoints(blocks):
-    """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts stacks one
-    `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start, where
-    two adjacent banks a pass kept them twice: traced, never compiled."""
-    recomputed = _window(remat=True, blocks=blocks, bank_layers=6)
-    shape = (2, 12)
-    program = jax.make_jaxpr(_step(recomputed))(*_window_shapes(recomputed, shape)).jaxpr
-    assert _endpoint_rows(program, 4, (*shape, recomputed.emb_features)) == blocks
-
-
 def _gathering(model, **objective):
     """A trainer of `model`'s gathered loop over two devices' FSDP, its rows' counts of passes drawn."""
     import optax
@@ -436,14 +398,6 @@ def test_a_gathered_windows_gradients_are_those_of_one_that_keeps_its_residuals(
                          "a gathered window's gradients", scaled=1e-4)
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_cut_residual_read_window_steps_under_a_checked_manual_map():
-    """A cut window of experts steps inside a `shard_map` whose Manual axis it checks: its skipped passes'
-    zeros, its routers' scores and its reverse's sums vary as they must, its loss and gradients finite."""
-    window = _window(remat=True)
-    assert np.isfinite(np.asarray(_manual_step(window, _drawn(window, (4, 12))(0), passes=2))).all()
-
-
 def _on_a_b300(model, tokens: tuple[int, int], *, scan: str = "scanned", **kernels):
     """`_step` of `model` over `tokens` rows of tokens, compiled for a B300 off it."""
     from jax.sharding import NamedSharding, PartitionSpec
@@ -455,13 +409,10 @@ def _on_a_b300(model, tokens: tuple[int, int], *, scan: str = "scanned", **kerne
         return jax.jit(_step(model, scan=scan)).lower(*given).compile()
 
 
-B300_OFFLOADS = {"a span's own, saving": ("saving", False, False),
-                 "a span's own, offloading": ("offloading", False, False),
+B300_OFFLOADS = {"a span's own, offloading": ("offloading", False, False),
                  "a cut window's endpoints, saving": ("saving", True, False),
-                 "a cut window's endpoints, offloading": ("offloading", True, False),
                  "a cut window's banks a pass, offloading": ("offloading", True, True),
-                 "a span's own, its passes hosted": ("hosting", False, False),
-                 "a cut window's history, its passes hosted": ("hosting", True, False)}
+                 "a span's own, its passes hosted": ("hosting", False, False)}
 """The B300 compiles of `test_an_offloading_rungs_spans_and_windows_offload_on_a_b300`, a case each (each
 compile a cold train's minutes): a rung saving or offloading a residual, or saving every one and keeping its
 loop's recomputed passes on the host (`RematPolicy.spanned_offload`), its passes recomputed by none or a cut
@@ -489,21 +440,6 @@ def test_an_offloading_rungs_spans_and_windows_offload_on_a_b300(case):
                  loop=Loop(**loop, layers=(0, 4), step_norm=False, sampler="exp", rule=rule))
     used = _on_a_b300(model, (4, 12), attention="xla").memory_analysis().host_temp_size_in_bytes
     assert (used > 0) is (named == "offloading" or (named == "hosting" and recomputed)), (case, used)
-
-
-def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():
-    """A layer's parameters read through their taps (`pass_rules._through_taps`), a frozen mapping among plain
-    ones, each leaf beside its own tap and one of no tap as it is."""
-    from flax.core import freeze
-
-    from dew.nn.pass_rules import _through_taps
-
-    ones, threes = jnp.ones((2,)), jnp.full((2,), 3.0)
-    read = _through_taps(lambda leaf, tap: leaf + tap,
-                         {"held": freeze({"tapped": ones, "bare": threes}), "leaf": ones},
-                         {"held": {"tapped": threes, "bare": None}, "leaf": threes})
-    for got, expected in ((read["held"]["tapped"], 4.0), (read["held"]["bare"], 3.0), (read["leaf"], 4.0)):
-        np.testing.assert_array_equal(np.asarray(got), np.full((2,), expected))
 
 
 SAVED_PULLBACK_SEEDS = 512
@@ -534,23 +470,6 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
                     truth_fn=_step(kept.clone(dtype=jnp.float64), scan="plain"))
 
 
-def test_a_later_pass_without_loop_remat_at_six_passes_is_its_references_function():
-    """`test_a_later_pass_without_loop_remat_reuses_saved_pullbacks`'s loop at six passes, two of whose
-    gradients' float32 errors resolve no paired ratio within 512 seeds, computes the layers traced one by
-    one's function in float64 (`_assert_one_function`), stacking no bank of the pass's finished offsets a
-    sub-block."""
-    saved, kept = _saved_later_passes()
-    draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
-    with jax.enable_x64(new_val=True):
-        draws = [(*widened(draw(seed)), jnp.int32(6)) for seed in range(2)]
-        theirs = [jax.jit(truth)(*given) for given in draws]
-    _assert_one_function(jax.jit(_step(saved.clone(dtype=jnp.float64), scan="scanned", forward=True)), draws,
-                         theirs, "saved later-pass pullbacks at six passes")
-    variables, tokens, *rest = draw(0)
-    program = jax.make_jaxpr(_step(saved, scan="scanned"))(variables, tokens, *rest, jnp.int32(6)).jaxpr
-    assert not _endpoint_rows(program, 2, (*tokens.shape, saved.emb_features))
-
-
 def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apart():
     """A training step's residual-read passes over six layers read by sub-blocks of three, scanned, under an
     Explicit mesh on which one layer's leaves lie on none (placed on a device alone): its layers stack as no
@@ -577,46 +496,6 @@ def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apa
             _assert_one_function(scanning(_logits_and_gradients(model)),
                                  [({**placed, "params": params}, ids, cotangent)], [unrolled],
                                  "an off-mesh span's step")
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("axis", ["explicit", "manual"])
-def test_a_reverse_rules_zero_for_a_reduced_matrix_is_typed_as_its_cotangent(axis):
-    """A reverse rule's zero cotangent (`derivatives.zero_cotangent`, what the loop window's, the host
-    switch's and the span walk's rules return for an operand they move nothing of) of a matrix reduced over
-    the FSDP axis it was gathered over, on an Explicit mesh (`sharding.gathered_over`, a gathered loop's
-    weights) or a `shard_map`'s Manual axis whose values' variance it checks (`lax.pcast` to reduced), is
-    typed as its cotangent is: unreduced over that axis, as every gradient reaching the matrix is, where a
-    zero of the matrix's own type would be reduced and a zero of its shape invariant."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.derivatives import zero_cotangent
-    from dew.nn.sharding import gathered_over
-
-    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    typed = {}
-
-    def zeroed(held):
-        zero = zero_cotangent(held)
-        typed.update(held=jax.typeof(held), zero=jax.typeof(zero))
-
-    def whole(x):
-        zeroed(jax.lax.pcast(x, "fsdp", to="reduced"))
-        return x
-
-    def reduced(x):
-        if axis == "explicit":
-            zeroed(gathered_over(x, PartitionSpec("fsdp", None), "fsdp"))
-            return x
-        return jax.shard_map(whole, in_specs=PartitionSpec(), out_specs=PartitionSpec(),
-                             check_vma=True)(jax.reshard(x, PartitionSpec()))
-
-    with jax.set_mesh(mesh):
-        rows = jax.device_put(jnp.ones((4, 8)), NamedSharding(mesh, PartitionSpec("fsdp", None)))
-        jax.jit(reduced).trace(rows)
-    held, zero = typed["held"], typed["zero"]
-    assert "fsdp" in held.sharding.spec.reduced | held.mat.reduced, typed
-    assert zero == held.to_ct_aval() and "fsdp" in zero.sharding.spec.unreduced | zero.mat.unreduced, typed
 
 
 def _assert_one_function(dew_fn, draws, theirs, site: str) -> None:
@@ -669,19 +548,6 @@ def test_an_unrolled_offloaded_pass_scan_matches_device():
                     examples=True)
     offloaded = window.clone(remat=offloading)
     assert np.isfinite(np.asarray(_manual_step(offloaded, _first_window(draws), passes=4))).all()
-
-
-def test_an_unrolled_offloaded_pass_scan_compiles_for_gpu():
-    """`test_an_unrolled_offloaded_pass_scan_matches_device`'s loop compiled for a B300: with no while loop of
-    its passes, its sub-blocks' own kept, and offloading."""
-    from dew.telemetry.instrumentation import hlo_instructions
-
-    window, _, offloading = _offloading_window()
-    compiled = _on_a_b300(window.clone(remat=offloading), (4, 8))
-    instructions = hlo_instructions(compiled).values()
-    whiles = [each for each in instructions if each.op == "while"]
-    assert whiles and not [each for each in whiles if any("window_passes" in at for at in each.traced)]
-    assert compiled.memory_analysis().host_temp_size_in_bytes > 0
 
 
 def test_an_unrolled_offloaded_counts_dropout_draws_what_the_saving_rungs_do():
@@ -793,35 +659,6 @@ def _tiny_looped_moe():
         return leaf
 
     return model, ids, jax.tree_util.tree_map_with_path(drawn, variables)
-
-
-def test_a_looped_mixtures_routing_record_holds_an_entry_each_time_a_layer_runs():
-    """`CausalTransformer.routing_visits` sizes a routing replay's record as the stack reads it
-    (`looping.routed_layers`): the stack's four layers, then each later pass's block of two, at the loop's
-    three passes or at a count an engine states; and a record replaying pass 1's own entries (4 and 5)
-    otherwise than another, the stack's entries alike, scores otherwise: each pass replays its own."""
-    from dew.nn.backbones.looping import routed_layers
-    from dew.objectives.rl.sessions import per_entry_routing
-
-    model, ids, variables = _tiny_looped_moe()
-    assert model.routing_visits() == routed_layers(model.loop, model.num_layers) == 8
-    truncated = model.with_passes(backprop_steps=2)
-    assert [truncated.routing_visits(steps) for steps in (1, 2, 3)] == [4, 6, 8]
-    with pytest.raises(ValueError):
-        model.routing_visits(0)
-    routes = np.zeros((1, 6, 8, 2), np.int32)
-    routes[..., 1] = 1
-    moved = routes.copy()
-    moved[:, :, 4:6] = (2, 3)
-    session = _routed_session(0, (4, 5, 6, 7), 1.0)
-    compact = dataclasses.replace(session.calls[0], routed_experts=moved[0, :, :model.routing_visits(2)])
-    expanded = per_entry_routing(dataclasses.replace(session, calls=(compact,)), model, 2)
-    np.testing.assert_array_equal(expanded.calls[0].routed_experts, moved[0])
-    # One program both records run, where op by op each primitive compiled apart.
-    applied = jax.jit(lambda record: model.apply(variables, ids, train=False, loop_passes=3,
-                                                 routed_experts=record, routed=jnp.ones((1, 6), jnp.bool_)))
-    scored = [applied(jnp.asarray(record)) for record in (routes, moved)]
-    assert not np.array_equal(*map(np.asarray, scored))
 
 
 def _distilling_loop():

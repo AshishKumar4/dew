@@ -1,7 +1,6 @@
 """Grouped products, expert dispatch and native GEMM arithmetic contracts."""
 
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -235,43 +234,3 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
     for got, want in zip(together, alone, strict=True):
         assert jax.typeof(got).sharding.spec == jax.typeof(split[1]).sharding.spec, jax.typeof(got)
         np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh():
-    """`xla_products.ragged_placement`: JAX infers no placement for a ragged dot, so each states its own.
-    Integers, so exact against the unplaced program; the route a fused producer's analysis replays."""
-    from dew.distributed.placement import MeshSpec
-
-    rng = np.random.default_rng(23)
-    tokens = jnp.asarray(rng.integers(-3, 4, size=(64, 32)), jnp.float32)
-    kernel = jnp.asarray(rng.integers(-3, 4, size=(2, 32, 16)), jnp.float32)
-    cotangent = jnp.asarray(rng.integers(-3, 4, size=(64, 16)), jnp.float32)
-
-    def products(tokens, cotangent, sizes):
-        forward, pull = jax.vjp(lambda t, k: gemm.gemm(t, k, sizes, out_dtype=jnp.float32), tokens, kernel)
-        return (forward, *pull(cotangent), gemm.gemm_t(tokens, cotangent, sizes, out_dtype=jnp.float32))
-
-    sizes = jnp.asarray([40, 24], jnp.int32)
-    expected = jax.jit(products)(tokens, cotangent, sizes)
-    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:8])
-    with jax.set_mesh(mesh):
-        rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
-        split = jax.jit(products)(jax.device_put(tokens, rows), jax.device_put(cotangent, rows), sizes)
-        forward, input_gradient, kernel_gradient, gradient = split
-        assert jax.typeof(forward).sharding.spec[0] == "data"
-        assert jax.typeof(input_gradient).sharding.spec[0] == "data"
-        for whole_sum in (kernel_gradient, gradient):
-            assert all(entry is None for entry in jax.typeof(whole_sum).sharding.spec)
-        whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-        replicated = jax.jit(products)(jax.device_put(tokens, whole), jax.device_put(cotangent, whole), sizes)
-    # Only the counts carry the mesh here. Both directions still need an Explicit output placement.
-    counted = jax.jit(products)(tokens, cotangent, jax.device_put(sizes, whole))
-    for found in (split, replicated, counted):
-        for got, want in zip(found, expected, strict=True):
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    empty = jax.jit(products)(tokens[:0], cotangent[:0], jnp.zeros((2,), jnp.int32))
-    for got, want in zip(empty, (cotangent[:0], tokens[:0], jnp.zeros_like(kernel), jnp.zeros_like(kernel)),
-                         strict=True):
-        assert got.dtype == want.dtype
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))

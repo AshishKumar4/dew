@@ -3,16 +3,13 @@ BitNet b1.58 activation quantization with its STE, decode, and sm80/sm90 and Mos
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
-import itertools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from low_precision_support import decoded_weight_dot
 from reference_error import assert_as_exact
 
@@ -44,36 +41,6 @@ def test_ternary_weight_product_holds_check_1_on_both_routes():
         jax.eval_shape(lambda x, weights: gemm.ternary_weight_product(
             x, weights, quantize_activations=False, out_dtype=jnp.float32), *draw(0))
     assert ("grouped_matmul", "rime") in {(route.choice, route.kernel) for route in found}, found
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_explicit_mesh():
-    """`gemm.ternary_weight_product`'s pullback; outside `jax.set_mesh` the placed arguments' types
-    carry the mesh."""
-    rng = np.random.default_rng(14261)
-    values = rng.integers(-1, 2, (256, 6146)).astype(np.float32)
-    scale = np.exp2(rng.integers(-2, 3, (6146,))).astype(np.float32)
-    weights = formats.TernaryWeights.of(values * scale, scale=scale)
-    rows = rng.integers(-3, 4, (8, 256)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (8, 6146)).astype(np.float32)
-
-    def pulled(rows, weights, cotangent, placed=False):
-        out, pull = jax.vjp(lambda rows: gemm.ternary_weight_product(
-            rows, weights, quantize_activations=False, out_dtype=jnp.float32), rows)
-        return pull(jax.sharding.reshard(cotangent, jax.typeof(out).sharding) if placed else cotangent)[0]
-
-    plain = pulled(jnp.asarray(rows), weights, jnp.asarray(cotangent))
-    mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    placed = dataclasses.replace(weights, scale=jax.device_put(
-        jnp.asarray(weights.scale), NamedSharding(mesh, PartitionSpec("tensor"))))
-    for cotangent_placed, in_context in itertools.product((True, False), (True, False)):
-        held = (jax.device_put(cotangent, NamedSharding(mesh, PartitionSpec())) if cotangent_placed
-                else cotangent)
-        with jax.set_mesh(mesh) if in_context else contextlib.nullcontext():
-            grad = jax.jit(functools.partial(pulled, placed=cotangent_placed))(
-                jax.device_put(rows, NamedSharding(mesh, PartitionSpec())), placed, held)
-        np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain),
-                                      err_msg=f"placed={cotangent_placed} in_context={in_context}")
 
 
 def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():

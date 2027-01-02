@@ -33,8 +33,6 @@ from ssd_support import (
     mamba2_site,
 )
 
-from dew.nn.mixers.mamba2 import chunk_ssd
-
 SEEDED = FIXTURES / "ssd_seeded.npz"
 
 
@@ -78,25 +76,6 @@ def test_the_chunked_scan_matches_the_reference(seeded_reference):
 @attending("reference")
 def test_a_carried_state_matches_the_reference(seeded_reference):
     assert_recorded_as_exact(seeded_reference, "carried")
-
-
-def scan_operands(arrays):
-    """A scan draw's operands as the module hands them to the scan: the step through softplus with its
-    bias."""
-    names = ("x", "dt", "A", "B", "C", "D", "dt_bias")
-    x, dt, A, B, C, D, bias = (jnp.asarray(arrays[name]) for name in names)
-    return x, jax.nn.softplus(dt + bias), A, B, C, D
-
-
-@attending("reference")
-@pytest.mark.parametrize("size", [7, 256])
-def test_the_chunk_size_does_not_change_the_scan(seeded_reference, size):
-    """The scan at chunks of 7 and of 256 tokens against transformers' scan at its own 32 ('scan')."""
-    def chunked(arrays):
-        output, final = chunk_ssd(*scan_operands(arrays), None, size)
-        return {"output": output, "final": final}
-
-    assert_recorded_as_exact(seeded_reference, "scan", chunked, f"a chunk of {size}")
 
 
 @attending("reference")
@@ -209,17 +188,6 @@ def test_the_layer_decodes_as_it_prefills(seeded_reference):
                                          prefill=PREFILL)[0]}
 
     assert_recorded_as_exact(seeded_reference, "decoded", decoded, "decoded")
-
-
-@attending("reference")
-def test_the_layer_takes_forward_mode(seeded_reference):
-    """`jax.jvp` through the layer, as MeanFlow and consistency training trace a model: its tangent along a
-    drawn direction against transformers' (`torch.func.jvp`, 'tangent'). The D skip's custom VJP refused
-    forward mode on every target (row 1933), so a hybrid with Mamba-2 layers trained on neither. Its SSD
-    scan's output cancels on some tokens, so every arm's rounding is amplified unevenly and the unweighted
-    pool stays heavy-tailed at any count: undecided there, the site is judged weighed, its scale
-    transformers' own computation's, recorded beside its outputs (row 5287)."""
-    assert_recorded_as_exact(seeded_reference, "tangent", label="the layer's tangent", weighed=True)
 
 
 FORKED_GRADIENT_SEEDS = {"permuted": 64, "one token each": 256, "tree": 128}

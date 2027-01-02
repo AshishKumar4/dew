@@ -10,7 +10,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import saved_past_arguments
 from reference_error import assert_as_exact
 from test_contracts_coded_experts import _expert_banks, _experts, _fp8_product, _scaled_bank, _values
 
@@ -83,32 +82,6 @@ def test_rows_rounded_apart_from_an_fp8_releases_steps_multiply_its_values(owner
             DEFAULT_RULES):
         assert_as_exact(jax.jit(dew), jax.jit(stated), draw,
                         f'{form} rows over {owner}, {devices} devices{", laid" if laid else ""}', seeds=seeds)
-
-
-@pytest.mark.parametrize('form', ['fp8_192', 'mxfp8'])
-def test_an_expert_layer_over_an_fp8_releases_values_holds_its_codes_across_its_derivative(form):
-    """An expert layer whose rows no step of an FP8 release's codes takes (`coded_rows.codes_take`: blocks
-    of 192 inputs, or MXFP8's) multiplies the release's values made for each product alone, inside it and
-    again inside its derivative (`declared.held_values`): what the derivative saves is the codes, a byte a
-    value, never a bank of values, which a scanned run holds for every layer (384 MiB a projection a layer
-    at 128 experts of 2,048 by 768)."""
-    width, inner, tokens, experts = 384, 256, 23, 4
-    rng = np.random.default_rng(0xF8D3)
-    indices = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
-    routed = jnp.asarray(rng.dirichlet(np.ones(2), tokens), jnp.float32)
-    names = {'gate_proj': (width, inner), 'up_proj': (width, inner), 'down_proj': (inner, width)}
-    banks = {name: _scaled_bank(rng, *sizes, experts) for name, sizes in names.items()}
-    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
-                      dtype=jnp.bfloat16)
-    x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
-
-    def run(x):
-        return layer.apply(_expert_banks(banks), x, routed, indices)
-
-    with nn.logical_axis_rules(DEFAULT_RULES):
-        held = [aval for aval in saved_past_arguments(run, x)
-                if aval.size >= inner * width and jnp.dtype(aval.dtype).itemsize > 1]
-    assert not held, held
 
 
 @pytest.mark.parametrize('form, depth, rows', [

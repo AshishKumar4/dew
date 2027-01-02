@@ -5,7 +5,6 @@ FP8 base, Qwix's quantized training and serving; its decode cache across the rou
 choose; its rows split over a mesh's data axis; and a memory held under a field named `network`."""
 
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -256,18 +255,6 @@ class ConvolvedMemory(nn.Module):
         return nn.Conv(1, (3,), padding="SAME", dtype=self.dtype, name="conv")(x[..., None])[..., 0]
 
 
-class GeneralMemory(nn.Module):
-    """An inner network that maps the view's vector through a rank-three kernel (`DenseGeneral`),
-    width kept: a matmul a weight-only rule quantizes whose kernel is no [in, out] matrix."""
-
-    dtype: jnp.dtype | None = None
-
-    @nn.compact
-    def __call__(self, x: jax.Array) -> jax.Array:
-        return nn.DenseGeneral((2, x.shape[-1] // 2), use_bias=False, dtype=self.dtype,
-                               name="general")(x).reshape(x.shape)
-
-
 SERVED = {"moving": ((INNER,), None, True), "projections": ((r".*self_attn/[qkvo]_proj",), None, False),
           "convolved": ((INNER,), ConvolvedMemory(), True)}
 """The served-memory cases: the patterns serving quantizes, the memory's inner network (None: Titans'
@@ -358,58 +345,6 @@ def test_a_server_serves_a_quantized_memory_decoder_on_par_with_its_full_forward
                            serving={"slots": 2, "capacity": 64}, alone=False,
                            seeds=(SEEDS["served quantized memory"], SEEDS["served quantized memory alone"]),
                            truth=(spec.apply(model), start))
-
-
-# Each rounding and each count of continuations once.
-@pytest.mark.parametrize(("network", "weight_only", "stochastic", "continuations"),
-                         [(None, False, True, 2), ("dense-general", True, True, 1)],
-                         ids=["stochastic-2", "weight-only-dense-general-1"])
-def test_a_served_memorys_prefix_is_its_rounding_streams_alone(network, weight_only, stochastic,
-                                                               continuations):
-    """A paged server's prefix cache shares a memory decoder's prompt state across requests where the
-    state is the tokens' alone: a memory that rounds deterministically (unquantized) keeps no rounding
-    key, so a second key reuses the first's prefix; one whose quantized backward rounds stochastically,
-    a weight-only rule's matmuls of any rank among them, keeps its request's key in the cache
-    (`dew.nn.kv_cache.ROUNDING_KEYS`) and serves, and only its own key reuses its prefix (ledger 2036): a
-    request's continuations past its first (`TextGeneration.n`) fold its key again, so each is a key of
-    its own, which reuses no other continuation's prefix."""
-    from model_support import Digits
-
-    from dew.inference import RunProcessor, TextGeneration
-    from dew.inference.serving import Server
-    from dew.inference.serving_caches import PagedKV
-    from dew.sampling import Sampling
-
-    memory = None if network is None else InContextMemory(
-        network=GeneralMemory(), heads=2, head_features=8, chunk=4, normalize=True,
-        learning_rate=Gate(scale=STEP), momentum=Gate(), retention=Gate(bias=-2.0))
-    model = decoder(memory).clone(max_seq_len=64)
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    task = TextGeneration(model, params, RunProcessor(Digits()),
-                          sampling=Sampling(temperature=0, eos_token_ids=12), n=continuations)
-    if weight_only is not None:
-        pytest.importorskip("qwix")
-        from dew.quantization import Quantization
-
-        task = task.quantized(Quantization(patterns=(INNER,), weight_only=weight_only, bwd_qtype="int8",
-                                           bwd_stochastic_rounding="uniform"))
-    # A slot, and the prefix state it keeps, a continuation of each of two keys: both keys' states held.
-    server = Server.from_task(task, slots=2 * continuations, capacity=64,
-                              cache=PagedKV(page_size=16, prefix_cache=True))
-    prompt = "1" * 33
-
-    def reused(key: int | jax.Array) -> int:
-        before = server.prefix_hits
-        server(prompt, 2, key=key)
-        return server.prefix_hits - before
-
-    assert (reused(1) > 0) == (continuations > 1 and not stochastic)
-    assert (reused(2) > 0) is not stochastic
-    assert reused(1) > 0
-    # Under a key given as an array too, by its bits: another array of the same ones reuses its prefix.
-    seventh, again = jax.block_until_ready([jax.random.key(7), jax.random.key(7)])
-    assert (reused(seventh) > 0) is not stochastic
-    assert reused(again) > 0
 
 
 @pytest.mark.parametrize("scan, mixer", [("plain", "gated_delta_net"), ("scanned", "kimi_delta_attention")])

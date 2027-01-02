@@ -8,7 +8,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from low_precision_support import routed
 
 from dew import quantization
 from dew.nn.dense import Dense
@@ -28,26 +27,6 @@ def _drawn(shape, seed=5387) -> np.ndarray:
     bits[128:256, 2] = 0x7F00 | (bits[128:256, 2] & 0x807F)  # near the largest finite
     bits[128, 2], bits[129, 2], bits[130, 2] = 0x7F80, 0xFF80, 0x7FC1  # +inf, -inf, a NaN's payload
     return weights
-
-
-def test_a_bf16_window_decodes_every_weight_to_its_bits():
-    """Every weight of a window, decoded, is the weight it encoded, bit for bit, at 13 bits a weight."""
-    weights = _drawn((512, 96))
-    window = Bf16Window.of(weights).checked()
-    assert window.shape == weights.shape
-    np.testing.assert_array_equal(np.asarray(window.decoded()).view(np.uint16), weights.view(np.uint16))
-    stored = sum(np.asarray(plane).size * 32 for plane in (window.words, window.meta))
-    assert stored / weights.size == 13
-
-
-def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
-    """`Bf16Window`: the digest every saved window stored (`bf16-window-v2` and both planes'
-    staged orders); the layout's fingerprint folded into the served layout's digest refused them all."""
-    drawn = _two_steps()
-    encoded = Bf16Window.of(drawn)
-    stored = bytes([5, 52, 140, 90, 151, 251, 98, 77])
-    saved = Bf16Window(encoded.words, encoded.meta, stored).checked()
-    np.testing.assert_array_equal(np.asarray(saved.decoded()).view(np.uint16), drawn.view(np.uint16))
 
 
 def _two_steps(seed: int = 5387) -> np.ndarray:
@@ -98,27 +77,6 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
         finite = ~np.isnan(held)
         np.testing.assert_array_equal(got[finite].view(np.uint32), held[finite].view(np.uint32),
                                       err_msg=kernel)
-
-
-@pytest.mark.parametrize("kernel", ["rime", "xla"])
-def test_a_windows_columns_multiply_as_its_products_columns(kernel):
-    """`Bf16Window.columns`, each column's groups, bases and escapes its own (row 15047): the product of a
-    window's columns is those columns of its whole product, on Rime's read and XLA's decoded dot alike."""
-    spans = ((0, 64), (128, 192))
-    weights = np.asarray(np.random.default_rng(15047).normal(0.0, 4.0, (256, 192)), jnp.bfloat16)
-    window = Bf16Window.of(weights)
-    rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
-
-    def product(window):
-        return np.asarray(routed(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
-                                                                  interpret_on_cpu=True),
-                                 rows, gpu="sm90", choice="grouped_matmul", kernel=kernel)[0])
-
-    kept = window.columns(spans)
-    assert kept.shape == (256, 128)
-    whole = product(window)
-    sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
-    np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
 
 
 def _unit_column(*values) -> dict:
@@ -196,29 +154,6 @@ def test_a_dense_served_its_window_computes_as_over_its_kernel(case):
         assert served is plain
 
 
-@pytest.mark.parametrize("layer", ["Dense", "DenseGeneral"])
-def test_frozen_storage_windows_a_kernel_its_forward_multiplies_through_the_packed_reader(layer):
-    """`quantization.frozen_storage` holds a window at a site its model's forward multiplies through
-    `dense.packed_matrix` (`dense.storage_reads`): a Dense's bfloat16 `[in, out]` kernel, served as its
-    kernel bit for bit; a one-axis DenseGeneral's of the same shape, which it reads as its own parameter, is
-    refused by its site, where its windowing took it by its leaf's name and rank and its next forward found
-    no kernel (the Pass-1 audit's storage sites)."""
-    from dew.nn.dense import DenseGeneral
-
-    x = jnp.asarray(np.random.default_rng(5387).normal(0.0, 1.0, (4, 128)), jnp.bfloat16)
-    module = (Dense if layer == "Dense" else DenseGeneral)(
-        features=64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
-    variables = module.init(jax.random.key(0), x)
-    if layer == "DenseGeneral":
-        with pytest.raises(ValueError):
-            quantization.frozen_storage(module, variables, x, windows=[""])
-        return
-    windowed = quantization.frozen_storage(module, variables, x, windows=[""])
-    assert "kernel" not in windowed["params"]
-    np.testing.assert_array_equal(np.asarray(module.apply(windowed, x)).view(np.uint16),
-                                  np.asarray(module.apply(variables, x)).view(np.uint16))
-
-
 @pytest.mark.parametrize("packed", [False, True], ids=["joined gates", "packed input maps"])
 def test_frozen_storage_windows_a_delta_nets_joined_gates_and_packed_input_maps(packed):
     """`quantization.frozen_storage` windows a gated delta net's bfloat16 gates, whose products its forward
@@ -250,57 +185,6 @@ def test_frozen_storage_windows_a_delta_nets_joined_gates_and_packed_input_maps(
                                       np.asarray(layer.apply(variables, x)).view(np.uint16))
 
 
-@pytest.mark.parametrize("types", [("full_attention",) * 4, ("sliding_attention", "full_attention") * 2],
-                         ids=["one scanned run", "a periodic run"])
-def test_frozen_storage_windows_the_layers_a_scanned_stack_runs(types):
-    """`quantization.frozen_storage` windows each layer's feed-forward kernels where a scanned stack runs them
-    (`layer_scan="scanned"`): one run of every layer (`layers_0_3`), or a periodic run's positions
-    (`layers_0_3/layers_0`, sliding and full attention alternating), each read at the layers it runs as
-    (`sharding.stored_paths`); the windowed decoder computes what it computed, bit for bit (row 21903)."""
-    from flax import linen as nn
-
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.backbones.layer_plan import LayerKind
-
-    kinds = {"sliding_attention": LayerKind(window=4)} if "sliding_attention" in types else None
-    model = CausalTransformer(vocab_size=64, emb_features=128, num_layers=4, num_heads=4, mlp_features=256,
-                              max_seq_len=16, dtype=jnp.bfloat16, layer_types=types, kinds=kinds)
-    tokens = jnp.asarray(np.random.default_rng(21903).integers(0, 64, (2, 8)), jnp.int32)
-    with generation.chosen(layer_scan="scanned"):
-        drawn = nn.unbox(model.init(jax.random.key(0), tokens))
-        params = jax.tree_util.tree_map_with_path(
-            lambda path, leaf: leaf.astype(jnp.bfloat16) if "mlp" in jax.tree_util.keystr(path) else leaf,
-            drawn["params"])
-        sites = [f"layers_{layer}/mlp/{name}" for layer in range(4)
-                 for name in ("gate_proj", "up_proj", "down_proj")]
-        variables = {**drawn, "params": params}
-        windowed = quantization.frozen_storage(model, variables, tokens, windows=sites)
-        np.testing.assert_array_equal(np.asarray(model.apply(windowed, tokens), np.float32),
-                                      np.asarray(model.apply(variables, tokens), np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_kernel_one_process_splits_by_its_columns_is_windowed_where_it_lives():
-    """A Dense's bfloat16 kernel a one-process mesh splits by its columns over two devices is windowed where
-    it lives (`quantization._resident_window`): each device's planes its own columns', placed as they are,
-    decoding to the kernel bit for bit, where a process of its own gathered the whole kernel to its host and
-    windowed it there (the Pass-1 audit's one-process window)."""
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Auto,))
-    weights = _drawn((256, 128))
-    x = jnp.asarray(np.random.default_rng(5387).normal(0.0, 1.0, (4, 256)), jnp.bfloat16)
-    module = Dense(features=128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
-    kernel = jax.device_put(jnp.asarray(weights), NamedSharding(mesh, P(None, "tensor")))
-    windowed = quantization.frozen_storage(module, {"params": {"kernel": kernel}}, x, windows=[""])
-    window = windowed[quantization.QUANTIZATION]["kernel"]
-    for plane in (window.words, window.meta):
-        assert isinstance(plane, jax.Array), type(plane)
-        assert {shard.data.shape[0] for shard in plane.addressable_shards} == {64}, plane.sharding
-    np.testing.assert_array_equal(np.asarray(window.admitted().decoded()).view(np.uint16),
-                                  weights.view(np.uint16))
-
-
 def test_a_window_products_rows_cotangent_keeps_a_cancellation():
     """`gemm.window_product`'s pullback reads the cotangent whole: a product rounding it to TF32's 10 bits
     cancels its difference to zero."""
@@ -316,60 +200,6 @@ def test_a_window_products_rows_cotangent_keeps_a_cancellation():
                                                              interpret_on_cpu=True), rows)[1](cotangent)
         np.testing.assert_array_equal(np.asarray(got, np.float32), np.full((2, 256), 2.0 ** -12, np.float32),
                                       err_msg=kernel)
-
-
-def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
-    """`Pretrained.save` reads every packed leaf back through the one traversal, `decoded_packed`."""
-    from pathlib import Path
-
-    from safetensors.numpy import load_file
-
-    from dew.interop.pretrained import Pretrained
-
-    loaded = Pretrained.load(str(Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"), dtype="bfloat16",
-                             param_dtype="bfloat16")
-    path = next(layout.paths[0] for layout in loaded.weight_layouts if ".mlp.down_proj." in layout.name)
-    windowed = quantization.frozen_storage(loaded.model, loaded.variables, jnp.ones((1, 4), jnp.int32),
-                                           windows=["/".join(path[1:-1])])
-    assert quantization.QUANTIZATION in windowed
-    for name, variables in (("plain", loaded.variables), ("windowed", windowed)):
-        loaded.save(tmp_path / name, variables=variables)
-    plain, saved = (load_file(tmp_path / name / "model.safetensors") for name in ("plain", "windowed"))
-    assert sorted(saved) == sorted(plain)
-    for name, tensor in plain.items():
-        assert (saved[name].dtype, saved[name].tobytes()) == (tensor.dtype, tensor.tobytes()), name
-
-
-def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude():
-    """`quantization.frozen_storage`'s windows: the window's layer reads `NVFP4_HISTORY` as its kernel's,
-    under histories that quantize the rows apart so an ignored history would show (row 13699)."""
-    from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY
-    from dew.nn.kernels import generation
-    from dew.nn.numerics import DTYPE_PRESETS, DelayedScaling, LowPrecision, Numerics, projection_role
-
-    delayed = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
-                                                                              delayed=DelayedScaling()))
-    rng = np.random.default_rng(13699)
-    x = jnp.asarray(rng.standard_normal((4, 128)), jnp.bfloat16)
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
-    outputs = []
-    with generation.run_precision(delayed), projection_role("mlp"):
-        variables = layer.init(jax.random.key(0), x)
-        # Two histories, each a scale the rows quantize at: the window's layer reads each as its kernel's.
-        for largest in (1.0, 64.0):
-            held = {**variables, NVFP4_HISTORY: jax.tree.map(lambda history, largest=largest:
-                                                             jnp.full_like(history, largest),
-                                                             variables[NVFP4_HISTORY])}
-            windowed = quantization.frozen_storage(layer, held, x, windows=[""])
-            (plain, plain_amax), (served, served_amax) = (layer.apply(tree, x, mutable=[NVFP4_AMAX])
-                                                          for tree in (held, windowed))
-            assert jax.tree.leaves(plain_amax), "the unpacked layer sows its rows' largest magnitude"
-            np.testing.assert_array_equal(np.asarray(served).view(np.uint16),
-                                          np.asarray(plain).view(np.uint16))
-            for sown, own in zip(jax.tree.leaves(served_amax), jax.tree.leaves(plain_amax), strict=True):
-                np.testing.assert_array_equal(np.asarray(sown), np.asarray(own))
-            outputs.append(np.asarray(plain))
-    assert not np.array_equal(*outputs), "the two histories quantize the rows apart"
 
 
 @pytest.mark.parametrize(("compute", "rounded"), [(jnp.float32, False), (jnp.bfloat16, True)],

@@ -14,7 +14,6 @@ from safetensors.numpy import load_file, save_file
 
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.safetensors_io import read_file, write_file
-from dew.quantization import QUANTIZATION
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 
@@ -35,24 +34,6 @@ def test_a_gemma_wrapper_keeps_image_and_source_block_visibility_together(tmp_pa
     np.testing.assert_array_equal(first(tokens), first(altered))
     for field in ("image_groups", "block_groups"):
         assert np.any(first(tokens, **{field: groups}) != first(altered, **{field: groups})), field
-
-
-@attending("reference")
-def test_a_wrapper_dtype_change_reaches_the_decoder_that_computes_its_logits():
-    """Changing the multimodal model's run dtype changes its native text decoder too, while the
-    fp32 master variables remain reusable by the original model."""
-    from dew.registry import ModelConfig
-
-    loaded = Pretrained.load(FIXTURES / "qwen35-tiny-mm", dtype="float32")
-    changed = ModelConfig.from_model(loaded.model).with_dtype("bfloat16").build()
-    ids = jnp.asarray([[1, 2, 3]], jnp.int32)
-    original = loaded.model.apply(loaded.variables, ids)
-    narrowed = changed.apply(loaded.variables, ids)
-    hidden = changed.apply(loaded.variables, ids, method=changed.hidden_states)
-    assert original.dtype == narrowed.dtype == jnp.float32
-    assert hidden.dtype == jnp.bfloat16
-    assert np.isfinite(np.asarray(narrowed, np.float32)).all()
-    np.testing.assert_array_equal(loaded.model.apply(loaded.variables, ids), original)
 
 
 @attending("reference")
@@ -98,48 +79,6 @@ def test_wrapper_block_overrides_survive_export_and_admit_their_future_block_mat
     restored = Pretrained.load(tmp_path / "export", dtype="float32")
     np.testing.assert_array_equal(first(restored, ids, blocked), first(loaded, ids, blocked))
     np.testing.assert_array_equal(first(restored, ids), first(loaded, ids))
-
-
-@attending("xla")
-def test_a_wrapper_whose_parts_compute_in_a_dtype_of_their_own_exports_and_reloads_alike(tmp_path):
-    """A wrapper whose parts state a dtype of their own (a run's model, its projection in float32) is the
-    computation its family writes, as the wrapper computes its parts in its own numerics
-    (`dew.nn.multimodal._conditioner_modules`): it exports, its numerics read back as they were, and it
-    reloads computing its text as it did (row 4776's review: the projection's dtype was compared as
-    architecture and the export refused)."""
-    import dataclasses
-
-    loaded = Pretrained.load(FIXTURES / "qwen38-dense-tiny", dtype="float32")
-    model = loaded.model.clone(projection=dataclasses.replace(loaded.model.projection, dtype="float32"))
-    bundle = PretrainedDecoder.from_model(model, loaded.variables)
-    bundle.save(tmp_path / "export")
-    restored = Pretrained.load(tmp_path / "export", dtype="float32")
-    assert (restored.model.dtype, restored.model.precision) == (model.dtype, model.precision)
-    ids = jnp.asarray([[1, 2, 3, 4]], jnp.int32)
-    np.testing.assert_array_equal(np.asarray(restored.model.apply(restored.variables, ids)),
-                                  np.asarray(model.apply(loaded.variables, ids)))
-
-
-@attending("reference")
-def test_every_stored_spelling_of_a_media_tensor_writes_back_from_its_one_leaf(tmp_path):
-    """A trained alias must write through under every spelling, for text as well as vision."""
-    source = tmp_path / "source"
-    source.mkdir()
-    original = FIXTURES / "gemma3-tiny-mm"
-    shutil.copyfile(original / "config.json", source / "config.json")
-    tensors = load_file(original / "model.safetensors")
-    spells = ("model.vision_tower.embeddings.patch_embedding.bias",
-              next(name for name in tensors if name.startswith("model.language_model.layers.")))
-    for name in spells:
-        tensors[name.removeprefix("model.")] = tensors[name]
-    save_file(tensors, source / "model.safetensors")
-    loaded = Pretrained.load(source, dtype="float32")
-    loaded.save(tmp_path / "export", variables=jax.tree.map(lambda leaf: leaf + 0.25, loaded.variables))
-    written = load_file(tmp_path / "export" / "model.safetensors")
-    for name in spells:
-        np.testing.assert_array_equal(written[name], tensors[name] + 0.25)
-        np.testing.assert_array_equal(written[name.removeprefix("model.")], written[name])
-    Pretrained.load(tmp_path / "export", dtype="float32")
 
 
 def _edited(source, target, change):
@@ -241,77 +180,6 @@ def test_a_load_builds_and_reads_only_the_prediction_depths_it_keeps(tmp_path, f
         for directory in (nested, conflict):
             actual = load(directory, prediction_depths=0).variables
             jax.tree.map(np.testing.assert_array_equal, actual, trunk)
-
-
-@attending("reference")
-@pytest.mark.parametrize("fixture", ["deepseek-v4-dspark-tiny", "deepseek-v41-tiny"])
-def test_a_drafter_is_kept_whole_or_not_at_all(tmp_path, fixture):
-    """A DSpark drafter's stages draft as one, its heads on its last: a count of all its stages keeps
-    it whole, `prediction_depths=0` builds none of it and saves a checkpoint of the trunk alone, which
-    reloads to the trunk, and a count between is refused."""
-
-    def load(directory, **options):
-        return Pretrained.load(directory, dtype="float32", **options)
-
-    def drafted(loaded) -> int:
-        dspark = loaded.model.dspark
-        return 0 if dspark is None else dspark.stages
-
-    source = FIXTURES / fixture
-    assert drafted(load(source)) == drafted(load(source, prediction_depths=3)) == 3
-    with pytest.raises(ValueError):
-        load(source, prediction_depths=1)
-    loaded = load(source, prediction_depths=0)
-    assert drafted(loaded) == 0
-    leaves = jax.tree_util.tree_flatten_with_path(loaded.variables)[0]
-    assert not any("dspark_" in jax.tree_util.keystr(path) for path, _ in leaves)
-    loaded.save(tmp_path / "saved")
-    assert drafted(load(tmp_path / "saved")) == 0
-
-
-def quantized_fp8(directory, prefix: str, modules_to_not_convert: list[str]):
-    """The checkpoint at `directory` with every 2-D weight under `prefix` whose sides divide 16 stored
-    in FP8 blocks of 16 (`quantize_fp8_blocks`, DeepSeek's `weight_scale_inv` partners), its
-    quantization_config naming `modules_to_not_convert`."""
-    from dew.interop.codecs import SCALE_SUFFIX, quantize_fp8_blocks
-
-    tensors, _ = read_file(directory / "model.safetensors")
-    stored = dict(tensors)
-    for name, tensor in tensors.items():
-        if (name.startswith(prefix) and name.endswith(".weight") and np.ndim(tensor) == 2
-                and not any(name.startswith(f"{module}.") for module in modules_to_not_convert)
-                and tensor.shape[0] % 16 == 0 and tensor.shape[1] % 16 == 0):
-            stored[name], stored[name + SCALE_SUFFIX] = quantize_fp8_blocks(np.asarray(tensor, np.float32),
-                                                                            (16, 16))
-    write_file(stored, directory / "model.safetensors", {"format": "pt"})
-    config = json.loads((directory / "config.json").read_text())
-    config["quantization_config"] = {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic",
-                                     "weight_block_size": [16, 16],
-                                     "modules_to_not_convert": modules_to_not_convert}
-    (directory / "config.json").write_text(json.dumps(config))
-    return directory
-
-
-@attending("reference")
-def test_a_quantized_wrapper_loads_text_only_as_its_quantized_text_checkpoint(tmp_path):
-    """A Qwen3.5 wrapper whose language model is stored in FP8 blocks, one projection and the tower left
-    unconverted by name, loads `text_only` as the quantized text checkpoint does: its module selection
-    renamed with its tensors, the tower's dropped, its variables that checkpoint's leaf for leaf, the marks
-    of the Linears whose inputs its scheme rounds among them; on its weights alone it is that model too."""
-
-    source = FIXTURES / "qwen35-native-tiny"
-    kept = "model.language_model.layers.0.mlp.down_proj"
-    wrapper = quantized_fp8(Path(shutil.copytree(source, tmp_path / "wrapper")), "model.language_model.",
-                            [kept, "model.visual"])
-    plain = Pretrained.load(source, dtype="float32", text_only=True)
-    plain.save(tmp_path / "text")
-    text = quantized_fp8(tmp_path / "text", "model.", ["model.layers.0.mlp.down_proj"])
-    for unrounded in (False, True):
-        taken = Pretrained.load(wrapper, dtype="float32", text_only=True, unrounded_inputs=unrounded)
-        expected = Pretrained.load(text, dtype="float32", unrounded_inputs=unrounded)
-        assert (QUANTIZATION in taken.variables) is not unrounded
-        jax.tree.map(np.testing.assert_array_equal, taken.variables, expected.variables)
-    assert taken.model == expected.model
 
 
 def modelopt_fp8(directory, layers: list[str], *, table: dict | None = None, nested: bool = False):

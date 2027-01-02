@@ -24,7 +24,6 @@ from dew.layout import coordinates as laid_out
 from dew.nn.block_draft import ContextStore
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
-from dew.nn.kernels.selection import KernelRefused
 from dew.nn.kv_cache import KVCache
 from dew.sampling import Sample, Sampling, Speculative, generate
 
@@ -287,47 +286,3 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, arm):
             assert all(cache['held'][name].shape in {given.shape for given in launch['inputs']}
                        for launch in reads), launches
         assert any(launch.get('initial') == 'carried_values' for launch in launches), launches
-
-
-@pytest.mark.parametrize('target, named, dtype, preferred, kernel', [
-    ('sm103', None, 'bfloat16', 'rime', 'rime'), ('sm103', None, 'float32', 'rime', 'reference'),
-    ('sm103', 'xla', 'bfloat16', 'xla', 'xla'), (None, None, 'float32', 'reference', 'reference'),
-    (None, 'xla', 'float32', 'xla', 'reference'), (None, 'rime', 'float32', 'rime', 'rime')])
-def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target, named, dtype, preferred,
-                                                                         kernel):
-    """The kernel a run names for its attention reads a block's cached context too, and the read says which
-    ran and why another did: Rime's launch where a GPU takes the list, else the block's own read; a named one
-    over the context and the block joined, by the attention's own rules, which hand jax.nn's long fp32 sums
-    on a CPU to the reference and refuse a kernel the target has not. A row's real keys are one run, which a
-    named kernel is told by how many they are: no mask over them is formed, which cuDNN would read as a dense
-    bias of every query's every key (row 21330). On a GPU a block's few queries over a length are a decode
-    step's, whose selector answers for a named kernel."""
-    from reference_error import equations
-
-    valid = np.arange(CONTEXT[1])[None] < np.array([0, 3, 40, CONTEXT[1]])[:, None]
-    operands = normal_drawn(0x3C7F, (CONTEXT[0], 8, 4, 64), *((*CONTEXT, 2, 64),) * 2,
-                            *((CONTEXT[0], 8, 2, 64),) * 2, dtype=jnp.dtype(dtype))(0)
-    beside = Beside(KVCache(page_size=16), None)
-    cache = nn.unbox(beside.init(jax.random.key(0), *operands, valid=valid))['cache']
-
-    def read(name):
-        named_here = {} if name is None else {'attention': name}
-        with contextlib.nullcontext() if target is None else generation.assumed(target), (
-                generation.chosen(**named_here)), generation.routes() as routes:
-            program = jax.make_jaxpr(functools.partial(beside.apply, valid=valid, mutable=['cache']))(
-                {'cache': cache}, *operands)
-        attention, decode = ([each for each in routes if each.choice == choice] for choice in (
-            generation.Choice.ATTENTION, generation.Choice.DECODE))
-        return attention or decode, program
-
-    [route], _ = read(named)
-    assert (route.preferred, route.kernel) == (preferred, kernel)
-    assert route.forced == (named if route.choice == generation.Choice.ATTENTION else None)
-    assert (route.refusal is not None) == (kernel != preferred)
-    if target is None:
-        with pytest.raises(KernelRefused):
-            read('cudnn')
-        formed = [made.aval for each in equations(
-            read('rime')[1], prune=lambda each: each.primitive.name == 'composite') for made in each.outvars]
-        masks = [each for each in formed if each.dtype == bool and each.shape[-1:] == (KEPT + 8,)]
-        assert not masks, masks

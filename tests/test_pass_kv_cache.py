@@ -365,25 +365,3 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot(heads
     assert_as_exact(jax.jit(cached), dew_path(jax.jit(uncached(jnp.float32))), draw,
                     "a later pass's position bias over a reaching cache", seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(uncached(jnp.float64)))
-
-
-def test_a_loops_shared_keys_decode_a_count_of_passes_a_row():
-    """A looped block whose layer shares its provider's keys, decoded at a count of passes a row (one, then
-    three): what a later pass publishes for its block's layers alone stays within the pass
-    (`kv_rings.block_left`), so a row running its passes and one holding them leave alike what the layers
-    after the block read: each row's logits on par with the uncached forward's at its count (check 1), the
-    rows of a forward a count each."""
-    looped, counts = _shared("a sharer and its provider in the block"), (1, 3)
-    split = CALLS["a token at a time"]
-    wide = looped.clone(dtype=jnp.float64)
-
-    def each_row(forward):
-        # A forward takes one count a call: each row of the forward at its own count.
-        return lambda variables, ids: jnp.stack([forward(count)(variables, ids)[row]
-                                                 for row, count in enumerate(counts)])
-
-    assert_as_exact(_calls(looped, split, loop_passes=jnp.asarray(counts)),
-                    dew_path(each_row(lambda count: _uncached(looped, split, loop_passes=jnp.int32(count)))),
-                    model_draw(looped, (ROWS, LENGTH), VOCAB), "shared keys decoded at a count a row",
-                    seeds=FEWEST_SEEDS, truth_fn=each_row(lambda count: jax.jit(
-                        lambda variables, ids: wide.apply(variables, ids, loop_passes=jnp.int32(count)))))

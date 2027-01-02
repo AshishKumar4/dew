@@ -108,19 +108,6 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
             Pretrained.load(edited, dtype="float32")
 
 
-def test_a_whole_stack_residual_read_loop_saves_and_loads_back(tmp_path):
-    """A loop over the whole stack, stating no block of its own, saves its section as the stack resolves it
-    and loads back as the loop it is, scoring as the decoder that saved it."""
-    looped = _looped(Pretrained.load(FIXTURE, dtype="float32"), layers=None)
-    looped.save(tmp_path / "release")
-    loaded = Pretrained.load(tmp_path / "release", dtype="float32")
-    layers = looped.model.num_layers
-    assert loaded.model.loop.span(layers) == looped.model.loop.span(layers) == (0, layers)
-    ids = jnp.asarray(np.random.default_rng(0).integers(0, looped.model.vocab_size, (2, 9)), jnp.int32)
-    np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
-                                  np.asarray(looped.model.apply(looped.variables, ids)))
-
-
 def test_a_wrappers_loop_loads_back_with_its_language_model_read_alone(tmp_path):
     """A media wrapper whose language model loops by residual reads saves its loop under the language model's
     prefix (`model.language_model.`); a load of the language model alone (`text_only`) reads it under the

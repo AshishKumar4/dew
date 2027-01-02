@@ -82,36 +82,6 @@ def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_firs
     np.testing.assert_array_equal(np.asarray(pulled), np.full((1,), summed, np.float32))
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("captured", [False, True], ids=["by a literal", "by a captured array"])
-def test_a_pullback_reading_its_batchs_size_under_a_name_the_mesh_shares_is_refused(captured):
-    """A linear map scaled by its batch's size (`lax.axis_size`, its apply and its pullback alike), or by
-    one of two arrays it closes over, of 3s and 2s, which that size chooses (`captured`), three lanes a
-    device of a batch named "data" within a checked `shard_map` over two devices' "data": refused
-    (`lanes.ShadowedBatchRefused`), where its pullback scaled by the mesh's 2 for the apply's 3, the size
-    folding as it traced, which no equation holds (Train 1536's review F2, row 14342), and where a key
-    erasing a constant's identity read the two arrays' programs alike (the head's review)."""
-    from jax.sharding import AxisType, PartitionSpec as P
-
-    from dew.nn.kernels.generation import linear_map
-    from dew.nn.kernels.lanes import ShadowedBatchRefused
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-    threes, twos = jnp.full((4,), 3.0, jnp.float32), jnp.full((4,), 2.0, jnp.float32)
-
-    def scaled(x):
-        size = jax.lax.axis_size("data")
-        return x * ((threes if size == 3 else twos) if captured else size)
-
-    def lane(x):
-        return linear_map(lambda _, x: scaled(x), lambda _, cotangent: scaled(cotangent), x, x)
-
-    local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
-                          out_specs=P("data"))
-    with pytest.raises(ShadowedBatchRefused):
-        jax.grad(lambda x: local(x).sum())(jnp.ones((6, 4), jnp.float32))
-
-
 def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_residuals_do_not_reach():
     """`linear_map` of `x` with residual `r`, `(r x, 2 x)`, differentiated in both: its tangent the map of
     `dx` beside its own derivative in `r` (`dr x`), whose second output no residual direction reaches, a

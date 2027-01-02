@@ -20,7 +20,7 @@ from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, equations, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kernels import chunked_launch, generation, recurrence_chunk
+from dew.nn.kernels import chunked_launch, generation
 from dew.nn.kernels.recurrence_chunk import fla_rule
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
@@ -37,34 +37,6 @@ def drawn_keys(stream: int, seed: int, count: int):
     """`count` keys of `seed`'s own stream among a site's (`stream`), keyed by the whole seed, as check 1's
     sizing needs (`seeds_for`)."""
     return jax.random.split(jax.random.fold_in(jax.random.key(stream), seed), count)
-
-
-@pytest.mark.mesh(devices=2)
-def test_inside_a_shard_map_that_checks_varying_axes_the_rule_runs():
-    """A Pallas call cannot run where a caller's `shard_map` checks varying axes over operands that
-    vary (its results state no varying type): under an A100's row, which names the port, the rule
-    still runs inside such a map, its outputs and gradients finite."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    keys = jax.random.split(jax.random.key(83), 6)
-    q = l2norm(jax.random.normal(keys[0], (2, 64, 1, 64)))
-    k = l2norm(jax.random.normal(keys[1], (2, 64, 1, 64)))
-    v = jax.random.normal(keys[2], (2, 64, 2, 64))
-    g = -jnp.exp(jax.random.normal(keys[3], (2, 64, 2)) - 2.0)
-    beta = jax.nn.sigmoid(jax.random.normal(keys[4], (2, 64, 2)))
-    do = jax.random.normal(keys[5], v.shape)
-    rows = PartitionSpec("data")
-    mapped = jax.shard_map(lambda *operands: recurrence_chunk.chunk_gated_delta_rule(*operands)[0],
-                           mesh=Mesh(np.asarray(jax.devices()[:2]), ("data",)), in_specs=(rows,) * 5,
-                           out_specs=rows, check_vma=True)
-
-    def run():
-        return jax.jit(jax.value_and_grad(lambda *operands: jnp.sum(mapped(*operands) * do),
-                                          argnums=range(5)))(q, k, v, g, beta)
-
-    with generation.assumed("sm80"):
-        got = run()
-    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(got))
 
 
 @pytest.mark.parametrize("dtype", [

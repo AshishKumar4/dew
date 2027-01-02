@@ -3,7 +3,6 @@ every hook combination it takes, a sequence over several chunks and a ragged las
 too, held to the same recurrence run a token at a time (the decode step's reference,
 `recurrence.step_reference`) under the accuracy gate (tests/reference_error.py), both from float64."""
 
-import collections
 import contextlib
 import dataclasses
 import functools
@@ -15,13 +14,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import tiny_models
 from arm_store import ShapedAlike
 from contract_support import ADDS, FORKED, GIVEN, HELD
 from delta_rule_support import document_spans, joined_documents, sixteen_bit_chunked, stacked_documents
-from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec as P
-from reference_error import assert_as_exact, dew_path, equations, widened, with_gradients
+from reference_error import assert_as_exact, dew_path, widened, with_gradients
 
 from dew.nn import norms
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
@@ -75,8 +72,6 @@ readout apart from its token's own write ('apart', row 7402): Mamba-3's, a decay
 which the template forms, a decay a key dimension's, and the delta rule's, its corrected write apart from the
 read (the state after its decay), which the portable math alone does (row 7608: its corrected scan refused an
 apart read, a crash)."""
-
-PACKED = (False, True)
 
 
 def formed(forms: str, fn):
@@ -324,13 +319,6 @@ def against_the_portable_math(label: str, dew_fn, portable_fn, draw, truth_fn, s
     return None if found is None else found[0]
 
 
-def stepped(hooks: recurrence.Hooks, state, query, key, value, log_decay, beta):
-    """A decode token of `hooks` through `recurrence.step`: `(output, state')`."""
-    token = recurrence.Step(state, query=query, key=key, value=value, log_decay=log_decay, beta=beta)
-    out, _, updated = recurrence.step(hooks, token)
-    return out, updated
-
-
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, turns=KEY_WIDTH // 2 - 2)
 """Mamba-3's form: a decay a head's, a write gate, the skip, and the state's first key pairs turned each token
 (`Hooks.turns`), two pairs unturned. Its sites' oracle is the recurrence a token at a time, the spec's own
@@ -483,29 +471,6 @@ def transitioned(hooks: recurrence.Hooks, operands, seed: int):
         across = rng.uniform(-1.0, 0.0, operands.value.shape)
         operands = dataclasses.replace(operands, value_decay=hosted(across))
     return operands
-
-
-def test_an_additive_erases_decay_gradient_is_its_decays_alone():
-    """RWKV7's additive erase (`Hooks.erase` 'additive', `S' = D S - a (b^T S)`) through the chunked op, one
-    token of no decay (`g = 0`) and no write over a memory `(1, 2^-27)`, erase vectors `b = (1, 0)` and `a =
-    (0, 1/2)`: its final memory's second key's gradient by the decay exactly 2^-27, the decay's alone, the
-    erase reading the memory before its decay independent of it (`recurrence_forms.Transition.erased`, row
-    9670). Laid as the delta rule's correction of the decayed memory (`b exp(-g)` read through `D S`), its
-    decay entered twice, the second key's `2^-27 - 1/2` rounded to `-1/2` before its decay, and the two
-    cancelled to zero (row 9029)."""
-    hooks = recurrence.Hooks(decay='scalar', erase='additive', scale=1.0)
-
-    def held(x, *shape):
-        return jnp.reshape(jnp.asarray(x, jnp.float32), shape)
-
-    def second(log_decay):
-        operands = Chunk(held([1.0, 0.0], 1, 1, 1, 2), held([0.0, 0.0], 1, 1, 1, 2), held([1.0], 1, 1, 1, 1),
-                         log_decay=log_decay, beta=held([1.0], 1, 1, 1),
-                         state=held([1.0, 2.0 ** -27], 1, 1, 2, 1), erase_key=held([0.0, 0.5], 1, 1, 1, 2),
-                         erase_read=held([1.0, 0.0], 1, 1, 1, 2))
-        return chunk(hooks, operands)[1][0, 0, 1, 0]
-
-    assert float(jax.grad(second)(jnp.zeros((1, 1, 1), jnp.float32))[0, 0, 0]) == 2.0 ** -27
 
 
 TURNED_LONG = 512
@@ -661,26 +626,6 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
 
     outputs, last = joined_documents(flat(outputs), flat(finals), spans, len(documents))
     return outputs, table[:, given + 1:-1] if operands.leaves else last
-
-
-def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once():
-    """A Qwen3.5 toy decoder (tests/architecture_cases.py's, three equal gated delta net layers) traced
-    unrolled for its training step on the portable math: each layer's walk the one trace (`_walk_once`: the
-    forms its facts derive once, the walk one jitted function), where every layer derived its forms and
-    traced its walk again, 0.65 s a layer (a 4B decoder's plan spent 70 s of its trace there, row 5556)."""
-    model = tiny_models.build_model("causal_transformer+qwen35", dtype="float32")
-    tokens = jnp.arange(2 * 16, dtype=jnp.int32).reshape(2, 16) % 16
-    params = nn.unbox(model.init(jax.random.key(0), tokens))["params"]
-
-    def loss(params):
-        return jnp.sum(model.apply({"params": params}, tokens).astype(jnp.float32))
-
-    with generation.chosen(gated_delta_rule='xla', layer_scan='plain'):
-        graph = jax.make_jaxpr(jax.grad(loss))(params)
-    # Each of the walk's traces (the step's forward, and the one its linearization takes) the three layers'.
-    layers = collections.Counter(id(equation.params["jaxpr"]) for equation in equations(graph)
-                                 if equation.params.get("name") == "recurrence_walk")
-    assert layers and set(layers.values()) == {3}, layers
 
 
 def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alone: bool = False,
@@ -953,60 +898,6 @@ def test_a_packed_call_on_rimes_launches_lays_its_rows_on_their_own_chunks(hooks
     alone = restarted(documents_alone(hooks, on_rime, RIME_DOCUMENTS))
     assert_as_exact(restarted(on_rime), dew_path(alone), drawn,
                     f'rime {hooks} over packed rows, against each document alone', seeds=8, truth_fn=truth)
-
-
-RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
-WHOLE = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True)
-"""A rated decay (`rate` times the write gate) and the same log decay given whole."""
-
-RATED_SEEDS = 8
-"""The rated-decay site's declared seeds, sized paired by `seeds_for` on armada."""
-
-
-def rated_draw(seed: int) -> tuple:
-    """A decode token over a memory and a chunked sequence, each with its write gate in [0, 0.5), a rate a
-    head in [-2, -0.1) and a skip: `(token, sequence)`, each a dict of the step's or chunk's operands."""
-    rng = np.random.default_rng(seed)
-    # The token's heads of 128 keys (`stepped`).
-    rows, heads, width, stepped = 2, 2, 16, 128
-    rate = -jnp.asarray(rng.uniform(0.1, 2.0, (heads,)), jnp.float32)
-    skip = jnp.asarray(rng.standard_normal((heads,)), jnp.float32)
-    token = {name: jnp.asarray(rng.standard_normal((rows, heads, stepped)), jnp.float32)
-             for name in ('query', 'key', 'value')}
-    token |= {'state': jnp.asarray(rng.standard_normal((rows, heads, stepped, stepped)), jnp.float32),
-              'beta': jnp.asarray(rng.uniform(0.0, 0.5, (rows, heads)), jnp.float32), 'rate': rate,
-              'skip': skip}
-    sequence = {name: jnp.asarray(rng.standard_normal((rows, LENGTH, heads, width)), jnp.float32)
-                for name in ('query', 'key', 'value')}
-    steps = jnp.asarray(rng.uniform(0.0, 0.5, (rows, LENGTH, heads)), jnp.float32)
-    sequence |= {'beta': steps, 'rate': rate, 'skip': skip}
-    return token, sequence
-
-
-def decayed(hooks, token: dict, sequence: dict, launch=recurrence.step) -> tuple:
-    """`hooks`' decode token on the `launch` and on its reference, and its chunked sequence on the portable
-    math, `rated_draw`'s operands read as `hooks` reads them: a rated decay's rate, or that rate times the
-    write gate given whole as the log decay."""
-    def operands(given: dict, leading) -> dict:
-        given = dict(given)
-        rate = given.pop('rate')
-        return given | ({'rate': rate} if hooks.rated else {'log_decay': rate[leading] * given['beta']})
-
-    stepped = [step(hooks, recurrence.Step(**operands(token, (None, slice(None)))))[::2]
-               for step in (launch, recurrence.step_reference)]
-    chunked = chunk_on('xla', hooks, Chunk(**operands(sequence, (None, None, slice(None)))), chunk_size=CHUNK)
-    return (*stepped, chunked)
-
-
-def test_a_rated_decay_is_its_log_decay():
-    """A rated decay (`rate` times the write gate) steps a decode token, on the launch and on its reference,
-    and a chunked sequence on the portable math as the same log decay given whole: on par with the whole
-    decay's from float64 over the site's seeds (check 1), whose truth is the reference's arithmetic in
-    float64: the launch takes no float64 operands (interpreted under x64, its key sums' loop failed to
-    lower, i32 against i64, once the interpreter joined two halves as a GPU does)."""
-    assert_as_exact(functools.partial(decayed, RATED), functools.partial(decayed, WHOLE), rated_draw,
-                    'a rated decay against its log decay', seeds=RATED_SEEDS,
-                    truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
 @pytest.mark.mesh(devices=2)
