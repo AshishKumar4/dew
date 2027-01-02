@@ -148,12 +148,16 @@ class LayaConfig:
                    temperature_by_options=dict(applied.buckets))
 
     def layout(self) -> SegmentLayout:
-        """The layout this config states, which Laya's readers lay rows out by: a spelled value Laya spells
-        none of (the release's file named in its place) reads as its first spelling's."""
+        """The layout this config states, which Laya's readers lay rows out by. A value Laya spells none of
+        is refused, but the release's file named in its place (`head_files`), which reads as the first
+        spelling's under the layout that file states (`DecisionSource.describe`)."""
         laid = {}
         for held in fields(self):
             if "laid" in held.metadata:
                 value, spelled = getattr(self, held.name), held.metadata.get("spelled")
+                if spelled is not None and value not in (*spelled, RELEASE_FILE):
+                    raise ValueError(f"{CONFIG_FILE} states {held.name}={value!r}; Laya's are "
+                                     + ", ".join(map(repr, spelled)))
                 laid[held.metadata["laid"]] = value if spelled is None else value == spelled[True]
         return SegmentLayout.marker_row(**laid)
 

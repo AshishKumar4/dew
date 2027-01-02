@@ -507,8 +507,9 @@ def _kimi_k25_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
     width = record_int(text, 'emb_features')
     image = hf_config.get('image_token_id', hf_config.get('media_placeholder_token_id', 163605))
     video = hf_config.get('video_token_id')
-    return wrapper_record('kimi_k25', text, translate_moonvit_config(hf_config),
-                          translate_moonvit_projector_config(hf_config, width),
+    tower = translate_moonvit_config(hf_config)
+    return wrapper_record('kimi_k25', text, tower,
+                          translate_moonvit_projector_config(hf_config, tower, width),
                           record_int({'image_token_id': image}, 'image_token_id'), text_type=text_type,
                           video=None if video is None else record_int(hf_config, 'video_token_id'))
 

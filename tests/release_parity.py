@@ -73,8 +73,9 @@ def assert_answers_as_its_engine(parity: ReleaseParity, scratch: Path) -> None:
     gradients the recording holds by check 1."""
     from PIL import Image
 
-    from dew.decision import Decide, DecisionInputs, Question
+    from dew.decision import Decide, Question
     from dew.decision.images import Images
+    from dew.decision.task import one_a_window
     from dew.interop import Pretrained
 
     # A release of an engine outside Dew states no task of Dew's: its bundle's (`Decide.of`).
@@ -143,8 +144,8 @@ def assert_answers_as_its_engine(parity: ReleaseParity, scratch: Path) -> None:
                                          media=shown[-1].tokens if shown else ()))
         # Laid at the engine's padded width, as every token field below reads it: a release served over one
         # state (`shared_for`) lays its rows' documents per token too, which the backbone reads beside them.
-        laid = DecisionInputs.collate(rows, task.specials.pad, questions=options.shape[1],
-                                      options=options.shape[2], width=held["tokens"].shape[1])
+        laid = one_a_window(rows, questions=options.shape[1], options=options.shape[2],
+                            width=held["tokens"].shape[1])
         mask = np.arange(held["tokens"].shape[1])[None] < held["lengths"][:, None]
         # A release read in blocks numbers them as its engine did; one read whole leaves its engine's
         # numbering unread.

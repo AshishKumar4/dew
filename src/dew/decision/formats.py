@@ -68,11 +68,20 @@ def _formats() -> dict[str, DecisionFormat]:
 
 def decision_format(name: str | None) -> DecisionFormat:
     """The format a head names (`Head.release_format`), refused where it names none Dew writes."""
+    from dew.interop.layouts import Unwritable
+
+    chosen = _named(name)
+    if isinstance(chosen, Unwritable):
+        raise ValueError(chosen.reason)
+    return chosen
+
+
+def _named(name: str | None) -> DecisionFormat | Unwritable:
+    from dew.interop.layouts import Unwritable
+
     formats = _formats()
-    if name not in formats:
-        raise ValueError(f"a head released in {name!r} has no release format; Dew writes "
-                         f"{', '.join(sorted(formats))}")
-    return formats[name]
+    return formats[name] if name in formats else Unwritable(
+        f"a head released in {name!r} has no release format; Dew writes {', '.join(sorted(formats))}")
 
 
 def format_unstated(name: str | None, backbone: nn.Module) -> Unwritable | None:
@@ -82,14 +91,11 @@ def format_unstated(name: str | None, backbone: nn.Module) -> Unwritable | None:
     are."""
     from dew.interop.layouts import Unwritable, source_layout
 
-    formats = _formats()
-    if name not in formats:
-        return Unwritable(f"a head released in {name!r} has no release format; Dew writes "
-                          f"{', '.join(sorted(formats))}")
+    chosen = _named(name)
+    if isinstance(chosen, Unwritable):
+        return chosen
     layout = source_layout(backbone)
-    if isinstance(layout, Unwritable):
-        return layout
-    return _holds(formats[name], layout.config)
+    return layout if isinstance(layout, Unwritable) else _holds(chosen, layout.config)
 
 
 def _holds(chosen: DecisionFormat, config: Mapping[str, object]) -> Unwritable | None:
@@ -101,27 +107,40 @@ def _holds(chosen: DecisionFormat, config: Mapping[str, object]) -> Unwritable |
     return Unwritable(f"the {chosen.name} format holds a {chosen.model_type} backbone, not a {held}")
 
 
-def decision_plan(bundle: PretrainedDecision, *, task: Decide | None = None) -> ReleasePlan | Unwritable:
+def decision_plan(bundle: PretrainedDecision, *, task: Decide | None = None) -> ReleasePlan:
+    """A decision bundle's release in its head's format (`_format_plan`), or where none states it the native
+    one of its `task` (`Decide.native_plan`; None for the bundle's own), which records why."""
+    from dew.decision.task import Decide
+    from dew.interop.layouts import Unwritable
+
+    plan = _format_plan(bundle)
+    if not isinstance(plan, Unwritable):
+        return plan
+    return (Decide.released(bundle) if task is None else task).native_plan(plan.reason)
+
+
+def _format_plan(bundle: PretrainedDecision) -> ReleasePlan | Unwritable:
     """A decision bundle's release in its head's format: its backbone's (`bundle_plan`) placed as the format
     places it, its head's files, its decision tokenizer in the format's folder and its record the
-    backbone's with the facts the format's files cannot state; why none writes it where the format holds
-    another family than its backbone's, or holds no task of the bundle's (`DecisionFormat.stated`)."""
-    from dew.decision.task import Decide
+    backbone's with the facts the format's files cannot state; why none writes it where its head names no
+    format, the format holds another family than its backbone's, or holds no task of the bundle's
+    (`DecisionFormat.stated`)."""
     from dew.interop.layouts import Unwritable, unwritten_products
     from dew.nn.dense import QUANTIZATION
 
-    chosen = decision_format(bundle.head.release_format)
+    chosen = _named(bundle.head.release_format)
+    if isinstance(chosen, Unwritable):
+        return chosen
     refused = _holds(chosen, bundle.config)
     if refused is not None:
         return refused
     # A head file writes params alone. Even a weight-only product in a
     # separate collection would lose its kernel there.
-    missing = unwritten_products(bundle.variables, bundle._quantization())
     if bundle.head_variables.get(QUANTIZATION):
-        missing = Unwritable(f"the {chosen.name} head file holds no quantized projections")
+        return Unwritable(f"the {chosen.name} head file holds no quantized projections")
+    missing = unwritten_products(bundle.variables, bundle._quantization())
     if missing is not None:
-        owner = Decide.released(bundle) if task is None else task
-        return owner.native_plan(missing.reason)
+        return missing
     stated = chosen.stated(bundle)
     if isinstance(stated, Unwritable):
         return stated

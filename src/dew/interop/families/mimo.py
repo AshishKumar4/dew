@@ -360,9 +360,10 @@ def _mimo_v2_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
     # A section that states nothing builds no tower (MiMoV2ForCausalLM tests each for truth).
     vision = bool(hf_config.get('vision_config'))
     marked = vision or hf_config.get('image_token_id') is not None
+    tower = translate_mimo_vision_config(hf_config) if vision else None
     fields = wrapper_record(
-        'mimo_v2', text, translate_mimo_vision_config(hf_config) if vision else None,
-        translate_mimo_projector_config(hf_config, width) if vision else None,
+        'mimo_v2', text, tower,
+        None if tower is None else translate_mimo_projector_config(hf_config, tower, width),
         record_int(hf_config, 'image_token_id') if marked else None,
         video=None if hf_config.get('video_token_id') is None else record_int(hf_config, 'video_token_id'))
     fields['text_unprefixed'] = ('embed_tokens.', 'layers.', 'norm.', 'mtp.')

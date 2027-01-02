@@ -624,9 +624,10 @@ def _inkling2_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
     vision = bool(hf_config.get('vision_config'))
     used.update(('image_token_id', 'vision_config'))
     family = _SMALL[0] if hf_config.get('model_type') in _SMALL else 'inkling2_loop'
+    tower = translate_inkling_vision_config(hf_config) if vision else None
     fields = wrapper_record(
-        family, text, translate_inkling_vision_config(hf_config) if vision else None,
-        translate_inkling_projector_config(hf_config, width) if vision else None,
+        family, text, tower,
+        None if tower is None else translate_inkling_projector_config(hf_config, tower, width),
         _records.integer(hf_config.get('image_token_id', IMAGE_TOKEN), 'image_token_id') if vision else None)
     fields['text_unprefixed'] = ('llm.',)
     return fields

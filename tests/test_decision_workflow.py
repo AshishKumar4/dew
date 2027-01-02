@@ -43,7 +43,6 @@ from dew.decision.layout import Labels, SegmentLayout, Specials
 from dew.decision.objective import DecisionObjective
 from dew.decision.sources import PretrainedDecision
 from dew.decision.task import Decide
-from dew.interop.layouts import Unwritable
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 
@@ -130,14 +129,6 @@ class Cell:
     @property
     def joint(self) -> bool:
         return self.head == "joint"
-
-    @property
-    def released(self) -> bool:
-        """Whether a release format writes the cell's task (`Decide.release_plan`): Laya's, a question
-        head's, holds a ModernBERT backbone, not this Qwen 3.5, and no format holds a backbone's
-        cross-attention layers, which a context's reading adds; the joint head's and the slot readout's
-        formats hold the rest."""
-        return self.head != "question" and not self.context
 
 
 AXES = {"head": ("joint", "question", "letters"), "context": (False, True), "consistency": (0.0, 0.5),
@@ -321,25 +312,22 @@ def test_a_cell_of_the_workflow_holds_the_conservation_contract(cell, backbone, 
     probabilities = np.asarray(choice.probabilities, np.float64)
     # A softmax's probabilities sum to one within an fp32 sum of their magnitudes.
     assert_fp32_reduction_bound(np.sum(probabilities), 1.0, np.sum(np.abs(probabilities)), len(INTENTS))
-    # Export then reload is identical: a task a release format writes (`release_plan`) reads back from its
-    # release as the bundle it released (`Decide.of`), every weight and answer bit for bit, as the joint
-    # checkpoint's release does (tests/test_decision_joint_checkpoint.py); one none writes is refused whole.
-    if cell.released:
-        assert_released_as_its_bundle(task, tmp_path / "release", requests, contexts)
-    else:
-        assert isinstance(task.release_plan(), Unwritable)
-        with pytest.raises(ValueError):
-            task.save_pretrained(tmp_path / "release")
+    # Export then reload is identical: a task reads back from its release as the bundle it released
+    # (`Decide.of`), every weight and answer bit for bit, as the joint checkpoint's release does
+    # (tests/test_decision_joint_checkpoint.py), whether a release format writes it or, of a question head
+    # over this Qwen 3.5 and of a backbone that reads a context, Dew's own record of the task.
+    assert_released_as_its_bundle(task, tmp_path / "release", requests, contexts)
 
 
 def assert_released_as_its_bundle(task: Decide, directory: Path, requests: list, contexts: list) -> None:
     """`task` released under `directory` (`save_pretrained`) reads back (`Decide.from_pretrained`) as the
-    bundle it releases (`Decide.of`), its weights on the host: every weight and its answers to `requests`
-    bit for bit."""
+    bundle it releases (`Decide.of`), its weights on the host: its layout, every weight and its answers to
+    `requests` bit for bit."""
     task.save_pretrained(directory)
     reloaded = Decide.from_pretrained(directory)
     host = dataclasses.replace(task, variables=jax.tree.map(np.asarray, task.variables))
     bundled = Decide.of(PretrainedDecision.of(host))
+    assert reloaded.layout == bundled.layout
     # Every weight by its path: a head of no weights (a letter readout's) holds an empty collection or none.
     written, held = ({jax.tree_util.keystr(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(
         tree)} for tree in (reloaded.variables, bundled.variables))

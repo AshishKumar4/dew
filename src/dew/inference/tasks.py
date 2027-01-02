@@ -1269,6 +1269,11 @@ class TaskSettings:
     tokenizer_files: Mapping[str, str] | None = dataclasses.field(default=None, metadata={ADDED: True})
     """What the run tokenizer is: each of its files' hash (`recorded_files`), which the files a load finds
     where `tokenizer` says they are must hash to; None where a run recorded none, as runs before it."""
+    processor_files: Mapping[str, str] | None = dataclasses.field(default=None, metadata={ADDED: True})
+    """What the source processor is: each of its files' hash
+    (`dew.interop.processors.Processor.source_files`), which the run holds a copy of
+    (`dew.interop.saved_sources.hold_sources`) and a load reads, its source moved or gone; None where the run
+    has none, or was saved before records stated it."""
     custom: JSON = dataclasses.field(default=None, hash=False, metadata={ADDED: True})
     """A processor of the user's own, its class record (`recorded_custom`: a dataclass, or a class of Dew's
     or a trusted package's, by its import path and constructor fields), which a load builds under the
@@ -1477,15 +1482,27 @@ def recorded_custom(processor: Processor | None) -> JSON:
     constructor fields); `{"unrecorded": reason}` where no class record describes it (a class an import path
     names none of, a field no record carries, a constructor its record's keywords build none of), which a
     run saves without, as before, the load naming why; None for a run tokenizer's adapter or a source's
-    processor, a subclass of either among them, which their own readers rebuild as their base adapter, over
-    the run's held tokenizer or the source's files (`recorded_tokenizer`, `recorded_processor`)."""
+    processor, which their own readers rebuild over the run's held tokenizer or the source's files
+    (`recorded_tokenizer`, `recorded_processor`). A user's subclass of the run tokenizer's adapter is recorded
+    as any class is, over a byte tokenizer in place of its own, which the run holds and a load puts back
+    (`saved_custom`); one of a source's processor is unrecorded, its load building the base."""
+    from dew.data.text import ByteTokenizer
     from dew.registry import Unrecordable, class_record, to_record
 
-    if processor is None or isinstance(processor, RunProcessor) or recorded_processor(processor) is not None:
+    if processor is None or type(processor) is RunProcessor:
         return None
+    own = type(processor)
+    if recorded_processor(processor) is not None:
+        return None if own.__module__.partition(".")[0] == "dew" else {
+            "unrecorded": f"{own.__qualname__} changes a {own.__mro__[1].__qualname__}, which a load builds "
+                          "in its place"}
+    if isinstance(processor, RunProcessor) and recorded_tokenizer(processor) is None:
+        return {"unrecorded": f"{own.__qualname__} reads a {type(processor.tokenizer).__qualname__}, which "
+                              "no run holds"}
     try:
-        record = to_record(processor, Processor | None)
-    except Unrecordable as refused:
+        record = to_record(replace(processor, tokenizer=ByteTokenizer())
+                           if isinstance(processor, RunProcessor) else processor, Processor | None)
+    except (Unrecordable, TypeError) as refused:
         return {"unrecorded": f"{type(processor).__qualname__}: {refused}"}
     named = class_record(record) if isinstance(record, Mapping) else None
     if named is None:
@@ -1499,9 +1516,10 @@ def recorded_custom(processor: Processor | None) -> JSON:
     return record
 
 
-def saved_custom(record: JSON) -> Processor | None:
+def saved_custom(record: JSON, tokenizer: Tokenizer | None) -> Processor | None:
     """The processor of the user's own a run's record keeps (`TaskSettings.custom`): built from its class
-    record under the packages the load trusts (`dew.registry.owned_built`), a processor (`Processor`); None
+    record under the packages the load trusts (`dew.registry.owned_built`), a processor (`Processor`), one
+    that adapts the run's tokenizer (`RunProcessor`) over `tokenizer`, the run's as its load holds it; None
     where it kept none or none was recorded (`{"unrecorded": ...}`, `unrecorded_custom`), its reason said
     once a process, whichever load reads it (a run's, an export's)."""
     from dew.registry import owned_built
@@ -1514,7 +1532,12 @@ def saved_custom(record: JSON) -> Processor | None:
     if not isinstance(built, Processor):
         raise ValueError(f"a run's processor record builds a {type(built).__qualname__}, no processor "
                          f"(`dew.inference.tasks.Processor`)")
-    return built
+    if not isinstance(built, RunProcessor):
+        return built
+    if tokenizer is None:
+        raise ValueError(f"a run's {type(built).__qualname__} adapts the run's tokenizer, and this run "
+                         "holds none")
+    return replace(built, tokenizer=tokenizer)
 
 
 @functools.cache
@@ -1539,6 +1562,7 @@ class ProcessorSettings(TypedDict):
     tokenizer: str | None
     tokenizer_files: Mapping[str, str] | None
     processor: SourceReference | None
+    processor_files: Mapping[str, str] | None
     custom: JSON
 
 
@@ -1546,8 +1570,12 @@ def processor_settings(processor: Processor | None) -> ProcessorSettings:
     """The task settings' fields that record a run's host `processor` (`TaskSettings`): where its run
     tokenizer is and what it is, a source's processor, or a processor of the user's own (`recorded_custom`),
     each None where it is not that: what every objective's `task_settings` records alike."""
+    from dew.interop.processors import Processor as SourceProcessor
+
     return {"tokenizer": recorded_tokenizer(processor), "tokenizer_files": recorded_files(processor),
-            "processor": recorded_processor(processor), "custom": recorded_custom(processor)}
+            "processor": recorded_processor(processor),
+            "processor_files": processor.source_files() if isinstance(processor, SourceProcessor) else None,
+            "custom": recorded_custom(processor)}
 
 
 def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> Processor | None:
@@ -1557,14 +1585,14 @@ def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> P
     from dew.data.text import tokenizer_for
     from dew.interop.pretrained import load_processor
 
-    custom = saved_custom(settings.custom)
+    tokenizer = None if settings.tokenizer is None else tokenizer_for(
+        settings.tokenizer, files=settings.tokenizer_files, held=run)
+    custom = saved_custom(settings.custom, tokenizer)
     if custom is not None:
         return custom
     if settings.processor is not None:
-        return load_processor(settings.processor, config.build())
-    if settings.tokenizer is None:
-        return None
-    return RunProcessor(tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=run))
+        return load_processor(settings.processor, config.build(), run=run, files=settings.processor_files)
+    return None if tokenizer is None else RunProcessor(tokenizer)
 
 
 def resident(model: nn.Module, variables: Variables, *, split: bool = False,
@@ -1886,18 +1914,17 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
 
     @classmethod
     def _loaded[SettingsT: (TextSettings, MaskedSettings, BlockSettings), TaskT: _NativeTextTask](
-            cls, run: SavedRun, settings: type[SettingsT], checked: Callable[[nn.Module, SettingsT], None],
+            cls, run: SavedRun, settings: type[SettingsT],
             built: Callable[[nn.Module, Variables, SettingsT, Processor | None], TaskT], *, ema: bool | None,
             mesh: MeshSpec | Mesh | None, layout: Layout | None, dtype: DTypeLike | None,
             param_dtype: DTypeLike | None) -> TaskT:
-        """The task a run's settings describe (`built`, the class's `from_settings`), its model at `dtype`
-        as `checked` accepts it before any weight loads, over the run's weights as its objective restores
-        them, read as the task serves them (`_restored`), and reading text through the run's host
+        """The task a run's settings describe (`built`, the class's `from_settings`, which refuses a model it
+        cannot sample before any weight loads), its model at `dtype`, over the run's weights as its objective
+        restores them, read as the task serves them (`_restored`), and reading text through the run's host
         processor."""
         config = saved_model(run.record, dtype)
         held = saved_settings(run.record, settings)
         model = config.build()
-        checked(model, held)
         task = built(model, {}, held, _saved_processor(held, config, run.directory))
         return task._restored(run, model, ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype)
 
@@ -2127,8 +2154,8 @@ class TextGeneration(_NativeTextTask):
         `param_dtype` the parameter storage dtype; None keeps what the
         checkpoint stored.
         """
-        return cls._loaded(run, TextSettings, lambda model, settings: None, cls.from_settings, ema=ema,
-                           mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype)
+        return cls._loaded(run, TextSettings, cls.from_settings, ema=ema, mesh=mesh, layout=layout,
+                           dtype=dtype, param_dtype=param_dtype)
 
     @classmethod
     def from_settings(cls, model: nn.Module, variables: Variables, settings: TextSettings,
@@ -2210,16 +2237,17 @@ class BlockGeneration(_NativeTextTask):
         the averaged weights, `mesh` and `layout` place them, and the two
         dtypes override computation and storage.
         """
-        return cls._loaded(run, BlockSettings, lambda model, settings: refuse_non_denoiser(model),
-                           cls.from_settings, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
-                           param_dtype=param_dtype)
+        return cls._loaded(run, BlockSettings, cls.from_settings, ema=ema, mesh=mesh, layout=layout,
+                           dtype=dtype, param_dtype=param_dtype)
 
     @classmethod
     def from_settings(cls, model: nn.Module, variables: Variables, settings: BlockSettings,
                       processor: Processor | None) -> BlockGeneration:
         """The task `settings` describe over `model` and `variables`, reading text through
         `processor`: their process, pad id, end-of-sequence ids and canvas budget. A live objective
-        (`BlockDiffusionObjective.build_task`) and a saved run (`from_saved`) build it alike."""
+        (`BlockDiffusionObjective.build_task`) and a saved run (`from_saved`) build it alike, over a
+        `BlockDenoiser` alone."""
+        refuse_non_denoiser(model)
         return cls(model, variables, settings.process, processor, eos_token_ids=settings.eos_token_ids,
                    pad_token_id=settings.pad_token_id, max_new_tokens=settings.max_new_tokens or None)
 
@@ -2277,26 +2305,14 @@ class MaskedGeneration(_NativeTextTask):
 
         The task rebuilds the bidirectional model that the checkpoint's inference
         record declares, over the checkpoint's weights,
-        and refines responses with MDLM over the run's own mask token, using
-        the solver and step count the run saved. The model must score the
-        whole row with every position reading the others (its logits or its
-        own forward, `dew.nn.protocols.forward_method`, and `TokenModel` with
-        `causal` False) and name a mask token (`TokenModel.mask_token_id`)
-        that matches the saved process, or loading raises `ValueError`.
+        and refines responses with MDLM over the run's own mask token
+        (`DiscreteProcess.mask_id`), using the solver and step count the run
+        saved.
 
         The arguments work as in `TextGeneration.from_saved`, and the run's
         preview budget becomes the response length a call omits.
         """
-        def checked(model: nn.Module, settings: MaskedSettings) -> None:
-            refuse_causal(model)
-            mask_id = model.mask_token_id if isinstance(model, TokenModel) else None
-            if type(mask_id) is not int:
-                raise ValueError(f"a saved masked run requires a model that names its mask token "
-                                 f"(TokenModel.mask_token_id), and this {type(model).__name__} names none")
-            if settings.process.mask_id != mask_id:
-                raise ValueError("model and process mask token disagree")
-
-        return cls._loaded(run, MaskedSettings, checked, cls.from_settings, ema=ema, mesh=mesh, layout=layout,
+        return cls._loaded(run, MaskedSettings, cls.from_settings, ema=ema, mesh=mesh, layout=layout,
                            dtype=dtype, param_dtype=param_dtype)
 
     @classmethod
@@ -2305,7 +2321,15 @@ class MaskedGeneration(_NativeTextTask):
         """The task `settings` describe over `model` and `variables`, reading text through
         `processor`: their process, solver, step count, end-of-sequence ids and response budget. A
         live objective (`MaskedDiffusionObjective.build_task`) and a saved run (`from_saved`) build it
-        alike."""
+        alike. The model must score the whole row with every position reading the others (its logits or its
+        own forward, `dew.nn.protocols.forward_method`, and `TokenModel` with `causal` False), and a mask
+        token it names itself (`TokenModel.mask_token_id`) must be the process's, or this raises
+        `ValueError`."""
+        refuse_causal(model)
+        named = model.mask_token_id if isinstance(model, TokenModel) else None
+        if named is not None and named != settings.process.mask_id:
+            raise ValueError(f"this {type(model).__name__} names mask token {named}, and the run's process "
+                             f"masks with {settings.process.mask_id}")
         assert isinstance(settings.solver, Unmask | Confident)
         return cls(model, variables, settings.process, processor, solver=settings.solver,
                    steps=settings.sampling_steps, block=settings.block, eos_token_ids=settings.eos_token_ids,

@@ -244,12 +244,17 @@ class KeptParts:
         decide = self.decide if decide is None else decide
         shapes = decide.pass_shapes
         if planned is None:
-            fits, options, questions = [1] * len(shapes), 0, 0
+            rows, padding, options, questions = decide._probe, True, 0, 0
+            if decide is self.decide:
+                rows = [dataclasses.replace(row, forked=(1,) * len(row.tokens),
+                                            forked_parents=(0,) * len(row.tokens)) for row in rows]
         else:
-            plan = PassPlan.holding(decide, planned.rows, joins=joins)
+            rows, padding = list(planned.rows), planned.padding
+            options, questions = planned.options, planned.questions or 0
+        plan, fits = PassPlan.holding(decide, rows, joins=joins), [1] * len(shapes)
+        if planned is not None:
             fits = [int(shape.length in plan.alive and max(plan.placing[shape.length].windows) < shape.rows)
                     for shape in shapes]
-            options, questions = planned.options, planned.questions or 0
         votes = self.votes([*fits, options, questions])
         common = [index for index in range(len(fits)) if all(vote[index] for vote in votes)]
         if not common:
@@ -260,15 +265,8 @@ class KeptParts:
         if planned is not None and (planned.shape, planned.options, planned.questions) == (
                 shape, options, questions):
             return planned
-        if planned is None:
-            rows, padding = decide._probe, True
-            if decide is self.decide:
-                rows = [dataclasses.replace(row, forked=(1,) * len(row.tokens),
-                                            forked_parents=(0,) * len(row.tokens)) for row in rows]
-        else:
-            rows, padding = list(planned.rows), planned.padding
-        placed = PassPlan.holding(decide, rows, joins=joins).at(rows, shape)
-        return dataclasses.replace(placed, options=options, questions=questions, padding=padding)
+        return dataclasses.replace(plan.at(rows, shape), options=options, questions=questions,
+                                   padding=padding)
 
     def _shape(self, tokens: int) -> PassShape:
         """The pass of the shortest length holding `tokens`."""

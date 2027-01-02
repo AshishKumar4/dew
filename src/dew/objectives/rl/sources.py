@@ -49,7 +49,16 @@ import jax
 from dew.inference.engine import settled
 from dew.inference.rollouts import INFRASTRUCTURE, DatedDraws, Draw, RolloutServer, SessionServer, counted
 
-from .episodes import Environment, Episode, EpisodeId, EpisodeProgress, EpisodeStatus, session_of, step_action
+from .episodes import (
+    Environment,
+    Episode,
+    EpisodeId,
+    EpisodeProgress,
+    EpisodeStatus,
+    ending,
+    session_of,
+    step_action,
+)
 from .rollout import PromptTask, Reward, scored_draw
 from .sessions import Call, Session, Status, Task
 
@@ -119,9 +128,7 @@ class EnvironmentSource:
                             ("max_turns", max_turns), ("workers", workers)):
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if server.sampling.eos_token_ids is None and not server.sampling.stop:
-            raise ValueError("tool episodes need an EOS id or a stop string to tell a turn that ended "
-                             "from one cut at its token limit")
+        ending(server.sampling)
         self.server, self.environment, self.verifier = server, environment, verifier
         self.max_prompt_tokens, self.max_new_tokens, self.max_turns = (
             max_prompt_tokens,
@@ -269,11 +276,30 @@ class EnvironmentSource:
         return replace(session_of(episode.episode(version, binding), group=""), task=task.id)
 
 
-def _cancelled_with(job: Future[None], rollout: Future[Session]) -> None:
-    """Cancel `rollout` where its reward `job` was cancelled (`PromptSource.close`), and notify its
-    waiters: `concurrent.futures.wait` counts a cancelled future done only once it is notified."""
-    if job.cancelled() and rollout.cancel():
-        rollout.set_running_or_notify_cancel()
+class _Rollout:
+    """One of a `PromptSource`'s rollouts: its `future`, the draw it scores and the version it was submitted
+    under. Its future settles once: claimed for its reward, or cancelled and its waiters told, which
+    `concurrent.futures.wait` counts a cancelled future done by."""
+
+    def __init__(self, drawn: Future[Draw], version: int) -> None:
+        self.future: Future[Session] = Future()
+        self.drawn, self.version = drawn, version
+        self._lock = threading.Lock()
+        self._claimed = False
+
+    def claim(self) -> bool:
+        """Whether the rollout is the caller's to settle, as the first claim of one still wanted is alone;
+        the first of a cancelled one tells its waiters."""
+        with self._lock:
+            if self._claimed:
+                return False
+            self._claimed = True
+            return self.future.set_running_or_notify_cancel()
+
+    def withdraw(self) -> None:
+        """Cancel the rollout unless its reward is running: as where its holder cancels it, its waiters are
+        told and its draw withdrawn where the server can (`RolloutServer.submit`'s future)."""
+        self.future.cancel()
 
 
 class PromptSource:
@@ -304,13 +330,17 @@ class PromptSource:
             raise ValueError("a rollout generates at least one token")
         self.server, self.reward, self.decode, self.max_new_tokens = server, reward, decode, max_new_tokens
         self._scorers = ThreadPoolExecutor(max_workers=scorers, thread_name_prefix="dew-reward")
-        self._draws: dict[Future[Session], tuple[Future[Draw], int]] = {}
-        """Each unfinished rollout's draw, and the version it was submitted under."""
+        self._lock = threading.Lock()
+        self._closed = False
+        self._rollouts: dict[Future[Session], _Rollout] = {}
+        """Each unfinished rollout, by its future."""
 
     def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
                loop_passes: int | None = None) -> list[Future[Session]]:
         """`samples` draws of `task`'s prompt under policy `version`, at a looped model's `loop_passes`
         where given (`RolloutServer.submit`'s)."""
+        if self._closed:
+            raise RuntimeError("the prompt source is closed")
         prompt = PromptTask.of(task)
         keywords = counted(self.server.submit, loop_passes, "a rollout server's submit")
         return [self._scored(task, prompt, version, self.server.submit(
@@ -323,16 +353,23 @@ class PromptSource:
         batch drawn again at another count left its draws holding them to their budgets' end), and finished
         on any other server."""
         for future in futures:
-            future.cancel()
+            rollout = self._rollouts.get(future)
+            if rollout is not None:
+                rollout.withdraw()
 
     def oldest_version(self, future: Future[Session]) -> int | None:
         """The version an unfinished rollout is or was drawn by."""
-        held = self._draws.get(future)
-        return None if held is None else _drawn_by(self.server, *held)
+        held = self._rollouts.get(future)
+        return None if held is None else _drawn_by(self.server, held.drawn, held.version)
 
     def close(self) -> None:
-        """Stop the reward threads: a reward running finishes, and a rollout whose reward has not
-        started is cancelled. The caller closes the server; this method does not."""
+        """Stop the source: a reward running finishes, and a rollout whose reward has not started is
+        cancelled, its draw withdrawn with it. The caller closes the server; this method does not."""
+        with self._lock:
+            self._closed = True
+            outstanding = list(self._rollouts.values())
+        for rollout in outstanding:
+            rollout.withdraw()
         self._scorers.shutdown(wait=True, cancel_futures=True)
 
     def _rollout(self, task: Task, prompt: PromptTask, version: int, drawn: Future[Draw]) -> Session:
@@ -349,36 +386,46 @@ class PromptSource:
 
     def _scored(self, task: Task, prompt: PromptTask, version: int, drawn: Future[Draw]) -> Future[Session]:
         """The draw's future, chained into its reward on a scorer thread."""
-        scored: Future[Session] = Future()
+        rollout = _Rollout(drawn, version)
+        scored = rollout.future
 
         def score() -> None:
-            # Claimed for its reward, or cancelled (`cancel`) and its waiters told: `concurrent.futures.wait`
-            # counts a cancelled future done once told.
-            if not scored.set_running_or_notify_cancel():
+            if not rollout.claim():
                 return
             try:
-                rollout = self._rollout(task, prompt, version, drawn)
+                session = self._rollout(task, prompt, version, drawn)
             except BaseException as failure:
                 # Broken code or a broken contract, not infrastructure: the scheduler raises it.
                 settled(scored, failure)
                 return
-            settled(scored, rollout)
+            settled(scored, session)
 
         def chained(_: Future[Draw]) -> None:
             try:
                 job = self._scorers.submit(score)
-            except RuntimeError as closed:
-                settled(scored, closed)
+            except Exception as failure:
+                # Closed, its draw is no longer to be scored; else no thread started for it, a fault of its
+                # own, and the job it may have left queued finds the rollout claimed.
+                if self._closed:
+                    rollout.withdraw()
+                elif rollout.claim():
+                    settled(scored, failure)
                 return
-            job.add_done_callback(lambda job: _cancelled_with(job, scored))
+            job.add_done_callback(lambda job: rollout.withdraw() if job.cancelled() else None)
 
-        def withdrawn(done: Future[Session]) -> None:
-            # A rollout cancelled (`cancel`) withdraws its draw.
-            del self._draws[done]
+        def ended(done: Future[Session]) -> None:
+            with self._lock:
+                del self._rollouts[done]
             if done.cancelled():
+                # Cancelled here or by its holder: its waiters told whatever its draw does, withdrawn too.
+                rollout.claim()
                 drawn.cancel()
 
-        self._draws[scored] = drawn, version
+        with self._lock:
+            self._rollouts[scored] = rollout
+            closed = self._closed
+        scored.add_done_callback(ended)
         drawn.add_done_callback(chained)
-        scored.add_done_callback(withdrawn)
+        if closed:
+            rollout.withdraw()
         return scored

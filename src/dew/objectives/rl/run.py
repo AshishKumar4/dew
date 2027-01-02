@@ -22,7 +22,7 @@ from dew.registry import envs
 from dew.rl.aggregation import LABEL, Teacher
 from dew.rl.env import Batched, Driven, Env, Observation, TimeLimit, view
 from dew.rl.evaluation import episodes
-from dew.rl.simulator import DrivenSimulator, Simulator, received
+from dew.rl.simulator import DrivenSimulator, Rewindable, Simulator, branched, received
 
 type Agent = DreamerV3Objective | ControlPPOObjective
 """What an environment run trains: an agent that acts, a world-model learner's or a policy's."""
@@ -149,13 +149,23 @@ def flights(objective: Agent, env: Environment, steps: int, *, reached: tuple[st
             own: bool) -> Callable[[Variables, jax.Array], dict[str, float]]:
     """The scoring of `objective`'s flights in `env` (`dew.rl.evaluation.episodes`): its greedy policy, or
     with `drawn` the policy's draws, flown `steps` steps from fresh episodes. A `Simulator` the run's own
-    (`own`) is refused: it holds the rollout's environments mid episode, which a flight would move."""
-    if isinstance(env, Simulator) and own:
-        raise ValueError("a run's simulator holds its rollout's environments mid episode, which a flight "
-                         "would move; name a simulator of the split's own (env)")
+    (`own`) holds the rollout's environments mid episode: the flights leave them where they stood, by its
+    rewinder (`dew.rl.simulator.branched`), and one with none is refused."""
     policy = objective.act if drawn else objective.greedy
     if isinstance(objective, DreamerV3Objective):
         driven = DrivenSimulator(env) if isinstance(env, Simulator) else Driven(env)
-        return episodes(policy, driven, steps, memory=objective.memory, reached=reached)
-    return episodes(policy, env, steps, reached=reached)
+        score = episodes(policy, driven, steps, memory=objective.memory, reached=reached)
+    else:
+        score = episodes(policy, env, steps, reached=reached)
+    if not (own and isinstance(env, Simulator)):
+        return score
+    if not isinstance(env, Rewindable):
+        raise ValueError(f"the run's {type(env).__name__} holds its rollout's environments mid episode, "
+                         "which a flight would move and it has no rewinder() to put back; name a simulator "
+                         "of the split's own (env)")
+
+    def between(variables: Variables, key: jax.Array) -> dict[str, float]:
+        with branched(env):
+            return score(variables, key)
+    return between
 

@@ -201,23 +201,14 @@ class SourceReference:
                 return unread(header_specs(local_path))
             from huggingface_hub import constants, file_exists
 
-            question = ("safetensors header", self.name, root.name, selected)
-            if (
-                optional
-                and not (constants.HF_HUB_OFFLINE and recorded_hub_answer(question) is not None)
-                and not file_exists(self.name, selected, revision=root.name)
-            ):
+            specs = hub_specs(self.name, root.name, selected) if constants.HF_HUB_OFFLINE else None
+            if specs is None and optional and not file_exists(self.name, selected, revision=root.name):
                 return None
-            if constants.HF_HUB_OFFLINE and recorded_hub_answer(question) is None:
+            if specs is None and (specs := hub_specs(self.name, root.name, selected)) is None:
                 raise FileNotFoundError(
                     f"{self.name} at {root.name}: {selected}'s header was never read online"
                 )
-            header = hub_answer(
-                question, functools.partial(_hub_header, self.name, root.name, selected)
-            ).value
-            return unread({
-                name: stored_spec(name, shape, tag, selected) for name, (shape, tag) in header.items()
-            })
+            return unread(specs)
         path = self.optional_file(root, filename) if optional else self.file(root, filename)
         return None if path is None else tensor_file(path)
     def weights(self, root: Path, components: tuple[str, ...] = ("",)) -> Path:
@@ -484,6 +475,18 @@ def _hub_files(name: str, revision: str) -> list[str]:
     return sorted(HfApi().list_repo_files(name, revision=revision))
 
 
+def hub_specs(name: str, revision: str, file: str) -> dict[str, jax.ShapeDtypeStruct] | None:
+    """The arrays a Hub file's tensors read as, from its header (`_hub_header`), recorded so an offline load
+    reads the same answer (`hub_answer`); None offline where it was never read online."""
+    from huggingface_hub import constants
+
+    question = ("safetensors header", name, revision, file)
+    if constants.HF_HUB_OFFLINE and recorded_hub_answer(question) is None:
+        return None
+    header = hub_answer(question, functools.partial(_hub_header, name, revision, file)).value
+    return {tensor: stored_spec(tensor, shape, tag, file) for tensor, (shape, tag) in header.items()}
+
+
 def _hub_header(name: str, revision: str, file: str) -> dict[str, tuple[list[int], str]]:
     """Each tensor of a Hub file's safetensors header, its shape and dtype tag, read over HTTP by the
     header's exact range (`safetensors_header`) through a stream with no read-ahead: no byte of a tensor
@@ -491,10 +494,8 @@ def _hub_header(name: str, revision: str, file: str) -> dict[str, tuple[list[int
     from huggingface_hub import HfFileSystem
 
     with HfFileSystem().open(f"{name}@{revision}/{file}", "rb", cache_type="none") as stream:
-        header, _ = safetensors_header(stream)
-    return {tensor_name: (list(_records.integers(_records.record(entry, tensor_name)["shape"], "shape")),
-                          _records.text(_records.record(entry, tensor_name)["dtype"], "dtype"))
-            for tensor_name, entry in header.items() if tensor_name != "__metadata__"}
+        return header_tags(stream)
+
 
 SIDECAR_BYTES = 65536
 """The largest stored tensor `hub_tensor` records as the Hub answered it: a metadata sidecar (a compressed
@@ -534,6 +535,15 @@ def safetensors_header(stream: IO[bytes], *, offset: int = 0) -> tuple[Mapping[s
     stream.seek(offset)
     header_len = int.from_bytes(stream.read(8), "little")
     return _records.record(json.loads(stream.read(header_len)), "safetensors header"), offset + 8 + header_len
+
+
+def header_tags(stream: IO[bytes], *, offset: int = 0) -> dict[str, tuple[list[int], str]]:
+    """Each tensor's stored shape and dtype tag in the header of the safetensors file `stream` holds at
+    `offset` (`safetensors_header`)."""
+    header, _ = safetensors_header(stream, offset=offset)
+    entries = {name: _records.record(entry, name) for name, entry in header.items() if name != "__metadata__"}
+    return {name: (list(_records.integers(entry["shape"], "shape")), _records.text(entry["dtype"], "dtype"))
+            for name, entry in entries.items()}
 
 
 def stored_tensor(stream: IO[bytes], tensor_name: str, *, offset: int = 0) -> tuple[list[int], str, bytes]:
@@ -627,23 +637,16 @@ class StoredWeights:
         header never read online. Binding variables needs no header (a run rebuilds its
         objective over a pipeline's metadata alone), so only the export, which writes by
         them, refuses (`dew.interop.diffusion.save_source`)."""
-        from huggingface_hub import constants
-
         held: dict[str, tuple[str, jax.ShapeDtypeStruct]] = {}
         owner: dict[str, str] = {}
         for file in self.files(folder):
-            question = ("safetensors header", self.name_or_dir, self.directory.name, file)
             if self.entries is not None and file in self.entries:
                 specs = dict(self.entries[file])
             elif (self.directory / file).is_file():
                 specs = header_specs(self.directory / file)
-            elif os.path.isdir(self.name_or_dir) or (constants.HF_HUB_OFFLINE
-                                                     and recorded_hub_answer(question) is None):
+            elif os.path.isdir(self.name_or_dir) or (
+                    specs := hub_specs(self.name_or_dir, self.directory.name, file)) is None:
                 return None
-            else:
-                header = hub_answer(question, functools.partial(_hub_header, self.name_or_dir,
-                                                                self.directory.name, file)).value
-                specs = {name: stored_spec(name, shape, tag, file) for name, (shape, tag) in header.items()}
             own(owner, specs, file, self.directory / folder)
             held.update({name: (file, spec) for name, spec in specs.items()})
         return held

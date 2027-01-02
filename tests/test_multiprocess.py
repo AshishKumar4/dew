@@ -817,7 +817,8 @@ def test_the_front_door_answers_the_same_rows_on_a_pool(tmp_path):
         assert report["image_axes"] == report["token_axes"] == [request_rows(report["mesh_axes"])]
         assert report["image_rows"] == report["rows"] == 3
         assert set(report["rejected"]) == {"prompts", "guidance", "steps", "row_count", "prepared",
-                                           "prepared_rows", "request_kind", "budget", "served"}
+                                           "prepared_rows", "request_kind", "prepared_key", "called_key",
+                                           "budget", "served"}
         assert "fsdp" in report["parameter_axes"]
     assert single["image_rows"] == single["rows"] == 6
     np.testing.assert_allclose(

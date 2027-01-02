@@ -298,7 +298,7 @@ row's questions reads their names, shapes and fills here; a training row extends
 def question_fields(row: Encoded, count: int, width: int, labelled: bool = False) -> dict[str, np.ndarray]:
     """`row`'s questions as fixed-shape arrays (`QUESTION_FIELDS`), `count` question slots of `width`
     option slots each, `readout` where its options stand under labels (`labelled`). A training row
-    (`Encoding`) and a served batch (`DecisionInputs.collate`) both read a row through this."""
+    (`Encoding`) and a served one (`dew.decision.rows.model_row`) both read a row through this."""
     fields = {field.name: field.empty(count, width) for field in QUESTION_FIELDS
               if field.when == "always" or (field.when == "labelled" and labelled)}
     for slot, laid in enumerate(row.questions):

@@ -9,6 +9,7 @@ layer the MTP checkpoints carry past `num_hidden_layers`.
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Mapping
 
 from dew import _records
@@ -39,14 +40,11 @@ from dew.interop.decoder_parts import (
     Leaves,
     Renames,
     RopeSpelling,
-    config_flag,
     declared_depths,
     kind_mixers,
-    native_layer_types,
     prediction_routes,
-    refuse,
-    specified_layer_types,
     spelled,
+    window_layers,
 )
 from dew.interop.layouts import ConfigLayout, ConfigPart, Routes, Spelled, Table, constant, unread
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -72,53 +70,29 @@ _QWEN_READS = frozenset({'layer_types', 'sliding_window', 'attention_bias'})
 """The shared fields Qwen2Config and Qwen3Config declare; neither reads Gemma 3's rope_local_base_freq."""
 
 
-def _qwen_window(convention: str) -> ConfigPart[CausalTransformer]:
-    """Qwen2's and Qwen3's window, both ways: the layers `native_layer_types` derives from
-    `use_sliding_window`, `sliding_window` and `max_window_layers` where a config states no layer_types,
-    read before the shared decoder's kinds; written as the switch, every windowed layer from the first
-    (the layers' kinds go out as `layer_types`)."""
-    def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        record['layer_types'] = native_layer_types(hf_config, used, convention)
-        return record
-
-    def write(model: CausalTransformer) -> Mapping[str, object]:
-        windowed = 'sliding_attention' in model.per_layer_types
-        return {'use_sliding_window': windowed, **({'max_window_layers': 0} if windowed else {})}
-    return ConfigPart(read, write)
-
-
 def _window_switch(model: CausalTransformer) -> Mapping[str, object]:
     return {'use_sliding_window': 'sliding_attention' in model.per_layer_types}
 
 
-def _every_layer_window() -> ConfigPart[CausalTransformer]:
-    """Qwen3-MoE's window, both ways: with use_sliding_window every layer is windowed and
-    max_window_layers is never read (configuration_qwen3_moe.py:115, modeling_qwen3_moe.py:149)."""
-    def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        used.update(('use_sliding_window', 'max_window_layers'))
-        windowed = (config_flag(hf_config, 'use_sliding_window', default=False)
-                    and hf_config.get('sliding_window') is not None)
-        record['layer_types'] = ('sliding_attention' if windowed else 'full_attention',)
-        return record
-    return ConfigPart(read, _window_switch)
+_QWEN_WINDOW: ConfigPart[CausalTransformer] = ConfigPart(
+    window_layers(operator.ge),
+    lambda model: {**_window_switch(model), **(
+        {'max_window_layers': 0} if 'sliding_attention' in model.per_layer_types else {})})
+"""Qwen2's and Qwen3's window, both ways: the layers from `max_window_layers` on, where a config states no
+layer_types (configuration_qwen2.py, configuration_qwen3.py), read before the shared decoder's kinds; written
+as the switch, every windowed layer from the first (the layers' kinds go out as `layer_types`)."""
 
+_EVERY_LAYER_WINDOW = ConfigPart(window_layers(None), _window_switch)
+"""Qwen3-MoE's, both ways: every layer, as its model builds one mask for them all from the window its config
+keeps under the switch (configuration_qwen3_moe.py:115, modeling_qwen3_moe.py:472)."""
 
-def _even_layer_window() -> ConfigPart[CausalTransformer]:
-    """Qwen2-MoE's window, both ways: under use_sliding_window it covers the even-indexed layers below
-    max_window_layers (unlike Qwen2's and Qwen3-MoE's), and a sliding layer without it is refused."""
-    def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        used.update(('use_sliding_window', 'max_window_layers'))
-        enabled = config_flag(hf_config, 'use_sliding_window', default=False)
-        first = _records.integer(hf_config.get('max_window_layers', 28), 'max_window_layers')
-        layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-        types = specified_layer_types(hf_config, used, tuple(
-            'sliding_attention' if enabled and index % 2 == 0 and index < first else 'full_attention'
-            for index in range(layers)))
-        if not enabled and 'sliding_attention' in types:
-            refuse('layer_types', 'use_sliding_window=False disables the reference window')
-        record['layer_types'] = types
-        return record
-    return ConfigPart(read, _window_switch)
+_UNSCHEDULED = _QWEN_READS - {'layer_types'}
+"""The shared fields of a class whose model masks every layer alike, whatever `layer_types` states."""
+
+_EVEN_LAYER_WINDOW = ConfigPart(
+    window_layers(lambda index, first: index % 2 == 0 and index < first, switched=True), _window_switch)
+"""Qwen2-MoE's, both ways: the even-indexed layers below max_window_layers, and a sliding layer without the
+switch is refused."""
 
 
 def qwen_experts(*, count: int, top_k: int, width: int, shared: int | None = None,
@@ -303,14 +277,14 @@ QWEN3_MOE = DecoderFamily(
     ('qwen3_moe',),
     # The Qwen3 block with a routed feed-forward on the layers decoder_sparse_step and mlp_only_layers pick
     # (the others dense at intermediate_size), and every layer windowed under use_sliding_window.
-    ConfigLayout(_every_layer_window(), decoder_layout(DecoderSpelling(qk_norm=True)),
+    ConfigLayout(_EVERY_LAYER_WINDOW, decoder_layout(DecoderSpelling(reads=_UNSCHEDULED, qk_norm=True)),
                  qwen_experts(count=128, top_k=8, width=768)),
     lambda fields: bool(fields.qk_norm and fields.mixture is not None),
     'qwen3_moe',
     'Qwen3MoeForCausalLM',
     preserve_source_layout=True,
     # Qwen3MoeConfig's defaults for the fields its decoder reads.
-    defaults={'num_key_value_heads': 4, 'max_position_embeddings': 32768},
+    defaults={'num_key_value_heads': 4, 'max_position_embeddings': 32768, 'sliding_window': 4096},
     padding_idx=True,
 )
 
@@ -318,11 +292,13 @@ QWEN3_VL_MOE_TEXT = DecoderFamily(
     ('qwen3_vl_moe_text',),
     # Qwen3-MoE's, its router renormalizing its selected weights whatever norm_topk_prob states:
     # Qwen3VLMoeTextTopKRouter always divides them by their sum (modeling_qwen3_vl_moe.py, transformers
-    # 5.17), and its config reads no such field.
-    ConfigLayout(_every_layer_window(), decoder_layout(DecoderSpelling(
-                     rope=RopeSpelling(theta=500000.0), qk_norm=True, tie_embeddings=True)),
+    # 5.17), and its config reads no such field. It windows no layer, whatever window is stated:
+    # its text model builds the causal mask alone (modeling_qwen3_vl_moe.py:892).
+    ConfigLayout(decoder_layout(DecoderSpelling(
+                     reads=_UNSCHEDULED, rope=RopeSpelling(theta=500000.0), qk_norm=True,
+                     tie_embeddings=True)),
                  qwen_experts(count=60, top_k=4, width=1408, normalized=None),
-                 unread('norm_topk_prob')),
+                 unread('norm_topk_prob', 'use_sliding_window', 'max_window_layers', 'layer_types')),
     # A text decoder read from a Qwen3-VL-MoE release (`hf_decoders.TEXT_FAMILIES`), never the family a
     # model exports as: it exports as Qwen3-MoE.
     lambda fields: False,
@@ -343,13 +319,14 @@ QWEN3 = DecoderFamily(
     # The Llama block with q/k head norms; Qwen3RotaryEmbedding builds its table through
     # ROPE_INIT_FUNCTIONS (modeling_qwen3.py), so a YaRN rope_scaling is the reference's own ramp: Qwen3's
     # model cards extend to 131072 tokens with it, and DeepSeek-R1-0528-Qwen3-8B ships it.
-    ConfigLayout(_qwen_window('qwen3'), decoder_layout(DecoderSpelling(reads=_QWEN_READS, qk_norm=True))),
+    ConfigLayout(_QWEN_WINDOW, decoder_layout(DecoderSpelling(reads=_QWEN_READS, qk_norm=True))),
     lambda fields: bool(fields.qk_norm),
     'qwen3',
     'Qwen3ForCausalLM',
     preserve_source_layout=False,
     # Qwen3Config's defaults for the fields its decoder reads.
-    defaults={'num_key_value_heads': 32, 'head_dim': 128, 'max_position_embeddings': 32768},
+    defaults={'num_key_value_heads': 32, 'head_dim': 128, 'max_position_embeddings': 32768,
+              'sliding_window': 4096},
     padding_idx=True,
 )
 
@@ -357,7 +334,7 @@ QWEN2_MOE = DecoderFamily(
     ('qwen2_moe',),
     # Qwen2's projections under qkv_bias (default true), with an unbiased output projection and no head
     # norms; softmax experts beside a sigmoid-gated shared MLP on its sparse-step schedule.
-    ConfigLayout(_even_layer_window(), decoder_layout(DecoderSpelling(reads=_QWEN_READS)),
+    ConfigLayout(_EVEN_LAYER_WINDOW, decoder_layout(DecoderSpelling(reads=_QWEN_READS)),
                  flag('qkv_bias', 'attention_bias', default=True), constant('o_proj_bias', value=False),
                  qwen_experts(count=60, top_k=4, width=1408, shared=5632)),
     lambda fields: bool(not fields.qk_norm and fields.mixture is not None
@@ -372,7 +349,7 @@ QWEN2_MOE = DecoderFamily(
     padding_idx=True,
 )
 
-QWEN2_CONFIG = ConfigLayout(_qwen_window('qwen2'), decoder_layout(DecoderSpelling(reads=_QWEN_READS)),
+QWEN2_CONFIG = ConfigLayout(_QWEN_WINDOW, decoder_layout(DecoderSpelling(reads=_QWEN_READS)),
                             constant('attention_bias', value=True), constant('o_proj_bias', value=False))
 """Qwen2's decoder, both ways: Qwen2Attention biases q, k and v and builds o_proj without one
 (modeling_qwen2.py:189-192), whatever the config says."""
@@ -385,6 +362,6 @@ QWEN2 = DecoderFamily(
     'Qwen2ForCausalLM',
     preserve_source_layout=False,
     # Qwen2Config's defaults for the fields its decoder reads.
-    defaults={'num_key_value_heads': 32, 'max_position_embeddings': 32768},
+    defaults={'num_key_value_heads': 32, 'max_position_embeddings': 32768, 'sliding_window': 4096},
     padding_idx=True,
 )

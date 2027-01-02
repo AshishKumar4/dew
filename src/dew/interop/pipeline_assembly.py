@@ -181,6 +181,14 @@ class _Reading:
         return diffusion.component_tensors(self.directory, component, stored=self.stored,
                                            weights_loaded=self.weights, metadata=metadata)
 
+    def sidecars(self, component: str, metadata: tuple[str, ...]) -> Mapping[str, Stored] | None:
+        """`component`'s stored tensors by their headers, `metadata`'s small ones read, for a component bound
+        from supplied parameters that reads them beside its parameters; None where it reads none."""
+        from dew.interop import diffusion
+
+        return None if not metadata else diffusion.component_tensors(
+            self.directory, component, stored=self.stored, weights_loaded=False, metadata=metadata)
+
     def shapes(self, component: str) -> dict[str, tuple[int, ...]] | None:
         """The shapes of `component`'s stored tensors, by their headers, where a pipeline bound from saved
         variables writes its export through its source's layouts (`StoredWeights`); None for a pipeline read
@@ -661,7 +669,11 @@ def _square(config: Mapping[str, object], default: int | None = None) -> tuple[i
 def latent_tokens(height: int, width: int, patch: int) -> int:
     """The latent tokens a denoiser reads of a `height` x `width` sample, each token `patch` pixels a side
     (its patch times its autoencoder's downscale): the count a source grid's resolution shift reads
-    (`SourceGrid.tokens`)."""
+    (`SourceGrid.tokens`). A sample of no whole number of tokens a side is refused: its autoencoder or its
+    denoiser would fold a cut edge, and decode another size than it was asked for."""
+    if height % patch or width % patch:
+        raise ValueError(f"a {height} x {width} sample holds no whole number of the {patch} x {patch} pixel "
+                         f"tokens its denoiser reads; ask for a height and width {patch} divides")
     return (height // patch) * (width // patch)
 
 
@@ -687,6 +699,7 @@ def bound_at_size(inputs: InputSpec, process: Process, grid: SourceGrid | None,
     shaped = replace(sample, shape=(*size, sample.shape[-1]))
     if autoencoder is not None:
         autoencoder.latent_shape(shaped.shape)
+        latent_tokens(height, width, autoencoder.downscale_factor)
     conditions = {keyword: replace(condition, encoder=replace(condition.encoder, height=height, width=width))
                   if isinstance(condition.encoder, DiffusionConditioner) else condition
                   for keyword, condition in inputs.conditions.items()}
@@ -695,7 +708,7 @@ def bound_at_size(inputs: InputSpec, process: Process, grid: SourceGrid | None,
     if grid is None or grid.tokens is None:
         return inputs, process, grid
     patch = math.isqrt(before * after // grid.tokens)
-    if patch < 1 or latent_tokens(before, after, patch) != grid.tokens:
+    if patch < 1 or patch * patch * grid.tokens != before * after:
         raise ValueError(f"the grid's {grid.tokens} tokens at {before} x {after} state no token's pixels a "
                          "side, which its tokens at another size read")
     tokens = latent_tokens(height, width, patch)
@@ -730,7 +743,7 @@ def _diffusion_vae(source: _Reading, params: Variables | None
     load = registration(class_name if isinstance(class_name, str) else None) or load_kl_vae
     return load(source.directory, source.compute, subfolder="vae", param_dtype=source.param_dtype,
                 params=params, lazy=source.lazy, read=config, shapes=source.shapes("vae"),
-                tensors=None if params is not None else source.tensors("vae", load.metadata_tensors))
+                tensors=(source.tensors if params is None else source.sidecars)("vae", load.metadata_tensors))
 
 
 def _clip_towers(source: _Reading, names: tuple[str, ...], params: Variables | None):

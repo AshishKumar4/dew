@@ -11,6 +11,7 @@ import json
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
@@ -305,6 +306,52 @@ def sources(tmp_path_factory):
                                                     trust_remote_code=True)
         return made[name]
     return source
+
+
+def test_the_torchax_forward_refuses_a_class_of_another_repository_before_it_runs_any(tmp_path):
+    """A source whose config names its model's class in another repository is refused before its own code
+    runs, allowed as it is: the load pinned none of the other's."""
+    directory, ran = tmp_path / "renamed", tmp_path / "ran"
+    write_source(directory, "renamed")
+    config = json.loads((directory / "config.json").read_text())
+    module, _ = config["auto_map"]["AutoConfig"].split(".")
+    with open(directory / f"{module}.py", "a") as code:
+        code.write(f"\n\nopen({str(ran)!r}, 'w').close()\n")
+    model = "AutoModelForCausalLM"
+    named = {**config["auto_map"], model: f"elsewhere/other--{config['auto_map'][model]}"}
+    (directory / "config.json").write_text(json.dumps({**config, "auto_map": named}))
+    with pytest.raises(ValueError):
+        Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True)
+    assert not ran.exists()
+
+
+@attending("reference")
+def test_the_torchax_forward_runs_a_sources_own_code_only_where_the_load_allows_it(tmp_path):
+    """A causal LM whose classes are its repository's own, loaded through transformers' forward on purpose:
+    with its code allowed it computes its own model's logits, by its shapes alone too, and without it the
+    load is refused."""
+    from transformers import AutoModelForCausalLM
+
+    directory = tmp_path / "renamed"
+    write_source(directory, "renamed")
+    with pytest.raises(ValueError):
+        Pretrained.load(directory, dtype="float32", fallback="torchax")
+    shapes = Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True,
+                             weights=False)
+    loaded = Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True)
+    assert jax.tree.map(jnp.shape, shapes.variables) == jax.tree.map(jnp.shape, loaded.variables)
+
+    def built(dtype):
+        return AutoModelForCausalLM.from_pretrained(directory, trust_remote_code=True, dtype=dtype,
+                                                    attn_implementation="eager").eval()
+
+    reference = built(torch.float32)
+    wide = float64_twin(reference, lambda: built(torch.float64)).eval()
+    forward = jax.jit(loaded.model.apply)
+    assert_as_exact(as_given(lambda ids: np.asarray(forward(loaded.variables, ids), np.float64)),
+                    torch_logits(reference), token_draw(0x1608, TINY["vocab_size"], (4, 24)),
+                    "a remote source's torchax logits", seeds=SEEDS["renamed"],
+                    truth_fn=torch_logits(wide, float64))
 
 
 @attending("reference")

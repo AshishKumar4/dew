@@ -21,7 +21,6 @@ from typing import IO
 import jax
 import numpy as np
 
-from dew import _records
 from dew._builds import dew_cache_dir
 from dew._cache import hub_answer, recorded_hub_answer
 from dew._files import inside, staged, stat_identity
@@ -92,15 +91,12 @@ def unpacked(path: str | os.PathLike[str]) -> Path:
 def _scanned(stream: IO[bytes], entries: Entries, label: str) -> tuple[dict[str, str], dict[str, dict]]:
     """A DDUF archive's metadata entries (base64, every entry no weight) and each safetensors entry's
     tensors' shapes and dtype tags, from their headers: no weight payload read (`_ranged`,
-    `sources.safetensors_header`)."""
+    `sources.header_tags`)."""
     files: dict[str, str] = {}
     headers: dict[str, dict] = {}
     for name, (offset, length) in entries.items():
         if name.endswith(".safetensors"):
-            header, _ = sources.safetensors_header(stream, offset=offset)
-            headers[name] = {key: [list(_records.integers(_records.record(entry, key)["shape"], "shape")),
-                                   _records.text(_records.record(entry, key)["dtype"], "dtype")]
-                             for key, entry in header.items() if key != "__metadata__"}
+            headers[name] = sources.header_tags(stream, offset=offset)
         elif not name.endswith(_WEIGHT_SUFFIXES):
             files[name] = base64.b64encode(_ranged(stream, offset, length, f"{label} {name}")).decode("ascii")
     return files, headers

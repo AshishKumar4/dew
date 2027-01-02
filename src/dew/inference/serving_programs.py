@@ -107,6 +107,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.options import Fetched, OuterProgram, compiled_together, compiler_options, shapes_of
 from dew.nn.kv_cache import pooled_in
 from dew.nn.numerics import Numerics
+from dew.nn.precision import at_least_fp32
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered, Looped
 from dew.nn.sharding import FORWARD, placing, whole
@@ -425,6 +426,8 @@ class Programs:
         """Make the programs over the server's cache, whose state is of `shapes`, each weight read as a
         checkpoint stores it: laid with its depth contiguous for Rime's decode GEMV, a dense decoder's 16-row
         step took 3.71 ms on an H100 against 2.40 to 2.55 so stored."""
+        self.scored = np.dtype(at_least_fp32(shapes.decoder.logits.dtype))
+        """The dtype a draw's raw likelihood is computed at (`sampling.strategies.draw`)."""
         self.reads_history = decoding.reads_history(
             self.transforms, self.stopping, rows=[run * self.groups for run in self.sizes.runs],
             width=shapes.tokens.shape[-1], vocab=shapes.decoder.logits.shape[-1])
@@ -464,12 +467,12 @@ class Programs:
         """The step's call, by what every process `said`: its placement, and the admission of `sized` it
         takes, its prompts prefilled where a mesh of their own does (`prefilled_apart`), None for a decoding
         step. Each row runs at its own count of a looped model's passes while a seated row on any process
-        gives one, the one program of every count, compiled at the first (`Dense.counted`); each step reads
+        gives one, the programs of every count (`Dense.counted`); each step reads
         and feeds the rows as many slots and tokens as they take (`StepSizes.needed`), where it is
         compiled."""
         if admission is None:
             held = self.sizes.read_to(said, counted=sized.counted)
-            return Call(self.sizes.decoding(held, counted=sized.counted), None)
+            return self.decoding_call(held)
         if self.apart is not None:
             admission = self.prefilled_apart(admission, sized, resident, carried)
         held = self.sizes.admits_to(said, sized)
@@ -611,12 +614,12 @@ class Programs:
         if not isinstance(step, Dispatched):
             return None
         executable = step.prepared(*self._arguments(call))
-        held = self._held(placement)
+        held = self._held(call)
         if held.rows < self.sizes.group:
             self._compile_moved()
         if size is not None:
             self.over.admits.setdefault(size, set()).add(held)
-        elif not placement.counted:
+        else:
             self.over.decodes.add(held)
         return executable
 
@@ -636,16 +639,17 @@ class Programs:
         """Hold no program of the step of `call`: its next call compiles it. In the server's context, as
         it compiled: what holds a program knows it by the states it was traced under too."""
         (self.over.decodes if call.size is None else self.over.admits.get(call.size, set())).discard(
-            self._held(call.placement))
+            self._held(call))
         step = self.over.taken(call.placement, call.admission)
         assert isinstance(step, Dispatched)
         with self.context():
             step.dropped(*self._arguments(call))
 
-    def _held(self, placement: Placement) -> Held:
-        """What the step at `placement` reads and runs."""
+    def _held(self, call: Call) -> Held:
+        """What the step `call` runs reads and runs."""
+        placement = call.placement
         return Held(placement.reach or self.sizes.capacity, block_width(placement),
-                    placement.rows or self.sizes.group)
+                    placement.rows or self.sizes.group, call.size is None and placement.counted)
 
     @property
     def recalls(self) -> bool:
@@ -981,9 +985,17 @@ class Programs:
         (_, state, left, failed), said = self.agreed("a step's seconds", timed, lambda ran: ran[0])
         return max(said), state, left, failed
 
+    def narrowed(self, said: Sequence[Mapping]) -> None:
+        """Read `narrowest` off the decoding steps every process, as each `said`, has compiled: of the ones at
+        its rows' own counts of a loop's passes where any row has one, else of the others."""
+        if not self.sizes.repeatable:
+            counted = any(held["counted"] for held in said)
+            self.narrowest = min((step.rows for step in held_by_all(held["decodes"] for held in said)
+                                  if step.counted == counted), default=self.sizes.group)
+
     def step_of(self, call: Call) -> Step:
         """The step `call` runs."""
-        return call.size, self._held(call.placement)
+        return call.size, self._held(call)
 
     def call_ahead(self, said: Sequence[Mapping], call: Call, waiting: Lacking | None = None) -> None:
         """Compile behind the steps, on a thread of its own (`compiled_behind`), a smaller step than the one
@@ -994,15 +1006,16 @@ class Programs:
         one, which looks as a larger step first runs in its place. Every process starts it at one step, its
         agreements a stream of their own; one that did not compile is not tried again, its rows read by the
         steps that hold more."""
-        if self.sizes.repeatable or any(held["calls_behind"] or held["counted"] for held in said):
+        if self.sizes.repeatable or any(held["calls_behind"] for held in said):
             return
         if self.behind is not None:
             self._taken_behind()
         # The rows as they are once moved down, which waits for the step that runs so few.
         said, size = [{**held, "rows": held["packed"]} for held in said], call.size
-        needed = self.sizes.needed(said, size)
-        runs = self.sizes.read_to(said, counted=False) if size is None else self.sizes.admits_to(said, size)
         ran, shares = self.step_of(call), dict[Step, float]()
+        needed = self.sizes.needed(said, size)._replace(counted=ran[1].counted)
+        runs = (self.sizes.read_to(said, counted=needed.counted) if size is None
+                else self.sizes.admits_to(said, size))
         if waiting is not None:
             step = waiting.size, self.sizes.whole
             shares[step] = self.sizes.spared(ran, step) if waiting.share is None else waiting.share

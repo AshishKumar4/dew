@@ -7,11 +7,13 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from arm_arithmetic import drawn_on_the_host
 from reference_error import ahead_arm, as_given, assert_as_exact
 from safetensors.numpy import load_file
 
-from dew.interop.towers.audio import audio_config, audio_weights
+from dew.interop.towers import tower_layout
+from dew.interop.towers.audio import audio_config
 from dew.nn.audio import Gemma3nAudio
 
 FIXTURES = Path(__file__).parent / "fixtures" / "audio"
@@ -21,7 +23,8 @@ def _audio(kind):
     path = FIXTURES / kind
     record = json.loads((path / "config.json").read_text())
     config = audio_config(record)
-    variables, _ = audio_weights(load_file(str(path / "encoder.safetensors")), config)
+    variables, _ = tower_layout(f"{kind}_audio").variables(load_file(str(path / "encoder.safetensors")),
+                                                           "float32")
     model = config.build().clone(precision=jax.lax.Precision.HIGHEST)
     return path, config, variables, model
 
@@ -30,6 +33,22 @@ def audio_on_host(kind):
     """`_audio(kind)` built on the host's CPU (`drawn_on_the_host`): a GPU tier part's prepare computes
     nothing on its GPU, where loading the weights there went unprepared (row 8074)."""
     return drawn_on_the_host(_audio, kind)
+
+
+@pytest.mark.parametrize("kind", ["gemma3n", "gemma4"])
+def test_an_audio_towers_tensors_write_back_under_the_names_they_were_read_from(kind):
+    """An audio tower's leaves, its clip bounds among them, are written under the names its release stores
+    and to the bit, so a load and an export read one table of names; a name of no tower tensor is refused."""
+    from dew.interop.decoder_parts import layout_tensors
+
+    path, config, variables, _ = _audio(kind)
+    stored, layout = load_file(str(path / "encoder.safetensors")), tower_layout(f"{kind}_audio")
+    written = layout_tensors({each.name: each for each in layout.tensors(config, variables)}, variables)
+    assert set(written) == set(stored)
+    for name, tensor in stored.items():
+        np.testing.assert_array_equal(written[name], tensor)
+    with pytest.raises(ValueError):
+        layout.variables({**stored, "output_norm.weight": np.zeros(4, np.float32)}, "float32")
 
 
 AUDIO_JIT_SEEDS = 8

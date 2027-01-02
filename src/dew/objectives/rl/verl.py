@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TypedDict
 
-from dew._records import JSON, finite, integer, integers, record as section
+from dew._records import JSON, finite, integer, integers, json_value, record as section
 from dew.data.prompts import PromptRecord
 from dew.inference.rollouts import routing_head, routing_json, routing_record, routing_rows
 from dew.registry import from_record, record_fields, recorded_names
@@ -51,7 +51,7 @@ EXTRAS = (*MEDIA, "metrics")
 
 _CALL_IN_ROW = ("prompt", "tokens", "behavior_log_probs", "routed_experts")
 """The `Call` fields a row's own verl columns carry (its ids, mask, likelihoods and routing), which Dew's
-record of each call leaves out."""
+record of each call leaves out; its routing is stated there where the column cannot tell it (`_unrouted`)."""
 
 _SESSION_IN_ROWS = ("calls", "reward")
 """The `Session` fields its rows carry (its calls, its `reward_score`), which Dew's record of the session
@@ -106,13 +106,23 @@ class VerlTrajectory:
     extras: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
+def _unrouted(call: Call, column: bool) -> dict[str, JSON]:
+    """The routing Dew's record of `call` states: its own where the row's `column` holds none, a null where
+    the column covers a call that recorded none, and nothing where the column tells it."""
+    if column == (call.routed_experts is not None):
+        return {}
+    return {"routed_experts": None if call.routed_experts is None else
+            json_value(routing_json(call.routed_experts), "routed_experts")}
+
+
 def to_verl(trajectories: Sequence[Session | VerlTrajectory]) -> list[VerlRow]:
     """Export JSON-compatible `AgentLoopOutput` rows, one per strict chain.
 
     A session without calls has no chain and writes no row. `routed_experts`
     is written when the chain's last recorded call covers every row, an
     object of one such list a routed site, by its path, where the calls'
-    records are keyed by site (`dew.inference.rollouts.Routing`).
+    records are keyed by site (`dew.inference.rollouts.Routing`); where some
+    of a chain's calls recorded none, Dew's record of each call says which.
     """
     rows: list[VerlRow] = []
     for given in trajectories:
@@ -123,7 +133,9 @@ def to_verl(trajectories: Sequence[Session | VerlTrajectory]) -> list[VerlRow]:
             sampled = [index >= 0 for index in chain.calls]
             # A chain starts with its first call's whole prompt.
             start = chain.members[0][1]
-            calls = tuple({"start": first, "count": count,
+            routing = chain.routing
+            column = routing is not None and routing_rows(routing) == len(chain.tokens) - 1
+            calls = tuple({"start": first, "count": count, **_unrouted(session.calls[index], column),
                            **record_fields(session.calls[index], Call, without=_CALL_IN_ROW)}
                           for index, first, count in chain.members)
             versions = [session.calls[index].version for index, _, _ in chain.members]
@@ -139,14 +151,12 @@ def to_verl(trajectories: Sequence[Session | VerlTrajectory]) -> list[VerlRow]:
                 extra.update(min_global_steps=min(versions), max_global_steps=max(versions))
             extra["dew"] = record_fields(DewRow(record_fields(session, Session, without=_SESSION_IN_ROWS),
                                                 number, len(built), calls, stamped), DewRow)
-            routing = chain.routing
             rows.append({
                 "prompt_ids": chain.tokens[:start],
                 "response_ids": chain.tokens[start:],
                 "response_mask": [int(drawn) for drawn in sampled[start:]],
                 "response_logprobs": chain.behavior[start:],
-                "routed_experts": (routing_json(routing) if routing is not None
-                                   and routing_rows(routing) == len(chain.tokens) - 1 else None),
+                "routed_experts": routing_json(routing) if routing is not None and column else None,
                 "multi_modal_data": trajectory.extras.get("multi_modal_data"),
                 "reward_score": session.reward,
                 "num_turns": 1 + len(chain.members) + gaps,
@@ -200,19 +210,26 @@ def _calls(row: Mapping[str, object], version: int | None,
         if not begin or begin + length > len(full):
             raise ValueError(f"verl call {number} samples ids {begin}..{begin + length} of a "
                              f"{len(full)}-id row after a nonempty prompt")
-        if record is not None and routing_rows(record) < forwarded:
+        own = {} if described is None else {name: value for name, value in described[number].items()
+                                            if name not in ("start", "count")}
+        if "routed_experts" in own:
+            # Its record states its routing, or that it recorded none (`_unrouted`).
+            stated = own["routed_experts"]
+            routing = None if stated is None else routing_record(stated)
+        elif record is not None and routing_rows(record) < forwarded:
             raise ValueError(
                 f"verl routed_experts covers {routing_rows(record)} ids; call {number} forwarded {forwarded}"
             )
+        else:
+            routing = None if record is None else routing_head(record, forwarded)
         offset = begin - len(prompt)
         carried = {"prompt": tuple(full[:begin]), "tokens": tuple(full[begin:begin + length]),
                    "behavior_log_probs": tuple(logprobs[offset:offset + length]),
-                   "routed_experts": None if record is None else routing_head(record, forwarded)}
+                   "routed_experts": routing}
         # A call that states no finish (a native row's, an earlier Dew row's): the chain's last stopped it and
         # every other ended on a tool call.
         finished = "stop" if number == len(runs) - 1 else "tool_calls"
         if described is not None:
-            own = {name: value for name, value in described[number].items() if name not in ("start", "count")}
             calls.append(from_record(Call, {"finish_reason": finished, **own, **carried}, dtypes=False))
         elif version is None:
             raise ValueError("a native verl row names its policy version in extra_fields.min_global_steps; "

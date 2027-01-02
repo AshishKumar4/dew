@@ -72,8 +72,8 @@ from dew.interop.decoder_parts import (
 )
 from dew.interop.layouts import ConfigField, ConfigLayout
 from dew.interop.streaming import LazyTree, SourceLeaf, WeightLayout, materialize
-from dew.interop.towers import TOWER_LAYOUTS, layout_of, projector_layout, tower_layout
-from dew.interop.towers.audio import audio_config, audio_weights
+from dew.interop.towers import projector_layout, tower_layout
+from dew.interop.towers.audio import audio_config
 from dew.interop.towers.gemma3n import translate_gemma3n_projector_config, translate_gemma3n_vision_config
 from dew.interop.towers.gemma4 import translate_gemma4_projector_config, translate_gemma4_vision_config
 from dew.interop.towers.gemma4_unified import translate_gemma4_unified_vision_config
@@ -91,7 +91,7 @@ from dew.interop.wrappers import TextCorrection, WrapperLayout
 from dew.nn import audio as audio_nn, vision as vision_nn
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.mixers.attention import placed as placed_mixer
-from dew.registry import from_record, towers, wrapper_layers
+from dew.registry import from_record, wrapper_layers
 
 if TYPE_CHECKING:
     from dew.nn.multimodal import MultimodalTransformer
@@ -432,7 +432,7 @@ def _qwen35_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields
     text = _wrapper_text(hf_config, used)
     tower = translate_qwen35_vision_config(hf_config)
     projector = translate_qwen35_projector_config(
-        hf_config, _records.integer(text.get("emb_features"), "emb_features"))
+        hf_config, tower, _records.integer(text.get("emb_features"), "emb_features"))
     image = _records.integer(keys["image_token_id"], "image_token_id")
     # One resolution per call, so the soft-token count varies with the image
     # and the record leaves it open the way the Gemma 4 wrapper does.
@@ -459,7 +459,7 @@ def _muse_glimmer_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wr
     count varies with the image, as Qwen 3.5's does."""
     text = _wrapper_text(hf_config, used)
     tower = translate_muse_glimmer_vision_config(hf_config)
-    projector = translate_muse_glimmer_projector_config(hf_config)
+    projector = translate_muse_glimmer_projector_config(hf_config, tower)
     used.update(("out_hidden_size", "projector_hidden_size", "projector_hidden_act"))
     # MuseGlimmerConfig's placeholders where a config leaves them out (configuration_muse_glimmer.py:194).
     image, video = _placeholders(hf_config, used, _token("image_token_id", "image_token_id", default=200092),
@@ -486,7 +486,7 @@ def _lfm3_vl_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
                "decision layout reads yet")
     text = _wrapper_text(hf_config, used)
     tower = translate_lfm3_vl_vision_config(hf_config)
-    projector = translate_lfm3_vl_projector_config(hf_config, record_int(text, "emb_features"))
+    projector = translate_lfm3_vl_projector_config(hf_config, tower, record_int(text, "emb_features"))
     used.update(("downsample_factor", "projector_bias", "projector_hidden_act", "projector_hidden_size",
                  "projector_layer_norm_eps", "vision_start_token_id", "vision_end_token_id",
                  "auto_map", "bos_token_id", "eos_token_id", "pad_token_id", "dtype"))
@@ -851,13 +851,18 @@ def wrapper_route(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
     over the tower. A multi-root audio tower and a bundled decoder keep their local names."""
     from dew.interop.codecs import SIDECARS
 
-    tower = None if record["tower"] is None else tower_layout(_kind_name(record, "tower")).prefix
     projector = (() if record["projector"] is None else
                  projector_layout(_kind_name(record, "projector")).prefix)
-    prefixes = (projector,) if isinstance(projector, str) else projector
-    has_audio = record.get("audio") is not None
-    audio = layout_of(TOWER_LAYOUTS, towers[_kind_name(record, "audio")]) if has_audio else None
-    embed_audio = record.get("audio_projector") is not None
+    # Each component's prefixes in the order they are tried, and how much of a name each takes.
+    media = [(prefix, "projector", len(prefix))
+             for prefix in ((projector,) if isinstance(projector, str) else projector)]
+    for component, section in (("tower", "tower"), ("audio_tower", "audio")):
+        if record.get(section) is not None:
+            layout = tower_layout(_kind_name(record, section))
+            media += ([(root, component, 0) for root in layout.roots]
+                      or [(layout.prefix, component, len(layout.prefix))])
+    if record.get("audio_projector") is not None:
+        media.append(("embed_audio.", "audio_projector", len("embed_audio.")))
     unported = tuple(record.get("unported", ()))
     text = tuple(record.get("text_unprefixed", ()))
     family = record["model_type"]
@@ -876,17 +881,9 @@ def wrapper_route(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
             return "language_model", f"model.{bare}"
         if bare.startswith("language_model."):
             return "language_model", _language_model_tail(bare)
-        for prefix in prefixes:
+        for prefix, component, taken in media:
             if bare.startswith(prefix):
-                return "projector", bare[len(prefix):]
-        if tower is not None and bare.startswith(tower):
-            return "tower", bare[len(tower):]
-        if audio is not None and bare.startswith(audio.roots):
-            return "audio_tower", bare
-        if embed_audio and bare.startswith("embed_audio."):
-            return "audio_projector", bare.removeprefix("embed_audio.")
-        if has_audio and bare.startswith("audio_tower."):
-            return "audio_tower", bare.removeprefix("audio_tower.")
+                return component, bare[taken:]
         if bare == "lm_head.weight" or (qwen35 and bare.startswith("mtp.")):
             return "language_model", bare
         if bundled is not None:
@@ -1307,22 +1304,13 @@ def read_wrapper(
                                       checked=_renamed(checked, sources["language_model"]))
     variables = {"language_model": language}
     placed = {}
-    if record["tower"] is not None:
-        layout = tower_layout(_kind_name(record, "tower"))
-        variables["tower"], placed["tower"] = layout.variables(tables["tower"], param_dtype)
-    audio = record.get("audio")
-    if audio is not None:
-        encoder = towers.from_record(audio)
-        # A Gemma tower's tensors are named under its own map; any other's sit where its family declares
-        # (`dew.interop.towers`).
-        variables["audio_tower"], placed["audio_tower"] = (
-            audio_weights(tables["audio_tower"], encoder, param_dtype=param_dtype)
-            if isinstance(encoder, (audio_nn.Gemma3nAudio, audio_nn.Gemma4Audio))
-            else tower_layout(_kind_name(record, "audio")).variables(tables["audio_tower"], param_dtype))
-    for group in ("projector", "audio_projector"):
-        if record.get(group) is not None:
-            projector = projector_layout(_kind_name(record, group))
-            variables[group], placed[group] = projector.variables(tables[group], param_dtype)
+    for group, section, layout_at in (("tower", "tower", tower_layout),
+                                      ("audio_tower", "audio", tower_layout),
+                                      ("projector", "projector", projector_layout),
+                                      ("audio_projector", "audio_projector", projector_layout)):
+        if record.get(section) is not None:
+            variables[group], placed[group] = layout_at(_kind_name(record, section)).variables(
+                tables[group], param_dtype)
     # Each component's collections hold it under its own name in the wrapper's, and every
     # spelling the source stores of one tensor (`_wrapper_sources` checked them equal) writes
     # from its one leaf.
@@ -1738,14 +1726,16 @@ WHOLE_DECODER = ("text_only takes a media wrapper's language model; DiffusionGem
 
 
 def decoder_config(config: Mapping[str, object],
-                   inventory: Callable[[], Collection[str] | None] = lambda: None) -> Mapping[str, object]:
+                   inventory: Callable[[], Collection[str] | None] = lambda: None,
+                   record: WrapperFields | None = None) -> Mapping[str, object]:
     """A checkpoint's config as its decoder reads it, the one routing a load of its language model reads
     (`Pretrained.load(..., text_only=True)`) and a tool that builds a checkpoint's decoder (ledger 3006,
     3138): a media bundle its own family reads whole, without its vision_config (`bundle_text_config`);
     another wrapper's language model as its text family states it, the wrapper's head policy, dtype and
     overrides over its text_config (`language_model_config`), a quantized wrapper's module selection
-    renamed with its tensors (`language_model_quantization`, over `inventory`'s tensor names); and any
-    other config, a registered family's that reads its whole record among them (kimi_k25's), as it is.
+    renamed with its tensors (`language_model_quantization`, over `inventory`'s tensor names and the wrapper's
+    `record`, translated here where a caller holds none); and any other config, a registered family's that
+    reads its whole record among them (kimi_k25's), as it is.
     DiffusionGemma's decoder is its whole model, refused (`WHOLE_DECODER`). A release of a verified lineage
     is read as its candidate first (`_lineage.read_as`), the config whole being the one its lineage admits."""
     from dew.interop.codecs import source_quantization
@@ -1760,7 +1750,7 @@ def decoder_config(config: Mapping[str, object],
     text = language_model_config(config)
     if source_quantization(config) is None:
         return text
-    quantization = language_model_quantization(config, translate_wrapper_config(config), inventory)
+    quantization = language_model_quantization(config, record or translate_wrapper_config(config), inventory)
     text = {key: value for key, value in text.items() if key != "quantization_config"}
     return text if quantization is None else {**text, "quantization_config": quantization}
 
