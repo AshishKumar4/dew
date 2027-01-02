@@ -528,6 +528,83 @@ def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, pro
     assert not np.array_equal(np.asarray(fp32_out), np.asarray(bf16_out))
 
 
+@pytest.mark.parametrize("dispatch", ["rows", "combined"])
+def test_an_exchange_compiled_for_eight_b300s_holds_as_much_whatever_rounds_it_may_take(dispatch):
+    """Four layers of an expert exchange (`moe._exchange_shard`, or `moe._exchange_combined`) over eight B300s
+    (sm103, compile-only), each layer's experts a grouped product up and down (`jax.lax.ragged_dot`, 64
+    experts of 512 to 256, bf16 banks), 128 tokens a device of 8 routes, its step's gradient compiled: its
+    temporaries the same whatever count of rounds its routing may take, two (a capacity of 32 slots an
+    expert) or eight (none). The rounds past the first are one bound loop of the rounds the routing takes
+    (`expert_exchange.overflow_rounds`), whose reverse rebuilds the rows it sends and recomputes each round,
+    so no step holds a round's values past its forward, its working set one round's and its parameters'
+    sums (row 17642: a loop over every round a routing may take held each one's reverse's values)."""
+    from jax.sharding import PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.moe import _exchange_combined, _exchange_shard
+
+    shards, layers, count, top_k, width, features, experts = 8, 4, 128, 8, 512, 256, 64
+    exchange = _exchange_combined if dispatch == "combined" else _exchange_shard
+
+    def project(rows, sizes, ids, banks):
+        up, down = banks
+        hidden = jax.nn.relu(jax.lax.ragged_dot(rows, up, sizes))
+        return jax.lax.ragged_dot(hidden.astype(rows.dtype), down, sizes), ()
+
+    def stack(x, indices, weights, ups, downs, *, capacity):
+        def layer(x, banks):
+            out = exchange(project, x, indices, banks, weights, num_experts=experts, axes=("expert",),
+                           output_dtype=x.dtype, capacity=capacity)[0]
+            return x + (out if dispatch == "combined" else jnp.mean(out, axis=1).astype(x.dtype)), None
+        return jax.lax.scan(layer, x, (ups, downs))[0]
+
+    def compiled_for(capacity: int | None, *, unrolled: bool = False):
+        def run_stack(x, indices, weights, ups, downs):
+            if not unrolled:
+                return stack(x, indices, weights, ups, downs, capacity=capacity)
+            for idx in range(layers):
+                out = exchange(project, x, indices, (ups[idx], downs[idx]), weights, num_experts=experts,
+                               axes=("expert",), output_dtype=x.dtype, capacity=capacity)[0]
+                x = x + (out if dispatch == "combined" else jnp.mean(out, axis=1).astype(x.dtype))
+            return x
+
+        mapped = jax.shard_map(run_stack, in_specs=(P("expert"),) * 3 + (P(None, "expert"),) * 2,
+                               out_specs=P("expert"))
+
+        def loss(x, indices, weights, ups, downs):
+            return jnp.sum(jnp.square(mapped(x, indices, weights, ups, downs).astype(jnp.float32)))
+
+        shapes = (jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((shards * count, top_k), jnp.int32),
+                  jax.ShapeDtypeStruct((shards * count, top_k), jnp.float32),
+                  jax.ShapeDtypeStruct((layers, experts, width, features), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((layers, experts, features, width), jnp.bfloat16))
+        placed = Expected((("expert", shards),), (P("expert"),) * 3 + (P(None, "expert"),) * 2, frozenset())
+        return lowered_for(jax.grad(loss, argnums=(0, 2, 3, 4)), shapes, "sm103", placed).compile()
+
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    # A capacity of 32 slots an expert keeps a pair of devices to two shares of 128 slots: two rounds at most.
+    every_exe, two_exe = compiled_for(None), compiled_for(32)
+    every, two = every_exe.memory_analysis().temp_size_in_bytes, two_exe.memory_analysis().temp_size_in_bytes
+    assert every <= 1.02 * two, (every, two)
+    # Unrolled layers (as in an un-scanned decoder / spanned chunk, row 17915): unified `overflow_rounds`
+    # avoids duplicating round 0 and keeps `[slots, width]` buffers out of cross-layer residuals, while
+    # unrolled small-table `searchsorted` emits zero extra `while` loops over single-round baseline.
+    unrolled_exe = compiled_for(None, unrolled=True)
+    one_round_exe = compiled_for(16, unrolled=True)
+    unrolled_ops = [inst.op for inst in hlo_instructions(unrolled_exe).values()]
+    one_round_ops = [inst.op for inst in hlo_instructions(one_round_exe).values()]
+    extra = layers * (4 if dispatch == "combined" else 3)
+    assert unrolled_ops.count("while") <= one_round_ops.count("while") + extra, (
+        unrolled_ops.count("while"), one_round_ops.count("while"))
+    max_r2a = layers * (10 if dispatch == "combined" else 6)
+    assert unrolled_ops.count("ragged-all-to-all") <= max_r2a, unrolled_ops.count("ragged-all-to-all")
+    one_round_temp = one_round_exe.memory_analysis().temp_size_in_bytes
+    unrolled_temp = unrolled_exe.memory_analysis().temp_size_in_bytes
+    assert unrolled_temp <= 1.05 * one_round_temp, (unrolled_temp, one_round_temp)
+
+
 FSDP_EXCHANGES = {"fsdp": (("fsdp", 4),), "expert and fsdp": (("expert", 2), ("fsdp", 2))}
 """Meshes whose rules split a bank's experts over fsdp (`expert_routes.expert_axes`): alone, and beside the
 expert axis."""

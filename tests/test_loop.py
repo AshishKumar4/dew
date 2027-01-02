@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -43,6 +44,7 @@ from dew.nn.backbones.layer_names import group_layers
 from dew.nn.cross_pass import CrossPass
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.inspection import QK
+from dew.nn.kernels import generation
 from dew.nn.numerics import Dtypes, Numerics
 from dew.nn.pass_rules import Matrix, ResidualReads, TimeReads
 from dew.nn.programs import equations, scan_body, scan_counts, shape_of
@@ -989,6 +991,44 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, counts):
     (`loop_window.window_passes`), which the region's partial sums let its backward transpose with no
     reduction held inside the passes' loop."""
     _steps_as_one_device(case, counts, gathered=True)
+
+
+def test_a_skipped_window_step_copies_nothing_on_eight_b300s():
+    """A recomputed loop of eight passes over fourteen layers, its gradient cut to its last four, reading its
+    block where eight B300s' FSDP splits it, compiled at a count given per call: no switch's skipped branch
+    copies an array (row 17146)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
+
+    model = tiny(num_layers=14, loop=Loop(8, layers=(4, 12), backprop_steps=4, remat=True), dtype="bfloat16",
+                 emb_features=64, num_heads=4, mlp_features=128)
+    mesh, layout = MeshSpec(fsdp=8).build(generation.compile_only_gpus("sm103", 8)), Layout(min_shard=1)
+    ids = jax.ShapeDtypeStruct((8, 16), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec("fsdp", None)))
+    count = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
+    tree = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((8, 16), jnp.int32))
+    shapes = nn.unbox(tree)
+
+    def loss(tree, ids, count):
+        return jnp.sum(model.apply(tree, ids, train=True, loop_passes=count), dtype=jnp.float32)
+
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout),
+          generation.chosen(attention="rime")):
+        placed = jax.tree.map(lambda leaf, held: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=held),
+                              shapes, layout.shardings(mesh, tree))
+        compiled = jax.jit(jax.value_and_grad(loss)).lower(placed, ids, count).compile()
+    branches, copies = 0, []
+    for module in hlo.compiled_modules(compiled):
+        held = collections.defaultdict(list)
+        for instruction in hlo.instructions(module):
+            held[instruction.computation].append(instruction)
+        skipped = [each.called[0] for body in held.values() for each in body
+                   if each.opcode == "conditional" and each.called]
+        branches += len(skipped)
+        copies += [(name, op.name) for name in skipped for op in held[name]
+                   if op.opcode == "copy" and math.prod(op.proto.shape.dimensions) >= 1024]
+    assert branches and not copies, (branches, copies)
 
 
 def _steps_as_one_device(case: str, counts: tuple[int | None, ...], *, gathered: bool) -> None:

@@ -19,7 +19,7 @@ import pytest
 from lane_environment import without_flags
 from arm_store import ShapedAlike
 from flax import linen as nn
-from model_support import compiled_apply, float64_twin, initialized, parameter_loss
+from model_support import attending, compiled_apply, float64_twin, initialized, parameter_loss
 from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
 from token_support import token_rows
 
@@ -551,6 +551,30 @@ HOST_SEEDS = 8
 """Check 1's declared seeds for a device's int8 run against the same run on the host."""
 
 
+def assert_computed_as_on_the_host(run, draw, label: str) -> None:
+    """`run(dtype, *inputs)` under the default device in float32 on par with the same run on the host's
+    CPU in float32 (check 1), over the inputs `draw(seed)` computes on the host, the host's float64 run the
+    truth.
+
+    The host computes an int8 product exactly in either dtype, so a device whose int8 GEMM returns
+    twice its product (XLA's Triton fusion, openxla/xla#51016) is further from float64 by orders of
+    magnitude, while one that rounds its float parts in another order is as exact as the host."""
+    cpu = jax.devices("cpu")[0]
+
+    def on(dtype, device=None):
+        def ran(*inputs):
+            with jax.default_device(device):
+                return jax.tree.map(lambda leaf: np.asarray(leaf, np.float64), run(dtype, *inputs))
+        return as_given(ran)
+
+    def drawn(seed):
+        with jax.default_device(cpu):
+            return jax.device_get(draw(seed))
+
+    assert_as_exact(on(jnp.float32), on(jnp.float32, cpu), drawn, label, seeds=HOST_SEEDS,
+                    truth_fn=on(jnp.float64, cpu))
+
+
 def placed(tree, dtype):
     """`tree`'s host arrays on the default device, its floating leaves in `dtype`."""
     return jax.tree.map(lambda leaf: jnp.asarray(leaf, dtype if np.issubdtype(leaf.dtype, np.floating)
@@ -578,6 +602,65 @@ def with_triton_gemms(flow) -> None:
                          cwd=here, env={**os.environ, "XLA_FLAGS": flags,
                                         "XLA_PYTHON_CLIENT_PREALLOCATE": "false", "PYTHONPATH": path})
     assert run.returncode == 0, run.stderr[-4000:]
+
+
+def test_a_served_int8_text_task_scores_its_draws_as_the_host_does():
+    """`TextGeneration.quantized` in int8 draws greedily and scores each draw (its raw
+    log-probabilities) as the same task on the host does: the device's int8 products are its
+    operands' products. With Triton's GEMMs open to XLA (`with_triton_gemms`)."""
+    with_triton_gemms(served_text_flow)
+
+
+def served_text_flow():
+    from dew.inference import TextGeneration
+    from dew.sampling import Sampling
+
+    prompt = token_batch()["text"][:, :4]
+
+    def draw(seed):
+        return (nn.unbox(tiny().init(jax.random.key(seed), jnp.asarray(prompt))),)
+
+    def run(dtype, held):
+        task = TextGeneration(tiny(dtype=dtype), placed(held, dtype), sampling=Sampling(temperature=0),
+                              max_new_tokens=4)
+        served = task.quantized(Quantization(patterns=(".*_proj",)))
+        return served(jnp.asarray(prompt), key=7).host().raw_log_probs
+
+    assert_computed_as_on_the_host(run, draw, "an int8 text task's log-probabilities")
+
+
+@attending("xla")
+def test_an_int8_decision_task_answers_as_the_host_does():
+    """`Decide` over a backbone quantized to int8 gives each option of each request the probability the
+    same task gives it on the host. With Triton's GEMMs open to XLA (`with_triton_gemms`)."""
+    with_triton_gemms(decision_flow)
+
+
+def decision_flow():
+    from decision_support import INTENT
+    from test_decision_objective import EXAMPLES, LAYOUT, SPECIALS, TOKENIZER
+
+    from dew.decision import Decide, DecisionObjective
+    from dew.decision.model import DecisionModel
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    backbone = CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
+                                 max_seq_len=128)
+    base = DecisionObjective(backbone, tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT)
+    spec = Quantization(patterns=(".*_proj",))
+
+    def draw(seed):
+        return (nn.unbox(base.init(jax.random.key(seed))),)
+
+    def run(dtype, held):
+        # Every example's state asked at once: a decision's few probabilities a request, too few alone for a
+        # GPU's ratio to the host's to resolve within the site's seeds (row 5017).
+        model = DecisionModel(spec.apply(backbone.clone(dtype=dtype)), base.model.head.clone(dtype=dtype))
+        task = Decide(model, placed(held, dtype), LAYOUT, TOKENIZER, SPECIALS)
+        answers = task([(example.state, {"team": INTENT}) for example in EXAMPLES])
+        return jnp.stack([answer["team"].probabilities for answer in answers])
+
+    assert_computed_as_on_the_host(run, draw, "an int8 decision task's probabilities")
 
 
 def test_an_int8_training_step_on_xla_default_options_moves_the_weights_by_the_hosts_gradient():
