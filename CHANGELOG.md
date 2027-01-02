@@ -231,9 +231,14 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   Linear multiplies at the precision its sum policy states, and one of its own sums refuses a rule or recipe
   over it (`RuleRefused`, `RecipeRefused`). A declared half or narrow sum over an FP8 depth a mesh splits is
   one accumulation.
-- Where prompts prefill in a forward of their own, `Server.prepare` compiles every count of whole prompts a step
-  may take up to a full burst, and of the pieces that go on from a cached prefix each a quarter of the next. A
-  server that takes the waiting prompts of one width together prepares for as many as come at that width.
+- `Server.prepare` compiles the widths of the prompt lengths it is given. It also compiled every narrower width a
+  cached prefix could leave and the widest a preempted row could replay at: 77 programs for one length of 4,096
+  tokens, on a server of 64 slots and 64-token pages whose prompts prefill in a forward of their own, where it
+  now compiles 9. Those prompts run in the steps it does compile, padded to their width or cut to it, and a width
+  none of them takes still compiles. Name the length that follows a shared prefix to have its narrower step ready.
+  Where prompts prefill in a forward of their own, the counts between one prompt and a full burst are each a
+  quarter of the next. A server that takes the waiting prompts of one width together prepares for as many as come
+  at that width.
 - A bank's variables keep an empty collection their placement names (`batch_stats`), which a bank's read
   dropped, so the tree and its placement no longer paired.
 - A server packs a block drafter's projections with the decoder's: each draft layer's query, key and value,

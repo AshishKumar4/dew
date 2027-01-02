@@ -404,21 +404,21 @@ class Server:
         return self.programs.progress
 
     def prepare(self, prompts: Iterable[int | Prompt] = ()) -> None:
-        """Compile now what serving would wait on as it met it: the decoding step, and the admitting step for
+        """Compile now what serving would wait on as it met it: the decoding step, and the admitting steps of
         `prompts`, each a count of tokens or a prompt as `submit` takes it, seated alone and as many as a step
-        seats of a burst that fills the server (`serving_sizes.Padding`), prompts of each length in turn.
-        Where prompts prefill in a forward of their own (`StepSizes.two_forwards`) it compiles counts between
-        those too, every count of whole prompts, of pieces going on from a prefix's pages each a quarter of
-        the next: a wave smaller than a burst runs in a step of its size, not a prompt a step nor a burst's.
-        They read every slot of every row and feed each its widest reachable block, so a step waits on no
-        compile, however far its rows draw and however many come together. A step that reads fewer slots, runs
-        fewer rows or seats another number compiles behind them once they have spent as long in its place as
-        its compile takes (`serving_sizes.Padding`). A repeatable server, whose steps run what their batch
-        alone takes, waits for each: it compiles every one here. What a step compiles for is a
-        prompt's length and whether it carries image or block groups: name one of each that matters, a
-        program each. A request with a count of passes of its own still compiles at its first step.
-        Prefills on a mesh of their own compile too, and none runs. Serialize it with `step`, as `reload` is;
-        over several processes every process prepares alike, as one operation (`together`)."""
+        seats of a burst that fills the server (`serving_sizes.Padding`), prompts of each length in turn, and
+        where prompts prefill in a forward of their own (`StepSizes.two_forwards`) counts between, each a
+        quarter of the next. They read every slot of every row and feed each its widest reachable block, so a
+        step waits on no compile, however far its rows draw and however many come together. A prompt whose
+        first pages are cached, or that replays with its draws once preempted, prefills in the same steps, or
+        in one more where none of them takes it (`StepSizes.uncovered`). A step that reads fewer slots, runs
+        fewer rows, or seats another number or narrower prompts compiles behind them once they have spent as
+        long in its place as its compile takes (`serving_sizes.Padding`). A repeatable server, whose steps run
+        what their batch alone takes, waits for each: it compiles every one here. What a step compiles for is
+        a prompt's length and whether it carries image or block groups: name one of each that matters. A
+        request with a count of passes of its own still compiles at its first step. Prefills on a mesh of
+        their own compile too, and none runs. Serialize it with `step`, as `reload` is; over several processes
+        every process prepares alike, as one operation (`together`)."""
         def compiled() -> None:
             named = [np.zeros(prompt, np.int32) if isinstance(prompt, (int, np.integer)) else prompt
                      for prompt in prompts]
@@ -434,21 +434,23 @@ class Server:
         # Each process has read prompts of its own: where these may part from them is `_pieces`' (`reaches`).
         kept = [() if paged is None else paged.boundaries(row) for row in rows]
 
-        def pieces(row: Row, ends: Sequence[int], **options) -> dict[Piece, int]:
-            reaches = len(row.prompt) if self.reuses_prefixes else 0
-            return self._pieces(row, reaches=reaches, kept=ends, **options)
+        def pieces(row: Row, ends: Sequence[int], *, own: bool, **options) -> dict[Piece, int]:
+            reaches = len(row.prompt) if self.reuses_prefixes and not own else 0
+            return self._pieces(row, reaches=reaches, kept=ends, replays=not own, **options)
 
-        def admitted(fitted: bool) -> dict[AdmittedSize, Iterable[Held]]:
-            """The steps of each prompt's pieces, where `fitted` as serving would cut them in the room the
+        def admitted(*, fitted: bool, own: bool) -> dict[AdmittedSize, Iterable[Held]]:
+            """The steps of each prompt's pieces, its `own` from its first token to its last or every one a
+            cached prefix or a replay may come to, where `fitted` as serving would cut them in the room the
             devices have now, beside rows that draw and beside none, whose step runs them alone."""
             lane = self.sizes.lane
             if (lane is not None and not self.sizes.recurrent and self.rows.chunk is None
                     and not any(row.groups for row in rows)):
                 return self._lanes_taken([len(row.prompt) for row in rows])
             padded = self.sizes.admitted([
-                (row, pieces(row, ends, fitted=fitted, alone=alone))
+                (row, pieces(row, ends, own=own, fitted=fitted, alone=alone))
                 for row, ends in zip(rows, kept, strict=True)
-                for alone in {False, fitted and (self.sizes.iterates or self.sizes.two_forwards)}])
+                for alone in {False, fitted and (self.sizes.iterates or self.sizes.two_forwards)}],
+                replays=not own)
             if lane is not None:
                 # Staggered arrivals can pair an opening chunk with the tail of an earlier one.
                 # Even one prepared prompt then needs a program for unlike pieces.
@@ -461,29 +463,32 @@ class Server:
 
         # What the room is judged by compiles at once, before each is judged in turn: one prompt's steps, and
         # two's where every number compiles.
-        judges = 2 if self.sizes.repeatable else 1
-        self.programs.judged(size for size in admitted(fitted=False) if size.rows <= judges)
-        sizes = admitted(fitted=True)
-        coming, whole = Counter[int](), set[Piece]()
-        if self.sizes.two_forwards:
-            # A full burst's prompts (the named in turn) at each width; the pieces prefilling one whole.
-            widths = [{piece.width for piece in pieces(row, ends, fitted=True, whole=whole)}
+        own, judges = (False, 2) if self.sizes.repeatable else (True, 1)
+        self.programs.judged(size for size in admitted(fitted=False, own=own) if size.rows <= judges)
+        sizes, coming = admitted(fitted=True, own=own), Counter[int]()
+        reached = admitted(fitted=False, own=False) if own else {}
+        lacking = self.sizes.uncovered(sizes, reached, splits=self._splits)
+        sizes |= {size: reads for size, reads in reached.items() if size[1:] in lacking}
+        if self.sizes.by_width:
+            # A full burst's prompts (the named in turn) at each width.
+            widths = [{piece.width for piece in pieces(row, ends, own=own, fitted=True, alone=False)}
                       for row, ends in zip(rows, kept, strict=True)]
             coming.update(itertools.chain(*itertools.islice(itertools.cycle(widths), self.admission)))
         fitting: list[AdmittedSize] = []
-        for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
-                                         key=lambda size: size[1:]):
+        for kind, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
+                                            key=lambda size: size[1:]):
             fits: list[AdmittedSize] = []
-            if not self.sizes.repeatable:
-                # One prompt, and the most the devices have room for of what a full burst's steps take.
-                one, *_ = every = self._in_a_burst(list(more), coming)
+            if own:
+                # One prompt, and the most the devices have room for of what a full burst's steps take. All
+                # of one may go on from cached pages; preempted rows are seated again one by one.
+                whole = coming[kind[0].width] if self.sizes.by_width else self.admission
+                one, *_ = every = self._in_a_burst(list(more), whole if kind not in lacking else
+                                                   self.admission if self.reuses_prefixes else 1)
                 if (most := self.programs.fitting(every[::-1])[0]) is not None:
-                    counts = {one.rows, most.rows}
-                    if self.sizes.two_forwards:
-                        # The burst's counts up to the most: each of whole prompts, of pieces every second.
-                        ladder = [size.rows for size in reversed(every) if size.rows <= most.rows]
-                        counts |= set(ladder[::1 if most.piece in whole else 2])
-                    fitting += [size for size in every if size.rows in counts]
+                    # Every second count between, but where no row draws, whose steps the others stand in for.
+                    stride = 2 if self.sizes.two_forwards and not one.alone else len(every)
+                    ladder = [size.rows for size in reversed(every) if size.rows <= most.rows]
+                    fitting += [size for size in every if size.rows in {one.rows, *ladder[::stride]}]
                 continue
             # As many rows as a step has room for, worked up to from one as a step does.
             for size in more:
@@ -624,17 +629,18 @@ class Server:
         least, rows = min(itertools.product(widths, counts), key=lambda size: lost(size[1], size[0]))
         return [count for count in counts if count <= rows], least, lost
 
-    def _in_a_burst(self, sizes: list[AdmittedSize], coming: Counter[int]) -> list[AdmittedSize]:
-        """Of `sizes`, an admission at each count of rows up to as many prompts as come together, the fewest
-        first, those up to the count a step of theirs takes (`_least_lost`): of the prompts of a burst, as
-        many as are `coming` at their width where a step takes one width of them (`StepSizes.bucketed`), its
-        steps untimed and able to take them all; each, where they lie in lanes, as `_lanes_taken` chose."""
+    def _in_a_burst(self, sizes: list[AdmittedSize], coming: int) -> list[AdmittedSize]:
+        """Of `sizes`, an admission at each count of rows up to an admission's, the fewest first, those up to
+        the count a step takes of the `coming` prompts of a burst: all of them where a step takes one width
+        (`StepSizes.bucketed`), its steps untimed, else as `_least_lost` has it; each, where they lie in
+        lanes, as `_lanes_taken` chose."""
         if sizes[0].laned:
             return sizes
-        width, share = sizes[0].piece.width, self.sizes.share
-        most = (padded_count(max(1, -(-coming[width] // self.groups)), share) if self.sizes.by_width
-                else self._least_lost([[width] * sizes[-1].rows], width, drawing=0, counted=sizes[0].counted,
-                                      cuts=False)[0][0])
+        most = padded_count(max(1, -(-coming // self.groups)), self.sizes.share)
+        if not self.sizes.by_width:
+            width = sizes[0].piece.width
+            most = self._least_lost([[width] * most], width, drawing=0, counted=sizes[0].counted,
+                                    cuts=False)[0][0]
         return [size for size in sizes if size.rows <= most]
 
     def draft_price(self) -> float:
@@ -854,35 +860,33 @@ class Server:
             for part in rows.pages:
                 part.batch = jax.tree.leaves(moving["page"])[0].shape[0]
 
-    def _pieces(self, row: Row, *, start: int = 0, reaches: int = 0, kept: Sequence[int] = (),
-                fitted: bool = False, alone: bool = False, whole: set[Piece] | None = None
-                ) -> dict[Piece, int]:
-        """The pieces `row`'s prompt prefills in from token `start` on, each ending where a step's does
-        (`piece_end`), at the boundaries `kept` past which its state is kept (`PagedRows.boundaries`), and,
-        where pages computed before may hold any of its tokens up to `reaches`, from each page's end there and
-        to each where it may part from them (`Pages.parting`); each size by its earliest end, which tells
-        whether a piece may run alone (`Dense.alone`), each cut, where `fitted`, to the room the devices have
-        for its step, `alone` where it may; those from its first token to its end (a replay's) in `whole`."""
-        length, rows, spans = self.sizes.replay_extent(len(row.prompt)), self.rows, group_spans(row.groups)
+    def _pieces(self, row: Row, *, reaches: int, kept: Sequence[int], replays: bool, fitted: bool,
+                alone: bool) -> dict[Piece, int]:
+        """The pieces `row`'s prompt prefills in, and where it `replays` with its draws once preempted, each
+        ending where a step's does (`piece_end`), at the boundaries `kept` past which its state is kept
+        (`PagedRows.boundaries`), and, where pages computed before may hold any of its tokens up to `reaches`,
+        from each page's end there and to each where it may part from them (`Pages.parting`); each size by its
+        earliest end, which tells whether a piece may run alone (`Dense.alone`), each cut, where `fitted`, to
+        the room the devices have for its step, `alone` where it may."""
+        length = self.sizes.replay_extent(len(row.prompt)) if replays else len(row.prompt)
+        rows, spans = self.rows, group_spans(row.groups)
         if length > len(row.prompt) and reaches:
             # On replay, any later page can end a prefix or keep its state. The original prompt's
             # last full page is no longer a fixed boundary.
             reaches, kept = length, ()
-        begins = {start}
+        begins = {0}
         page = None
         if isinstance(rows, PagedRows):
             size = rows.pages[0].size
-            begins |= {end for end in range(size, min(length, reaches + 1), size) if end > start}
+            begins |= set(range(size, min(length, reaches + 1), size))
             if rows.stateful:
                 page = size
         fields = tuple(sorted(row.groups))
 
         pieces: dict[Piece, int] = {}
 
-        def held(piece: Piece, begin: int, end: int) -> None:
+        def held(piece: Piece, end: int) -> None:
             pieces[piece] = min(pieces.get(piece, end), end)
-            if whole is not None and begin == 0 and end >= len(row.prompt):
-                whole.add(piece)
 
         def sized(begin: int, ends: Callable[..., int]) -> int:
             end, pad = ends(), rows.chunk or 0
@@ -892,7 +896,7 @@ class Server:
                                     alone and self.sizes.alone(drawing=False, final=end == length))
                 fits, known, _ = self.programs.fitting([size]) if fitted else (size, {}, None)
                 if fits is not None or (cut := shorter(size, ends(cut=1) - begin, known)) is None:
-                    held(piece, begin, end)
+                    held(piece, end)
                     return end
                 pad = cut_piece(ends, begin, end, cut)
                 end = ends(cut=pad)
@@ -909,7 +913,7 @@ class Server:
             while boundary < end:
                 piece = self.sizes.piece([(begin, boundary, rows.chunk or 0)])
                 if not page:
-                    held(piece, begin, boundary)
+                    held(piece, boundary)
                 elif pieces.get(piece, length) > boundary:
                     part = ends(begin, (boundary,))
                     if part() != boundary:  # A group of tokens spans this boundary.
