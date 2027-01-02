@@ -954,6 +954,7 @@ def mode_inference_pipeline(args) -> dict:
     rank = jax.process_index()
     mesh, layout = MeshSpec(fsdp=args.fsdp_size), Layout(min_shard=TINY)
     images = dew.pipeline(args.run_dir, mesh=mesh, layout=layout)
+    assert isinstance(images, TextToImage)
     prompts = ["a", "b", "c", "d", "e", "f"]
     text = dew.pipeline(args.lm_dir, mesh=mesh, layout=layout)
     requests = ["the ", "a ", "some ", "one ", "two ", "four "]
@@ -969,7 +970,6 @@ def mode_inference_pipeline(args) -> dict:
 
     def served(count: int) -> list[Images]:
         """`count` requests alike, answered in one pass of a server of the image task."""
-        assert isinstance(images, TextToImage)
         server = ScoringServer(*images.scoring(steps=3))
         asked = [server.submit(ImageRequest(prompts, key=5)) for _ in range(count)]
         server.run()
