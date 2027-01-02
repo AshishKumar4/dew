@@ -28,7 +28,7 @@ from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import AnswerCue, Instructions, OptionLines, SegmentLayout, State, Text, Values
 from dew.decision.objective import DecisionObjective
 from dew.decision.task import Budget, whole_blocks_of
-from dew.inference import ScoringServer
+from dew.inference import Engine, ScoringServer
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
@@ -224,19 +224,24 @@ def test_a_server_stepped_by_an_engine_compiles_its_declared_passes_behind_the_f
     """A lazy server an engine steps, never run to its end, compiles the rest of its declared programs behind
     its first pass. A request whose row is longer than its budget's tokens, though its layout's window holds
     it, is refused as it is admitted, where its pass ran past the budget."""
+    from dew.decision import Question
+
     task = replace(decide, budget=replace(decide.budget, options=4, lengths=2, counts=(1,), rows=2))
     name = next(iter(REQUEST["questions"]))
     body = {"state": "Is the site down?", "questions": {name: REQUEST["questions"][name]}}
     whole = ScoringServer.from_task(*task.scoring(), ahead=True)
     lazy = ScoringServer.from_task(*task.scoring())
+    engine = Engine(lazy)
+    engine.start()
     first = lazy.submit(body)
-    lazy.step()
-    lazy.warmed()
+    assert first.result(timeout=300)
+    engine.close()
     assert set(map(repr, lazy.programs)) >= set(map(repr, whole.programs))
-    assert first.result()
 
-    tight = replace(task, budget=replace(task.budget, tokens=task.layout.max_len // 2))
-    server = ScoringServer(*tight.scoring())
+    question = {name: Question.from_wire(REQUEST["questions"][name])}
+    ((row,),) = task.rows([(body["state"], question)])
+    between = (len(row.tokens) + task.layout.max_len) // 2
+    server = ScoringServer(*replace(task, budget=replace(task.budget, tokens=between)).scoring())
     with pytest.raises(ValueError):
         server.submit({**body, "state": "the site is down " * task.layout.max_len})
     held = server.submit(body)
