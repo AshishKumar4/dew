@@ -305,23 +305,16 @@ def _form(form: Form | tuple) -> Form:
     return form if isinstance(form, Form) else Form(*form)
 
 
-def _pairs(codes: jax.Array) -> jax.Array:
-    """Pack two four-bit codes per byte, the even column in the low nibble."""
-    rows, columns = codes.shape
-    both = codes.astype(jnp.uint8).reshape(rows, columns // 2, 2)
-    return both[..., 0] | (both[..., 1] << jnp.uint8(4))
-
-
 def stored(value: jax.Array, form: Form | tuple | None) -> jax.Array:
-    """`value` (`[rows, columns]`, an epilogue's output) as its call stores it: itself for a
-    tile; two codes a byte where `form` packs it (`_pairs`); each block's row sums where summed; else a
-    block's first column each block (its value broadcast across its block), `[columns // divisor, rows]`
-    where transposed: XLA's form of a form's store."""
+    """`value` (`[rows, columns]`, an epilogue's output) as its call stores it: itself for a tile; two codes a
+    byte where `form` packs it (`bits.packed`'s bytes); each block's row sums where summed; else a block's
+    first column each block (its value broadcast across its block), `[columns // divisor, rows]` where
+    transposed: XLA's form of a form's store."""
     if form is None:
         return value
     form = _form(form)
     if form.packed:
-        return _pairs(value)
+        return bits.packed(value, bits.E2M1, word=jnp.uint8)
     if form.summed:
         rows, columns = value.shape
         return value.reshape(rows, columns // form.divisor, form.divisor).sum(axis=-1).T

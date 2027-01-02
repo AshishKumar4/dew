@@ -22,7 +22,7 @@ from dew.nn.attention_masks import KeySpans, dense, spans
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import with_documents
 from dew.nn.kernels import generation
-from dew.nn.kernels.selection import Refusal
+from dew.nn.kernels.selection import KernelRefused, Refusal, forced
 from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, float32_einsum
 
 CHUNK = 64
@@ -90,22 +90,56 @@ def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, ja
     """`attention_rime.attend` of DeltaFormer's attention: on Rime's launches where Rime's planner takes them
     at these operands, forward and reverse, else their meaning walked in XLA both ways (`rime_common.meaning`,
     the attention's `blockwise` route), the route it takes reported either way (`generation.route`): an fp32
-    prefill's reverse, every DeltaFormer call's, Rime's attention declines on every GPU."""
+    prefill's reverse, every DeltaFormer call's, Rime's attention declines on every GPU. A run naming the
+    attention's kernel (`dew.kernels.use(attention=...)`) takes it where it gives the softmax's log-sum-exp
+    beside the output over key spans: Rime's, its planner's refusal raised (`KernelRefused`), the blockwise
+    walk (that meaning) or XLA's dense call (`_dense`); any other refused."""
     launch = functools.partial(attention_rime.attend, **options)
+    named = forced(generation.Choice.ATTENTION)
 
     def step(query, key, value, seen):
         out, pull = jax.vjp(lambda *operands: launch(*operands, seen), query, key, value)
         return out, pull(out)
 
+    if named in ('blockwise', 'xla'):
+        generation.route(generation.Choice.ATTENTION, kernel=named)
+        if named == 'xla':
+            return _dense(query, key, value, seen, scale=options['scale'])
+        with rime_common.meaning():
+            return launch(query, key, value, seen)
+    if named not in (None, 'auto', 'rime'):
+        raise KernelRefused(generation.Choice.ATTENTION, named, Refusal(
+            'lse', "DeltaFormer's attention reads its softmax's log-sum-exp beside its output over key "
+            "spans, which Rime's launch, the blockwise walk and XLA's dense call give and no other returns"))
     # Asked of the launches traced on no mesh, as a device runs them, on the call's GPU (`attention_rime`'s
     # planner's question).
     reason = generation.unplaced(lambda: rime_common.declined_here(step, query, key, value, seen))
+    refusal = None if reason is None else Refusal('plan', reason)
+    if named == 'rime' and refusal is not None:
+        raise KernelRefused(generation.Choice.ATTENTION, named, refusal)
     generation.route(generation.Choice.ATTENTION, kernel='rime' if reason is None else 'blockwise',
-                     preferred='rime', refusal=None if reason is None else Refusal('plan', reason))
+                     preferred='rime', refusal=refusal)
     if reason is None:
         return launch(query, key, value, seen)
     with rime_common.meaning():
         return launch(query, key, value, seen)
+
+
+def _dense(query, key, value, seen: KeySpans, *, scale: float) -> tuple[jax.Array, jax.Array]:
+    """XLA's dense call of `_attend`'s attention: its fp32 output `[B, Q, H, D]` (its caller rounds it) and
+    its softmax's natural log-sum-exp `[B, H, Q]`, minus infinity for a row reading no key, whose output is
+    zeros (`masked_softmax`'s), its slope zero at either."""
+    scores = float32_einsum('bqhd,bkhd->bhqk', query, key, precision=EXACT_FLOAT32,
+                            preferred_element_type=jnp.promote_types(query.dtype, jnp.float32)) * scale
+    allowed = dense(seen)[:, None]
+    peak = jnp.max(jnp.where(allowed, scores, -jnp.inf), axis=-1, keepdims=True)
+    peak = jax.lax.stop_gradient(jnp.where(jnp.isneginf(peak), 0.0, peak))
+    mass = jnp.exp(jnp.where(allowed, scores - peak, -jnp.inf))
+    total = jnp.sum(mass, axis=-1)
+    held = total > 0
+    whole = jnp.where(held, total, 1.0)
+    out = jnp.einsum('bhqk,bkhd->bqhd', mass / whole[..., None], value, precision=EXACT_FLOAT32)
+    return out, jnp.where(held, jnp.log(whole) + peak[..., 0], -jnp.inf)
 
 
 def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):

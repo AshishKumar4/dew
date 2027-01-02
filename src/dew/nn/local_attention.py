@@ -42,13 +42,15 @@ from .visibility import same_chunk, visible
 def _banded(x, before=None):
     """Each block of `[B, n, W, ...]` behind the block before it: `[B, n, 2W, ...]`.
 
-    `before` `[B, 1, W, ...]` is the block before the first: under a sequence
-    axis, the previous shard's last `W` rows. None is zeros, whose rows are
-    negative and so outside every query's causal reach.
+    `before` `[B, 1, V, ...]` is the block before the first: under a sequence
+    axis, the `V` rows before the shard's first, one block of `W` rows reading
+    `[B, 1, V + W, ...]`. None is zeros, whose rows are negative and so outside
+    every query's causal reach.
     """
     if before is None:
         before = jnp.zeros_like(x[:, :1])
-    return jnp.concatenate([jnp.concatenate([before, x[:, :-1]], axis=1), x], axis=2)
+    previous = before if x.shape[1] == 1 else jnp.concatenate([before, x[:, :-1]], axis=1)
+    return jnp.concatenate([previous, x], axis=2)
 
 
 def local_attention(query, key, value, *, window: int | None = None, chunk: int | None = None,
@@ -75,7 +77,8 @@ def local_attention(query, key, value, *, window: int | None = None, chunk: int 
     No `[S, S]` array is built above two spans. A call the attention template
     takes runs whole as its spans, which it walks tile by tile: the window, or
     each query's run of its chunk's keys (`chunk_runs`), with the documents,
-    the valid keys, the sinks and the softcap. A window flash, cudnn (no
+    the valid keys, the sinks (a head's `[H]`, or a query's own `[B, S, H]`, which
+    its blocks fold with the queries) and the softcap. A window flash, cudnn (no
     sinks) or splash takes as a flag, without packing, runs there, skipping
     blocks outside it. Elsewhere chunks that start at row multiples fold into
     the batch, and everything else runs banded: query blocks of the span against their own block and the one
@@ -98,7 +101,7 @@ def local_attention(query, key, value, *, window: int | None = None, chunk: int 
     attend = functools.partial(
         _local_attention, window=window, chunk=chunk, max_segments=max_segments, dtype=dtype,
         precision=precision, force_fp32_for_softmax=force_fp32_for_softmax, implementation=implementation,
-        sinks=sinks, softcap=softcap)
+        softcap=softcap)
     # A window counts tokens by their distance alone, so only a chunk reads the places, at 32 bits at
     # least: a chunk past a narrower dtype's largest is no number of it.
     if chunk is None or places is None:
@@ -107,13 +110,15 @@ def local_attention(query, key, value, *, window: int | None = None, chunk: int 
         places = jnp.asarray(places)
         places = places.astype(jnp.promote_types(places.dtype, jnp.int32))
     if valid is not None and not right_padded:
-        return compacted(attend, query, key, value, places, segment_ids, valid, key_valid=key_valid)
-    return attend(query, key, value, places=places, segment_ids=segment_ids, valid=valid, key_valid=key_valid)
+        return compacted(attend, query, key, value, places, segment_ids, valid, key_valid=key_valid,
+                         sinks=sinks)
+    return attend(query, key, value, places=places, segment_ids=segment_ids, valid=valid, key_valid=key_valid,
+                  sinks=sinks)
 
 
 def _local_attention(query, key, value, *, window, chunk, places, segment_ids, max_segments, valid,
-                     dtype, precision, force_fp32_for_softmax, implementation, sinks, softcap,
-                     key_valid=None):
+                     dtype, precision, force_fp32_for_softmax, implementation, softcap, key_valid=None,
+                     sinks=None):
     """`local_attention` over rows whose real tokens come first, each token's chunk place given
     (`places`, None for the row index): its keys the real ones (`valid`, which number the documents too)
     the call does not hide (`key_valid`)."""
@@ -160,11 +165,11 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
                          precision=precision, force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap,
                          sinks=sinks is not None)
     shards = sequence_shards()
-    # Under a sequence axis each shard's first block reads the previous
-    # shard's last `span` rows, which only one neighbour holds when a shard's
-    # slice is at least that long. A wider span takes the dense call, whose
-    # mask the sequence exchange carries.
-    halo = length % shards == 0 and length // shards >= span
+    # Under a sequence axis each shard's first block reads the `span` rows
+    # before it, from as many earlier shards as hold them
+    # (`_local_over_sequence`); a sequence the axis splits unevenly takes the
+    # dense call, whose mask the sequence exchange carries.
+    halo = length % shards == 0
     if (length <= 2 * span or not halo) and chunk is None:
         # A window over documents and real keys is the template's spans, which the whole call reads as
         # they are where its kernel takes them, else as the mask they mean (`visibility_mask`).
@@ -197,9 +202,8 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
             segment_ids=segment_ids, valid=keys, sinks=sinks, implementation=implementation,
             masked=masked)
     else:
-        out = _local_blocks(functools.partial(kernel, sinks=sinks), query, key, value,
-                            window=window, chunk=chunk, places=places,
-                            segment_ids=segment_ids, valid=keys,
+        out = _local_blocks(kernel, query, key, value, window=window, chunk=chunk, places=places,
+                            segment_ids=segment_ids, valid=keys, sinks=sinks,
                             implementation=implementation, masked=masked)
     return checkpoint_name(out, Residual.ATTENTION_OUTPUT)
 
@@ -224,7 +228,7 @@ def chunk_runs(places, segment_ids, valid, rows: int, length: int, chunk: int) -
     return jnp.stack([spans.start, spans.end], axis=-1)[:, :, None, :]
 
 
-def compacted(attend, query, key, value, places, segment_ids, valid, key_valid=None):
+def compacted(attend, query, key, value, places, segment_ids, valid, key_valid=None, sinks=None):
     """`attend` over each row's real tokens moved to its front in order, their
     places and documents with them, and its outputs moved back to their slots:
     the one move every attention over rows with padding among their tokens
@@ -243,7 +247,8 @@ def compacted(attend, query, key, value, places, segment_ids, valid, key_valid=N
     refuses over an Explicit axis that splits it, so each operand is moved
     with its sequence whole and placed back as it came (`gather_positions`):
     a sequence axis still runs the band on its own slices, its halo of
-    compacted tokens. The keys' validity a call states (`key_valid`) moves with its tokens where given."""
+    compacted tokens. The keys' validity a call states (`key_valid`) moves with its tokens where given, and
+    a query's own sinks (`[B, S, H]`) with their queries; a head's (`[H]`) pass as they are."""
     batch, length = valid.shape
     real = jnp.asarray(valid, bool)
     order, count = valid_order(real)
@@ -255,6 +260,8 @@ def compacted(attend, query, key, value, places, segment_ids, valid, key_valid=N
         return gather_positions(jnp.asarray(x), to, mode="promise_in_bounds")
 
     hidden = {} if key_valid is None else {"key_valid": moved(jnp.asarray(key_valid, bool), order)}
+    if sinks is not None:
+        hidden["sinks"] = moved(sinks, order) if jnp.ndim(sinks) == 3 else sinks
     out = attend(*(moved(x, order) for x in (query, key, value)),
                  places=None if places is None else moved(jnp.broadcast_to(places, (batch, length)), order),
                  segment_ids=None if segment_ids is None else moved(segment_ids, order),
@@ -265,10 +272,12 @@ def compacted(attend, query, key, value, places, segment_ids, valid, key_valid=N
 def _local_over_sequence(kernel, query, key, value, shards: int, *, window, chunk, places,
                          segment_ids, valid, sinks, implementation, masked):
     """`_local_blocks` over a sequence the mesh's sequence axis splits, in a
-    `shard_map`: each shard computes its own rows, and one `ppermute` hands its
-    first block the previous shard's last `span` keys, values, places,
-    segment ids and validity (zeros on the first shard). That halo is all that
-    crosses the interconnect; chunks starting at the shard boundaries need none.
+    `shard_map`: each shard computes its own rows, and its first block reads
+    the `span` keys, values, places, segment ids and validity before it, one
+    `ppermute` from each earlier shard that holds some of them (the previous
+    one alone where a shard's slice is at least `span` long; zeros before the
+    sequence's first). That halo is all that crosses the interconnect; chunks
+    starting at the shard boundaries need none.
     Heads split over the tensor axis as the exchanges split them."""
     batch, length = query.shape[:2]
     span = window if window is not None else chunk
@@ -293,28 +302,35 @@ def _local_over_sequence(kernel, query, key, value, shards: int, *, window, chun
              for field in fields.values()]
     if sinks is not None:
         fields['sinks'] = sinks
-        specs.append(query_split(("activation_heads",), sinks, queries, query.shape))
+        named = (("activation_heads",) if jnp.ndim(sinks) == 1
+                 else ("activation_batch", "activation_length", "activation_heads"))
+        specs.append(query_split(named, sinks, queries, query.shape))
     names = tuple(fields)
     local_length = length // shards
     # Chunks that start at every shard's first row stay inside their shard.
     aligned = chunk is not None and places is None and local_length % chunk == 0
+    # The shards a first block's `span` rows before it lie on.
+    reach = -(-span // local_length)
 
     def local(query, key, value, *arrays):
         given = dict(zip(names, arrays, strict=True))
-        forward = [(shard, shard + 1) for shard in range(shards - 1)]
 
         def last_rows(x):
             if x is None:
                 return None
-            return jax.lax.ppermute(x[:, local_length - span:], SEQUENCE_AXIS, forward)
+            tail = x[:, max(local_length - span, 0):]
+            # The earlier shards holding the rows, the furthest first, each its tail.
+            held = [jax.lax.ppermute(tail, SEQUENCE_AXIS,
+                                     [(shard, shard + apart) for shard in range(shards - apart)])
+                    for apart in range(reach, 0, -1)]
+            return jnp.concatenate(held, axis=1)[:, -span:]
 
         before = None if aligned else tuple(
             last_rows(x) for x in (key, value, given.get('places'),
                                    given.get('segment_ids'), given.get('valid')))
         return _local_blocks(
-            functools.partial(kernel, sinks=given.get('sinks')), query, key, value,
-            window=window, chunk=chunk, places=given.get('places'),
-            segment_ids=given.get('segment_ids'), valid=given.get('valid'),
+            kernel, query, key, value, window=window, chunk=chunk, places=given.get('places'),
+            segment_ids=given.get('segment_ids'), valid=given.get('valid'), sinks=given.get('sinks'),
             implementation=implementation, masked=masked,
             offset=jax.lax.axis_index(SEQUENCE_AXIS) * local_length, before=before)
 
@@ -322,10 +338,14 @@ def _local_over_sequence(kernel, query, key, value, shards: int, *, window, chun
     return attended(query, key, value, *fields.values())
 
 
-def _local_blocks(kernel, query, key, value, *, window, chunk, places, segment_ids, valid,
+def _local_blocks(kernel, query, key, value, *, window, chunk, places, segment_ids, valid, sinks,
                   implementation, masked, offset=0, before=None):
     """`local_attention`'s blocked computation over the `[B, S, ...]` rows it
-    is handed, which start at row `offset` of the sequence.
+    is handed, which start at row `offset` of the sequence, a query's own sinks
+    (`[B, S, H]`) folded into blocks with it, a head's (`[H]`) every block's.
+    Its blocks are `span` rows, or the rows it is handed where fewer (a
+    sequence shard's slice, one block), each against the `span` rows before it
+    and its own.
 
     `before` holds what the first rows read before them: the previous `span`
     rows' keys, values, places, segment ids and validity, each None where
@@ -334,39 +354,46 @@ def _local_blocks(kernel, query, key, value, *, window, chunk, places, segment_i
     batch, length = query.shape[0], query.shape[1]
     span = window if window is not None else chunk
     assert span is not None
-    blocks = -(-length // span)
+    width = min(span, length)
+    blocks = -(-length // width)
     flags_only = segment_ids is None and valid is None
 
-    def folded(x, width: int):
-        return x.reshape(batch * blocks, width, *x.shape[3:])
+    def folded(x, columns: int):
+        return x.reshape(batch * blocks, columns, *x.shape[3:])
 
     def row_blocks(x):
-        return sequence_blocks(jnp.broadcast_to(jnp.asarray(x), (batch, length)), span, blocks)
+        return sequence_blocks(jnp.broadcast_to(jnp.asarray(x), (batch, length)), width, blocks)
 
     def preceding(index):
         # The halo field at `index`, as the one block before the first.
         return None if before is None else before[index][:, None]
 
+    if sinks is not None and jnp.ndim(sinks) == 3:
+        sinks = folded(sequence_blocks(sinks, width, blocks), width)
+    kernel = functools.partial(kernel, sinks=sinks)
+
     if chunk is not None and places is None and before is None:
         mask = None
         if not flags_only:
-            keep = jnp.ones((batch, blocks, span, span), bool)
+            keep = jnp.ones((batch, blocks, width, width), bool)
             if segment_ids is not None:
                 segments = row_blocks(segment_ids)
                 keep = keep & ((segments[..., :, None] == segments[..., None, :])
                                & (segments[..., :, None] != 0))
             if valid is not None:
                 keep = keep & row_blocks(jnp.asarray(valid, bool))[..., None, :]
-            mask = keep.reshape(batch * blocks, 1, span, span)
+            mask = keep.reshape(batch * blocks, 1, width, width)
             implementation = masked
-        out = kernel(*(folded(sequence_blocks(x, span, blocks), span) for x in (query, key, value)),
+        out = kernel(*(folded(sequence_blocks(x, width, blocks), width) for x in (query, key, value)),
                      implementation=implementation, causal=True, mask=mask)
     else:
-        rows = offset + jnp.arange(blocks * span).reshape(1, blocks, span)
-        key_rows = jnp.concatenate([rows - span, rows], axis=-1)
+        band = span + width
+        rows = offset + jnp.arange(blocks * width).reshape(1, blocks, width)
+        # Each block's keys: the `span` rows before its first, then its own.
+        key_rows = jnp.concatenate([rows[..., :1] - span + jnp.arange(span), rows], axis=-1)
         keep = ((key_rows[..., None, :] >= 0)
                 & visible(rows[..., :, None], key_rows[..., None, :], causal=True, window=window))
-        keep = jnp.broadcast_to(keep, (batch, blocks, span, 2 * span))
+        keep = jnp.broadcast_to(keep, (batch, blocks, width, band))
         if chunk is not None and places is None:
             keep = keep & same_chunk(rows[..., :, None], key_rows[..., None, :], chunk)
         elif chunk is not None:
@@ -380,11 +407,11 @@ def _local_blocks(kernel, query, key, value, *, window, chunk, places, segment_i
         if valid is not None:
             keep = keep & _banded(row_blocks(jnp.asarray(valid, bool)),
                                   preceding(4))[..., None, :]
-        out = kernel(folded(sequence_blocks(query, span, blocks), span),
-                     folded(_banded(sequence_blocks(key, span, blocks), preceding(0)), 2 * span),
-                     folded(_banded(sequence_blocks(value, span, blocks), preceding(1)), 2 * span),
+        out = kernel(folded(sequence_blocks(query, width, blocks), width),
+                     folded(_banded(sequence_blocks(key, width, blocks), preceding(0)), band),
+                     folded(_banded(sequence_blocks(value, width, blocks), preceding(1)), band),
                      implementation=masked,
-                     mask=keep.reshape(batch * blocks, 1, span, 2 * span))
-    unfolded = (batch, blocks * span, *out.shape[2:])
+                     mask=keep.reshape(batch * blocks, 1, width, band))
+    unfolded = (batch, blocks * width, *out.shape[2:])
     return jax.lax.reshape(out, unfolded, out_sharding=rows_spec(out, len(unfolded)))[:, :length]
 

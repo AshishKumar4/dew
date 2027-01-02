@@ -8,8 +8,7 @@ float64 gate at the configs its relief steps through (`Relieved.relief`).
 
 At trace time a launch takes its kernel's pinned config (`pinned`), else its own shapes' heuristic, its
 derived config, past those certification refused (`refusals`), so nothing measures inside a trace. A launch is
-recorded as lowering traces it (`generation.seen`), by what its hooks compute and its operands' shapes
-(`KernelOp.keyed`).
+recorded as lowering traces it (`generation.seen`), by its operands' shapes (`KernelOp.keyed`).
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ import dataclasses
 import functools
 import hashlib
 import inspect
-import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from typing import Any, ClassVar, NamedTuple, Protocol
 
@@ -28,17 +26,15 @@ import jax
 import jax.core
 import jax.numpy as jnp
 import numpy as np
-from jax._src import config as jax_config, mesh as mesh_lib
+from jax._src import mesh as mesh_lib
 from jax.extend import core as jax_core
 
 from dew import _cache
 from dew.nn import programs
 from dew.nn.kernels import refusals
 
-from . import fingerprints, generation, targets
-from .call_scope import once_a_call
-from .hooks import Prepared, prepared
-from .value_json import class_name, held_key
+from . import generation, targets
+from .value_json import class_name
 
 
 class Unpinnable(ValueError):
@@ -51,13 +47,6 @@ class Unpinnable(ValueError):
     def __reduce__(self):
         # Rebuilt from its own fields, as a pickle or a process boundary carries it.
         return type(self), (self.kernel, self.config, self.reason)
-
-
-_TRACED: dict[Hashable, tuple[tuple[weakref.ref, ...], str | None]] = {}
-"""Each hook's traced key (`KernelOp.identified`) by the op, field and configuration tracing it and its
-callables' identities (`value_json.held_key`), beside weak references to those callables: an entry leaves with
-the first of them collected, and a lookup whose references no longer reach its callables (an identity a new
-object took) is none."""
 
 
 class Arguments(Mapping[str, Any]):
@@ -120,15 +109,13 @@ class BoundArguments:
     @property
     def key(self) -> Arguments:
         """The arguments as their launch is keyed: an array by its shape and dtype, a host constant by its
-        values too (`Stated`), which its launch reads as it traces, a hook by what it computes
-        (`KernelOp.identified`)."""
+        values too (`Stated`), which its launch reads as it traces."""
         def stated(leaf):
             if isinstance(leaf, np.ndarray):
                 return Stated.of(leaf)
             return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) if isinstance(leaf, jax.Array) else leaf
 
-        return Arguments({name: self.op.identified(name, value) if name in self.op.HOOKS
-                          else jax.tree.map(stated, value) for name, value in self.arguments.items()})
+        return Arguments({name: jax.tree.map(stated, value) for name, value in self.arguments.items()})
 
 
 @functools.cache
@@ -145,24 +132,13 @@ class KernelOp[C: Hashable]:
 
     A subclass declares `config_cls` (a frozen dataclass), `_fwd(..., config)` returning its outputs and
     `_get_heuristics_config`. Its fields after `config` are keyword-only. A kernel whose inputs must hold more
-    than random values to run (group sizes, indices) overrides `operands`. A template names in `HOOKS` its
-    fields and arguments that hold the plain functions it traces in (a score or epilogue hook, closures as
-    often as not), and is keyed on what each computes (`traced`, through `program`), never on the function
-    object.
+    than random values to run (group sizes, indices) overrides `operands`.
     """
 
     config_cls: ClassVar[type]
-    HOOKS: ClassVar[tuple[str, ...]] = ()
 
     config: C | None = None
     _: dataclasses.KW_ONLY
-
-    def __post_init__(self):
-        # Each hook field as every launch takes it (`prepared`): an op built or replaced around a hook holds
-        # it prepared, so its selection, legality, pricing and key read the form its launch runs.
-        for field in dataclasses.fields(self):
-            if field.name in self.HOOKS:
-                object.__setattr__(self, field.name, self.prepared(field.name, getattr(self, field.name)))
 
     def _fwd(self, *args, **kwargs):
         """The launch of its arguments at the `config` among them: its outputs."""
@@ -173,23 +149,14 @@ class KernelOp[C: Hashable]:
         raise NotImplementedError(f"{type(self).__name__} states no heuristic config")
 
     def bind(self, *args, **kwargs) -> BoundArguments:
-        """Its arguments bound by name (`_signature`), defaults applied, each hook argument as every launch
-        takes it (`prepared`), as the fields are at construction."""
+        """Its arguments bound by name (`_signature`), defaults applied."""
         bound = _signature(type(self)).bind(*args, **kwargs)
         bound.apply_defaults()
-        return BoundArguments(self, {name: self.prepared(name, value) if name in self.HOOKS else value
-                                     for name, value in bound.arguments.items()})
-
-    def prepared(self, name: str, value):
-        """The hook field or argument `name`'s `value` as every launch of the op takes it, explicit or
-        inferred: a function as its launch takes it (`prepared`); anything
-        else as it is, a bundle of functions no call reaches whole being prepared in its op's own override
-        (a GEMM's `Hooks`)."""
-        return prepared(value) if callable(value) else value
+        return BoundArguments(self, dict(bound.arguments))
 
     def __call__(self, *args, **kwargs):
         # One path for every config (row 1866): bound once, the op's own config or a pin, else the heuristic.
-        # The launch's key traces its hooks, so build it only where a collector reads it.
+        # The launch's key is built only where a collector reads it.
         from dew.nn.kernels import launch_names
 
         ba = self.bind(*args, **kwargs)
@@ -206,20 +173,18 @@ class KernelOp[C: Hashable]:
         # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
         # its key reads them); its kernels carry it in their names, so a compile's reports name it
         # (`launch_names.launching`).
-        with launch_names.launching(self, ba, config) as hooks:
+        with launch_names.launching(self, ba, config):
             if keyed is not None and collected is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it.
                 collected.found.append(Observed(self, keyed, config, shaped(ba), launch_names.launch_digest(),
                                                 Placement.current()))
-            return self._captured(config, ba.args, ba.kwargs, hooks, capture)
+            return self._captured(config, ba.args, ba.kwargs, capture)
 
-    def _captured(self, config: Hashable, args: tuple, kwargs: Mapping[str, object], hooked: bool,
+    def _captured(self, config: Hashable, args: tuple, kwargs: Mapping[str, object],
                   capture: Callable | None = None):
-        """Name hooked kernels and certify the same program the launch executes."""
-        from dew.nn.kernels import launch_names
-
-        if capture is None and not hooked:
+        """The launch at `config`, the program it executes handed to a deferred certification (`capture`)."""
+        if capture is None:
             return self._fwd(*args, config=config, **kwargs)
         arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
 
@@ -228,9 +193,7 @@ class KernelOp[C: Hashable]:
             return self._fwd(*args, config=config, **kwargs)
 
         closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
-        closed = closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr))
-        if capture is not None:
-            capture(closed)
+        capture(closed)
         return jax.tree.unflatten(jax.tree.structure(shapes), jax_core.jaxpr_as_fun(closed)(*arrays))
 
     def exhausted(self, ba: BoundArguments) -> refusals.Exhausted:
@@ -275,7 +238,7 @@ class KernelOp[C: Hashable]:
 
     def pinned(self, ba: BoundArguments) -> Hashable | None:
         """The pin a block holds for the launch of `ba` (`pinned`): its own, else its kind's; None where none
-        is held. The launch is keyed, its hooks traced, only where some launch is pinned alone."""
+        is held. The launch is keyed only where some launch is pinned alone."""
         pins = dict(_cache.KERNEL_PINS.value)
         config = pins.get(type(self))
         if any(isinstance(named, tuple) for named in pins):
@@ -293,50 +256,6 @@ class KernelOp[C: Hashable]:
         (`_identity`). A launch's GPU model is then read from the context, never from a traced array: asking
         one for its devices raises an error."""
         return BoundArguments(_identity(self), {name: shapes(value) for name, value in ba.arguments.items()})
-
-    def traced(self, name: str, value: Callable | str | None) -> str | None:
-        """The hook field or argument `name`'s value as this op's launches key it: what each function in it
-        computes (`program`, at the arguments the template traces it at), the rest of it as it is. An op
-        naming `HOOKS` defines it."""
-        raise NotImplementedError(f"{type(self).__name__} names hooks {self.HOOKS} but no way to trace them")
-
-    def identified(self, name: str, value: Callable | str | None) -> str | None:
-        """The hook field or argument `name`'s value as a launch's identity (`refusals._identity`) reads it
-        every launch: what it computes (`traced`), traced once per callable object while it lives, at this
-        op's layouts and under the trace's configuration (`_TRACED`, `value_json.held_key`); a key as is. Two
-        hooks share an identity only where they lower to one program (the same equations and constants) under
-        one configuration: the identity is the program's own digest (`program`), held for the objects it was
-        traced from, never a description of them (a callable's parts need not say what its call reads)."""
-        if value is None or isinstance(value, str):
-            return self.traced(name, value)
-        layout = tuple((f.name, getattr(self, f.name)) for f in dataclasses.fields(self)
-                       if f.name not in (*self.HOOKS, "config"))
-        key = ("identified", type(self), name, layout)
-        try:
-            hash(key)
-        except TypeError:
-            return self.traced(name, value)
-        leaves: list = []
-        try:
-            place = (key, jax_config.trace_context(), held_key(value, leaves))
-            hash(place)
-        except TypeError:
-            # A hook holding an array or a cycle can only be kept for this call.
-            return once_a_call(value, key, lambda: self.traced(name, value))
-        found = _TRACED.get(place)
-        if found is not None and all(ref() is leaf for ref, leaf in zip(found[0], leaves, strict=True)):
-            return found[1]
-        identity = self.traced(name, value)
-        try:
-            # The cache the callback drops its entry from bound as it is made: a leaf collected as the
-            # interpreter exits outlives the module's globals, `_TRACED` then None.
-            refs = tuple(weakref.ref(leaf, lambda _, place=place, held=_TRACED: held.pop(place, None))
-                         for leaf in leaves)
-        except TypeError:
-            # A callable no weak reference holds: traced each time.
-            return identity
-        _TRACED[place] = (refs, identity)
-        return identity
 
 
     def lowering(self, ba: BoundArguments, config) -> tuple[Callable, tuple]:
@@ -359,8 +278,8 @@ class KernelOp[C: Hashable]:
                 return self(*args, **kwargs)
             # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
             # launch's register models (`refusals.Launch.kernels`).
-            with launch_names.launching(self, ba, config) as hooks:
-                return self._captured(config, args, kwargs, hooks)
+            with launch_names.launching(self, ba, config):
+                return self._captured(config, args, kwargs)
 
         typed = [jax.typeof(leaf) for leaf in dynamic]
         return fn, tuple(
@@ -470,8 +389,6 @@ def holdable(value: Hashable | jax.Array) -> bool:
             return False
         elif isinstance(part, (tuple, frozenset)):
             children = part
-        elif isinstance(part, Prepared):
-            children = (part.source,)
         elif dataclasses.is_dataclass(part) and not isinstance(part, type):
             if not kind.__dataclass_params__.frozen:
                 return False
@@ -488,28 +405,9 @@ def holdable(value: Hashable | jax.Array) -> bool:
     return stable(value)
 
 
-def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
-    """What `function` computes, traced at `arguments`, as a key: a digest of its jaxpr's structure and
-    closed-over arrays' values, so every process keys a launch alike.
-    Never its printed form: JAX's printer is too slow for launch hooks. A captured traced array is data the
-    launch reads, so it keys by shape and dtype alone. Traced in no mesh (`programs.meshless`): a launch's
-    function computes tile by tile, alike under any mesh, so a launch keys and names its kernels alike in its
-    program and certification's placement, as ptxas may assemble a kernel differently under another name."""
-    # A prepared hook by its source, which its rewritten form computes the same values of (`Prepared`).
-    traced = function.source if isinstance(function, Prepared) else function
-    # A fresh function, which JAX's tracing cache keys by its identity: it keys a callable by equality, so an
-    # equal hook of another call would take this one's program.
-    closed = programs.meshless(lambda: jax.make_jaxpr(lambda *values: traced(*values))(*arguments))
-    return fingerprints.fingerprint(closed)
-
-
 def _identity(op: KernelOp) -> KernelOp:
-    """`op` as its launches' identity names it (`refusals._identity`): without the config a call sets, its
-    hook fields by what they compute, read once per hook while it lives so a model's shared hooks trace once
-    (`KernelOp.identified`, row 14185)."""
-    fields = {field.name for field in dataclasses.fields(op)}
-    hooks = {name: op.identified(name, getattr(op, name)) for name in op.HOOKS if name in fields}
-    return dataclasses.replace(op, config=None, **hooks)
+    """`op` as its launches' identity names it (`refusals._identity`): without the config a call sets."""
+    return dataclasses.replace(op, config=None)
 
 
 class Placement(NamedTuple):

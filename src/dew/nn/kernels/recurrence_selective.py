@@ -81,10 +81,11 @@ SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
                 "a dot algorithm the run declares that narrows the scan's products, which the walk takes "
                 "whole in fp32", row=INHERENT, kind='handoff'),
     # The accurate forms' compensated sums are the portable math's by design, the opt-in branch beside the
-    # default's (the walk's, at the reference's rounding).
+    # default's (the walk's, at the reference's rounding): a call under them is the portable math's, a walk
+    # named for it too, as the chunked launches hand theirs on (`recurrence_chunk._rime_forms`).
     Requirement('forms', lambda case: case.fast,
                 "the run's accurate forms, whose sums the portable math compensates (row 1698); the walk "
-                "sums at mamba_ssm's rounding, the fast forms' bar", row=INHERENT, kind='measured'),
+                "sums at mamba_ssm's rounding, the fast forms' bar", row=INHERENT, kind='handoff'),
 )
 """What Rime's walk needs of a call: operands in dtypes it reads, walked a shard of rows at a time on a mesh
 (`manual_map`), the run's declared products and its fast forms; its planner admits the rest on the device's

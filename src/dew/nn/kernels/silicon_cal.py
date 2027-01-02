@@ -377,12 +377,12 @@ class _AvalLike(Protocol):
 
 
 def _write_operand_recipe(op: tuning.KernelOp | None, work_root: Path) -> Path | None:
-    """Serialize `op`'s benchmark-input recipe (stripping unpicklable hook/vjp callables) so the
+    """Serialize `op`'s benchmark-input recipe (stripping its config and its unpicklable vjp callable) so the
     subprocess worker runs the exact same `op.operands(specs, 0)` without parent device allocations."""
     if op is None or "<locals>" in type(op).__qualname__:
         return None
     field_names = {f.name for f in dataclasses.fields(op)}
-    clears = {name: None for name in (*op.HOOKS, "config", "vjp") if name in field_names}
+    clears = {name: None for name in ("config", "vjp") if name in field_names}
     stripped = dataclasses.replace(op, **clears) if clears else op
     recipe_path = work_root / "operand_op.pkl"
     recipe_path.write_bytes(pickle.dumps(stripped, protocol=pickle.HIGHEST_PROTOCOL))
@@ -514,23 +514,13 @@ def oracle_time_finalists(
     retain_dir = False
     try:
         program_files: list[str] = []
-        valid_chosen: list[Hashable] = []
-        counts: list[int] = []
         for candidate_pos, cfg in enumerate(chosen):
             timed = timed_by_cfg[cfg]
             assert timed is not None
-            try:
-                raw = _export_candidate(timed, specs, target=target, placed=placed)
-            except (TypeError, ValueError, RuntimeError, NotImplementedError) as err:
-                _log.debug("skipping unexportable nvgpu-lean finalist %r (%s)", cfg, str(err))
-                continue
             prog_path = work_root / f"cand_{candidate_pos}.bin"
-            prog_path.write_bytes(raw)
+            prog_path.write_bytes(_export_candidate(timed, specs, target=target, placed=placed))
             program_files.append(str(prog_path))
-            valid_chosen.append(cfg)
-            counts.append(max(1, int(launch_counts.get(cfg, 1))) if launch_counts is not None else 1)
-        if len(valid_chosen) < 2:
-            return None
+        counts = [1 if launch_counts is None else max(1, int(launch_counts.get(cfg, 1))) for cfg in chosen]
         recipe_path = _write_operand_recipe(op, work_root)
         spec_payload: dict[str, object] = {
             "sku": sku,
@@ -560,7 +550,7 @@ def oracle_time_finalists(
         retain_dir, stdout = _run_oracle_subprocess(
             cmd, env, budget=budget, sku=sku, work_root=work_root,
         )
-        return None if stdout is None else _parse_oracle_timings(stdout, valid_chosen)
+        return None if stdout is None else _parse_oracle_timings(stdout, chosen)
     finally:
         if not retain_dir:
             shutil.rmtree(work_root, ignore_errors=True)

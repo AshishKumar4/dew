@@ -445,12 +445,17 @@ class WorldModelObjective(Objective[Ratio]):
                  steps: int = 4, tau_ctx: float = 0.1, actions: jax.Array | None = None) -> jax.Array:
         """`frames` latent frames after the `context` latents `[B, C, ...]`, one at a time, each from
         noise in `steps` steps of d = 1 / `steps` (a shortcut model's step size; the diffusion-forcing
-        baseline is told the smallest), the context at signal level 1 - `tau_ctx`."""
+        baseline is told the smallest), the context at signal level 1 - `tau_ctx`. Each frame reads the
+        frames before it within the dynamics' trained context (`Dynamics.frames`, the learned time table's
+        rows): the last `frames - 1` of them, and `actions` at the same absolute frames."""
         d_model = 1.0 / steps if self.shortcut else 1.0 / self.model.k_max
+        dynamics = self.model.bind(self.model_variables(variables))
         produced = context
         for _ in range(frames):
             key, noise_key, context_key = jax.random.split(key, 3)
-            held = (1 - tau_ctx) * produced + tau_ctx * jax.random.normal(context_key, produced.shape)
+            start = max(0, produced.shape[1] - (self.model.frames - 1))
+            recent = produced[:, start:]
+            held = (1 - tau_ctx) * recent + tau_ctx * jax.random.normal(context_key, recent.shape)
             current = jax.random.normal(noise_key, context.shape[:1] + context.shape[2:])
             for k in range(steps):
                 level = k / steps
@@ -458,8 +463,8 @@ class WorldModelObjective(Objective[Ratio]):
                 tau = jnp.concatenate([jnp.full(held.shape[:2], 1 - tau_ctx),
                                        jnp.full((context.shape[0], 1), level)], 1)
                 d = jnp.full(tau.shape, d_model)
-                given = None if actions is None else actions[:, :sequence.shape[1]]
-                predicted = self.model.bind(self.model_variables(variables))(sequence, tau, d, given)[:, -1]
+                given = None if actions is None else actions[:, start:start + sequence.shape[1]]
+                predicted = dynamics(sequence, tau, d, given)[:, -1]
                 current = current + (predicted - current) / (1 - level) / steps
             produced = jnp.concatenate([produced, current[:, None]], 1)
         return produced[:, context.shape[1]:]

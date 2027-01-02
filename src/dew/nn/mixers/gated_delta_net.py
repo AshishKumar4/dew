@@ -36,6 +36,14 @@ class GatedDeltaNetMixer(MixerBase):
     # on the call's one row.
     mixed_step = True
 
+    def fork_refusal(self) -> str | None:
+        """None (`reads_forks`), but a DeltaProduct's (`num_householder` past one), whose chunked op takes a
+        call's rows whole."""
+        if self.num_householder > 1:
+            return (f"a DeltaProduct's {self.num_householder} updates a token read no forks: its chunked op "
+                    "takes a call's rows whole")
+        return super().fork_refusal()
+
     def lane_states(self, ctx: MixerContext, dtype: jnp.dtype) -> frozenset[str] | None:
         """Its conv's history and its memory, where its rule walks lanes (`lanes_walked`); none of a
         DeltaProduct's, whose chunked op takes no documents that enter memories of their own."""

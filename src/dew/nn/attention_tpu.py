@@ -27,7 +27,7 @@ from .derivatives import Realization, Reverse, Statement, bind
 from .documents import CrossDocuments, document_ids
 from .precision import at_precision
 from .precision_values import asks_default_precision
-from .sharding import SCORES
+from .sharding import SCORES, varying_like
 from .visibility import window_sides, windowed
 
 
@@ -148,14 +148,16 @@ def splash_attention(query, key, value, descriptor, *, softcap, sinks, segment_i
     rows, keys = query.shape[-3], key.shape[-3]
     blocks = splash.block_sizes(rows, keys, width=query.shape[-1], itemsize=query.dtype.itemsize,
                                softcap=softcap is not None)
-    # A completely empty mask has no tile to schedule in either direction. Stop at the first live block.
+    # A completely empty mask has no tile to schedule in either direction. Stop at the first live block:
+    # each query reads nothing, its output the values' width of zeros, as an empty call's (`attention`).
     dynamic = isinstance(descriptor, jax.Array)
     if not dynamic and not any(
         head[i:i + blocks.block_q, j:j + blocks.block_kv].any()
         for head in dict.fromkeys(descriptor.masks)
         for i in range(0, rows, blocks.block_q) for j in range(0, keys, blocks.block_kv)
     ):
-        return jnp.zeros_like(query)
+        return varying_like(jnp.zeros_like(query, shape=(*query.shape[:-1], value.shape[-1])), query, key,
+                            value)
     make = functools.partial(splash.make_splash_mha, block_sizes=blocks, attn_logits_soft_cap=softcap,
                              interpret=interpret)
     scale = jnp.asarray(1.0 / math.sqrt(query.shape[-1]), query.dtype)

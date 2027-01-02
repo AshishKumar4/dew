@@ -219,9 +219,10 @@ class DiscreteProcess:
         earlier blocks' alone (the call's `attention_pairwise_mask`), so a block
         sees the clean blocks before it and none after. The last block is
         walked whole, past `max_new_tokens` where it ends inside it, and the
-        response kept to `max_new_tokens`; the canvas holds that block's
-        `block - 1` slots past the response at most, so the model's length
-        must too. A row stops once its response holds an end token: a block
+        response kept to `max_new_tokens`; the canvas holds the most slots any
+        row's last block holds past its response (`_tail`, none where each
+        ends on a block's end), so the model's length must too. A row stops
+        once its response holds an end token: a block
         after the one that revealed it is not walked. A block walks at most
         `max_new_tokens` steps, as the release caps its steps.
 
@@ -246,12 +247,20 @@ class DiscreteProcess:
         generation = program(
             _generate,
             static_argnames=("model", "process", "solver", "budget", "steps", "n", "eos_ids", "pad_id",
-                             "block"),
+                             "block", "tail"),
             in_shardings=(None, plan.sharding, plan.sharding), out_shardings=(plan.sharding, None))
         operands = (decoding_storage(model, variables), plan.place(request.padded()), plan.keys(request.key))
         with plan.running():
+            # The canvas's slots past the responses, the global batch's one count, every rank's alike.
+            tail = 0 if block is None or not max_new_tokens else int(jax.device_get(program(
+                _tail, static_argnames=("budget", "block"), in_shardings=(plan.sharding,),
+                out_shardings=None)(operands[1], max_new_tokens, block)))
+            capacity = _capacity(model)
+            if capacity is not None and request.inputs.tokens.shape[1] + max_new_tokens + tail > capacity:
+                raise ValueError(f"prompt plus max_new_tokens and the {tail} slots its last block holds past "
+                                 f"them exceed max_seq_len")
             generated, undefined = generation(model, *operands, self, solver, max_new_tokens, steps, n,
-                                              eos_token_ids, pad_token_id, block)
+                                              eos_token_ids, pad_token_id, block, tail)
         if bool(jax.device_get(undefined)):
             raise ValueError(REVEALED_UNDEFINED)
         return replace(generated, rows=plan.rows * n, prompt_width=request.inputs.tokens.shape[1])
@@ -522,7 +531,7 @@ def refuse_causal(model: nn.Module) -> None:
 def _validate_request(model: nn.Module, process: DiscreteProcess, inputs: ModelInputs,
                       budget: int, steps: int, n: int, eos_ids: tuple[int, ...], pad_id: int,
                       block: int | None) -> None:
-    from dew.nn.protocols import Bounded, StatesVocabulary
+    from dew.nn.protocols import StatesVocabulary
 
     refuse_causal(model)
     if inputs.tokens.shape[0] < 1:
@@ -531,10 +540,8 @@ def _validate_request(model: nn.Module, process: DiscreteProcess, inputs: ModelI
     refuse_ill_formed(model, inputs, model.vocab_size if isinstance(model, StatesVocabulary) else None,
                       {"max_new_tokens": (budget, 0), "steps": (steps, 1), "n": (n, 1)},
                       {"mask_id": process.mask_id, "pad_token_id": pad_id, "eos_token_ids": eos_ids})
-    capacity = model.max_seq_len if isinstance(model, Bounded) else None
-    # A block walk holds up to block - 1 slots past a nonempty response, for its last complete block.
-    width = budget + (block - 1 if block is not None and budget else 0)
-    if capacity is not None and inputs.tokens.shape[1] + width > capacity:
+    capacity = _capacity(model)
+    if capacity is not None and inputs.tokens.shape[1] + budget > capacity:
         raise ValueError("prompt plus max_new_tokens exceeds max_seq_len")
     unruled = unruled_fields(inputs.token_fields)
     if unruled:
@@ -543,6 +550,23 @@ def _validate_request(model: nn.Module, process: DiscreteProcess, inputs: ModelI
     positions = token_positions(inputs.token_fields)
     if positions is not None and positions.ndim != 2:
         raise ValueError("positions must be [B, S] logical token positions")
+
+
+def _capacity(model: nn.Module) -> int | None:
+    """The tokens `model` reads at most (`Bounded`), None where it declares none."""
+    from dew.nn.protocols import Bounded
+
+    return model.max_seq_len if isinstance(model, Bounded) else None
+
+
+def _tail(inputs: ModelInputs, budget: int, block: int) -> jax.Array:
+    """The most slots any row's last block of `block` places holds past its `budget` response slots
+    (`_blocks` over the canvas's places, as the walk counts them): 0 where every response ends on a block's
+    end, at most `block - 1`."""
+    prompt = inputs.tokens.shape[1]
+    blocks, _ = _blocks(_response_inputs(inputs, budget + block - 1, 0)[0], block)
+    last = blocks[:, prompt + budget - 1:prompt + budget]
+    return jnp.max(jnp.sum((blocks[:, prompt + budget:] == last) & (last >= 0), axis=1))
 
 
 def _response_inputs(inputs: ModelInputs, width: int, mask_id: int) -> tuple[ModelInputs, jax.Array]:
@@ -577,10 +601,11 @@ def _response_inputs(inputs: ModelInputs, width: int, mask_id: int) -> tuple[Mod
 
 def _generate(model: nn.Module, variables: Variables, inputs: ModelInputs, keys: jax.Array,
               process: DiscreteProcess, solver: Unmask | Confident, budget: int, steps: int, n: int,
-              eos_ids: tuple[int, ...], pad_id: int, block: int | None = None
+              eos_ids: tuple[int, ...], pad_id: int, block: int | None = None, tail: int = 0
               ) -> tuple[CanvasGeneration, jax.Array]:
     """The compiled body: one masked walk per row, `n` continuations each, and whether a response
-    position stayed masked, its scores holding no distribution at every step it would have revealed.
+    position stayed masked, its scores holding no distribution at every step it would have revealed. A
+    block walk's canvas holds `tail` slots past the responses (`_tail`).
 
     One model call denoises the batch at each step; only the random draws
     map over row keys. Mapping the whole model would batch its kernels too,
@@ -595,8 +620,7 @@ def _generate(model: nn.Module, variables: Variables, inputs: ModelInputs, keys:
         zeros = jnp.zeros((batch * n,), jnp.int32)
         return (CanvasGeneration(jnp.repeat(inputs.tokens, n, axis=0), zeros, zeros.astype(bool), zeros),
                 jnp.zeros((), bool))
-    width = budget if block is None else budget + block - 1
-    full, mutable = _response_inputs(inputs, width, process.mask_id)
+    full, mutable = _response_inputs(inputs, budget + tail, process.mask_id)
     blocks = documents = None
     if block is not None:
         # Each row's last block walked whole, through the slot its response's last falls in.

@@ -84,3 +84,39 @@ def test_a_meanflow_update_read_as_halves_is_on_par_with_its_whole_batch():
     whole = summed(objective, slice(0, rows))
     assert_as_exact(halves, dew_path(whole), draw, "meanflow halves", seeds=HALVES_SEEDS,
                     truth_fn=float64_replay(whole, compiled=True))
+
+
+
+def test_a_shortcut_update_read_as_halves_runs_its_teacher_over_its_bootstrapping_rows_alone():
+    """A shortcut model's update of 32 examples, its first 8 bootstrapping (one in `bootstrap_every`, 4),
+    read as halves: the teacher takes its two half steps over the first half's 8 such rows alone, and none
+    over the second half, which holds none of them, where each half ran both over all its 16 rows."""
+    from flax import linen as nn
+
+    objective = few_step("shortcut")
+    variables = objective.init(jax.random.PRNGKey(0))
+    rows = HALVES_ROWS
+    images = jax.random.randint(jax.random.PRNGKey(1), (rows, 4, 4, 3), 0, 256)
+    batch = {"image": np.asarray(images, np.uint8),
+             **objective.inputs.tokenize([str(row) for row in range(rows)])}
+    passes = []
+
+    def counted(next_fun, args, kwargs, context):
+        root = context.method_name == "__call__" and context.module.scope.path == ()
+        if root and isinstance(context.module, SimpleDiT):
+            width = args[0].shape[0]
+            jax.debug.callback(lambda: passes.append(width))
+        return next_fun(*args, **kwargs)
+
+    def read(part: slice) -> list[int]:
+        step = Step(jnp.asarray(0), jax.random.key(2), None, example_key=UPDATE,
+                    example_index=jnp.asarray(np.arange(rows)[part], jnp.int32), example_count=rows)
+        rows_of = jax.tree.map(lambda value: value[part], batch)
+        passes.clear()
+        with nn.intercept_methods(counted):
+            total = jax.jit(lambda variables: objective.loss(variables, rows_of, step)[0].total)(variables)
+            jax.block_until_ready(total)
+        return sorted(passes)
+
+    assert read(slice(0, rows // 2)) == [8, 8, 16]
+    assert read(slice(rows // 2, rows)) == [16]

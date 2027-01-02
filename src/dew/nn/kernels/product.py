@@ -82,11 +82,22 @@ def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple
     compute = jnp.dtype(compute)
     above = not asks_default_precision(precision, configured=True, dtype=compute)
     structural = _structural_refusal(compute, operands)
-    algorithm = None if eight(compute) or exact_products(precision, compute) else NARROWED
+    taken = fp8_products(precision) if eight(compute) else exact_products(precision, compute)
+    algorithm = None if taken else NARROWED
     whole = TF32 if above and not formed and compute == jnp.dtype(jnp.float32) else None
     refusal = algorithm or structural or whole
     return Product(compute, formed or eight(compute) or promoted(above=above, outputs=outputs), refusal,
                    precision, declared_alone=refusal is not None and structural is None)
+
+
+def fp8_products(precision: jax.lax.PrecisionLike) -> bool:
+    """Whether an FP8 product declared with `precision` is the kernels' FP8 product, each code's products
+    exact and summed in fp32 (`promoted`): no dot algorithm stated (`stated_algorithm`), or one that sums in
+    fp32 precisely (`programs.dot_arithmetic`), every operand type it names holding each code whole; one
+    accumulating otherwise (a fast accumulation, a 16- or 64-bit sum) is the portable product's, which
+    passes it to XLA as stated (`xla_products.as_multiplied`)."""
+    arithmetic = programs.dot_arithmetic(stated_algorithm(precision), jnp.float8_e4m3fn, jnp.float8_e4m3fn)
+    return arithmetic is None or (arithmetic.accumulation_bits == 32 and not arithmetic.imprecise)
 
 
 def promoted(*, above: bool, outputs: tuple) -> bool:

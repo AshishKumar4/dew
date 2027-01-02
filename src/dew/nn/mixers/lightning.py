@@ -41,7 +41,15 @@ from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, is_staged, kept, stated
-from dew.nn.linear import Heads, fork_start, forked_scan, over_sequence, sequence_entered, sequence_split
+from dew.nn.linear import (
+    Heads,
+    fork_start,
+    forked_scan,
+    over_sequence,
+    restarted,
+    sequence_entered,
+    sequence_split,
+)
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.precision import at_least_fp32, float32_dot_general
@@ -194,27 +202,31 @@ class LightningAttention(nn.Module):
                                 shards, (query, key, value, log_decay, tokens.starts), (),
                                 heads=Heads(self.num_heads, self.num_heads, dict.fromkeys(range(4), 2)))
         else:
+            starts = None if admitted else tokens.starts
+
             def recur(heads, valid, state):
-                # A decoding row's token stepped, a sequence's tokens chunked, from `state` where held.
+                # A decoding row's token stepped, a sequence's tokens chunked, from `state` where held, a
+                # token that starts a document stepped from no memory (`restarted`).
                 query, key, value, log_decay = heads
                 if state is not None and is_staged() and admitted is None:
                     # A staged call's few tokens (`kv_cache.staged`, row 17289), each a decode token's step:
                     # its output, and the memory after each token, from that one pass.
                     def one(state, given):
-                        query, key, value, log_decay, active = given
+                        query, key, value, log_decay, active, start = given
                         out, _, final = recurrence.step_reference(LIGHTNING, recurrence.Step(
-                            state=state, query=query, key=key, value=value, log_decay=log_decay,
-                            active=active))
+                            state=restarted(state, start), query=query, key=key, value=value,
+                            log_decay=log_decay, active=active))
                         return final, (out, final)
 
                     stepped = jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0),
-                                           (query, key, value, log_decay, valid))
+                                           (query, key, value, log_decay, valid, starts))
                     out, final = jax.lax.scan(one, state, stepped)[1]
                     return jnp.moveaxis(out, 0, 1), final
                 if state is not None and query.shape[1] == 1:
                     out, _, final = recurrence.step_reference(LIGHTNING, recurrence.Step(
-                        state=state, query=query[:, 0], key=key[:, 0], value=value[:, 0],
-                        log_decay=log_decay[:, 0], active=None if valid is None else valid[:, 0]))
+                        state=restarted(state, None if starts is None else starts[:, 0]), query=query[:, 0],
+                        key=key[:, 0], value=value[:, 0], log_decay=log_decay[:, 0],
+                        active=None if valid is None else valid[:, 0]))
                     return out[:, None], final
                 # A full live row takes one slope per head, as FLA's g_gamma (each route broadcasts it
                 # where it takes none, `recurrence_chunk._on_kernels`). Rows carrying a valid-token mask
@@ -222,7 +234,7 @@ class LightningAttention(nn.Module):
                 constant = valid is None and admitted is None and generation.backend() == 'gpu'
                 decay = -rates if constant else log_decay
                 return chunk(LIGHTNING, Chunk(query, key, value, log_decay=decay, state=state,
-                                              starts=None if admitted else tokens.starts,
+                                              starts=starts,
                                               firsts=None if admitted else tokens.firsts),
                              chunk_size=self.chunk_size, max_segments=tokens.max_segments)
 

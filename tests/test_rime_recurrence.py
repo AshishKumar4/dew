@@ -515,6 +515,35 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
+@COMPILES_ON_CPU
+def test_a_named_selective_walk_under_the_accurate_forms_hands_the_scan_to_the_portable_math():
+    """A run naming Rime's selective walk (`dew.kernels.use(selective_scan="rime")`) on an H100 Mamba scan:
+    under the fast forms the walk launches; under the accurate forms, whose compensated sums the walk does
+    not take, the scan is the portable math's and no walk launches, where the walk ran them at the fast
+    forms' rounding."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation, recurrence_selective
+    from dew.nn.mixers.mamba import selective_scan as portable
+    from dew.nn.numerics import ACCURATE, Numerics
+
+    tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((2, 128, 16), jnp.bfloat16)
+    rates = jax.ShapeDtypeStruct((256, 16), jnp.float32)
+    channel = jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def scanned(x, dt, a, b, c, skip):
+        return recurrence_selective.selective_scan(x, dt, a, b, c, skip, None, None, portable=portable)
+
+    def walks(numerics) -> bool:
+        with generation.run_precision(numerics), generation.chosen(selective_scan="rime"):
+            calls = kernel_calls(lowered_for(scanned, (tokens, tokens, rates, rows, rows, channel), "sm90"))
+        return any(call.kind == "rime" and call.name == "selective_scan" for call in calls)
+
+    assert walks(Numerics())
+    assert not walks(ACCURATE)
+
+
 @pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     """RWKV4 from fla's empty carry (three parts) over two near ties, each frame's key decided by rounded

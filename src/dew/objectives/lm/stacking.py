@@ -243,10 +243,13 @@ def _chunk_bounds(blocks: jax.Array | None, rows: int, chunk: int, chunks: int) 
 
 
 def _widths(chunk: int, padded: int) -> tuple[int, ...]:
-    """The call widths a row of blocks reads its chunks in, three programs whatever the row's length: a chunk
-    at `chunk`, one a block no longer than a chunk lengthens at twice it (a block crossing a chunk's end runs
-    on at most a chunk past it), and one a longer block lengthens at the whole `padded` row."""
-    return tuple(sorted({chunk, min(2 * chunk, padded), padded}))
+    """The call widths a row of blocks reads its chunks in: `chunk`, doubled until one holds the whole
+    `padded` row, so a chunk a block lengthens (a block crossing a chunk's end runs on past it) runs at under
+    twice the slots its longest row's holds, in one program a doubling."""
+    widths = [chunk]
+    while widths[-1] < padded:
+        widths.append(min(2 * widths[-1], padded))
+    return tuple(widths)
 
 
 def _cut(leaf: jax.Array, first: jax.Array, width: int, fill=0) -> jax.Array:

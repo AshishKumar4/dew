@@ -490,3 +490,30 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
     after = layer.apply({**variables, "cache": cache}, token, step, mutable=["cache"])[1]["cache"]
     np.testing.assert_array_equal(np.asarray(history), np.asarray(after["conv_state"]))
     assert state.dtype == held
+
+
+
+def test_a_staged_call_starts_each_later_document_from_no_history_or_state():
+    """A staged call (`kv_cache.staged`) of three packed tokens, the second starting a document: the first
+    continues the prefilled row, and the later two are what a staged call of them alone computes from an
+    empty cache, bit for bit, where the call read the first document's history and state through them."""
+    from dew.layout import coordinates
+    from dew.nn import kv_cache
+    from dew.nn.inputs import AttentionMetadata
+
+    layer, prefilled = fused_prefill(4, 16, jnp.float32)
+    variables, cache = prefilled(jax.random.key(1), jax.random.normal(jax.random.key(0), (2, 5, 64)))
+    proposed = jax.random.normal(jax.random.key(2), (2, 3, 64))
+    packed = MixerCall(AttentionMetadata(coordinates=coordinates(segments=jnp.asarray([[1, 2, 2]] * 2))),
+                       decode=True)
+    plain = MixerCall(decode=True)
+
+    def staged(cache, tokens, call=plain):
+        with kv_cache.staged():
+            return layer.apply({**variables, "cache": cache}, tokens, call,
+                               mutable=["cache", kv_cache.STAGED])[0]
+
+    found = staged(cache, proposed, packed)
+    np.testing.assert_array_equal(np.asarray(found[:, :1]), np.asarray(staged(cache, proposed[:, :1])))
+    np.testing.assert_array_equal(np.asarray(found[:, 1:]),
+                                  np.asarray(staged(jax.tree.map(jnp.zeros_like, cache), proposed[:, 1:])))

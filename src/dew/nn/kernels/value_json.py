@@ -22,7 +22,6 @@ from dew._rime import facts as _rime_facts
 
 from ..derivative_kinds import FieldHook
 from . import targets
-from .hooks import Prepared
 
 type Rebuilt = Hashable | list | dict | np.ndarray
 """What `decoded` rebuilds: an op's field, a launch's argument (a host constant's array among them) or a
@@ -44,9 +43,6 @@ def encoded(value: object) -> JSON:
         return value
     if isinstance(value, list):
         return [encoded(element) for element in value]
-    if isinstance(value, Prepared):
-        # Stored as its source, which the op rebuilt around it prepares again (`KernelOp.prepared`).
-        return encoded(value.source)
     for kind in _KINDS:
         if kind.holds(value):
             return {kind.tag: kind.written(value), **kind.beside(value)}
@@ -308,18 +304,16 @@ against them (`encoded`) and a stored object read by its tag (`decoded`)."""
 
 
 def held_key(value, leaves: list, path: frozenset = frozenset(), first: dict | None = None) -> Hashable:
-    """`value` as a hook's held trace is keyed (`tuning._TRACED`): a field hook (`FieldHook`) by its class's
-    identity (appended to `leaves`) and its fields' keys, or by its own identity where they hold no key (a
-    cycle back to it, an array); any other callable by its identity (appended to `leaves`); a tuple's, a
-    list's and a dataclass's parts in turn (a launch's hooks bundle, rebuilt each bind around one retained
-    callable); any other value as it hashes, as `jax.jit` reads a static. A part held again (a bundle sharing
-    a part) keyed whole once and then by its place among those first keyed (`first`, each held there so no
-    freed part lends its id), so a graph sharing its parts keys in time linear in its parts, not its paths.
+    """`value` as a hook's held trace is keyed (Rime's planner's question, `rime_common`): a field hook
+    (`FieldHook`) by its class's identity (appended to `leaves`) and its fields' keys, or by its own identity
+    where they hold no key (a cycle back to it, an array); any other callable by its identity (appended to
+    `leaves`); a tuple's, a list's and a dataclass's parts in turn (a launch's hooks bundle, rebuilt each
+    bind around one retained callable); any other value as it hashes, as `jax.jit` reads a static. A part
+    held again (a bundle sharing a part) keyed whole once and then by its place among those first keyed
+    (`first`, each held there so no freed part lends its id), so a graph sharing its parts keys in time
+    linear in its parts, not its paths.
     `TypeError` for a value no hash holds, a graph that reaches a part of itself (`path`) among them."""
     first = {} if first is None else first
-    if isinstance(value, Prepared):
-        # Keyed as its source, which a launch's layers share however often their ops prepare it.
-        return held_key(value.source, leaves, path, first)
     if id(value) in path:
         raise TypeError("a hook's parts reach the hook again")
     whole = isinstance(value, (tuple, list)) or (dataclasses.is_dataclass(value)
