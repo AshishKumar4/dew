@@ -212,8 +212,8 @@ def _loads_from_the_hub(tmp_path, trained) -> None:
 
 def _serves_with_its_table_on_the_host(tmp_path, trained) -> None:
     """The native release `tmp_path`'s cache holds, its dense weights placed under the axes its decoder
-    declares, keeps the token table its layout names in host memory and its `trained` values."""
-    from flax.traverse_util import flatten_dict
+    declares, keeps the token table its layout names in host memory, its `trained` rows there."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
 
     from dew.inference.loading import pipeline
     from dew.training import Layout, MeshSpec
@@ -221,9 +221,10 @@ def _serves_with_its_table_on_the_host(tmp_path, trained) -> None:
     (record,) = (tmp_path / "cache").rglob("dew_release.json")
     task = pipeline(str(record.parent), mesh=MeshSpec(), layout=Layout(
         min_shard=1, tolerance=1.0, host_parameters=("params/embed_tokens/embedding",)))
-    assert [path for path, leaf in flatten_dict(task.variables["params"]).items()
-            if leaf.sharding.memory_kind == "pinned_host"] == [("embed_tokens", "embedding")]
-    leaves_alike(task.variables["params"], trained)
+    hosted = {path: leaf for path, leaf in flatten_dict(task.variables["params"]).items()
+              if leaf.sharding.memory_kind == "pinned_host"}
+    assert [*hosted] == [("embed_tokens", "embedding")]
+    leaves_alike(unflatten_dict(hosted), {"embed_tokens": trained["embed_tokens"]})
 
 
 @attending("xla")

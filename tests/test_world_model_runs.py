@@ -91,9 +91,9 @@ def test_a_dynamics_run_resumes_over_the_tokenizer_step_it_started_over(tmp_path
         return dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, steps=steps))
 
     def dynamics(steps, step=None):
-        return dynamics_run(tmp_path, clips, tmp_path / "tokenizer",
-                            tokenizer=TokenizerConfig(str(tmp_path / "tokenizer"), step),
-                            trainer=dataclasses.replace(trainer(tmp_path, steps, 1), name="dynamics"))
+        run = dynamics_run(tmp_path, clips, tmp_path / "tokenizer", trainer=dataclasses.replace(
+            trainer(tmp_path, steps, 1), name="dynamics"))
+        return dataclasses.replace(run, tokenizer=TokenizerConfig(str(tmp_path / "tokenizer"), step))
 
     tokenizer(TOKENIZER_STEPS).prepare().train("tokenizer")
     dynamics(1, "latest").prepare().train("dynamics")

@@ -12,9 +12,11 @@ and asks it for the next point; it needs `dewml[hpo]`.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import logging
 import math
+import types
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, Self
@@ -106,16 +108,27 @@ def _recorded(space: Space) -> dict[str, list[Choice]]:
     return {field: list(values) for field, values in space.items()}
 
 
+def _form(search):
+    """What tells a caller's `search` from another: a function itself, a partial's function and arguments, a
+    method's and its receiver's, any other object's class and state (`__getstate__`)."""
+    if isinstance(search, functools.partial):
+        return _form(search.func), search.args, search.keywords
+    if isinstance(search, types.MethodType):
+        return search.__func__, _form(search.__self__)
+    if isinstance(search, (types.FunctionType, types.BuiltinFunctionType, type)):
+        return search
+    return type(search), search.__getstate__()
+
+
 def _searched(search: Search) -> dict[str, JSON]:
     """The search as the ledger names it: one of Dew's own by its class and fields, which a later Dew reads
-    alike, and a caller's by its code and everything it holds (`dew._stated.config_key`): what a partial or
-    a closure binds, a callable object's state. One nothing can state (it holds an open study) is named by
-    the reason why."""
+    alike, and a caller's by its code and everything it holds (`_form`, `dew._stated.config_key`). One
+    nothing can state (it holds an open study) is named by the reason why."""
     kind = type(search)
     if kind in (RandomSearch, GridSearch, OptunaSearch):
         return {"class": f"{kind.__module__}:{kind.__qualname__}", "fields": tracker_json(search)}
     try:
-        return {"stated": config_key("dew.config.sweep.search.v1", search, "the sweep's search")}
+        return {"stated": config_key("dew.config.sweep.search.v1", _form(search), "the sweep's search")}
     except Unestablished as reason:
         return {"unstated": str(reason)}
 

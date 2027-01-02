@@ -36,8 +36,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   `close_session` ends it (`dew.inference.SessionServer`). `EnvironmentSource` draws each episode's turns on
   one session, so a vLLM fleet serves them from one replica and Dew's server keeps their pages until the
   episode ends. `VLLMGenerateServer.close_session` returns at once, and `drain`, a cohort's switch and the
-  engines' sleep wait for every session ended before them. They replace `session_scope`, which is gone: no environment opened one, and `OpenAIRolloutServer`
-  accepted it and sent nothing.
+  engines' sleep wait for every session ended before them. They replace `session_scope`, which is gone: no
+  environment opened one, and `OpenAIRolloutServer` accepted it and sent nothing.
 - `dew launch --processes-per-host N` refuses GPUs it cannot count unless `--devices-per-process` states the
   split. Every process opened every GPU.
 - `resume="require"` with no `Checkpoints` is refused where a step is compiled ahead too, and where a fit
