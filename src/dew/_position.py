@@ -344,7 +344,7 @@ class Phased:
     apart: tuple[str, ...] = ()
     translates: bool = False
 
-    def record(self) -> dict[str, object]:
+    def record(self) -> Mapping[str, object]:
         """Its wire record, each field in its place and those it does not hold left out (`phased`)."""
         shared: dict[str, object] = {} if self.rule is None else {
             "phases": self.rule, "carried": dict(self.carried), "trained": list(self.trained),

@@ -14,9 +14,9 @@ import grain.python as grain
 
 from dew.batch import Batch
 from dew.data.dataset import Loading, Ranges, closed
-from dew.data.declared import Declared, Unmirrored, mirrored
+from dew.data.declared import Declared, mirrored
 from dew.data.once import locked_cached_property
-from dew.data.storage import Store, local, on_gcs
+from dew.data.storage import Store, local, on_gcs, releasing
 
 from .base import source_record
 from .codec import decode
@@ -26,9 +26,11 @@ _MAX_OPEN_SHARDS = Loading().threads
 
 class ShardReader[P, V](Protocol):
     """A reader of one shard's records, by their place in it (`P`), that `ShardReaders` holds open and
-    closes."""
+    closes, and that may hold a mirrored file open while it is (`holds`)."""
 
     def __getitem__(self, place: P, /) -> V: ...
+
+    def holds(self, local: str, /) -> bool: ...
 
     def close(self) -> None: ...
 
@@ -52,7 +54,8 @@ class ShardReaders[K, P, V]:
 
     The idle readers of every source a process reads are one list (`_idle`), bounded by the same count: a
     mixture of hundreds of sources keeps the files one source keeps, the least recently read closed as
-    others are read. A reader falls idle, is read again or is closed under the list's lock alone, so a read
+    others are read, and a mirror with no room for a new copy closes the one holding a file it would evict
+    (`released`). A reader falls idle, is read again or is closed under the list's lock alone, so a read
     of one source closes another's idle reader without waiting on that source, one that is opening a shard
     among them."""
 
@@ -96,7 +99,7 @@ class ShardReaders[K, P, V]:
         with self._lock:
             while (opened := self._held(key)) is None:
                 if len(self._opened) + len(self._retired) < self.limit:
-                    opened = self._opened[key] = _OpenedShard(self._admitted(key), reads=1)
+                    opened = self._opened[key] = _OpenedShard(self.open(key), reads=1)
                     break
                 # Only busy readers' drains wake it: one another source's read closed leaves room at once.
                 if (not self._evicted(among=self._opened.values())
@@ -121,17 +124,19 @@ class ShardReaders[K, P, V]:
             while self._evicted(past=_MAX_OPEN_SHARDS):
                 pass
 
-    def _admitted(self, key: K) -> ShardReader[P, V]:
-        """Shard `key`'s reader, opened under the lock: where Dew's mirror, which every source of the process
-        shares, has no room for the copy it reads (`Unmirrored`), the least recently read idle readers let go
-        of theirs, one at a time, until it opens; busy readers keep theirs, and a mirror without room beside
-        them refuses."""
-        while True:
-            try:
-                return self.open(key)
-            except Unmirrored:
-                if not self._evicted():
-                    raise
+    @classmethod
+    def released(cls, local: str) -> bool:
+        """Close the process's idle reader that holds the mirrored file `local` open, whichever source's,
+        where one does: what Dew's mirror, which every source of the process shares, asks of a file it would
+        evict for a new copy (`dew.data.storage.releasing`); a busy reader keeps its file. Whether one was."""
+        with cls._registry:
+            idle = next((opened for opened in cls._idle if opened.reader.holds(local)), None)
+            if idle is None:
+                return False
+            del cls._idle[idle]
+            idle.evicted = True
+        idle.reader.close()
+        return True
 
     def close(self) -> None:
         """Close every idle reader, retiring busy ones until their reads drain."""
@@ -143,6 +148,9 @@ class ShardReaders[K, P, V]:
                 pass
             self._opened = {}
             self._lock.notify_all()
+
+
+releasing(ShardReaders.released)
 
 
 def write_array_record(path: Path, payloads: Iterable[bytes]) -> None:
@@ -263,6 +271,10 @@ class ArrayRecords:
         self.__dict__.update(state)
         self._pins = []
         self._shards = ShardReaders(self._shard)
+
+    def holds(self, local: str) -> bool:
+        """Whether it holds the mirrored file `local` open, as its reader reads it."""
+        return any(pin.name == local for pin in self._pins)
 
     def close(self) -> None:
         self._shards.close()

@@ -303,7 +303,8 @@ async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str, 
         raise
 
 
-async def write_planes_manifest(entries: Sequence[tuple[ocp.type_handlers.ParamInfo, dict]]) -> None:
+async def write_planes_manifest(entries: Sequence[tuple[ocp.type_handlers.ParamInfo, Mapping[str, object]]]
+                                ) -> None:
     """Write every plane-encoded array's descriptor into the step's `_planes` manifest atomically."""
     if not entries:
         return
@@ -423,7 +424,7 @@ class PlaneWriteEntry:
     compress_map: Mapping[str, bool]
     write_meta: bool
 
-    def descriptor(self) -> dict[str, object]:
+    def descriptor(self) -> Mapping[str, object]:
         """What the step's `_planes` manifest records of it, as `_parse_plane_desc` reads it back."""
         return {"format": "zipnn_v1", "prefix": plane_store_prefix(self.param.name), "dtype": self.dtype.name,
                 "shape": list(self.shape), "chunks": list(self.shard_shape),

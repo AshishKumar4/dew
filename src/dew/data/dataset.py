@@ -2231,7 +2231,8 @@ class StepPhases(Forwarding):
             None if own is None else own if isinstance(own, bytes) else json.dumps(own).encode(),
             isinstance(own, bytes), self._steps,
             # The committed tokens the phases it finished on the token clock ended by, beside their steps.
-            None if self._tokens is None else tuple(self._tokens[:phase]), _position.STAGES, PLAN_VERSION,
+            None if self._tokens is None else tuple(end for end in self._tokens[:phase] if end is not None),
+            _position.STAGES, PLAN_VERSION,
             self.CONTINUES if shared else None,
             {corpus: [to_record(left, Left) for left in held] for corpus, held in self._carried.items()},
             tuple([node, member, frontier.record()] for (node, member), frontier in self._trained.items()),

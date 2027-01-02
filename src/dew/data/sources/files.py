@@ -728,8 +728,8 @@ class Files(Dataset):
         return able and (self.kind in ("jsonl", "text", "csv") or self._directory() is not None)
 
     def _directory(self) -> str | None:
-        """The directory its URL names, as its filesystem does, which a manifest is written in; None for a glob,
-        a list of files or one file."""
+        """The directory its URL names, as its filesystem does, which a manifest is written in; None for a
+        glob, a list of files or one file."""
         if not isinstance(self.url, str) or any(mark in self.url for mark in "*?["):
             return None
         fs, directory = Store(self.url, self.storage_options).resolve()
