@@ -799,8 +799,8 @@ def compile(
     given, loading = loading, loading or train._loading or _TRAINING_LOADING
     # A validation that states no batch is read in the training's: a run of phases' first phase's, which it
     # is staged beside (`_compile_phases`), where the phases are batched apart.
-    batching = (train.source.pipelines[0].batching if isinstance(train.source, Phases) and train.batching is None
-                else train.batching)
+    batching = (train.source.pipelines[0].batching
+                if isinstance(train.source, Phases) and train.batching is None else train.batching)
     scored = None if validation is None else _Scored(
         validation if validation.batched or batching is None else validation._then(
             dataclasses.replace(batching, drop_remainder=False)),
