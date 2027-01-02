@@ -233,11 +233,11 @@ class ReleasedRun(SavedRun):
         if mesh is None and layout is None:
             return HostPlacement()
         return HostPlacement(device_mesh(DefaultMesh() if mesh is None else mesh), layout,
-                             axes=self._axes if self.packed and "model" in self.record else None)
+                             axes=self._axes if "model" in self.record else None)
 
     def _axes(self, variables: Variables):
-        """A packed decoder's planes placed under its declared dense axes,
-        including when serving places the host tree after loading it.
+        """A decoder's weights, a packed one's planes among them, placed under the axes its model declares,
+        as its run's checkpoint places them, including when serving places the host tree after loading it.
         """
         from dew.interop.decoder_parts import decoder_axes
         from dew.nn.protocols import ReplacesTokens, TokenModel

@@ -8,6 +8,7 @@ from typing import Any
 
 import jax
 import numpy as np
+import pytest
 
 from dew import registry
 from dew._records import scoped
@@ -81,23 +82,28 @@ def test_a_dynamics_stage_over_labeled_clips_derives_its_action_width_from_them(
 
 def test_a_dynamics_run_resumes_over_the_tokenizer_step_it_started_over(tmp_path):
     """The same dynamics command run again, its tokenizer's run trained on since, resumes over the step it
-    recorded, and a build ahead of it reads that step's shapes and none of its weights."""
+    recorded, its step left unset or named by a selection (`latest`), and another step it names outright is
+    refused; a build ahead of it reads the recorded step's shapes and none of its weights."""
     clips = stored(tmp_path / "clips")
 
     def tokenizer(steps):
         run = tokenizer_run(tmp_path, clips)
         return dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, steps=steps))
 
-    def dynamics(steps):
-        return dynamics_run(tmp_path, clips, tmp_path / "tokenizer", trainer=dataclasses.replace(
-            trainer(tmp_path, steps, 1), name="dynamics"))
+    def dynamics(steps, step=None):
+        return dynamics_run(tmp_path, clips, tmp_path / "tokenizer",
+                            tokenizer=TokenizerConfig(str(tmp_path / "tokenizer"), step),
+                            trainer=dataclasses.replace(trainer(tmp_path, steps, 1), name="dynamics"))
 
     tokenizer(TOKENIZER_STEPS).prepare().train("tokenizer")
-    dynamics(1).prepare().train("dynamics")
+    dynamics(1, "latest").prepare().train("dynamics")
     tokenizer(TOKENIZER_STEPS + 2).prepare().train("tokenizer")
-    resumed = dynamics(2).prepare()
-    assert isinstance(resumed.run, WorldModelRunConfig)
-    assert resumed.run.tokenizer == TokenizerConfig(str(tmp_path / "tokenizer"), TOKENIZER_STEPS)
+    resumed = dynamics(2, "latest").prepare()
+    for run in (resumed.run, dynamics(2).prepare().run):
+        assert isinstance(run, WorldModelRunConfig)
+        assert run.tokenizer == TokenizerConfig(str(tmp_path / "tokenizer"), TOKENIZER_STEPS)
+    with pytest.raises(ValueError):
+        dynamics(2, TOKENIZER_STEPS + 2).prepare().train("dynamics")
     assert int(resumed.train("dynamics").step) == 2
 
     with scoped(SOURCE_SHAPES, value=True):

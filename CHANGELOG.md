@@ -8,7 +8,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 ## Unreleased
 
 - `Trainer.fit` takes `eval_every="epoch"` and `checkpoint_every="epoch"` (and `"passes"`), as a recipe's
-  `TrainerConfig` does, a suite's `every` too. It refused them.
+  `TrainerConfig` does, a suite's `every` too. It refused them. Under a batch ramp, whose first passes take
+  more steps than the rest, both fall where each pass ends: a recipe counted its first pass's steps over and
+  over.
 - A run that checkpoints on no cadence keeps the best model its evaluations scored, beside its final state, so
   `restore_best=True` returns it. It kept the final model alone, and returned that.
 - `RunConfig.load` of a run's directory that was moved or copied whole resumes and writes there, as
@@ -17,8 +19,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `RunConfig.profile` and `dew profile` profile a run bounded in epochs, tokens or examples, or capped by
   `max_tokens`.
 - A resumed sweep goes on by the search and the order of fields it started with: a grid asked for again with
-  its fields in another order trained one point twice and missed another. A ledger names its search, and
-  another search is refused. An earlier ledger still resumes.
+  its fields in another order trained one point twice and missed another. A ledger names its search, a
+  caller's by its code and what it was given, and another search is refused, as is a value of another type
+  (`1` for `1.0`). An earlier ledger still resumes.
 - A world-model dynamics run resumed by the same command reads the tokenizer step it started over, whatever
   the tokenizer's run has trained since. It was refused once that run saved a newer step.
 - An LM run's `tokenizer` is its data's unless it states one, so a run over ids an HF tokenizer wrote need not
@@ -32,7 +35,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `NativeRolloutServer.submit` and `VLLMGenerateServer.submit` take the `session_id` a draw goes on, and
   `close_session` ends it (`dew.inference.SessionServer`). `EnvironmentSource` draws each episode's turns on
   one session, so a vLLM fleet serves them from one replica and Dew's server keeps their pages until the
-  episode ends. They replace `session_scope`, which is gone: no environment opened one, and `OpenAIRolloutServer`
+  episode ends. `VLLMGenerateServer.close_session` returns at once, and `drain`, a cohort's switch and the
+  engines' sleep wait for every session ended before them. They replace `session_scope`, which is gone: no environment opened one, and `OpenAIRolloutServer`
   accepted it and sent nothing.
 - `dew launch --processes-per-host N` refuses GPUs it cannot count unless `--devices-per-process` states the
   split. Every process opened every GPU.

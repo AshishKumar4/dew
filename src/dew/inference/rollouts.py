@@ -34,6 +34,7 @@ import logging
 import math
 import socket
 import threading
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -423,8 +424,9 @@ class RolloutServer(Protocol):
 class SessionServer(Protocol):
     """What a rollout server that keeps a session's cache between its draws has beside `RolloutServer`'s
     methods: `submit` takes the `session_id` a draw goes on, a conversation or an agent between its tools'
-    calls, by any nonempty string its every draw names, and `close_session` lets go what is kept for it. The
-    draws are the same without one. A server without it keeps nothing by session."""
+    calls, by any nonempty string its every draw names, and `close_session` has what is kept for it let go,
+    waiting for no engine to do it. The draws are the same without one. A server without it keeps nothing by
+    session."""
 
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
                loop_passes: int | None = None, session_id: str | None = None) -> Future[Draw]: ...
@@ -1386,16 +1388,22 @@ class _RequestServer:
                 self._told()
 
     def drain(self, timeout: float | None = None) -> None:
-        """Wait until no draw is outstanding, each ended, failed or cancelled with its request; TimeoutError
-        past `timeout` seconds."""
+        """Wait until no draw is outstanding, each ended, failed or cancelled with its request, and every
+        session ended so far is let go (`SessionServer.close_session`); TimeoutError past `timeout`
+        seconds."""
         with interrupts_held(), self._changed:
             self._drained(timeout)
+
+    def _unfinished(self) -> dict[str, int]:
+        """What the server's engines still have to finish (`_drained`), counted by kind."""
+        return {"rollout draws": len(self._outstanding)}
 
     def _drained(self, timeout: float | None) -> None:
         """`drain`, for a caller that holds `_changed`, which it takes no second time: the wait gives it back
         whole, so the draws it waits for end."""
-        if not self._until(lambda: not self._outstanding, timeout):
-            raise TimeoutError(f"{len(self._outstanding)} rollout draws outstanding after {timeout} s")
+        if not self._until(lambda: not any(self._unfinished().values()), timeout):
+            left = " and ".join(f"{count} {kind}" for kind, count in self._unfinished().items() if count)
+            raise TimeoutError(f"{left} outstanding after {timeout} s")
 
     def _until(self, ready: Callable[[], bool], timeout: float | None = None) -> bool:
         """Wait, holding `_changed` once, until `ready()` holds, or `timeout` seconds at most; whether it
@@ -1830,7 +1838,11 @@ class VLLMGenerateServer(_RequestServer):
         replicas = tuple(control_engines) or (weights.engines if isinstance(weights, _Replicas) else ())
         self._control = tuple(root.rstrip("/") for root in (replicas or roots))
         self._releasing = self._control
-        """The replicas `close_session` reaches: every one but those that answered it has no such route."""
+        """The replicas a session's release reaches: all but those that answered it has no such route."""
+        self._ended: deque[str] = deque()
+        """The sessions ended and not yet let go on every replica, in order (`close_session`)."""
+        self._letting_go = False
+        """Whether a thread is letting go of them (`_let_go`)."""
         self._launch_agreed = False
         controlled = replicas or require_version or loop_passes or colocated_sleep
         self._unstamped = version >= 0 and not controlled
@@ -1937,10 +1949,41 @@ class VLLMGenerateServer(_RequestServer):
                             session=None if session_id is None else _session(session_id))
 
     def close_session(self, session_id: str) -> None:
-        """Let every replica release what it keeps for session `session_id`: its idle blocks and its host
-        cache's. A replica started without vLLM's RL routes (`VLLM_SERVER_DEV_MODE=1`) has none to release it
-        by: it is told once, which is logged, and its own eviction ends each session there."""
+        """Have every replica release what it keeps for session `session_id`: its idle blocks and its host
+        cache's. One thread tells them, session after session, and this returns at once: `drain`, a
+        cohort's switch and the engines' sleep wait for every session ended before them, as for the draws. A
+        replica started without vLLM's RL routes (`VLLM_SERVER_DEV_MODE=1`) has none to release it by: it is
+        asked once, which is logged, and its own eviction ends each session there. One that cannot be told is
+        logged, and keeps those blocks until it evicts them."""
         named = _session(session_id)
+        with interrupts_held(), self._changed:
+            self._ended.append(named)
+            if not self._letting_go:
+                self._letting_go = True
+                threading.Thread(target=self._let_go, name="dew-session-release").start()
+
+    def _unfinished(self) -> dict[str, int]:
+        return {**super()._unfinished(), "sessions' releases": len(self._ended)}
+
+    def _let_go(self) -> None:
+        """Release every session ended (`_ended`) in turn, until none is left."""
+        while True:
+            with interrupts_held(), self._changed:
+                if not self._ended:
+                    self._letting_go = False
+                    return
+                named = self._ended[0]
+            try:
+                self._released(named)
+            except Exception as error:  # No caller is left to raise it to, and the next session's turn comes.
+                _log.warning("%s: %s", type(error).__name__, error)
+            finally:
+                with interrupts_held(), self._changed:
+                    self._ended.popleft()
+                    self._told()
+
+    def _released(self, named: str) -> None:
+        """Release session `named` on every replica that has the route (`close_session`)."""
         if not self._releasing:
             return
 

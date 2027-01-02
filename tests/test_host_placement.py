@@ -691,6 +691,24 @@ def test_a_source_loads_with_its_token_table_in_host_memory():
         served("params/layers_*")
 
 
+def test_a_boxed_tree_names_its_own_token_table_for_host_memory():
+    """A model's own draw, whose boxes carry its axes, places the table `Layout.host_parameters` names in
+    host memory with no table of axes beside it, and a layer's weights are refused as a source's are."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.inference.loading import place
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=8, dtype="float32")
+    boxed = jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
+    table = ("params", "embed_tokens", "embedding")
+    placed = place(boxed, MeshSpec(), dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
+    assert [path for path, leaf in flatten_dict(nn.unbox(placed)).items()
+            if leaf.sharding.memory_kind == "pinned_host"] == [table]
+    with pytest.raises(ValueError):
+        place(boxed, MeshSpec(), dataclasses.replace(DEVICE, host_parameters=("params/layers_*",)))
+
+
 def test_a_sources_options_state_the_dtype_its_task_stores_it_in():
     """`pipeline(source, options=SourceOptions(param_dtype=...))` stores the source's parameters in the dtype
     its options state, as a run's `--source.param-dtype` does and as `param_dtype` itself; the two stated

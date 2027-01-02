@@ -55,7 +55,7 @@ from dew.training.budget import (
     pass_point,
     run_steps,
 )
-from dew.training.cadence import AtSteps, Counted, parse_step_list
+from dew.training.cadence import AtSteps, Cadence, parse_step_list
 from dew.training.cooldown import Cooldowns
 from dew.training.diloco import DiLoCo
 from dew.training.inspection import Inspection
@@ -666,12 +666,11 @@ class TrainerConfig:
         # A window the run ends inside is never committed, as the trainer counts its updates.
         return None if steps is None else steps // self.update_batches(dataset)
 
-    def eval_interval(self, dataset: Loader) -> int | str | Counted | AtSteps | None:
+    def eval_interval(self, dataset: Loader) -> Cadence | str:
         """Return the steps between validation passes over `data`, or None for never."""
         return self.interval(self.eval_every, dataset, "--trainer.eval-every")
 
-    def checkpoint_interval(self, dataset: Loader
-                            ) -> int | str | Counted | AtSteps | datetime.timedelta | None:
+    def checkpoint_interval(self, dataset: Loader) -> Cadence | str | datetime.timedelta:
         """Return the steps, the steps listed, or a recorded duration such as 30m, between checkpoints."""
         value = self.checkpoint_every
         if isinstance(value, datetime.timedelta):
@@ -680,7 +679,7 @@ class TrainerConfig:
             return value
         return self.interval(self.checkpoint_every, dataset, "--trainer.checkpoint-every")
 
-    def interval(self, value, dataset: Loader, option: str) -> int | str | Counted | AtSteps | None:
+    def interval(self, value, dataset: Loader, option: str) -> Cadence | str:
         """A cadence (`eval_every`, `checkpoint_every`, a split's `Suite.every`) the command
         line's `option` (`--trainer.eval-every`) sets (`cadence`), a pass of `dataset` as the run counts it
         (`dew.training.budget.pass_point`, a direct `fit`'s rule too); a share of the run is `fit`'s to

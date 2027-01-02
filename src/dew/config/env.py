@@ -347,9 +347,13 @@ class EnvRunConfig(RunConfig):
     def pinned(self) -> Self:
         """This run with its sources pinned (`RunConfig.pinned`), and its teacher's step and the step of the
         run it starts from named as each resolves now (`pinned_step`), so
-        its record names the steps it read and a resume reads them again: a resumed run that leaves its
-        teacher's step to this takes the saved run's first (`BUILT`, `RunConfig.resumed`, row 3931)."""
+        its record names the steps it read; a resume naming either by a selection or leaving it unset
+        reads the recorded one again (`pinned_as_resumed`), whatever its source has trained since."""
         run = super().pinned()
+        named = [path for path, source in (("teacher.step", run.teacher), ("source.step", run.pretrained))
+                 if source is not None]
+        if named and (resumed := self.resumed_run()) is not None:
+            run = run.pinned_as_resumed(resumed, *named)
         teacher = run.teacher
         if teacher is not None and not isinstance(teacher.step, int):
             run = dataclasses.replace(run, teacher=dataclasses.replace(

@@ -90,7 +90,7 @@ from dew.telemetry.profile import Profiler, region
 from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import EVAL_AT_CHECKPOINT, Pause, Plateau, every_step, pass_point, recorded
-from dew.training.cadence import AtSteps, Cadence, Counted
+from dew.training.cadence import AtSteps, Cadence, Counted, PassEnds
 from dew.training.contest import Contest, branched, kept_of
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
@@ -339,6 +339,8 @@ class FitPlan:
         if isinstance(every, Counted):
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
+        if isinstance(every, PassEnds):
+            return self.steps is None or every.ends[0] < self.steps
         return bool(every) and (self.steps is None or not isinstance(every, int) or every < self.steps)
 
     @staticmethod
@@ -346,12 +348,15 @@ class FitPlan:
               counts: Mapping[str, tuple[int, int]] | None = None, *,
               checkpoint_due: bool = False) -> bool:
         """Whether a cadence of steps (`int`), an explicit step list (`AtSteps`, on the clock `counts` holds
-        the step's count of: its committed updates or its steps), a counted clock (`Counted`), or
-        `eval_every='checkpoint'` falls on `step`; a duration or none never does here."""
+        the step's count of: its committed updates or its steps), a counted clock (`Counted`), the ends
+        of a ramped read's passes (`PassEnds`), or `eval_every='checkpoint'` falls on `step`; a duration or
+        none never does here."""
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due
         if isinstance(every, AtSteps | Counted):
             return every.due(counts or {})
+        if isinstance(every, PassEnds):
+            return every.due(step)
         return isinstance(every, int) and bool(every) and step % every == 0
 
     @staticmethod
@@ -1758,8 +1763,8 @@ class FitArguments(TypedDict, total=False):
     examples: int | None
     max_tokens: int | None
     log_every: int | str | Counted
-    eval_every: int | str | Counted | AtSteps | None
-    checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None
+    eval_every: Cadence | str
+    checkpoint_every: Cadence | str | datetime.timedelta
     checkpoint_final: bool
     scored_to: str | os.PathLike[str] | None
     metrics: Sequence[Metric]

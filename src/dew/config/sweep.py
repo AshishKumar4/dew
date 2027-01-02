@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
-import types
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, Self
@@ -23,7 +23,10 @@ import numpy as np
 
 from dew._files import write_atomically
 from dew._records import JSON
+from dew._stated import Unestablished, config_key
 from dew.telemetry.records import TrialFinished, tracker_json
+
+_log = logging.getLogger(__name__)
 
 type Choice = None | bool | int | float | str
 """One candidate value for a swept field, of a type both JSON and Optuna can hold."""
@@ -104,11 +107,23 @@ def _recorded(space: Space) -> dict[str, list[Choice]]:
 
 
 def _searched(search: Search) -> dict[str, JSON]:
-    """The search as the ledger names it: its class, or the function it is, and what it was given where it is
-    a dataclass (`RandomSearch`'s seed)."""
-    kind = search if isinstance(search, types.FunctionType) else type(search)
-    given = tracker_json(search) if dataclasses.is_dataclass(search) else {}
-    return {"class": f"{kind.__module__}:{kind.__qualname__}", "fields": given}
+    """The search as the ledger names it: one of Dew's own by its class and fields, which a later Dew reads
+    alike, and a caller's by its code and everything it holds (`dew._stated.config_key`): what a partial or
+    a closure binds, a callable object's state. One nothing can state (it holds an open study) is named by
+    the reason why."""
+    kind = type(search)
+    if kind in (RandomSearch, GridSearch, OptunaSearch):
+        return {"class": f"{kind.__module__}:{kind.__qualname__}", "fields": tracker_json(search)}
+    try:
+        return {"stated": config_key("dew.config.sweep.search.v1", search, "the sweep's search")}
+    except Unestablished as reason:
+        return {"unstated": str(reason)}
+
+
+def _alike(mine: JSON, theirs: JSON) -> bool:
+    """Whether two records are one JSON text, mappings in any order: a `True` is no 1 there, nor a 1 a 1.0,
+    which compare equal here and train apart."""
+    return json.dumps(mine, sort_keys=True) == json.dumps(theirs, sort_keys=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -126,16 +141,20 @@ class Ledger:
         """The sweep `path` holds, or a new one over `space` by `search`. A held sweep goes on over the space
         as it started it, in its own order of fields: a grid's point is its place in that order, so another
         order would train one point twice and miss another. One of another space or another search is
-        refused; a ledger written before ledgers named their search goes on by the one given, which its next
-        trial records."""
+        refused. A ledger written before ledgers named their search goes on by the one given, which its next
+        trial records, and so does one whose search nothing could state, which is said."""
         held = cls(path, _recorded(space), _searched(search))
         if not path.exists():
             return held
         ledger = json.loads(path.read_text())
-        if ledger["space"] != held.space:
+        if not _alike(ledger["space"], held.space):
             raise ValueError(f"{path} holds a sweep over {sorted(ledger['space'])}, not this space; "
                              "a resumed sweep continues the space it started")
-        if ledger.get("search", held.search) != held.search:
+        drawn = ledger.get("search", held.search)
+        if "unstated" in drawn and "unstated" in held.search:
+            _log.warning("%s goes on by the search given: whether it started the sweep cannot be told (%s)",
+                         path, held.search["unstated"])
+        elif not _alike(drawn, held.search):
             raise ValueError(f"{path} holds a sweep drawn by {ledger['search']}, not by {held.search}; a "
                              "resumed sweep continues the search it started")
         return dataclasses.replace(held, space=ledger["space"],

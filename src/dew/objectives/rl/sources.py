@@ -37,8 +37,6 @@ verification overlaps generation.
 
 from __future__ import annotations
 
-import functools
-import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -54,8 +52,6 @@ from dew.inference.rollouts import INFRASTRUCTURE, DatedDraws, Draw, RolloutServ
 from .episodes import Environment, Episode, EpisodeId, EpisodeProgress, EpisodeStatus, session_of, step_action
 from .rollout import PromptTask, Reward, scored_draw
 from .sessions import Call, Session, Status, Task
-
-_log = logging.getLogger(__name__)
 
 
 def _failure(error: BaseException) -> str:
@@ -152,11 +148,10 @@ class EnvironmentSource:
             handle = _Handle(version)
             drawn = jax.random.fold_in(key, sample)
             identity = EpisodeId(serial, 0, sample, tuple(int(word) for word in jax.random.key_data(drawn)))
-            future = self._pool.submit(self._run, task, identity, version, drawn, handle, counted_by)
+            future = self._pool.submit(self._episode, task, identity, version, drawn, handle, counted_by)
             with self._lock:
                 self._handles[future] = handle
             future.add_done_callback(self._forget)
-            future.add_done_callback(functools.partial(self._ended, handle))
             futures.append(future)
         return futures
 
@@ -233,6 +228,16 @@ class EnvironmentSource:
             episode.pending = draw
             episode.commit(draw, step_action(environment, draw))
 
+    def _episode(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
+                 counted_by: Mapping[str, int]) -> Session:
+        """One episode's session (`_run`), the server's own of it ended before its future settles, so what
+        waits for the episodes and then for the server (its engines' sleep) finds it ended."""
+        try:
+            return self._run(task, identity, version, key, handle, counted_by)
+        finally:
+            if handle.first is not None and isinstance(self.server, SessionServer):
+                self.server.close_session(handle.binding)
+
     def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
              counted_by: Mapping[str, int]) -> Session:
         episode = EpisodeProgress(identity, self.server.sampling)
@@ -258,18 +263,6 @@ class EnvironmentSource:
             episode.abort(EpisodeStatus.ERROR, _failure(error))
         # Each call keeps its draw whole, the engine's routing and sampling support with it.
         return replace(session_of(episode.episode(version, binding), group=""), task=task.id)
-
-    def _ended(self, handle: _Handle, future: Future[Session]) -> None:
-        """Let the server go of what it keeps for the session an episode drew on, where it drew and the server
-        keeps one: once its `future` is settled, which waits for no engine's answer to it. A replica that
-        cannot be told costs its cache and no episode: what was drawn is whole, and the next draw there fails
-        where the replica is gone."""
-        if handle.first is None or not isinstance(self.server, SessionServer):
-            return
-        try:
-            self.server.close_session(handle.binding)
-        except INFRASTRUCTURE as error:
-            _log.warning("an episode's session was not ended on its server: %s", _failure(error))
 
 
 def _cancelled_with(job: Future[None], rollout: Future[Session]) -> None:

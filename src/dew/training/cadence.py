@@ -104,5 +104,21 @@ def parse_step_list(value: str) -> AtSteps | None:
     return AtSteps(tuple(int(part) for part in parts), clock)
 
 
-type Cadence = int | Counted | AtSteps | None
-"""When something recurs in a run: every that many steps, on a counted clock, at explicit steps, or never."""
+@dataclasses.dataclass(frozen=True)
+class PassEnds:
+    """The ends of a run's passes over its data where a batch ramp grows its first records' steps, which so
+    take more steps a pass than the rest (`dew.training.budget.pass_point`): due at each of the run's steps
+    `ends`, the passes the ramp grows in, then every `every` steps past the last of them."""
+
+    ends: tuple[int, ...]
+    every: int
+
+    def due(self, step: int) -> bool:
+        """Whether a pass ends at the run's step `step`, a resumed run's counted from its start as well."""
+        past = step - self.ends[-1]
+        return step in self.ends or (past > 0 and past % self.every == 0)
+
+
+type Cadence = int | Counted | AtSteps | PassEnds | None
+"""When something recurs in a run: every that many steps, on a counted clock, at explicit steps, at each
+pass's end of a ramped read, or never."""

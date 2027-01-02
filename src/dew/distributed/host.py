@@ -28,7 +28,7 @@ from dew.distributed.placement import Layout, Placement
 from dew.mesh import LogicalAxes
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
-from dew.nn.sharding import Suffix, also_boxed, looked_up
+from dew.nn.sharding import Suffix, also_boxed, boxed_axes, looked_up
 
 
 def companion_mesh(accelerator: Mesh, devices=None) -> Mesh:
@@ -301,7 +301,8 @@ class HostPlacement:
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
         axes = self.axes(shapes) if self.axes is not None else None
-        with also_boxed(axes or {}):
+        # A boxed tree's own axes are bound here too, as `shardings` binds them for itself alone.
+        with also_boxed(boxed_axes(shapes)), also_boxed(axes or {}):
             shardings = layout.offloaded(mesh, shapes)
             staged = [jax.tree_util.keystr(path)
                       for (path, leaf), sharding in zip(jax.tree_util.tree_leaves_with_path(unboxed(shapes)),

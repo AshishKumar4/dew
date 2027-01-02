@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -762,7 +763,8 @@ class _Fleet(_JSONEngine):
     """vLLM's token route and its fleet control routes, each request recorded as its path, body and
     session (`calls`) and each draw answered as the engine's `state` says: the passes it runs, the version
     it serves, a draw drawn by two versions, at another count of passes, or with a lost log-probability,
-    and once its `gate` opens where it holds one."""
+    and once its `gate` opens where it holds one. A session's release is answered `slow` seconds late, and
+    `calls` holds `released` as it is."""
 
     calls: ClassVar[list] = []
     state: ClassVar[dict] = {}
@@ -772,6 +774,9 @@ class _Fleet(_JSONEngine):
         body = json.loads(raw) if raw else None
         self.calls.append((self.path, body, self.headers.get("X-Session-Id")))
         state = self.state
+        if self.path == "/close_session":
+            time.sleep(state.get("slow", 0.0))
+            self.calls.append(("released", body, None))
         if state.get("generation_only") and self.path != "/inference/v1/generate":
             self.answer(404, {})
             return
@@ -919,20 +924,21 @@ def episodes_over(server, episodes: int, ends=None) -> list:
 @pytest.mark.parametrize("case", ["dev routes", "token routes alone", "a failing environment"])
 def test_an_episodes_turns_go_to_one_replica_and_its_session_ends_with_it(fleet, case):
     """`EnvironmentSource` draws each episode's turns on one session of its own, so one replica of a fleet
-    serves them all, and lets every replica go of it as the episode ends, by its last turn, or by its
-    environment failing. An engine with no `/close_session` is asked once and serves the episodes alike."""
+    serves them all, and has every replica let go of it as the episode ends, by its last turn, or by its
+    environment failing. An engine with no `/close_session` is asked once, however late it says so and
+    however many episodes end meanwhile, and serves them alike."""
     from dew.inference.rollouts import InfrastructureError, VLLMGenerateServer
     from dew.objectives.rl.sessions import Status
     from dew.sampling.text import Sampling
 
     for engine in fleet:
-        engine.state.update(version=1, passes=1, generation_only=case == "token routes alone")
+        engine.state.update(version=1, passes=1, generation_only=case == "token routes alone", slow=0.1)
     server = VLLMGenerateServer(tuple(engine.url for engine in fleet),
                                 Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), lambda *_: None,
                                 version=1, workers=4, timeout=30.0)
     try:
         ends = InfrastructureError("the sandbox is gone") if case == "a failing environment" else None
-        played = [episodes_over(server, 1, ends)[0] for _ in range(4)]
+        played = episodes_over(server, 4, ends)
     finally:
         server.close()
     ended = Status.INFRA_ERROR if ends is not None else Status.COMPLETED
@@ -946,6 +952,28 @@ def test_an_episodes_turns_go_to_one_replica_and_its_session_ends_with_it(fleet,
     for engine in fleet:
         closed = [body["session_id"] for path, body, _ in engine.calls if path == "/close_session"]
         assert len(closed) == 1 if case == "token routes alone" else sorted(closed) == sorted(sessions)
+
+
+def test_colocated_engines_sleep_once_every_episodes_session_is_let_go(fleet):
+    """A rollout's engines are put to sleep (`colocated_sleep`, `after_rollout`) only once each has answered
+    the release of every episode's session, however slow."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling.text import Sampling
+
+    for engine in fleet:
+        engine.state.update(version=1, passes=1, slow=0.2)
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet),
+                                Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), lambda *_: None,
+                                version=1, workers=4, timeout=30.0, colocated_sleep=True)
+    try:
+        episodes_over(server, 3)
+        server.after_rollout()
+    finally:
+        server.close()
+    for engine in fleet:
+        paths = [path for path, _, _ in engine.calls]
+        assert paths.count("released") == 3
+        assert paths.index("/sleep?level=1&mode=wait") == len(paths) - 1
 
 
 def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):

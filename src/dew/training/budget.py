@@ -18,7 +18,7 @@ from dew._records import JSON, is_share, recorded_duration, share
 from dew.data.dataset import Loader
 from dew.objectives.base import Metric, TrainingScalar
 from dew.scores import Summary
-from dew.training.cadence import AtSteps, Cadence, Counted, parse_step_list
+from dew.training.cadence import AtSteps, Cadence, Counted, PassEnds, parse_step_list
 
 _log = logging.getLogger(__name__)
 
@@ -143,16 +143,30 @@ def reads_passes(cadences: Iterable[Cadence | str | datetime.timedelta | None]) 
     return any(isinstance(every, str) and every in (EPOCH, PASSES) for every in cadences)
 
 
+def _pass_ends(loader: Loader, accumulation: int) -> int | PassEnds:
+    """A pass of `loader`, which counts its records, in steps, whole updates of `accumulation` each. A batch
+    ramp's smaller steps make the passes it grows in longer, each ending where that many passes' records are
+    read (`Loader.epoch_steps`); every pass past the ramp is as long as an unramped read's."""
+    if loader.ramp is None:
+        return loader.epoch_steps(window=accumulation)
+    assert loader.records is not None, "a read counting its passes in steps counts its records"
+    grown = loader.ramp.stages(loader.batch, accumulation)[-1].records
+    growing = range(1, math.ceil(grown / loader.records) + 1)
+    return PassEnds(tuple(loader.epoch_steps(passes, accumulation) for passes in growing),
+                    dataclasses.replace(loader, ramp=None).epoch_steps(window=accumulation))
+
+
 def pass_point[Every](value: Every, loader: Loader, accumulation: int, *,
-                      name: str) -> Every | int | str | Counted:
+                      name: str) -> Every | int | str | Counted | PassEnds:
     """`value`, a cadence, with a pass of `loader` as the run counts it: the steps of one, whole updates of
-    `accumulation` each, or the source examples one holds where its read has no record count and states them
+    `accumulation` each, or each pass's end where a batch ramp makes them uneven (`PassEnds`), or the source
+    examples one holds where its read has no record count and states them
     (`Loader.pass_examples`). Where the run counts none, `PASSES` is the run's end, which is logged, and
     `EPOCH` is refused by `name`. Any other cadence is as given."""
     if not reads_passes((value,)):
         return value
     if loader.steps_per_epoch is not None:
-        return loader.epoch_steps(window=accumulation)
+        return _pass_ends(loader, accumulation)
     if loader.pass_examples:
         return Counted(loader.pass_examples, "examples")
     if value == PASSES:
@@ -203,11 +217,13 @@ def every_point(value: int | Counted | str, steps: int | None, tokens: int | Non
 
 def recorded(cadence: Cadence | str | datetime.timedelta) -> JSON:
     """`cadence` as a run's plan records it: its steps, explicit step list on its clock (committed updates or
-    steps, `AtSteps.clock`, row 19485), committed tokens or duration."""
+    steps, `AtSteps.clock`, row 19485), committed tokens, a ramped read's pass ends or duration."""
     if isinstance(cadence, AtSteps):
         return {cadence.counted("a step list"): list(cadence.steps)}
     if isinstance(cadence, Counted):
         return {cadence.clock: cadence.every}
+    if isinstance(cadence, PassEnds):
+        return {"pass_ends": list(cadence.ends), "then_every": cadence.every}
     if isinstance(cadence, datetime.timedelta):
         return recorded_duration(cadence)
     return cadence

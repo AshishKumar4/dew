@@ -245,3 +245,49 @@ def test_a_resumed_sweep_goes_on_by_the_search_and_the_order_it_started(tmp_path
     del older["search"]
     (tmp_path / "older.json").write_text(json.dumps(older))
     assert swept("older.json", space, 3, RandomSearch(1)) == swept("drawn.json", space, 3, RandomSearch(1))
+
+
+def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
+    """A caller's own search is the one that started the sweep only where its code and all it was given are:
+    a partial's function and arguments, a callable object's state. A value is the one the sweep drew only in
+    its own type: the sweep's 1 is neither the 1.0 nor the True a rerun asks."""
+    import functools
+
+    from recording import RecordingTracker
+
+    from dew.config import TrainerConfig
+
+    run = RunConfig(trainer=TrainerConfig(name="swept", checkpoint_dir=str(tmp_path)))
+
+    def turning(space, finished, *, start):
+        return {path: values[(start + len(finished)) % len(values)] for path, values in space.items()}
+
+    def staying(space, finished, *, start):
+        return {path: values[start] for path, values in space.items()}
+
+    class Held:
+        def __init__(self, start):
+            self.start = start
+
+        def __call__(self, space, finished):
+            return turning(space, finished, start=self.start)
+
+    def swept(name, values, trials, search):
+        return [trial.overrides["optim.lr"] for trial in run.sweep(
+            {"optim.lr": values}, train=lambda config: config.optim.lr, trials=trials,
+            ledger=tmp_path / name, tracker=RecordingTracker(), search=search)]
+
+    values, bound = [0.01, 0.02, 0.03], functools.partial
+    for name, started, others in (("bound", bound(turning, start=1), (bound(turning, start=2),
+                                                                     bound(staying, start=1))),
+                                  ("held", Held(1), (Held(2),))):
+        assert swept(name, values, 1, started) == [0.02]
+        for other in others:
+            with pytest.raises(ValueError):
+                swept(name, values, 2, other)
+        assert swept(name, values, 2, started) == [0.02, 0.03]
+    only = bound(staying, start=0)
+    assert swept("typed", [1], 1, only) == [1]
+    for other in ([1.0], [True]):
+        with pytest.raises(ValueError):
+            swept("typed", other, 2, only)

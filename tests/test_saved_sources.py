@@ -210,6 +210,22 @@ def _loads_from_the_hub(tmp_path, trained) -> None:
         np.testing.assert_array_equal(leaf, own)
 
 
+def _serves_with_its_table_on_the_host(tmp_path, trained) -> None:
+    """The native release `tmp_path`'s cache holds, its dense weights placed under the axes its decoder
+    declares, keeps the token table its layout names in host memory and its `trained` values."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.inference.loading import pipeline
+    from dew.training import Layout, MeshSpec
+
+    (record,) = (tmp_path / "cache").rglob("dew_release.json")
+    task = pipeline(str(record.parent), mesh=MeshSpec(), layout=Layout(
+        min_shard=1, tolerance=1.0, host_parameters=("params/embed_tokens/embedding",)))
+    assert [path for path, leaf in flatten_dict(task.variables["params"]).items()
+            if leaf.sharding.memory_kind == "pinned_host"] == [("embed_tokens", "embedding")]
+    leaves_alike(task.variables["params"], trained)
+
+
 @attending("xla")
 @pytest.mark.mesh(devices=8)
 def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(tmp_path, monkeypatch):
@@ -265,6 +281,7 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(host.variables))
     leaves_alike(host.variables["params"], state.variables["params"])
     _loads_from_the_hub(tmp_path, state.variables["params"])
+    _serves_with_its_table_on_the_host(tmp_path, state.variables["params"])
     run = dataclasses.replace(first, pretrained=str(source), source=SourceOptions(step="latest"),
                               model=ModelConfig(
                                   functools.partial(CausalTransformer, dtype="float32")))

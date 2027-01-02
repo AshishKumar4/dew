@@ -183,10 +183,12 @@ class WorldModelRunConfig(RunConfig):
 
     def pinned(self) -> Self:
         """This run with its sources pinned (`RunConfig.pinned`), and the step of its saved tokenizer named
-        as it resolves now (`pinned_step`), so its record names the step it read and a resume reads it again:
-        a resumed run that leaves the step to this takes the saved run's first (`BUILT`, `RunConfig.resumed`),
-        whatever the tokenizer's run has trained since."""
+        as it resolves now (`pinned_step`), so its record names the step it read; a resume naming it by a
+        selection or leaving it unset reads the recorded step again (`pinned_as_resumed`), whatever the
+        tokenizer's run has trained since."""
         run = super().pinned()
+        if run.tokenizer is not None and (resumed := self.resumed_run()) is not None:
+            run = run.pinned_as_resumed(resumed, "tokenizer.step")
         held = run.tokenizer
         if held is not None and not isinstance(held.step, int):
             run = dataclasses.replace(run, tokenizer=dataclasses.replace(

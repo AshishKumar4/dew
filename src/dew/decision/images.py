@@ -48,7 +48,7 @@ class Images:
 
     @staticmethod
     def joined(processor: Processor, rows: Sequence[tuple[Encoded, Images]]) -> ModelInputs:
-        """The backbone's inputs for `rows`, each holding its images at its `media` span, as one batch:
+        """The backbone's inputs for `rows`, each holding its images at its `media` span, as one host batch:
         each row's per-token fields spread over its row, and the pixel fields joined along their first
         axis, the processor's own batch order. The rows are as long as each other and their images
         alike (`alike`), so no row pads and the fields join as the processor batches them."""
@@ -63,7 +63,7 @@ class Images:
         fields = {name: np.concatenate([media.fields[name] for _, media in rows])
                   for name in rows[0][1].fields}
         tokens = np.asarray([row.tokens for row, _ in rows])
-        return processor.from_hf({"input_ids": tokens, **aligned, **fields})
+        return processor.from_hf({"input_ids": tokens, **aligned, **fields}, on_host=True)
 
     def spread(self, row: Encoded) -> dict[str, np.ndarray]:
         """Each per-token field over `row`, its images' values at its `media` span and 0 elsewhere."""
@@ -78,5 +78,7 @@ class Images:
         return aligned
 
     def inputs(self, processor: Processor, row: Encoded) -> ModelInputs:
-        """Return the backbone's inputs for `row`, which holds these images at its `media` span."""
-        return processor.from_hf({"input_ids": np.asarray([row.tokens]), **self.spread(row), **self.fields})
+        """Return the backbone's inputs for `row`, which holds these images at its `media` span, as host
+        arrays."""
+        return processor.from_hf({"input_ids": np.asarray([row.tokens]), **self.spread(row), **self.fields},
+                                 on_host=True)
