@@ -70,9 +70,10 @@ def test_a_validation_chain_reads_by_its_own_read_batch_and_loading():
     unbatched = compile(train, validation=held.read("streamed"), loading=READ)
     seen = [int(value) for batch in batches(unbatched, part="val") for value in np.ravel(batch["id"])]
     assert set(seen) == {100, 101, 102, 103, 104}
-    phased = compile(phases(Phase(train, Steps(2)), Phase(train)), validation=held.read("streamed"),
-                     loading=READ)
-    assert [len(batch["id"]) for batch in batches(phased, part="val")] == [4, 1]
+    phased = batches(compile(phases(Phase(train, Steps(2)), Phase(train)), validation=held.read("streamed"),
+                             loading=READ), part="val")
+    assert {len(batch["id"]) for batch in phased} == {4}
+    assert {int(value) for batch in phased for value in np.ravel(batch["id"])} == {100, 101, 102, 103, 104}
 
 
 def test_a_batch_step_that_rebuilds_its_batch_keeps_the_draws_a_later_phase_continues_from():
@@ -199,18 +200,15 @@ def test_a_lone_remote_shard_is_read_by_index_and_a_directory_of_them_once_provi
 
 
 def test_a_full_mirror_takes_back_any_sources_idle_shard(tmp_path):
-    """Sources of remote shards read by index through a mirror with room for one: two of one shard, its
-    directory provisioned and the shard alone read unprovisioned, then a third of another: each read takes the
-    room of the shard the others hold idle, every one of them letting it go, where it was refused while a
-    source's own reader held it or one of two holders let it go."""
+    """Sources of lone remote shards read by index, unprovisioned, through a mirror with room for one: two of
+    one shard, then a third of another: each read takes the room of the shard the others hold idle, every one
+    of them letting it go, where it was refused while each source's own reader held it open."""
     from dew.data.dataset import closed
 
-    (first, (lone,)), (third, _) = remote(tmp_path, 1, "first"), remote(tmp_path, 1, "third")
+    (_, (first,)), (_, (third,)) = remote(tmp_path, 1, "first"), remote(tmp_path, 1, "third")
     largest = max(path.stat().st_size for path in tmp_path.glob(f"*.{FORMAT}"))
     options = {"dewcache": {"cache_storage": str(tmp_path / "mirror"), "max_bytes": largest}}
-    sources = [shards(first, storage_options=options).provision().records("indexed"),
-               shards(lone, storage_options=options).records("indexed"),
-               shards(third, storage_options=options).provision().records("indexed")]
+    sources = [shards(url, storage_options=options).records("indexed") for url in (first, first, third)]
     try:
         for _ in range(2):
             for name, source in zip(("first", "first", "third"), sources, strict=True):

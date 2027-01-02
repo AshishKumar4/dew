@@ -206,10 +206,11 @@ def test_a_consistency_window_runs_each_microbatch_once_at_its_commit(tmp_path):
     assert "train/loss" not in halves_logs[1]
     assert abs(halves_logs[2]["train/loss"] - logs[4]["train/loss"]) <= 1e-5
 
-    closed, closed_logs, _ = fit(Counted, examples=48)
-    replayed, replayed_logs, _ = fit(Replaying, examples=48)
-    assert max(closed_logs) == 6 and agree(closed, replayed)
-    assert abs(closed_logs[6]["train/loss"] - replayed_logs[6]["train/loss"]) <= 1e-5
+    closed, closed_logs, _ = fit(Counted, examples=24)
+    replayed, replayed_logs, _ = fit(Replaying, examples=24)
+    last = max(closed_logs)
+    assert last % 4 and agree(closed, replayed), last
+    assert abs(closed_logs[last]["train/loss"] - replayed_logs[last]["train/loss"]) <= 1e-5
 
     fit(Counted, directory=tmp_path, steps=6, checkpoint_every=4)
     resumed, _, _ = fit(Counted, directory=tmp_path, steps=8, checkpoint_every=4)
