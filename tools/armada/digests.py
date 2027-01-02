@@ -481,7 +481,7 @@ def _dynamic(tree: ast.Module) -> bool:
         return len(call.args) == 1 and not isinstance(call.args[0], ast.Starred) and not call.keywords and (
             isinstance(above, ast.Subscript) and above.value is call and isinstance(above.ctx, ast.Load)
             or isinstance(above, ast.Attribute) and above.attr in VARS_READS
-            and isinstance(parents.get(id(above)), ast.Call) and parents[id(above)].func is above
+            and isinstance(method := parents.get(id(above)), ast.Call) and method.func is above
             # `k in vars(x)` alone: an `==` hands the dictionary to the other side's `__eq__`.
             or isinstance(above, ast.Compare) and len(above.ops) == 1
             and isinstance(above.ops[0], (ast.In, ast.NotIn)) and above.comparators[0] is call
