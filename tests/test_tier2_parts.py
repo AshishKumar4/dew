@@ -310,7 +310,7 @@ def sources(tmp_path_factory):
 
 def test_the_torchax_forward_refuses_a_class_of_another_repository_before_it_runs_any(tmp_path):
     """A source whose config names its model's class in another repository is refused before its own code
-    runs, allowed as it is: the load pinned none of the other's. Its config's module ran first."""
+    runs, allowed as it is: the load pinned none of the other's."""
     directory, ran = tmp_path / "renamed", tmp_path / "ran"
     write_source(directory, "renamed")
     config = json.loads((directory / "config.json").read_text())

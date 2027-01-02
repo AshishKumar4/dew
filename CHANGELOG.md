@@ -11,8 +11,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   as Dew's own release, which `dew.pipeline` reads back whole. It was refused.
 - A request whose image is a `data:` URL with no payload is refused alone. It raised `IndexError`, and the
   batch's other requests went unanswered.
-- A server an `Engine` steps compiles the programs its budget declares behind its first pass. It did only under
-  `run()`.
+- A server an `Engine` steps compiles the programs its budget declares behind its first pass, and the engine's
+  close waits for them. It compiled them only under `run()`.
 - An image server refuses a request of more prompts than a pass holds (`TextToImage.scoring(images=...)`) as it
   is submitted, and serves a request whose key is an RBG's in a pass of its own, since its draws mapped over
   several keys are the first's alone.
@@ -20,8 +20,6 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   was handed to raised `KeyError`.
 - `Autoguidance` and `prepare(conditions={})` need no unconditional branch. The latter prepares as many samples
   as its arrays hold, one for one sample's shape.
-- `fallback="torchax"` refuses a config that names a class in another repository before it builds any class.
-- An `Engine` that closes, or whose step fails, waits for every kind's programs still compiling.
 - `NativeRolloutServer` refuses a task of `n` above 1, whose other continuations a rollout's one draw lost.
 - `EpisodeCollector` takes a sampling that names no EOS over a task that does, as it always drew. It was
   refused.
@@ -47,7 +45,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A MiMo-V2.6 bundle's audio tokenizer loads without the key bias its release stores none of. A load drew a
   trainable zero there that no export could write. A run saved with one keeps it. A release that lacks a bias
   its audio encoder does store is refused.
-- `Pretrained.load(..., fallback="torchax", trust_remote_code=True)` runs the source's own modeling code.
+- `Pretrained.load(..., fallback="torchax", trust_remote_code=True)` runs the source's own modeling code, and
+  refuses a config that names a class in another repository before it runs any.
 - `PretrainedAutoencoder` reads an AutoencoderKL stored in shards, at the one commit its revision names.
 - A FLUX.2 pipeline bound to saved variables reads its latent statistics alone of its autoencoder's weights.
 - A pipeline refuses a height or width that is no whole number of its latent tokens. FLUX.2 at 520 by 520
