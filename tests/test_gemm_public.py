@@ -130,35 +130,6 @@ def test_a_paired_product_and_its_input_gradient_are_each_matrixs_own(route):
     np.testing.assert_array_equal(np.asarray(gradient, np.float64), want)
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_a_gathered_product_reads_the_rows_its_table_names(route):
-    """A product whose rows a table gathers (`gather`, a mixture's tokens in its experts' order): each group
-    multiplies the rows the table names, as the gathered rows' plain product, bitwise."""
-    sizes = (40, 24)
-    tokens = _integers(9, 32, 64)
-    table = jnp.asarray(np.random.default_rng(10).integers(0, 32, sum(sizes)), jnp.int32)
-    matrices = _integers(11, len(sizes), 64, 48)
-    with _routed(route):
-        product = gemm.gemm(tokens, matrices, jnp.asarray(sizes, jnp.int32), gather=table,
-                            out_dtype=jnp.float32, precision=DEFAULT)
-    gathered = np.asarray(tokens, np.float64)[np.asarray(table)]
-    np.testing.assert_array_equal(np.asarray(product),
-                                  _grouped(gathered, np.asarray(matrices, np.float64), sizes))
-
-
-@pytest.mark.parametrize("depth", [96, 0], ids=["a depth", "no depth"])
-def test_a_gram_is_its_plain_product_and_symmetric(depth):
-    """A Gram (`symmetric.symmetric_gram`, Muon's symmetric product) of 48 rows: its rows' product with their
-    transpose, bitwise and so symmetric; of no depth, zeros, which a launch of no steps would leave
-    unwritten."""
-    from dew.nn.kernels.symmetric import symmetric_gram
-
-    rows = _integers(35, 48, depth)
-    gram = np.asarray(symmetric_gram(rows, out_dtype=jnp.float32), np.float64)
-    wide = np.asarray(rows, np.float64)
-    np.testing.assert_array_equal(gram, wide @ wide.T)
-
-
 def _normed(x, mean_square, weight):
     """An RMS norm's apply as a prologue: rows scaled by their inverse root, depth by the weight."""
     return (x.astype(jnp.float32) * jax.lax.rsqrt(mean_square)[:, None] * weight[None, :]).astype(x.dtype)

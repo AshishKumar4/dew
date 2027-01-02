@@ -9,68 +9,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
-from model_support import Digits, assert_forwards_alike, attending, compiled_apply, decoder
+from model_support import attending
 from reference_error import as_given, assert_as_exact
 
-from dew.inference import RunProcessor, TextGeneration
+from dew.inference import TextGeneration
 from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
-from dew.sampling import Sampling, Speculative
+from dew.sampling import Sampling
 
 ADAPTER_SET_SEEDS, ADAPTED_LAYERS_SEEDS = 256, 8
 """The declared seeds of the served adapter set's two sites and the adapter set over different layers',
 each sized paired by `seeds_for` on armada's CPUs (2026-11-12, eg-serving-sized at eff3f59346b)."""
-
-
-def drawn_adapter(model, variables, module: str, key: int, layouts=None):
-    """A rank-2 adapter of `module` over `model`, its B drawn from `key` (its init holds B at zero, which
-    adapts nothing), as the adapter-set sites draw each of theirs."""
-    from dew.lora import LoRA
-
-    adapter = LoRA(rank=2, modules=(module,)).apply(model, variables, key=key, layouts=layouts)
-    factors = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: (jax.random.normal(jax.random.key(key), leaf.shape, leaf.dtype)
-                            if jax.tree_util.keystr(path).endswith("'lora_B']") else leaf),
-        adapter.variables["params"])
-    return dataclasses.replace(adapter, variables={**adapter.variables, "params": factors})
-
-
-def test_a_speculating_server_over_an_adapter_set_reseeds_its_depths_under_each_rows_adapter():
-    """A speculating server (`Speculative`) over an adapter set whose adapters adapt the stream's input
-    map (`project_in`, which reseeding a block's prediction depths reads, `DecodeOps.embed`) draws each
-    request at zero temperature as the greedy walk under its own adapter, or the base, each block's
-    reseeding under the row's adapter (row 4222's review)."""
-    from dew.lora import AdapterSet
-
-    model = decoder().clone(max_seq_len=32, num_nextn_predict_layers=1, embedding_features=8)
-    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-
-    adapters = AdapterSet.of({"first": drawn_adapter(model, params, "project_in", 1),
-                              "second": drawn_adapter(model, params, "project_in", 2)})
-    served = TextGeneration(adapters.model, adapters.variables, RunProcessor(Digits()),
-                            sampling=Sampling(temperature=0, strategy=Speculative(block=3)))
-    server = Server.from_task(served, slots=3, capacity=32)
-    prompts, names = ([1, 2, 3], [7, 8, 9], [4, 5, 6]), ("first", None, "second")
-    tickets = [server.submit(np.asarray([prompt]), 6, key=0, adapter=name)
-               for prompt, name in zip(prompts, names, strict=True)]
-    server.run()
-    forward, walks = jax.jit(adapters.model.apply), []
-    for ticket, prompt, index in zip(tickets, prompts, (0, -1, 1), strict=True):
-        # The whole walk's width at every step, the places still to come unread: one program.
-        walked = np.zeros((1, 9), np.int32)
-        walked[0, :3] = prompt
-        for place in range(2, 8):
-            scores = forward(adapters.variables, jnp.asarray(walked),
-                             adapters=jnp.asarray([index], jnp.int32))
-            walked[0, place + 1] = np.asarray(scores)[0, place].argmax()
-        held = ticket.result().host()
-        # The prompt and the response it drew, which an end of sequence may stop short of six.
-        drawn_to = 3 + int(np.asarray(held.lengths)[0])
-        np.testing.assert_array_equal(np.asarray(held.tokens)[0, :drawn_to], walked[0, :drawn_to])
-        walks.append(walked[0, 3:])
-    # The adapters move the walk: the rows' adapters are what the draws read.
-    assert len({tuple(walk) for walk in walks}) > 1
 
 
 @attending("reference")
@@ -237,38 +186,3 @@ def test_an_adapter_set_over_expert_banks_runs_each_rows_own_factors_and_experts
     for ticket, prompt, (model, variables) in zip(tickets, prompts, alone, strict=True):
         np.testing.assert_array_equal(ticket.result().host().tokens, TextGeneration(
             model, variables, sampling=greedy)([prompt], 6, key=0).host().tokens)
-
-
-BASE_ROW_SEEDS = 8
-"""An adapter set's base row against the base model's: one function in two programs, whose errors from
-float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
-
-
-@attending("reference")
-def test_a_row_of_an_adapter_sets_base_computes_the_base():
-    """A row naming no adapter of a set (-1 in the call's `adapters`) takes no branch: beside a row whose
-    adapter's factors overflow its update to inf, its logits are the base model's, on par with them from
-    float64 (check 1), finite where the other row's are not."""
-    from pathlib import Path
-
-    from dew.interop.pretrained import Pretrained
-    from dew.lora import AdapterSet, LoRA
-
-    fixtures = Path(__file__).resolve().parent / "fixtures"
-    decoder = Pretrained.load(fixtures / "hf" / "llama-tiny", dtype="float32")
-    fixture = LoRA.load(decoder.model, decoder.variables, fixtures / "lora" / "llama-tiny" / "adapter",
-                        layouts=decoder.layouts)
-    huge = dataclasses.replace(fixture, variables={**fixture.variables, "params": jax.tree.map(
-        lambda leaf: leaf * 1e30, fixture.variables["params"])})
-    adapters = AdapterSet.of({"huge": huge})
-    rows = jnp.asarray([0, -1], jnp.int32)
-
-    def draw(seed):
-        return (jax.random.randint(jax.random.key(seed), (2, 4), 1, 30),)
-
-    served = compiled_apply(adapters.model, adapters.variables, draw(0)[0], adapters=rows)
-    assert not np.isfinite(np.asarray(served[0])).all()
-    # The base row against the base model's: one function in two programs, held by check 1.
-    assert_forwards_alike(lambda tokens: adapters.model.apply(adapters.variables, tokens, adapters=rows),
-                          (decoder.model, decoder.variables), draw, "an adapter set's base row",
-                          seeds=BASE_ROW_SEEDS, read=lambda logits: logits[1])

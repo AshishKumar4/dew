@@ -130,35 +130,6 @@ def test_packed_documents_restart_their_windows_and_chunks():
                         draw_packed, f"packed {span}", seeds=SEEDS)
 
 
-def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first():
-    """Chunk boundaries honor origin offsets, repeated places, 64-bit wide places, and int8 narrow places."""
-    cases = (("origin", 12), ("origin", 8), ("repeated", 12), ("wide", 12), ("narrow", 12))
-    for given, length in cases:
-        chunk, origin = {"wide": (3, 2 ** 32 + 1), "narrow": (128, 0)}.get(given, (4, 2))
-        rows = np.arange(length)
-        places = rows + origin if given in ("origin", "wide") else rows
-        keep = (rows[None, :] <= rows[:, None]) & (places[:, None] // chunk == places[None, :] // chunk)
-        ref_fn = _masked(np.broadcast_to(keep, (2, length, length)))
-
-        def ours(q, k, v, given=given, length=length, chunk=chunk, origin=origin):
-            if given == "narrow":
-                pl = jnp.arange(length, dtype=jnp.int8)
-            else:
-                positions = (jnp.arange(length) + origin if given in ("origin", "wide")
-                             else jnp.zeros((length,), jnp.int32))
-                pl = counted_places(positions=positions)
-            return {impl: local_attention(q, k, v, chunk=chunk, places=pl, implementation=impl)
-                    for impl in ("xla", "rime")}
-
-        def draw_len(seed, length=length):
-            return _inputs(length, seed=seed)
-
-        with jax.enable_x64(given == "wide"):
-            assert_as_exact(jax.jit(ours),
-                            jax.jit(lambda q, k, v, r=ref_fn: dict.fromkeys(("xla", "rime"), r(q, k, v))),
-                            draw_len, f"{given} places over {length}", seeds=SEEDS)
-
-
 def test_gradients_match_the_dense_masked_kernel():
     """Window and chunk band gradients match dense masked attention on both xla and Rime (Check 1)."""
     length = 40

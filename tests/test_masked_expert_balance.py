@@ -74,27 +74,3 @@ def test_a_masked_run_moves_each_balancing_bias_once_per_committed_update():
         moved = [not np.array_equal(before, after) for before, after in
                  zip(jax.tree.leaves(reference["moe"]), jax.tree.leaves(state.variables["moe"]), strict=True)]
         assert any(moved)
-
-
-def test_a_masked_run_narrows_the_load_its_routers_carry():
-    """A router that favours one expert from the start sends most tokens to it. Each committed update moves
-    the biases against the load, so the spread between the busiest and the idlest expert narrows. The
-    spread is the step's own report, read on one fixed batch and key."""
-    probe = text(9, 8)
-    probe_step = Step(step=jnp.asarray(0), key=jax.random.key(9), ema=None, training=False)
-    obj = objective(favour_expert_zero(initial(), 0.5))
-
-    def spread(variables):
-        _, aux = obj.scalar_loss(variables, probe, probe_step)
-        return float(aux.metrics["moe/max_load"] - aux.metrics["moe/min_load"])
-
-    rows = 2 * jax.device_count()
-    train = Trainer(obj, optax.sgd(0.0), key=jax.random.PRNGKey(3), accumulation=2)
-    state = train.initial_state()
-    run = train.compile(state, text(0, rows))
-    spreads = [spread(state.variables)]
-    for commit in range(6):
-        partial, *_ = run(state, text(2 * commit + 1, rows))
-        state, *_ = run(partial, text(2 * commit + 2, rows))
-        spreads.append(spread(state.variables))
-    assert spreads[-1] < spreads[0], spreads

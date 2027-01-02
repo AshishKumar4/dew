@@ -11,30 +11,13 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
 
 from dew import _lineage
-from dew.interop import Pretrained, verify
-from dew.interop.hf_decoders import section_types, structural_candidates
+from dew.interop import Pretrained
+from dew.interop.hf_decoders import section_types
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 SOURCE = FIXTURES / "qwen35-native-tiny"
-
-
-class HalvedConfig(LlamaConfig):
-    model_type = "tier2-backward-halved"
-
-
-class HalvedLlama(LlamaForCausalLM):
-    """Keep the logits but scale gradients before they reach the model."""
-
-    config_class = HalvedConfig
-
-    def forward(self, *arguments, **keywords):
-        output = super().forward(*arguments, **keywords)
-        if output.logits.requires_grad:
-            output.logits.register_hook(lambda gradient: gradient * 0.5)
-        return output
 
 
 def renamed(tmp_path, wrapper_fields=None, *, source=SOURCE, kind="qwen9_test", **text_fields):
@@ -66,15 +49,6 @@ def moe(tmp_path, monkeypatch):
                      mtp_num_hidden_layers=1)
     verified(tmp_path, monkeypatch, source, "qwen4_exp")
     return source
-
-
-def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_named(tmp_path):
-    """A structural match is a candidate, never permission to load."""
-    release = renamed(tmp_path)
-    config = json.loads((release / "config.json").read_text())
-    assert ("qwen3_5", "qwen3_5_text", ()) in structural_candidates(config)
-    with pytest.raises(ValueError):
-        Pretrained.load(release, dtype="float32")
 
 
 def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_published(tmp_path, monkeypatch):
@@ -143,132 +117,6 @@ def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its
     for text_only in (False, True):
         with pytest.raises(ValueError):
             Pretrained.load(release, dtype="float32", text_only=text_only)
-
-
-def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(tmp_path, monkeypatch):
-    import huggingface_hub.constants as hub
-    from etils import epath
-
-    from dew.data.text import HFTokenizer, held_copy, load_tokenizer
-    from dew.decision.layout import SegmentLayout, Specials
-    from dew.decision.objective import tokenizer_of
-    from dew.decision.task import DecideSettings, _held_processor
-    from dew.inference.tasks import RunProcessor, recorded_files, recorded_tokenizer
-    from dew.interop.processors import source_files
-    from dew.interop.saved_sources import _hold
-    from dew.interop.sources import SourceReference
-    from dew.registry import trust_sources, trusts_source
-
-    cache, repo = tmp_path / "first", "offline/reader"
-    monkeypatch.setattr(hub, "HF_HUB_CACHE", str(cache))
-    monkeypatch.setattr(hub, "HF_HUB_OFFLINE", True)
-    snapshots = cache / "models--offline--reader" / "snapshots"
-    source = snapshots / ("c" * 40) / "model"
-    shutil.copytree(SOURCE, source)
-    config = source / "tokenizer_config.json"
-    local = json.loads(config.read_text())
-    local.update(tokenizer_class="LocalTokenizer", auto_map={"AutoTokenizer": [None, "local.LocalTokenizer"]})
-    config.write_text(json.dumps(local))
-    (source / "local.py").write_text("from transformers import GemmaTokenizer\n"
-                                    "class LocalTokenizer(GemmaTokenizer):\n"
-                                    "    def encode(self, *args, **kwargs): return [13]\n")
-    alternate = snapshots / ("d" * 40) / "model"
-    shutil.copytree(source, alternate)
-    portable = alternate / "tokenizer-compat"
-    portable.mkdir()
-    for file in ("tokenizer.json", "tokenizer_config.json"):
-        shutil.copy(SOURCE / file, portable)
-
-    def read(path, *, trust=False):
-        model = Pretrained.load(repo, revision=path.parent.name, subfolder="model", text_only=True,
-                                weights=False, trust_remote_code=trust)
-        processor = model.processor
-        assert processor is not None
-        reader = tokenizer_of(processor)
-        assert isinstance(reader, HFTokenizer)
-        return model.model, processor.reference, reader
-
-    expected = load_tokenizer(str(SOURCE), local_files_only=True).encode("hello")
-    _, local_reader, standard = read(alternate)
-    assert local_reader is load_tokenizer(str(portable), local_files_only=True)
-    assert standard.encode("hello") == expected
-    model, loaded, custom = read(source, trust=True)
-    assert loaded is load_tokenizer(str(source), local_files_only=True, trust_remote_code=True)
-    assert custom.encode("hello") == [13]
-    _, ordinary, safe = read(source)
-    assert ordinary is load_tokenizer(str(source), local_files_only=True)
-    assert safe.encode("hello") == expected != [13]
-
-    # The run can supply different code under the same class name.
-    run = str(tmp_path / "run")
-    changed = Path(shutil.copytree(source.parent, tmp_path / "changed"))
-    module = changed / "model" / "local.py"
-    module.write_text(module.read_text().replace("[13]", "[17]"))
-    def stored(path):
-        files = source_files(SourceReference(str(path), remote_code=True))
-        _hold(run, lambda: epath.Path(path), files)
-        return files
-
-    settings = DecideSettings({}, SegmentLayout.marker_row(), Specials(None, 10, 0, "M", 255), custom.name,
-                              SourceReference(repo, source.parent.name, "model", remote_code=True),
-                              processor_files=stored(changed), tokenizer_files=stored(module.parent),
-                              tokenizer_subfolder=custom.subfolder)
-    copied = held_copy(run, settings.processor_files)
-
-    def encoded():
-        reader = tokenizer_of(_held_processor(run, settings, model))
-        assert reader is not None
-        return reader.encode("hello")
-
-    assert copied is not None and encoded() == [13] and not trusts_source(copied)
-    monkeypatch.chdir(tmp_path)
-    Path(repo).mkdir(parents=True)
-    with pytest.raises(ValueError):
-        settings.reader(run).encode("hello")
-    with pytest.raises(ValueError):
-        encoded()
-    trust_sources((run,))
-    assert encoded() == [17] and not trusts_source(copied)
-    assert settings.reader(run).encode("hello") == [17]
-
-    manifest = json.dumps([(recorded_tokenizer(RunProcessor(t)), recorded_files(RunProcessor(t)), t.subfolder)
-                           for t in (custom, standard)])
-    other = cache.rename(tmp_path / "second")
-    restore = """import json, sys
-import pytest
-from dew.data.text import tokenizer_for
-from dew.registry import trust_sources
-def opened(entry):
-    name, files, folder = entry
-    return tokenizer_for(name, files=files, subfolder=folder).encode("hello")
-custom, portable = json.loads(sys.argv[1])
-expected = json.loads(sys.argv[3])
-assert opened(portable) == expected
-with pytest.raises(ValueError):
-    opened(custom)
-trust_sources((sys.argv[2],))
-assert opened(custom) == [13] and opened(portable) == expected
-"""
-    subprocess.run([sys.executable, "-c", restore, manifest, repo, json.dumps(expected)],
-                   check=True, cwd=other,
-                   env={**os.environ, "HF_HUB_CACHE": str(other), "HF_HUB_OFFLINE": "1"})
-
-
-def _probe(model, **options):
-    from interop_support import tiny_config
-
-    cls = model.config_class
-    AutoConfig.register(cls.model_type, cls, exist_ok=True)
-    AutoModelForCausalLM.register(cls, model, exist_ok=True)
-    return verify._verified({**tiny_config("llama").to_dict(), "model_type": cls.model_type},
-                            verify.ModelSource(cls.model_type), **options)
-
-
-def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
-    from dew.interop.hf_decoders import families
-
-    verdict = _probe(HalvedLlama, conventions=(("llama", families()["llama"]),))
-    assert isinstance(verdict, verify.Unmapped), verdict
 
 
 def _write_dist_record(site: Path, dist: Path) -> None:

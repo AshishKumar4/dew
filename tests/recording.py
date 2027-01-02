@@ -43,4 +43,3 @@ def bits(state) -> list[np.ndarray]:
             for leaf in jax.tree.leaves(state)]
     assert finite(held), "a leaf of the run's state is not finite"
     return held
-

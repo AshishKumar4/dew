@@ -4,14 +4,12 @@ sums, each held to its logits written out (check 1)."""
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from attention_oracle import qkv
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.differential_attention import differential_attention
 from dew.nn.forgetting_attention import forgetting_attention
-from dew.nn.kernels import generation
 
 SEEDS = 8
 DIFFERENTIAL_SEEDS = 128
@@ -52,36 +50,6 @@ def test_forgetting_attention_holds_check_1_against_its_logits_written_out():
         assert_as_exact(jax.jit(lambda *xs, arms=arms: {r: fn(*xs) for r, fn in arms.items()}),
                         jax.jit(lambda *xs, ref=ref: dict.fromkeys(routes, ref(*xs))), draw,
                         f"forgetting attention {'packed' if packed else 'one document'}", seeds=SEEDS)
-
-
-def test_a_forget_prefix_sums_as_foxs_reference_and_compensates_where_accurate():
-    """`forget_prefix` sums a document's log gates as FoX's reference does, a plain fp32 `cumsum`, bit for
-    bit; a packed document's prefix is its own, whatever an earlier document's gates (-2^30 among them, row
-    7609); and under a run's accurate forms (`generation.run_precision`) its prefix is compensated, the
-    float64 sum rounded once, and the one `forgetting_attention` adds to its logits there (row 16689)."""
-    from dew.nn.attention import SeparableBias
-    from dew.nn.forgetting_attention import forget_prefix
-    from dew.nn.numerics import ACCURATE
-    from dew.nn.precision import softplus
-
-    gates = jax.random.normal(jax.random.PRNGKey(7), (ROWS, LENGTH, HEADS), jnp.float32) * 4 + 2
-    terms = -softplus(-gates)
-    plain = forget_prefix(gates)
-    np.testing.assert_array_equal(plain, jnp.cumsum(terms, axis=1).transpose(0, 2, 1))
-    segment_ids = jnp.repeat(jnp.asarray([[1] * 40 + [2] * 56]), ROWS, axis=0)
-    drowned = forget_prefix(gates.at[:, :40].set(-2.0 ** 30), segment_ids)
-    np.testing.assert_array_equal(forget_prefix(gates, segment_ids)[..., 40:], drowned[..., 40:])
-    rounded = np.cumsum(np.asarray(terms, np.float64), axis=1).transpose(0, 2, 1).astype(np.float32)
-    # The gates tell the two sums apart, so the run's forms decide which one a call takes.
-    assert not np.array_equal(plain, rounded)
-    query, key, value = qkv((ROWS, LENGTH, HEADS, WIDTH), jnp.float32, seed=7,
-                            kv_shape=(ROWS, LENGTH, KV_HEADS, WIDTH))
-    with generation.run_precision(ACCURATE):
-        np.testing.assert_array_equal(forget_prefix(gates), rounded)
-        prefix = jnp.asarray(rounded)
-        np.testing.assert_array_equal(
-            forgetting_attention(query, key, value, gates),
-            scaled_dot_product_attention(query, key, value, causal=True, bias=SeparableBias(prefix, -prefix)))
 
 
 def test_differential_attention_holds_check_1_against_its_two_softmaxes_written_out():

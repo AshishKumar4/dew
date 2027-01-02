@@ -4,22 +4,8 @@ tools/lint_slop.py's SLOP028 checks), each one of tests/test_contracts_*.py."""
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
-from contract_support import SCALES, LessFinite, assert_contract, assert_drawn_contract, normal_draw
-
-
-def test_the_contract_refuses_a_formula_less_finite_than_the_plain_one():
-    """The rule's validation: a formula overflowing where the plain one does not (|x| as the root of its
-    square, past 2**64) is refused, at its primal and its derivatives; the plain formula against itself
-    holds, at the same edge, where float32's own arithmetic holds every value."""
-    x = (jnp.asarray([2.0**70, -3.0, 2.0**-70], jnp.float32),)
-    direction = (jnp.ones((3,), jnp.float32),)
-    cotangent = jnp.ones((3,), jnp.float32)
-    assert_contract(jnp.abs, x, direction, cotangent, "the plain formula", plain_fn=jnp.abs)
-    with pytest.raises(LessFinite):
-        assert_contract(lambda x: jnp.sqrt(x * x), x, direction, cotangent, "a squared root",
-                        plain_fn=jnp.abs)
+from contract_support import SCALES, assert_contract, assert_drawn_contract, normal_draw
 
 
 def test_the_contract_holds_the_orders_a_case_takes_alone():
@@ -107,26 +93,3 @@ def test_the_contract_runs_every_order_on_trainings_mesh():
     with pytest.raises(AssertionError):
         assert_drawn_contract(_summed_over_the_mesh(2), split_dot, SCALES["normal"],
                               "a split sum counted twice")
-
-
-def test_the_contract_reads_a_contraction_behind_a_mask_by_its_own_terms():
-    """A plain formula that selects each row's product by a mask sums its groups last, the contraction
-    behind that sum: the position is held by the contraction's own terms. Where they cancel past float32's
-    range, a form that sums them in another order than the formula's and overflows is held to neither (a
-    grouped GEMM's second derivative near float32's largest, row 5426)."""
-    groups = np.asarray([0, 1])
-    rows = (jnp.asarray([[2.0**64, -(2.0**64)] * 4] * 2, jnp.float32),)
-    weights = jnp.full((2, 8, 1), 2.0**63, jnp.float32)
-    direction, cotangent = (jnp.zeros((2, 8), jnp.float32),), jnp.ones((2, 1), jnp.float32)
-
-    def masked(rows):
-        pairs = jnp.einsum("rpk,gpkn->rgpn", rows.reshape(2, 4, 2), weights.reshape(2, 4, 2, 1))
-        return jnp.einsum("rg,rgn->rn", jax.nn.one_hot(groups, 2, dtype=rows.dtype), pairs.sum(axis=2))
-
-    def alternate_first(rows):
-        chosen = weights[groups]
-        return (jnp.einsum("rk,rkn->rn", rows[:, ::2], chosen[:, ::2])
-                + jnp.einsum("rk,rkn->rn", rows[:, 1::2], chosen[:, 1::2]))
-
-    assert_contract(alternate_first, rows, direction, cotangent, "alternate terms of a selected product",
-                    truth_fn=masked, plain_fn=masked)

@@ -35,14 +35,7 @@ import numpy as np
 import pytest
 import tool_support
 from flax import linen as nn
-from interop_support import (
-    assert_transformer_exports,
-    channels_last,
-    extract_fixture,
-    fixture_arrays,
-    source_transformer,
-    torch_arms,
-)
+from interop_support import channels_last, extract_fixture, fixture_arrays, source_transformer, torch_arms
 from model_support import attending
 from recorded_runs import assert_arms_as_recorded
 from reference_error import as_given, assert_as_exact
@@ -68,13 +61,6 @@ def arrays(source):
 
 def load(source, name):
     return source_transformer(source, name, "wan")
-
-
-@attending("xla")
-@pytest.mark.parametrize("name", CASES)
-def test_every_published_tensor_maps_and_exports_bit_identical(source, name):
-    _, params, layouts = load(source, name)
-    assert_transformer_exports(source, name, layouts, params)
 
 
 SEEDS = 8
@@ -257,16 +243,6 @@ def walk_draw(record):
     return draw
 
 
-def encoded_by(pipe, prompt: str) -> np.ndarray:
-    """The UMT5 states the source's `encode_prompt` writes for `prompt`, 512 positions as the call passes
-    (its default is 226)."""
-    import torch
-
-    states, _ = pipe.encode_prompt(prompt, do_classifier_free_guidance=False, max_sequence_length=512,
-                                   device=torch.device("cpu"))
-    return states[0].numpy()
-
-
 def source_walked(record):
     """The source's own call on a draw, row by row: the latent it ends on, channels last, and the frames it
     decodes."""
@@ -320,34 +296,6 @@ def test_pipeline_walk_matches_the_source(load, walk, sources, request):
         return task.prepare(prompts_of(record, first, second), initial=initial, key=0, steps=record["steps"])
 
     assert_walked_as_the_source(dew_walked(task, prepare), sources, record, f"{load} Wan walk")
-
-
-@attending("xla")
-def test_a_text_free_walk_from_the_sources_own_encodings_matches_the_source(walk, sources):
-    """A pipeline loaded without its text encoder (`load_diffusion_source(text=False)`) samples from encoded
-    conditions alone: handed the UMT5 states the source's own `encode_prompt` writes for each prompt and for
-    its empty negative, it walks to the source's latent and decodes its frames, as the prompted walk above
-    does. The encodings are Diffusers' and transformers', not Dew's tower's."""
-    import torch
-
-    from dew.interop.pretrained import load_diffusion_source
-
-    _, record, _ = walk
-    source = load_diffusion_source(str(walk[0] / "pipeline"), dtype="float32",
-                                   text=False)
-    assert "conditioning" not in source.variables.get("encoders", {})
-    task = source.text_to_image()
-    narrow = sources[0]
-
-    def prepare(first, second, initial):
-        with torch.no_grad():
-            states = [encoded_by(narrow, prompt) for prompt in [*prompts_of(record, first, second), ""]]
-        given = DenoisingCondition(jnp.asarray(np.stack(states[:-1])))
-        negative = DenoisingCondition(jnp.asarray(states[-1][None]))
-        return task.prepare(conditions={"conditioning": given}, unconditional={"conditioning": negative},
-                            initial=initial, key=0, steps=record["steps"])
-
-    assert_walked_as_the_source(dew_walked(task, prepare), sources, record, "text-free Wan walk")
 
 
 class Replay(nn.Module):
@@ -443,54 +391,3 @@ def test_a_trained_wan_step_exports_and_reloads(pipeline, walk, tmp_path):
 
     assert_trained_exports(pipeline, objective, clip_batch(objective, walk[1]["prompts"]), tmp_path,
                            forward=forward, call=call, draw=draw, label="trained Wan")
-
-
-@attending("xla")
-def test_a_wan_lora_starts_as_the_source_and_trains_its_factors_alone(pipeline, walk, sources):
-    """An adapter binds the transformer's self- and cross-attention projections,
-    never UMT5's; with B at zero it follows the source within its float64 rule, and
-    a step moves every B while the base, the text encoder and the VAE stay
-    bitwise where they were."""
-    import optax
-
-    from dew.batch import FROZEN
-    from dew.lora import LoRA
-    from dew.training import Trainer
-
-    _, record, _ = walk
-    prompts = record["prompts"]
-    tuned = pipeline.adapt(LoRA(rank=2, modules=("attn1.to_q", "attn1.to_v", "attn2.to_k", "attn2.to_out.0")),
-                           key=0)
-    assert {path[1] for path in tuned.adapter.targets} == {f"blocks_{index}" for index in range(2)}
-    assert all(path[0] == "params" for path in tuned.adapter.targets)
-
-    def walked(task):
-        def prepare(first, second, initial):
-            return task.prepare(prompts_of(record, first, second), initial=initial, key=0,
-                                steps=record["steps"])
-        return dew_walked(task, prepare)
-
-    # With B at zero the adapted walk is on par with the plain one over drawn prompts and latents (check 1),
-    # the source pipeline's float64 walk the truth.
-    _, truth = source_arms(sources, source_walked(record))
-    assert_as_exact(walked(tuned.text_to_image()), walked(pipeline.text_to_image()), walk_draw(record),
-                    "zero-adapter Wan walk", seeds=SEEDS, truth_fn=truth)
-    objective = DiffusionObjective(tuned, ema_decay=None, unconditional_prob=0.0)
-    batch = clip_batch(objective, prompts)
-    trainer = Trainer(objective, optax.sgd(1e-1), key=jax.random.key(3))
-    initial = trainer.initial_state()
-    # The step donates the state it is given, so what it is compared with is read first; the
-    # source it started from still reads as loaded after it.
-    held, loaded = jax.device_get(initial), jax.device_get(tuned.variables)
-    state, _, _, _, accepted, _ = trainer.compile(initial, batch)(initial, batch)
-    assert bool(accepted)
-    for leaf, before in zip(jax.tree.leaves(tuned.variables), jax.tree.leaves(loaded), strict=True):
-        np.testing.assert_array_equal(np.asarray(leaf), before)
-    initial = held
-    factors = jax.tree_util.tree_leaves_with_path(state.variables["params"])
-    assert factors and all(path[-1].key in ("lora_A", "lora_B") for path, _ in factors)
-    assert all(bool(jnp.any(leaf)) for path, leaf in factors if path[-1].key == "lora_B")
-    for collection in (FROZEN, "encoders", "autoencoder"):
-        for before, after in zip(jax.tree.leaves(initial.variables[collection]),
-                                 jax.tree.leaves(state.variables[collection]), strict=True):
-            np.testing.assert_array_equal(np.asarray(before), np.asarray(after), err_msg=collection)

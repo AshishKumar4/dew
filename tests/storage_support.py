@@ -25,4 +25,3 @@ def moto_bucket(prefix: str, **extra: object) -> Iterator[tuple[str, dict[str, o
         yield bucket, options
     finally:
         server.stop()
-

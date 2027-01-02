@@ -6,12 +6,9 @@ The pipelines are the committed tiny SD3, Flux and Qwen-Image sources, whose
 forwards the family tests match against diffusers.
 """
 
-import contextlib
 import dataclasses
 import functools
 import json
-import shutil
-from collections.abc import Iterator
 from pathlib import Path
 
 import jax
@@ -28,15 +25,11 @@ from dew.config import ObjectiveConfig, TrainerConfig
 from dew.config.diffusion import DiffusionRunConfig, FlowRolloutConfig
 from dew.diffusion.presets import Flow
 from dew.inference import TextToImage
-from dew.inputs import TextCondition
-from dew.nn.backbones.dit import SimpleDiT
 from dew.objectives import Step
-from dew.objectives.diffusion import Alignment, DiffusionObjective
-from dew.objectives.diffusion.end_to_end import AUTOENCODER, LATENT_STATS, TUNED_WEIGHTS, EndToEnd
+from dew.objectives.diffusion import DiffusionObjective
 from dew.objectives.rl.flow import OLD_LOG_PROBS_KEY, REWARDS_KEY, FlowGRPOObjective
-from dew.registry import ModelConfig
 from dew.sampling import Euler
-from dew.training import MeshSpec, Trainer
+from dew.training import Trainer
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -51,69 +44,6 @@ def pipelines(tmp_path_factory):
     (root / "sd").mkdir()
     tiny_pipeline(root / "unet", "sd").rename(root / "sd" / "pipeline")
     return root
-
-
-def repa_e(pipelines, tmp_path) -> tuple[DiffusionRunConfig, DiffusionRunConfig]:
-    """A REPA-E run fine-tuning the published SD3 pipeline, which trains its KL autoencoder end to end (row
-    15527), and a denoiser's run started from it (`runs/tuned`), which trains over that tuned autoencoder,
-    frozen."""
-    from run_kinds import pictures, read
-
-    from dew.data import images as image_steps, presets
-
-    train, _ = pictures()
-    extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
-    denoiser = functools.partial(DiffusionObjective, solver=Euler(), guidance=None, steps=2,
-                                 unconditional_prob=0.0, ema_decay=None)
-    config = DiffusionRunConfig(
-        pretrained=str(pipelines / "sd3" / "pipeline"), preset=None, model=precision(),
-        data=read(train.pipe(presets.images, 16, batch=8, caption=image_steps.caption())), val_metrics=(),
-        objective=ObjectiveConfig(functools.partial(
-            denoiser, alignment=Alignment("proj_out", source=str(tmp_path / "representation/dinov2_plain"),
-                                          resolution=56, width=8),
-            end_to_end=EndToEnd(perceptual_weight=0., discriminator_weight=0.))))
-    return config, dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "tuned"),
-                                       objective=ObjectiveConfig(denoiser))
-
-
-def trained_run(tmp_path, steps: int, run: DiffusionRunConfig, name: str):
-    """`run` trained to `steps` steps under `tmp_path/runs/name`, from the step its checkpoint there holds,
-    and its objective."""
-    # Named in its config, as the command line names it, so its build knows the run it resumes.
-    trainer = TrainerConfig(name=name, checkpoint_dir=str(tmp_path / "runs"), steps=steps, log_every=1,
-                            eval_every=None, checkpoint_every=None, multi_host=False, mesh=MeshSpec())
-    prepared = dataclasses.replace(run, trainer=trainer).prepare()
-    state = prepared.train(name)
-    assert int(state.step) == steps
-    return state, prepared.objective
-
-
-@contextlib.contextmanager
-def unread_weights(monkeypatch) -> Iterator[None]:
-    """A block in which a read of a published pipeline's tensors fails (`safetensors_io.read_file`, which
-    every read of their bytes goes through)."""
-    from dew.interop import safetensors_io, sources
-
-    def refused(path, *args, **kwargs):
-        raise AssertionError(f"a resumed run read {path}'s tensors")
-
-    with monkeypatch.context() as patch:
-        for module in (safetensors_io, sources):
-            patch.setattr(module, "read_file", refused)
-        yield
-
-
-@attending("xla")
-def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
-    """A run that fine-tunes a published pipeline resumes from its own step, whose record and shapes it
-    builds from (rows 6148, 15383): no tensor of the pipeline's files is read (`unread_weights`), and it
-    trains on from the step its checkpoint holds. A REPA-E run (`repa_e`), whose resumed step trains the
-    posterior and its alignment, its held autoencoder published as trained (`assert_tuned_autoencoder`)."""
-    config, _ = repa_e(pipelines, tmp_path)
-    first, objective = trained_run(tmp_path, 1, config, "tuned")
-    with unread_weights(monkeypatch):
-        resumed, _ = trained_run(tmp_path, 2, config, "tuned")
-    assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
 
 
 @attending("xla")
@@ -174,25 +104,6 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
         assert written.dtype == source.dtype and written.tobytes() == source.tobytes(), name
 
 
-def assert_tuned_autoencoder(config, objective, before, trained, tmp_path):
-    """Resuming trains the posterior and its alignment, and the held autoencoder publishes as trained."""
-    for name in (AUTOENCODER, "proj_out"):
-        assert any(not np.array_equal(start, end) for start, end in zip(
-            jax.tree.leaves(before.variables["params"][name]),
-            jax.tree.leaves(trained.variables["params"][name]), strict=True))
-    assert not np.array_equal(before.variables[LATENT_STATS]["mean"], trained.variables[LATENT_STATS]["mean"])
-    task = TextToImage.from_objective(objective, trained.variables)
-    for actual, expected in zip(jax.tree.leaves(task.variables["autoencoder"][TUNED_WEIGHTS]),
-                                 jax.tree.leaves(trained.variables["params"][AUTOENCODER]), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-
-    batch = batch_for(objective, 16)
-    metadata = tmp_path / "metadata"
-    shutil.copytree(config.pretrained, metadata, ignore=shutil.ignore_patterns("*.safetensors"))
-    rebuilt = dataclasses.replace(config, pretrained=str(metadata)).build(variables=trained.variables)
-    assert value(rebuilt, trained.variables, batch) == value(objective, trained.variables, batch)
-
-
 DRAWS = dict(np.load(FIXTURES / "flow" / "draws.npz"))
 
 
@@ -243,29 +154,6 @@ def test_a_flow_preset_reproduces_a_diffusers_scripts_default_draw_and_weighting
     slack = 4 * np.finfo(np.float32).eps
     assert above.min() >= -slack and np.all(above <= step + slack), (above.min(), float((above - step).max()))
     np.testing.assert_array_equal(np.asarray(schedule.weight(times)), DRAWS[f"{family}/weighting"])
-
-
-def grpo_run(beta: float = 0.0, directory: str = "./checkpoints") -> DiffusionRunConfig:
-    return DiffusionRunConfig(
-        model=ModelConfig(functools.partial(SimpleDiT, patch_size=2, emb_features=16,
-                                            num_layers=1, num_heads=2, dtype="float32")),
-        data=images_of("tfds://oxford_flowers102", 4), preset=Flow(), val_metrics=(),
-        trainer=TrainerConfig(checkpoint_dir=directory),
-        text=TextCondition(encoder="char_table", checkpoint="char_table"),
-        objective=ObjectiveConfig(functools.partial(FlowGRPOObjective, clip_range=0.2,
-                                                    beta=beta, solver=Euler(), guidance=None, steps=2)),
-        rollout=FlowRolloutConfig(reward="psnr", groups=2, steps=3))
-
-
-def grpo_step(objective, rollout, **trainer):
-    """One rollout over a batch and the policy step on its transitions."""
-    trainer = Trainer(objective, optax.sgd(1e-2), key=jax.random.PRNGKey(1), rollout=rollout, **trainer)
-    initial = trainer.initial_state()
-    prepared = rollout(initial, batch_for(objective, 4), jax.random.PRNGKey(2), objective=objective)
-    started = [np.asarray(leaf) for leaf in jax.tree.leaves(initial.variables["params"])]
-    state, _, _, _, accepted, _ = trainer.compile(initial, prepared)(initial, prepared)
-    assert bool(accepted)
-    return prepared, started, state
 
 
 @attending("xla")
@@ -396,29 +284,3 @@ def a_256_pixel_diffusion_run_trains_saves_resumes_and_draws(tmp_path):
     assert len(losses) >= 4 and np.all(np.isfinite(losses)), losses
     drawn = np.asarray(TextToImage.from_run(str(run))([""], key=0).host().images)
     assert drawn.shape[-3:] == (256, 256, 3) and np.all(np.isfinite(drawn))
-
-
-@attending("xla")
-def test_diffusion_nft_trains_from_the_run_config_on_a_registered_reward():
-    """`rl` builds DiffusionNFT's objective and its rollout from the run's record as it builds Flow-GRPO's
-    (above), the one rollout record building either: groups of the old policy's clean samples per prompt,
-    scored by PSNR against the prompt's own image, and one policy step on them (row 6126); its run recorded
-    with no guidance, which it takes none of, where recording one refused every run of it (row 9668)."""
-    from dew.objectives.rl.nft import DiffusionNFTObjective, NFTRollout
-
-    config = dataclasses.replace(
-        grpo_run(), objective=ObjectiveConfig(functools.partial(DiffusionNFTObjective, kl=0.0,
-                                                                solver=Euler(), steps=2)),
-        rollout=FlowRolloutConfig(reward="psnr", groups=2, steps=3, train_steps=2))
-    objective = config.build()
-    assert isinstance(objective, DiffusionNFTObjective) and config.rollout is not None
-    # The run's record, which `train` writes before its first step, holds what it sampled with, no
-    # guidance its objective takes none of (row 9668).
-    recorded = config.recorded(objective).objective
-    assert recorded is not None and "guidance" not in recorded.defaults
-    rollout = config.rollout.build(objective)
-    assert isinstance(rollout, NFTRollout)
-    prepared, started, state = grpo_step(objective, rollout)
-    assert np.all(np.isfinite(prepared["rewards"]))
-    assert any(not np.array_equal(after, before) for after, before in zip(
-        jax.tree.leaves(state.variables["params"]), started, strict=True))

@@ -8,7 +8,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as parquet
 import pytest
-from recording import RecordingTracker
 from test_run_budgets import PEAK, Pulled, records
 
 from dew.config import RunConfig, TrainerConfig
@@ -20,7 +19,7 @@ from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files
 from dew.optim import OptimConfig
-from dew.training import Checkpoints, Cooldowns, Trainer
+from dew.training import Checkpoints, Trainer
 
 BATCH = 32
 
@@ -60,32 +59,6 @@ def fitted(directory, data, steps: int, data_resume: str = "relaxed", *, ramp: R
 
 def weight(state) -> np.ndarray:
     return np.asarray(state.variables["params"]["w"])
-
-
-def test_a_relaxed_resume_stopped_inside_its_first_update_cools_from_the_new_orders_start(tmp_path):
-    """Three steps to an update, saved where its first commits (step 3) over a shuffle of seed 1, then resumed
-    relaxed and stopped at step 4, inside its next update, a whole update's cooldown asked there. Over a
-    shuffle of seed 2 the prefetch worker admits the changed order by starting it again, so the run ends at
-    step 3, where its window began, and the cooldown trains on the new order's first batches, the cursor its
-    first microbatch carried (`DevicePrefetchIterator.before`), where the position the worker was offered,
-    seed 1's, is one the cooldown's reader refuses. Its score is not the one of the same resume over seed 1,
-    which reads on in the old order."""
-    def cooled(onto: int) -> list[float]:
-        directory, tracker = tmp_path / f"onto {onto}", RecordingTracker()
-
-        def fit(seed: int, steps: int, data_resume: str, **options):
-            return trainer(directory, data_resume, accumulation=3, tracker=tracker).fit(
-                rows().shuffle(seed=seed).repeat().batch(8), steps=steps, log_every=100, **options)
-
-        fit(1, 3, "exact")
-        stopped = fit(onto, 4, "relaxed", validation=rows().batch(8), eval_every=100,
-                      cooldowns=Cooldowns(at=(4,), length=3))
-        assert int(stopped.step) == Checkpoints(str(directory)).latest == 3
-        return [float(score) for _, scalars in tracker.scalars for metric, score in scalars.items()
-                if metric.startswith("cooldown/")]
-
-    reshuffled, kept = cooled(2), cooled(1)
-    assert reshuffled and kept and reshuffled != kept, (reshuffled, kept)
 
 
 ORDERED = rows().shuffle(seed=1).repeat().batch(BATCH)

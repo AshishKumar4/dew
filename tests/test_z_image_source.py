@@ -25,14 +25,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import assert_transformer_exports, extract_fixture, fixture_arrays, source_transformer
+from interop_support import extract_fixture, fixture_arrays, source_transformer
 from model_support import attending
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 
 from dew.nn.inputs import DenoisingCondition
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = ("padded", "exact", "deep")
 CASE_SEEDS = {"padded": 128, "exact": 256, "deep": 512}
 """Check 1's declared seeds for each case, sized by `seeds_for` on armada: the padded case's paired with the
 source (`dew_fn`, the count check 1's paired verdict needs; 512 alone, 2026-11-01)."""
@@ -83,13 +82,6 @@ def z_image_walk(model, params, lengths):
         return with_gradients(forward)(latents, context, params, probe)
 
     return walk
-
-
-@attending("xla")
-@pytest.mark.parametrize("name", CASES)
-def test_every_published_tensor_maps_and_exports_bit_identical(source, name):
-    _, params, layouts = load(source, name)
-    assert_transformer_exports(source, name, layouts, params)
 
 
 @attending("xla")

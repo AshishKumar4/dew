@@ -36,5 +36,3 @@ def test_an_entry_merged_under_a_released_header_changes_its_notes():
     merged = CHANGELOG.replace("- shipped in 0.2.0", "- a late entry\n- shipped in 0.2.0")
     assert released.findings(merged, releases(CHANGELOG)) == [
         released.Finding(released.Fault.CHANGED, "0.2.0")]
-
-

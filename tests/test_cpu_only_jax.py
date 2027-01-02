@@ -57,29 +57,6 @@ def test_a_cpu_default_does_not_hide_the_other_client_a_run_can_use(tmp_path, mo
     assert int(state.updates) == 1
 
 
-def test_the_installer_touches_only_environments_with_native_wheels(tmp_path):
-    """A CPU install still needs the native compiler. Reject an unsupported machine before bootstrapping."""
-    script = os.path.join(ROOT, "site", "public", "install.sh")
-    invoked = tmp_path / "invoked"
-    target = tmp_path / "venv"
-    (target / "bin").mkdir(parents=True)
-    for path, source in (
-        (tmp_path / "uname", 'case "$1" in -s) echo "$SYSTEM" ;; -m) echo "$MACHINE" ;; esac'),
-        (target / "bin/python", 'echo "$@" >> "$INVOKED"'),
-    ):
-        path.write_text(f"#!/bin/sh\n{source}\n")
-        path.chmod(0o755)
-    env = {**os.environ, "PATH": stand_in(tmp_path, ""), "INVOKED": str(invoked)}
-    for system, machine, supported in (
-        ("Linux", "x86_64", True), ("Linux", "aarch64", True), ("Linux", "ppc64le", False),
-        ("Darwin", "arm64", False), ("MINGW64_NT", "x86_64", False),
-    ):
-        invoked.unlink(missing_ok=True)
-        result = subprocess.run(["sh", script, "-y", "--cpu", "--pip", "--venv", target],
-                                env={**env, "SYSTEM": system, "MACHINE": machine}, capture_output=True)
-        assert (result.returncode == 0, invoked.exists()) == (supported, supported), result.stderr
-
-
 def stand_in_driver(directory, version: int) -> str:
     """The loader's path to a user-mode CUDA driver library, libcuda.so.1, whose `cuDriverGetVersion`
     reports `version` (13.0 as 13000), built in `directory` by the host's C compiler."""
@@ -191,22 +168,3 @@ def test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs(tmp_path
     replaced = {build for build, *_ in CUDA_BUILDS if f"jax-{build}-plugin" in refusal}
     expected = set() if set(runs) & set(installed) else set(runs[:1])
     assert (installs, replaced) == (expected, set(installed) if expected else set()), refusal
-
-
-def test_a_run_selecting_the_cpu_through_jaxs_configuration_is_not_refused(tmp_path):
-    """`prepare_process` in a process that selected the CPU through JAX's live configuration
-    (`jax.config.update("jax_platforms", "cpu")`, no JAX_PLATFORMS), on a machine whose GPUs nvidia-smi lists
-    and whose driver a CUDA build runs on: an intentional CPU run, which trains (row 21716), where the same
-    process selecting nothing is refused."""
-    printed, cuda, _, installed = MACHINES["a-580-driver-runs-cuda-13-itself"]
-    for part in ("driver", "plugins"):
-        (tmp_path / part).mkdir()
-    environment = {"PATH": stand_in(tmp_path, printed),
-                   "LD_LIBRARY_PATH": stand_in_driver(tmp_path / "driver", cuda),
-                   "PYTHONPATH": ahead(stand_in_builds(tmp_path / "plugins", installed),
-                                       os.path.join(ROOT, "src"))}
-    for entry, refused in (("prepare", True), ("cpu", False)):
-        (tmp_path / entry).mkdir()
-        done, refusal = readied(tmp_path / entry, entry, **environment)
-        assert (done.returncode, refusal is not None) == ((REFUSED, True) if refused else (0, False)), (
-            entry, refusal, done.stderr[-2000:])

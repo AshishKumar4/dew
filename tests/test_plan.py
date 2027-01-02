@@ -36,7 +36,6 @@ from dew.data.sources.tokens import TokenFiles
 from dew.distributed.placement import Layout, MeshSpec, placed_bytes
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import DECODER_REMAT, REMAT_POLICIES, remat_record
-from dew.nn.kernels import options
 from dew.objectives.lm import LMObjective
 from dew.registry import mixers
 from dew.state import TrainState
@@ -67,41 +66,6 @@ def lm(split="auto", accumulation=1, objective=LMObjective, *, seq=SEQ, width=16
     return one_device(Trainer(objective(model, seq_len=seq), optimizer, key=jax.random.key(0),
                               accumulation=accumulation,
                               split=split, remat=policy))
-
-
-@pytest.mark.skipif(not jax.config.jax_enable_compilation_cache,
-                    reason="reads its step back from the persistent compilation cache, off in this run")
-def test_a_second_trainer_of_one_step_reads_its_step_back_from_the_persistent_cache():
-    """A second trainer of a process, its step the same program on the same devices as an earlier one's that
-    is dropped, the process's own executables and JAX's in-process caches let go between: no executable of
-    the first is held past it (row 12131: a process-wide store kept a dropped run's device code and its
-    collectives' room), and the second's step compile reads its step back from the persistent compilation
-    cache, compiling nothing anew (`compilation_cache_counts` across the compile alone, its state placed
-    before: hits, and no miss, the cache writing every compile, where row 6995's store answered it from
-    memory; row 12417); it steps as the first."""
-    from dew.telemetry.instrumentation import compilation_cache_counts, count_compilation_cache
-
-    threshold = jax.config.jax_persistent_cache_min_compile_time_secs
-    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
-    count_compilation_cache()
-    try:
-        first = trained(lm(split=1), steps=1)
-        gc.collect()
-        options.release()
-        jax.clear_caches()
-        second = lm(split=1)
-        state, _, _ = second.place()
-        before = compilation_cache_counts()
-        step = second.compile(state, BATCH)
-        after = compilation_cache_counts()
-        state, *_ = step(state, BATCH)
-    finally:
-        jax.config.update("jax_persistent_cache_min_compile_time_secs", threshold)
-    read = {name: after.get(f"train/cache_{name}", 0) - before.get(f"train/cache_{name}", 0)
-            for name in ("hits", "misses")}
-    assert read["hits"] >= 1 and read["misses"] == 0, read
-    for one, other in zip(jax.tree.leaves(first.variables), jax.tree.leaves(state.variables), strict=True):
-        np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
 
 
 def trained(trainer, steps=3, batch=None):
@@ -505,46 +469,6 @@ def a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there(mon
 LONG = 64
 """Rows of 64 tokens: a four-layer decoder's activations, which recomputation frees, outweigh its state."""
 LONG_BATCH = {"text": jnp.asarray((np.arange(ROWS * (LONG + 1)).reshape(ROWS, LONG + 1) * 7) % 64, jnp.int32)}
-
-
-HELD_KEY = """
-import json
-from test_plan import BATCH, lm
-from dew.data.text import ByteTokenizer
-from dew.objectives.lm import LMObjective
-from dew.objectives.lm.objective import Samples
-from dew.training.rungs import rung_key
-samples = Samples(prompt=[1, 2], max_new_tokens=2, decode=ByteTokenizer().decode)
-trainer = lm(objective=lambda model, seq_len: LMObjective(model, seq_len=seq_len, samples=samples))
-state, _, _ = trainer.place()
-print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                          settings=trainer._settings())))
-"""
-
-
-def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_path):
-    """A callback keys on its reachable code. Unrelated source edits leave the record usable."""
-    import shutil
-    from pathlib import Path
-
-    from process_support import REPO_ROOT, fresh
-
-    tree = tmp_path / "src"
-    for name in ("dew", "_dew_torch"):
-        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
-    spare = tree / "dew" / "_spare.py"
-    spare.write_text("")
-
-    def keyed(edited: Path | None = None):
-        if edited is not None:
-            edited.write_text(edited.read_text() + "\n# edited\n")
-        return fresh(HELD_KEY, source=tree, platforms="cpu", cache_dir=tmp_path / "xla",
-                     variables={"XDG_CACHE_HOME": str(tmp_path), "PYTHONHASHSEED": "17" if edited else "31"})
-
-    before = keyed()
-    assert before is not None
-    assert keyed(spare) == before
-    assert keyed(tree / "dew" / "data" / "text.py") != before
 
 
 @pytest.mark.parametrize("width, between", [

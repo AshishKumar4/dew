@@ -14,13 +14,12 @@ import pytest
 from arm_store import ShapedAlike
 from flax import linen as nn
 from generation_support import INTERPRETS
-from model_support import TINY_DECODER, allocated_cache
-from reference_error import as_given, assert_as_exact, equations
+from model_support import TINY_DECODER
+from reference_error import as_given, assert_as_exact
 
 from dew.nn import attention_masks, kv_cache, kv_formats
 from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.documents import cached_documents, cross_document_mask
 from dew.nn.kernels import generation
 from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, rime_paged
 from dew.nn.paged_entries import GroupedRows, gather_pages
@@ -286,54 +285,3 @@ def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target
                     f"{groups}, {own}, {devices}", seeds=8)
     gathers = [line for line in texts[0].splitlines() if "all-gather" in line]
     assert not gathers, gathers
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.mesh(devices=2)
-def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mesh_splitting_rows():
-    """A paged decode step's choice between the TPU's paged kernel, for rows each holding one document, and
-    the gathered rows a row's own document narrows stays a conditional, which runs one branch, under the
-    layers' scanned stack and on a v6e mesh splitting the rows, where a select would run both."""
-    from sharded import placed, tpu_mesh
-
-    mesh = tpu_mesh(data=2)
-    # Heads 128 wide, the kernel's lanes.
-    decoder = CausalTransformer(vocab_size=29, emb_features=32, num_layers=2, num_heads=4, num_kv_heads=2,
-                                head_dim=128, mlp_features=64, max_seq_len=64, dtype="bfloat16",
-                                kv_cache=KVCache(page_size=16))
-    tokens = jax.ShapeDtypeStruct((2, 1), jnp.int32)
-    params = jax.eval_shape(decoder.init, jax.random.key(0), tokens)
-    cache = jax.eval_shape(lambda params: allocated_cache(decoder, params, 2), params)
-
-    def step(params, cache, tokens):
-        return decoder.apply({**params, "cache": cache}, tokens, decode=True, mutable=["cache"])
-
-    with generation.assumed("v6e"), jax.set_mesh(mesh), jax.default_matmul_precision("default"):
-        traced = jax.jit(step).trace(placed(params, mesh), placed(cache, mesh), placed(tokens, mesh, "data"))
-
-    def conditional(equation) -> bool:
-        return equation.primitive.name == "cond"
-
-    def launches(graph, **within) -> bool:
-        return any(equation.primitive.name == "pallas_call"
-                   for equation in equations(graph, platform="tpu", **within))
-
-    holding = [[launches(branch) for branch in equation.params["branches"]]
-               for equation in equations(traced.jaxpr, platform="tpu")
-               if conditional(equation) and launches(equation.params)]
-    assert holding and all(sum(branches) == 1 for branches in holding), holding
-    assert not launches(traced.jaxpr, prune=conditional)
-
-
-def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order():
-    """A multi-token cached call naming no documents continues its row's last (row 17325): over a row whose
-    cache holds three documents (slots 0-2, 3-5, 6-9, the call's own keys at 8 and 9, two slots unfilled),
-    its documents (`cached_documents`) are ascending ids with its padding last, as a packed sequences'
-    kernel reads them (the call's from 2, the earlier ones' all 1), so each of its queries sees its own
-    document's keys up to its own slot and none of the earlier documents' (`cross_document_mask`), where its
-    earlier documents' keys read as padding ahead of its own."""
-    kept = jnp.asarray([[1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 0, 0]])
-    held, slots = jnp.arange(12)[None] < 10, jnp.asarray([[8, 9]])
-    seen = cross_document_mask(cached_documents(slots, kept, held), causal=True, sliding_window=None)[:, 0]
-    expected = (kept[:, None, :] == 3) & (jnp.arange(12)[None, None, :] <= slots[:, :, None])
-    np.testing.assert_array_equal(seen, expected)

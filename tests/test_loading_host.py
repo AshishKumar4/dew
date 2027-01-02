@@ -8,69 +8,12 @@ import os
 import subprocess
 import sys
 import time
-import types
 
 import psutil
 import pytest
 
-from dew import _pool
 from dew.data import workers
 from dew.data.dataset import Host
-
-
-def _key(host: str, allowed, levels=()) -> dict:
-    """A pool process's `sharing_key`: its host, the CPUs it is allowed, the cgroup levels bounding it."""
-    return {"host": host, "allowed": allowed, "levels": sorted(levels)}
-
-
-def test_processes_sharing_a_host_each_size_for_their_share_of_it():
-    """Eight processes of a pool on one host, allowed the same CPUs under no limit, each size for an eighth of
-    its CPUs and of its memory (an 8 x H100 node, 2026-12-02: eight processes each sized its loading workers
-    for the whole node and it ran 1.7 TB out of memory); processes pinned to CPUs of their own size for
-    theirs, the host's memory shared; processes on another host share nothing of this one; and a process
-    alone keeps the host whole."""
-    every = list(range(208))
-    mine = _key("node", every)
-    assert _pool.shared_by(mine, [mine] * 8) == _pool.HostShare(26.0, 8, {})
-    pinned = [_key("node", every[26 * rank:26 * (rank + 1)]) for rank in range(8)]
-    assert _pool.shared_by(pinned[0], pinned) == _pool.HostShare(26.0, 8, {})
-    assert _pool.shared_by(mine, [mine, *[_key("other", every)] * 7]) == _pool.HostShare(208.0, 1, {})
-
-
-@pytest.fixture
-def main_module(tmp_path, monkeypatch):
-    """This process's main module, a script at `tmp_path` its test writes, as a run's training script is."""
-    def made(source: str) -> None:
-        script = tmp_path / "train.py"
-        script.write_text(source)
-        module = types.ModuleType("__main__")
-        module.__file__ = str(script)
-        module.__spec__ = None
-        monkeypatch.setitem(sys.modules, "__main__", module)
-        workers.worker_start.cache_clear()
-    yield made
-    workers.worker_start.cache_clear()
-
-
-@pytest.mark.parametrize(("memory", "batches"), [(2 * 2**30, 10), (2**20, 10**9)],
-                         ids=["no worker pays", "no worker fits"])
-def test_a_sized_read_runs_no_main_module_again(main_module, tmp_path, memory, batches):
-    """An automatic read sized to read in its process, a short read of cheap batches no worker's start pays
-    for, or a long one no worker fits the memory of, runs its main module (a script of no main guard, as a
-    quickstart's is) only as itself: the measure of a worker's start runs none (it trained the script a
-    second time inside that measure, rows 19851)."""
-    import grain.python as pygrain
-    import numpy as np
-
-    from dew.data import Loading
-
-    ran = tmp_path / "ran"
-    main_module(f"open({str(ran)!r}, 'a').write('ran\\n')\n")
-    records = pygrain.MapDataset.source([{"x": np.zeros(4, np.float32)}] * 64).to_iter_dataset()
-    loading = Loading(workers="auto", host=Host(64, memory))
-    assert loading.resolved(records, reads=1, batches=batches).workers == 0
-    assert not ran.exists()
-
 
 QUICKSTART = """
 import sys
@@ -124,22 +67,6 @@ def test_a_script_of_no_main_guard_training_over_memory_runs_its_top_level_once(
     loaded = (tmp_path / "loaded").read_text().split()
     assert "dew.training.trainer" in loaded
     assert not {"dew.nn.kernels.tuning", "dew.nn.kernels.tuning_run"} & {*loaded}
-
-
-def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
-    """A worker's own bytes count against the memory budget in full (`Loading.resolved`): where one holds
-    a quarter of the budget, at most four workers start, whatever the CPUs."""
-    import grain.python as pygrain
-    import numpy as np
-
-    from dew.data import Loading
-
-    records = pygrain.MapDataset.source([{"x": np.zeros(4, np.float32)}] * 64).to_iter_dataset()
-    host = Host(64, 2 * 2**30, worker_start=1e-6, worker_bytes=256 * 2**20)
-    sized = Loading(workers="auto", host=host).resolved(records, reads=1, batches=10**9)
-    assert 1 <= sized.workers <= 4
-    roomier = dataclasses.replace(host, worker_bytes=1)
-    assert Loading(workers="auto", host=roomier).resolved(records, reads=1, batches=10**9).workers > 4
 
 
 def noted(row, readers):

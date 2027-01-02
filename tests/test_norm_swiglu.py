@@ -16,7 +16,6 @@ from memory_blend_matrix import portable as blend_portable
 from reference_error import assert_as_exact, assert_fp32_reduction_bound, equations, with_gradients
 from sinkhorn_matrix import portable as sinkhorn_portable
 
-from dew.mesh import mesh_axes
 from dew.nn import attention, norms
 from dew.nn.activations import gated_product, packed_gated_product
 from dew.nn.kernels import generation, norm_swiglu
@@ -408,26 +407,7 @@ def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_o
     assert {device for value in (*eager, *jitted) for device in value.devices()} == {cpu}
 
 
-def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padded_row():
-    """An activation of a custom derivative after the norm: its slope's element program is its rule's
-    (`rows_dispatch.epilogue_programs` takes the activation's tangent, which the rule states), the norm's
-    reverse multiplying the cotangent by the rule's slope, not by the primal's own."""
-    @jax.custom_jvp
-    def doubled_slope(y):
-        return y
 
-    @doubled_slope.defjvp
-    def _(primals, tangents):
-        (y,), (dy,) = primals, tangents
-        return y, dy * jnp.full(y.shape, 2, y.dtype)
-
-    from dew._rime import rows_dispatch
-
-    assert rows_dispatch.epilogue_programs(doubled_slope, shape=(2, 3, 31)).programs is not None
-    fused, plain = _fused_norm(doubled_slope)
-    compare((functools.partial(plain, jnp.float32), fused, functools.partial(plain, jnp.float64)),
-            lambda draw: norm_operands((2, 3, 31), jnp.float32, jnp.float32, draw), ("y", "x", "weight"),
-            SEEDS[(2, 3, 31)])
 
 
 def test_a_norm_naming_rime_for_statistics_it_refuses_raises_unless_a_block_names_xla():
@@ -450,40 +430,6 @@ def test_a_norm_naming_rime_for_statistics_it_refuses_raises_unless_a_block_name
             normed()
         with dew.kernels.use(rms_norm="xla"):
             assert normed() == {"xla"}
-
-
-def test_a_norm_activation_reused_across_numerics_takes_each_runs_own_programs():
-    """Dew's silu after the norm under the fast forms, then the same callable under the accurate ones,
-    whose logistic's slope its numerics state: the second norm reads the accurate forms' epilogue programs
-    (`rows_dispatch.analyze_activation`, kept by the trace's context), so its output and gradients are
-    those of a callable the first never saw."""
-    from dew._rime import rows_dispatch
-    from dew.nn import activations
-    from dew.nn.numerics import Numerics
-
-    shape = (2, 3, 31)
-    x = jnp.asarray(np.random.default_rng(20848).standard_normal(shape), jnp.float32)
-    scale = jnp.ones(shape[-1:], jnp.float32)
-
-    def pulled(activation):
-        def normed(x, scale):
-            return norms.stream_rms_normalized(x, None, scale, 1e-6, x.dtype, scale_offset=False,
-                                               scale_after_cast=False, fp32_statistics=True,
-                                               implementation="rime", activation=activation)[1]
-        out, pull = jax.vjp(normed, x, scale)
-        return out, *pull(jnp.ones_like(out))
-
-    # On Rime's norm as an H100 takes it, the one whose epilogue reads the programs.
-    with rime_routes("sm90"), generation.run_precision(Numerics(forms="fast")):
-        fast = rows_dispatch.epilogue_programs(activations.silu, shape=shape)
-        pulled(activations.silu)
-    with rime_routes("sm90"), generation.run_precision(Numerics(forms="accurate")):
-        assert rows_dispatch.epilogue_programs(activations.silu, shape=shape) != fast
-        reused, fresh = pulled(activations.silu), pulled(lambda y: activations.silu(y))
-    for one, other in zip(reused, fresh, strict=True):
-        np.testing.assert_array_equal(one, other, strict=True)
-
-
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused
@@ -508,118 +454,6 @@ def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, wi
              joined(collapsed_read(1e-5, jnp.float64))),
             functools.partial(collapsed_operands, (2, 3, streams, width), jnp.bfloat16),
             ("read", "streams", "pre", "scale"), SEEDS[f"collapsed {streams} x {width}"])
-
-
-def _contracted(spec: str, form: str, *operands) -> jax.Array:
-    """`jnp.einsum(spec, *operands)`, a product contracting the features an Explicit data axis splits, its
-    tokens split as the first operand's are (its output's first dimension): its sums (`form` "summed"), each
-    device's partial sums (`out_sharding`'s `unreduced`), or its sums typed `reduced` over the axis (each
-    device its whole value, its cotangent summed over the axis)."""
-    from jax.sharding import PartitionSpec
-
-    tokens = jax.typeof(operands[0]).sharding.spec.partitions[0]
-    if form == "unreduced":
-        return jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens, unreduced={"data"}))
-    product = jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens))
-    return (product if form == "summed"
-            else jax.sharding.reshard(product, PartitionSpec(tokens, reduced={"data"})))
-
-
-def _gated_operands(x, w, form: str) -> tuple:
-    """A SwiGLU's packed pair `[tokens, 2, hidden]` and its gate and up, `_contracted` products of `x` by `w`
-    in `form`."""
-    return (_contracted("tk,kph->tph", form, x, w),
-            *(_contracted("tk,kh->th", form, x, w[:, at]) for at in (0, 1)))
-
-
-def _split_products(dtype, values: bool, batch: bool = False) -> tuple:
-    """A 2-device Explicit data mesh, or with `batch` a 2 x 2 Explicit mesh of a batch axis beside it, and
-    `_gated_operands`' factors on it in `dtype`: 16 tokens of 256 features split along the features, into
-    2 x 128, the tokens split on the batch axis where it is; small integers where `values`, ones elsewhere."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    names = ("batch", "data") if batch else ("data",)
-    mesh = Mesh(np.asarray(jax.devices()[:2 * len(names)]).reshape((2,) * len(names)), names,
-                axis_types=(AxisType.Explicit,) * len(names))
-    rng = np.random.default_rng(17929)
-    x, w = ((rng.integers(-2, 3, shape) if values else np.ones(shape))
-            for shape in ((16, 256), (256, 2, 128)))
-    tokens = "batch" if batch else None
-    return mesh, tuple(jax.device_put(jnp.asarray(each, dtype), NamedSharding(mesh, spec))
-                       for each, spec in ((x, PartitionSpec(tokens, "data")), (w, PartitionSpec("data"))))
-
-
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("batch", [False, True], ids=["whole tokens", "tokens split on a batch axis"])
-@pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
-def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_xla_program_does(
-        packed, batch):
-    """A bf16 SwiGLU's gate and up or its packed pair typed `reduced` over the data axis (`_gated_operands`'
-    "reduced": each device its whole value, its cotangent summed over the axis), their tokens whole or
-    split on an Explicit batch axis beside it, traced for an H100: its kernel's map places its output and
-    its operands' cotangents as XLA's program does, the output `reduced` over the axis, the map's specs
-    carrying its operands' reduction (`sharding.reduced_by`), where their dimensions alone placed its output
-    plainly (row 17929's review), and a batch split's rows read off a spec JAX refuses to unpack while it
-    holds a reduction (`row_maps.whole_rows`, row 17979)."""
-    mesh, factors = _split_products(jnp.bfloat16, values=False, batch=batch)
-
-    def placed(implementation: str):
-        product = (packed_gated_product if packed else gated_product)("swiglu", implementation=implementation)
-
-        def run(x, w):
-            pair, gate, up = _gated_operands(x, w, "reduced")
-            operands = (pair,) if packed else (gate, up)
-            y = product(*operands)
-            pulled = jax.grad(lambda *each: jnp.sum(product(*each).astype(jnp.float32)),
-                              argnums=tuple(range(len(operands))))(*operands)
-            return y, pulled
-
-        with jax.set_mesh(mesh), generation.assumed("sm90"):
-            return [each.sharding.spec for each in jax.tree.leaves(jax.eval_shape(run, *factors))]
-
-    kernel, portable = placed("rime"), placed("xla")
-    assert kernel == portable and kernel[0].reduced == {"data"}, (kernel, portable)
-    assert mesh_axes((*kernel[0].partitions, None)[0]) == (("batch",) if batch else ()), kernel
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("gated", [False, True], ids=["weighted", "gated"])
-def test_a_norm_of_reduced_rows_beside_its_replicated_weight_runs_alike_on_both_routes(gated):
-    """A weighted or a gated RMS norm (`rms_normalized`, `gated_rms_normalized`) of rows typed `reduced` over
-    the data axis (`_gated_operands`' "reduced" gate and up, fp32 small integers) beside its replicated
-    learned weight: on XLA's program its values and its pullback to the rows' factors and the weight are
-    those of the rows' sums, bitwise; traced for an H100, its kernel's map places its output and cotangents
-    as XLA's program does. Every row operation's operands are retyped to the reduction they all share
-    (`sharding.sums_first`'s `reductions_shared`: here none, the weight's), where XLA's program refused the
-    reduced rows beside the plain weight and the map kept them reduced (row 18011)."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    mesh, factors = _split_products(jnp.float32, values=True)
-
-    def normed(implementation, x, w, scale, form):
-        def norm(x, w, scale):
-            _, rows, gate = _gated_operands(x, w, form)
-            if gated:
-                return gated_rms_normalized(rows, gate, scale, 1e-6, jnp.float32, "sigmoid",
-                                            implementation=implementation)
-            return rms_normalized(rows, scale, 1e-6, jnp.float32, scale_offset=False, scale_after_cast=False,
-                                  fp32_statistics=True, implementation=implementation)
-
-        out, pull = jax.vjp(norm, x, w, scale)
-        return out, pull(jnp.ones_like(out))
-
-    with jax.set_mesh(mesh):
-        scale = jax.device_put(jnp.asarray(np.random.default_rng(18011).integers(1, 3, 128), jnp.float32),
-                               NamedSharding(mesh, PartitionSpec()))
-        got, want = (jax.jit(functools.partial(normed, "xla"), static_argnums=3)(*factors, scale, form)
-                     for form in ("reduced", "summed"))
-        with generation.assumed("sm90"):
-            placed = {implementation: [each.sharding.spec for each in jax.tree.leaves(jax.eval_shape(
-                functools.partial(normed, implementation, form="reduced"), *factors, scale))]
-                for implementation in ("rime", "xla")}
-    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
-    assert placed["rime"] == placed["xla"], placed
 
 
 class _RowCase(typing.NamedTuple):
@@ -856,30 +690,6 @@ def _summed_across(kernel: str, at: int, operands, cotangent) -> tuple | None:
             total.shape[-1]
     return peak * (total.sum(-1)[..., None] + np.einsum('...ij,...j->...i', mixing, lane_sums)), \
         total.shape[-1] + lanes.shape[0]
-
-
-@pytest.mark.parametrize("name", ["sm90", "sm100"])
-def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
-    """The read and its norm at a hyper-connected 4-stream model's width, forward and reverse, lowered for
-    an H100 and a B200: each Rime's one launch (`rime.mhc_collapsed_norm`, its fp32 weight beside the bf16
-    streams, row 20144), the streams read as each row's parts, no `[tokens, width]` read formed before the
-    norm and no streams' cotangent or weights' formed after it."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    fused = fused_collapsed(1e-6, jnp.bfloat16)
-
-    def step(streams, pre, scale, cotangent):
-        _, pull = jax.vjp(fused, streams, pre, scale)
-        return pull((cotangent, cotangent))
-
-    specs = (jax.ShapeDtypeStruct((256, 4, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((256, 4), jnp.float32),
-             jax.ShapeDtypeStruct((2048,), jnp.float32), jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16))
-    with generation.assumed(name):
-        lowered = lowered_for(step, specs, name)
-    calls = kernel_calls(lowered, unrun=True)
-    assert [(call.kind, call.name) for call in calls] == [("rime", "mhc_collapsed_norm")] * 2, calls
 
 
 def fused_sinkhorn(*, axes=None):

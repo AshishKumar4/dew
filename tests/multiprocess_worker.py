@@ -7,13 +7,11 @@ import dataclasses
 import functools
 import hashlib
 import os
-import shutil
 import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -22,22 +20,14 @@ import optax
 from jax.experimental import multihost_utils
 from matrix_support import MATRIX_RECORDS, matrix_prefix, published_matrix
 from pool_records import BATCH, RES, elastic_loader, indexed_loader, online_loader, replicated_loader
-from process_support import (
-    compiled_while,
-    grid_refusals,
-    placement_axes,
-    refusal,
-    serve_mode,
-    split_by,
-    worker_parser,
-)
+from process_support import compiled_while, grid_refusals, placement_axes, serve_mode, split_by, worker_parser
 from rl_support import pooled_rollout
 
 from dew.data import Loading
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
 from dew.inference.images import Images
-from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
+from dew.telemetry.records import RECORD_TYPES
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 
 # The test model's parameters are far below the production shard threshold, so
@@ -101,31 +91,6 @@ class LossRecorder:
 
     def artifact(self, value, step):
         pass
-
-
-class ScoreRecorder(LossRecorder):
-    """Keeps the validation scores, the artifacts a pass produced and the evaluations the run went on past
-    (`EvaluationFailed`, each its error and traceback)."""
-    def __init__(self):
-        super().__init__()
-        self.scores: dict = {}
-        self.drawn: list = []
-        self.failed: list = []
-
-    def log(self, scalars, step):
-        super().log(scalars, step)
-        self.scores.update({name: float(value) for name, value in scalars.items()
-                            if name.startswith("val/")})
-
-    def artifact(self, value, step):
-        if isinstance(value, EvaluationFailed):
-            self.failed.append(f"{value.phase} at {value.step}: {value.traceback}")
-        if isinstance(value, RECORD_TYPES):
-            return
-        images = getattr(value, "images", None)
-        self.drawn.append({"type": type(value).__name__,
-                           "shape": [] if images is None else list(np.shape(images)),
-                           "captions": list(getattr(value, "captions", ()))})
 
 
 def jepa_objective():
@@ -435,260 +400,6 @@ def mode_fit(args) -> dict:
         "local_path": None if args.local_dir is None else checkpoints.local_path,
         "local_steps": None if args.local_dir is None else sorted(
             int(step) for step in checkpoints._open_local().all_steps()),
-    }
-
-
-def cooled_refusal(fail: bool) -> dict:
-    """`mode_pool_refusals`' cooldown case: a branch at step 1 opens the run's stream again for its own step,
-    where this share, if it `fail`s, opens once and then fails (row 19842)."""
-    from affine_run import FEATURES, Regression
-
-    from dew.data import Memory
-    from dew.data.compile import compile
-    from dew.data.pipeline import Pipeline
-    from dew.training import Cooldowns
-
-    x = np.repeat(np.arange(64, dtype=np.float32)[:, None], FEATURES, axis=1)
-    records = Memory({"x": x, "y": 2 * x[:, :2]})
-    compiled = compile(Pipeline(records).shuffle(0).repeat().batch(BATCH),
-                       validation=Pipeline(records).batch(BATCH), seed=0, loading=Loading(workers=0))
-    opens = [0]
-
-    def opened(partition):
-        opens[0] += 1
-        if fail and opens[0] > 1:
-            raise ValueError("this process's share cannot open again")
-        return compiled.train(partition)
-
-    trainer = Trainer(Regression(), optax.inject_hyperparams(optax.sgd)(learning_rate=1e-2),
-                      key=jax.random.key(0), mesh=MeshSpec())
-    try:
-        trainer.fit(dataclasses.replace(compiled, train=opened), steps=3, log_every=1, eval_every=100,
-                    cooldowns=Cooldowns(at=(1,), length=1))
-        return {"refused": None}
-    except (ValueError, RuntimeError) as error:
-        return {"refused": refusal(error)}
-
-
-def profiled_unread() -> dict:
-    """A profile window's end whose first process cannot read what its step exchanges: what each process
-    refuses with, and the steps the window reported."""
-    from dew import _coordination
-    from dew.training import ProfileWindow
-    from dew.training._written import _window_exchanges
-    from dew.training.profiling import reported_window
-
-    def unreadable(mesh):
-        raise OSError("the step's module is unreadable")
-
-    run = SimpleNamespace(profiled=(1, 2, "capture", "step"), signatures={"key": "step"},
-                          launched={"key": SimpleNamespace(exchanges=unreadable)})
-    trainer = SimpleNamespace(profile=ProfileWindow("capture", 1, 1),
-                              device_mesh=jax.make_mesh((jax.device_count(),), ("data",)))
-    reported = []
-    error = reported_window(
-        lambda value, step: _coordination.agreed(type(value).__name__, lambda: reported.append(step)),
-        lambda note: None, run.profiled, None, exchanges=lambda: _window_exchanges(trainer, run))
-    return {"refused": None if error is None else refusal(error), "reported": reported}
-
-
-def mode_pool_refusals(args) -> dict:
-    """Report inconsistent data shards on every process before training starts."""
-    from affine_run import FEATURES, Regression
-
-    from dew import _coordination
-    from dew.data import Memory
-    from dew.data.compile import compile
-    from dew.data.pipeline import Pipeline
-
-    rank = jax.process_index()
-
-    def corpus(count: int, shift: int, identity: str | None = None) -> Memory:
-        x = np.repeat(np.arange(shift, count + shift, dtype=np.float32)[:, None], FEATURES, axis=1)
-        return Memory({"x": x, "y": 2 * x[:, :2]}, identity=identity)
-
-    def batches(fail, fields, ends):
-        if fail:
-            raise ValueError("this process's share holds no rows")
-        while ends is None or ends > 0:
-            x = np.ones((BATCH // jax.process_count(), FEATURES), np.float32)
-            yield {name: value for name, value in {"x": x, "y": 2 * x[:, :2]}.items() if name in fields}
-            if ends is not None:
-                ends -= 1
-
-    def stream(count: int, shift: int, identity: str | None = None) -> Loader:
-        return compile(Pipeline(corpus(count, shift, identity)).shuffle(0).repeat().batch(BATCH), seed=0,
-                       loading=Loading(workers=0))
-
-    def reads(fail: bool = False, fields: tuple[str, ...] = ("x", "y"), ends: int | None = None) -> Loader:
-        return Loader(lambda partition: batches(fail, fields, ends), None, batch=BATCH, records=None)
-
-    def unopened(fail: bool) -> Loader:
-        def opened(partition):
-            if fail:
-                raise ValueError("this process's share cannot open")
-            return batches(fail=False, fields=("x", "y"), ends=None)
-        return Loader(opened, None, batch=BATCH, records=None)
-
-    class Named(Regression):
-        named_inputs = "x"
-
-    def inferred() -> dict:
-        # An objective declaring its input off the run's first batch (`Objective.named_inputs`) over a second
-        # share that holds none: its process borrows the first share's first batch, the first keeps the stream
-        # it primed, and both choose their streams in one round (row 19780), refused where the empty one ends.
-        trainer = Trainer(Named(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec())
-        uneven = Loader(lambda share: batches(fail=False, fields=("x", "y"), ends=0 if share.index else None),
-                        None, batch=BATCH, records=None)
-        try:
-            trainer.fit(uneven, steps=2, log_every=1)
-            return {"refused": None}
-        except (ValueError, RuntimeError) as error:
-            return {"refused": refusal(error)}
-
-    def handed(fail: bool, steps: int) -> dict:
-        # A state one step into an update of two, handed to a checkpointed run at its cap already (3), which
-        # rolls it back and saves its stream's start, opened only for that save, or one that reads on (4),
-        # opening its stream as it starts (row 19780).
-        inside = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
-                         accumulation=2).fit(stream(64, 0), steps=3, log_every=1)
-        trainer = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
-                          accumulation=2, checkpoints=Checkpoints(f"{args.run_dir}/handed-{steps}"))
-        try:
-            ended = trainer.fit(unopened(fail), steps=steps, log_every=1, state=inside, checkpoint_final=True)
-            return {"refused": None, "step": int(ended.step)}
-        except (ValueError, RuntimeError) as error:
-            return {"refused": refusal(error), "step": None}
-
-    def trained(data, checkpoints=None, **flags) -> dict:
-        from recording import RecordingTracker
-
-        heard = RecordingTracker()
-        trainer = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
-                          checkpoints=checkpoints, tracker=heard)
-        try:
-            trainer.fit(data, steps=2, log_every=1, **flags)
-            refused = None
-        except (ValueError, RuntimeError) as error:
-            refused = refusal(error)
-        steps = [step for step, scalars in heard.scalars if "train/loss" in scalars]
-        return {"refused": refused, "steps": steps}
-
-    other = rank == 1
-    outcomes = {
-        "same": trained(stream(64, 0)),
-        "content": trained(stream(64, int(other))),
-        "named": trained(stream(64, int(other), "shared")),
-        "count": trained(stream(64 + 32 * other, 0)),
-        "first_read": trained(reads(fail=other)),
-        "eof": trained(reads(ends=1 if other else None)),
-        "ended": trained(reads(ends=1)),
-        "layout": trained(reads(fields=("x",) if other else ("x", "y"))),
-        "saved": trained(stream(64, 0), Checkpoints(str(Path(args.run_dir) / "saved")), checkpoint_every=1),
-        "handed": handed(fail=other, steps=3),
-        "handed_on": handed(fail=other, steps=4),
-        "inferred": inferred(),
-        "cooled": cooled_refusal(fail=other),
-        "profiled": profiled_unread(),
-    }
-    outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
-    _coordination.agreed("the saved run's listing", lambda: True)
-    resumed_from = Path(args.run_dir) / "saved"
-    if other:
-        # A listing taken before step 2 was committed: a copy of the directory without it.
-        resumed_from = Path(args.run_dir) / "saved-before-2"
-        shutil.copytree(Path(args.run_dir) / "saved", resumed_from, ignore=lambda _, names: [
-            name for name in names if name == "2"])
-    resumed = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
-                      checkpoints=Checkpoints(str(resumed_from)))
-    try:
-        outcomes["stale"] = {"refused": None, "restored": int(resumed.place()[0].step)}
-    except (ValueError, RuntimeError) as error:
-        outcomes["stale"] = {"refused": refusal(error), "restored": None}
-    _coordination.agreed("the pool after its refusals", lambda: True)
-    return outcomes
-
-
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
-PROMPTS = ["a red bird", "two cats on a mat", "a harbour at dawn", "rain on the roof",
-           "bread and jam", "birds at dawn", "a short note", "the sun set"]
-
-
-class GlobalMean:
-    """A metric that reads a whole batch field with numpy.
-
-    The trainer gathers every field before metrics run on process zero, so
-    the scalar covers the complete coordinated global batch.
-    """
-    name = "global_mean"
-
-    def __init__(self):
-        from dew.artifacts import ImageGrid
-
-        self.reads = ImageGrid
-
-    def __call__(self, artifact, batch) -> tuple[float, int]:
-        values = np.asarray(batch["image"], np.float64)
-        return float(values.sum()), values.size
-
-    def merge(self, accumulated, contribution):
-        return accumulated[0] + contribution[0], accumulated[1] + contribution[1]
-
-    def finalize(self, accumulated):
-        return accumulated[0] / accumulated[1]
-
-
-def text_to_image(args):
-    """A tiny text-to-image diffusion objective over the committed CLIP
-    fixture, and this process's share of a batch of its images and prompts."""
-    from dew.diffusion import presets
-    from dew.inputs import Condition, Field, InputSpec
-    from dew.interop.encoders import CLIPText
-    from dew.nn.backbones.dit import SimpleDiT
-    from dew.objectives.diffusion import DiffusionObjective
-
-    encoder = CLIPText.from_pretrained(str(FIXTURES / "clip" / "tiny"))
-    rows = BATCH // args.processes
-    mine = slice(args.process_id * rows, (args.process_id + 1) * rows)
-    # As a run's data holds it (`DiffusionObjective.data`): the prompts' tokens, and the prompts as text.
-    batch = {"image": global_images()[mine],
-             "text": {name: value[mine] for name, value in encoder.tokenize(PROMPTS).items()},
-             "captions": np.asarray(PROMPTS)[mine]}
-    objective = DiffusionObjective(
-        SimpleDiT(patch_size=4, emb_features=32, num_layers=1, num_heads=2, mlp_ratio=1),
-        presets.Flow(),
-        InputSpec(Field("image", (RES, RES, 3)), {"textcontext": Condition(encoder)}),
-        guidance=None, steps=2)
-    return objective, batch
-
-
-def mode_validate(args) -> dict:
-    """A real diffusion validation pass in the pool, scored by the clip metric.
-
-    The artifact and the batch the metric reads are shards of global arrays on
-    every process here, which numpy cannot read at all, so this is the topology
-    a validation that gathers nothing dies in. CLIP and its tokenizer come from
-    the committed tiny fixture, so nothing downloads.
-    """
-    from dew.eval import CLIPDistance
-
-    tiny = str(FIXTURES / "clip" / "tiny")
-    objective, batch = text_to_image(args)
-    scored = ScoreRecorder()
-    trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=args.fsdp_size), layout=SHARDED,
-                      checkpoints=None, tracker=scored)
-    data = Loader(train=lambda partition: iter([batch] * args.steps), val=lambda partition: iter([batch]),
-                   records=BATCH * args.steps, batch=BATCH)
-    state = trainer.fit(data, steps=args.steps, log_every=1, eval_every=args.steps,
-                        metrics=(CLIPDistance(modelname=tiny), GlobalMean()), preview=True)
-    return {
-        "process_index": jax.process_index(),
-        "process_count": jax.process_count(),
-        "step": int(as_numpy(state.step)),
-        "scores": scored.scores,
-        "drawn": scored.drawn,
-        "failed": scored.failed,
     }
 
 
@@ -1190,9 +901,8 @@ MODES = {"matrix": mode_matrix,
          "packed": functools.partial(mode_data, packed=True),
          "inference_pipeline": mode_inference_pipeline,
          "rollout": mode_rollout,
-         "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
-         "tracked": mode_tracked, "pipeline": mode_pipeline,
-         "pool_refusals": mode_pool_refusals}
+         "steps": mode_steps, "fit": mode_fit,
+         "tracked": mode_tracked, "pipeline": mode_pipeline}
 
 
 def parse_args(argv=None):

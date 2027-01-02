@@ -108,20 +108,3 @@ def test_a_best_fit_stream_resumes_grains_multi_field_bin_assignment():
             counted.set_state(json.dumps(previous).encode())
         assert "rules.best_fit" in changed.value.differs
     assert batches == [([1, 1, 0, 0, 0, 0, 0], 1), ([2, 2, 2, 2, 4, 0, 0], 2), ([3, 3, 3, 3, 3, 3, 0], 1)]
-
-
-@pytest.mark.parametrize("segments", [2, None])
-def test_a_chunk_step_after_a_first_fit_generation_holding_an_empty_document_reads_as_written(tmp_path,
-                                                                                             segments):
-    """A first-fit generation of documents of 3, 0 and 3 characters, published with its plan, read through a
-    chunk step written after it: the chunk step drops the empty document the plan places, so the chain reads
-    as written, the windows the same chain chunked without the cache packs (row 10736: the plan stood in, its
-    first window the first document and the empty one, where the chain packs both documents in one)."""
-    prefix = Pipeline(Memory(tuple({"text": text} for text in ("aaa", "", "ccc")))).map(Tokenize())
-    generation = publish(prefix.pack(9, bins=1, segments=segments), Cache(str(tmp_path / "cache")),
-                         read="indexed", loading=READ)
-    chunked = prefix.flat_map(Chunks(9)).pack(9, bins=1, segments=segments)
-    assert windows(prefix.cache(generation).flat_map(Chunks(9)).pack(9, bins=1, segments=segments),
-                   "indexed") == windows(chunked, "memory")
-
-

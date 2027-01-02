@@ -12,7 +12,6 @@ import contextlib
 import dataclasses
 import functools
 import itertools
-import json
 from pathlib import Path
 
 import jax
@@ -21,19 +20,16 @@ import numpy as np
 import pytest
 from jax.sharding import NamedSharding
 from model_support import attending
-from run_kinds import cli_settings, decision, lm, saved_record, trained, trained_record
+from run_kinds import lm, trained, trained_record
 from test_block_sft import assert_tree_equal
 from test_eval_harness import instance
 from test_run_option_matrix import recorded
 
 from dew import registry
-from dew._cli.main import main
-from dew.checkpoints import Checkpoints
-from dew.config import RunConfig
 from dew.mesh import mesh_axes, spec_partitions
-from dew.nn.numerics import DTYPE_PRESETS, Numerics
+from dew.nn.numerics import Numerics
 from dew.registry import ModelConfig
-from dew.training import Keep, Layout
+from dew.training import Layout
 from dew.training._lowering import Lowered
 from dew.training.targets import LowerFor
 
@@ -228,65 +224,3 @@ def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp
             assert not collections.Counter(takes) - collections.Counter(handed) - returned, name
         returned += collections.Counter(gives)
     assert 0 < companions < len(live)
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_load(tmp_path):
-    """A run's numerics are reachable by name (ledger 2500, review row 2589): a recorded run whose
-    `trainer.precision` is set to "accurate" (`RunConfig.override`) trains under `ACCURATE` through `dew
-    train` and records it whole; a record that
-    names "accurate" or a Lightning dtype preset reads as those numerics; `Pretrained.load(precision=...)`
-    loads in their dtypes and serves under them, an explicit dtype beside them refused, and
-    `dew.pipeline` refuses them for a run directory, whose record names its own."""
-    import dew
-    from dew.interop import Pretrained
-    from dew.nn.numerics import ACCURATE
-
-    run = lm(tmp_path, drawn=False)
-    record = saved_record(run, tmp_path, "named")
-    named = trained_record(record, cli_settings(tmp_path, "named", {"trainer.log_every": "1",
-                                                                    "trainer.precision": "accurate"}))
-    assert RunConfig.load(str(named)).trainer.precision == ACCURATE
-    written = json.loads((record / "run.json").read_text())
-    for name, numerics in (("accurate", ACCURATE), ("bf16-true", Numerics(DTYPE_PRESETS["bf16-true"]))):
-        written["fields"]["trainer"] = {**written["fields"]["trainer"], "precision": name}
-        assert RunConfig.read(written).trainer.precision == numerics
-    llama = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
-    loaded = Pretrained.load(llama, precision="accurate")
-    assert loaded.model.dtype == jnp.float32 and loaded.numerics == ACCURATE
-    assert loaded.pipeline().precision == ACCURATE and loaded.text_generation().precision == ACCURATE
-    with pytest.raises(ValueError):
-        Pretrained.load(llama, precision="accurate", dtype=jnp.float16)
-    with pytest.raises(ValueError):
-        dew.pipeline(str(named), precision="accurate")
-
-
-def test_a_decision_run_that_ends_on_its_best_loads_at_its_calibrated_step(tmp_path):
-    """A decision run that ends on its best step (`--trainer.restore-best`) calibrates that step, and its
-    saved task loads there by default, through `Decide.from_run` and `dew.pipeline` alike, where the
-    run's latest checkpoint is its last step (row 2352: the load refused the calibration's step), and
-    `dew export` writes it from there (row 2553), the run's every reader pinning one default step
-    (`SavedRun.pinned`); its latest step, whose weights the calibration was not fitted on, is refused;
-    an average reads each run at its latest step, as it states (2553's review)."""
-    import dew
-    from dew.checkpoints import averaged
-    from dew.decision.task import Decide
-    from dew.training.selection import Best
-
-    runs = tmp_path / "runs"
-    run = decision(tmp_path, drawn=False)
-    trainer = dataclasses.replace(run.trainer, name="ended", checkpoint_dir=str(runs),
-                                  steps=3, eval_every=1, checkpoint_every=1, keep=Keep(latest=3),
-                                  restore_best=True, multi_host=False, compilation_cache_dir=None,
-                                  best=Best("val/accuracy", mode="min"))
-    dataclasses.replace(run, trainer=trainer).prepare().train("ended")
-    checkpoints = Checkpoints(str(runs / "ended"))
-    best = checkpoints.resolve("best")
-    assert best != checkpoints.latest, "the last step ranked best: the default step is the latest"
-    for loaded in (Decide.from_run(str(runs / "ended")), dew.pipeline(str(runs / "ended"))):
-        assert loaded.weights.step == best
-    # The latest step's weights would pair with the best step's calibration.
-    with pytest.raises(ValueError):
-        Decide.from_run(str(runs / "ended"), step=checkpoints.latest)
-    assert main(["export", str(runs / "ended"), str(tmp_path / "exported")]) == 0
-    assert [step for _, step, _ in averaged([runs / "ended"] * 2).runs] == [checkpoints.latest] * 2

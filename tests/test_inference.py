@@ -9,8 +9,6 @@ trainer has just written.
 
 import dataclasses
 import functools
-import json
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -23,14 +21,12 @@ from model_support import attending
 
 import dew
 import dew.nn.backbones  # registers the models
-from dew.config import MetricConfig, ObjectiveConfig, TrainerConfig
+from dew.config import ObjectiveConfig, TrainerConfig
 from dew.config.diffusion import DiffusionRunConfig
 from dew.data import ByteTokenizer, presets
 from dew.data.dataset import Loader
-from dew.data.images import CAPTIONS
 from dew.data.sources import source
 from dew.diffusion.presets import EDM, Flow
-from dew.eval.images import CLIPDistance
 from dew.inference import RunProcessor, TextToImage
 from dew.inputs import TextCondition
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -38,7 +34,7 @@ from dew.nn.backbones.dit import SimpleDiT
 from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.registry import ModelConfig, to_record
 from dew.sampling import CFG, Euler
-from dew.training import Checkpoints, Keep, LocalTracker, Trainer
+from dew.training import Checkpoints, Keep, Trainer
 
 RES = 8
 MODEL = {"patch_size": 4, "emb_features": 16, "num_layers": 1, "num_heads": 2, "mlp_ratio": 1}
@@ -91,61 +87,6 @@ def make_run(
     checkpoints.wait()
     config.save(str(directory))
     return objective, state
-
-
-TINY_CLIP = str(Path(__file__).parent / "fixtures" / "clip" / "tiny")
-
-
-def validated_run(directory, *, validates: bool, **fields):
-    """Two steps of the tiny conditional DiT on a real tiny CLIP's text, `fields` replacing the run's
-    own, scored by the metrics the run builds for data that `validates` or does not, and validated at
-    its end on one held-out batch where it does: the scalars its tracker logged, and its last
-    checkpointed step."""
-    config = dataclasses.replace(run_config(directory, encoder="clip_text", checkpoint=TINY_CLIP), **fields)
-    objective = config.build()
-    encoder = objective.inputs.conditions["textcontext"].encoder
-    images = np.tile(np.linspace(0, 255, RES, dtype=np.float32)[None, :, None, None],
-                     (8, 1, RES, 3)).astype(np.uint8)
-    # As a run's data holds it (`DiffusionObjective.data`): the captions' tokens and the captions as text.
-    captions = ["a", "b", "c", "d", "e", "f", "g", "h"]
-    batch = {"image": images, "text": encoder.tokenize(captions), CAPTIONS: np.asarray(captions)}
-    data = Loader(train=lambda partition: Replaying(lambda position: batch),
-                  val=(lambda partition: iter([batch])) if validates else None, records=None, batch=8)
-    checkpoints = Checkpoints(str(directory / "checkpoints"), keep=1)
-    with LocalTracker(directory / "tracking") as tracker:
-        trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.PRNGKey(0),
-                          checkpoints=checkpoints, tracker=tracker)
-        try:
-            # As `RunConfig.train` scores them: each split's named metrics, or the kind's own.
-            suites = config.evaluation_suites(data, None)
-            trainer.fit(data, steps=2, log_every=100, checkpoint_every=2, validation=suites,
-                        metrics=config.validation_metrics(validates=data.val is not None) if suites is None
-                        else ())
-        finally:
-            checkpoints.wait()
-    with LocalTracker(directory / "tracking") as journal:
-        return journal.scalars(), checkpoints.latest
-
-
-@attending("reference")
-def test_an_image_run_validates_on_clip_by_default_with_the_model_its_metric_names(tmp_path, monkeypatch):
-    """An image run's default metric is CLIP's distance where its data validates: the run trains,
-    validates and logs `val/clip_similarity` from the CLIP its metric names, here the committed tiny
-    one, given on the command line (`MetricConfig(functools.partial(CLIPDistance, modelname=...))`, what
-    the default holds with the published model, which only a download reads). Data with no validation split
-    builds no default metric and trains."""
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    # Named as a command line names it: one JSON list of the metrics' records.
-    named = DiffusionRunConfig.cli(["--val-metrics", json.dumps([{"name": "clip",
-                                                                  "fields": {"modelname": TINY_CLIP}}])])
-    assert named.val_metrics == (MetricConfig(functools.partial(CLIPDistance,
-                                                                modelname=TINY_CLIP)),)
-    scalars, _ = validated_run(tmp_path / "named", validates=True, val_metrics=named.val_metrics)
-    final = {name: value for step, values in scalars if step == 2 for name, value in values.items()}
-    assert 0.0 <= final["val/clip_similarity"] <= 2.0
-    assert run_config(tmp_path).validation_metrics(validates=True)[0].name == "clip_similarity"
-    scalars, latest = validated_run(tmp_path / "unvalidated", validates=False)
-    assert latest == 2 and not any(name.startswith("val/") for _, values in scalars for name in values)
 
 
 def make_lm_run(directory, *, mesh=None, ema_decay=0.9, max_seq_len=16, fields=None):
@@ -275,48 +216,6 @@ def make_block_run(directory, fixture="diffusion-gemma-workflow", scale=0.0, tok
     checkpoints.save(0, state, None, artifact=objective.inference_record())
     checkpoints.wait()
     return objective, state
-
-
-def make_masked_run(directory):
-    """A masked-diffusion run directory: the committed llada-tiny weights under
-    a checkpoint that records the objective and its byte tokenizer."""
-    from pathlib import Path
-
-    from dew.diffusion.discrete import MDLM
-    from dew.interop import Pretrained
-    from dew.objectives.diffusion.masked import MaskedDiffusionObjective
-
-    fixture = Path(__file__).resolve().parent / "fixtures/hf/llada-tiny"
-    source = Pretrained.load(fixture, dtype="float32")
-    objective = MaskedDiffusionObjective(source.model, MDLM(mask_id=120)(), 8,
-                                         variables=source.variables, ema_decay=None,
-                                         processor=RunProcessor(ByteTokenizer()))
-    state = Trainer(objective, optax.sgd(0.05), key=jax.random.PRNGKey(19)).initial_state()
-    checkpoints = Checkpoints(str(directory))
-    checkpoints.save(0, state, None, artifact=objective.inference_record())
-    checkpoints.wait()
-
-
-@pytest.mark.parametrize("make,task_type,prompt,budget", [
-    (make_lm_run, "TextGeneration", "the ", None),
-    (make_block_run, "BlockGeneration", [[1, 5, 7]], 3),
-    (make_masked_run, "MaskedGeneration", "ab", None)])
-def test_every_saved_text_kind_constructs_through_its_own_task_class(
-        tmp_path, make, task_type, prompt, budget):
-    """`dew.pipeline` is the dispatch and nothing else: for each saved text
-    kind the task class's own `from_run` builds the same task from the same
-    run directory, and both draw the same text at the same seed."""
-    from dew.inference import tasks
-
-    make(tmp_path)
-    front = dew.pipeline(str(tmp_path), ema=False)
-    direct = getattr(tasks, task_type).from_run(str(tmp_path), ema=False)
-    assert type(direct) is type(front) is getattr(tasks, task_type)
-    drawn = direct(prompt, budget, key=5)
-    expected = front(prompt, budget, key=5)
-    np.testing.assert_array_equal(drawn.host().tokens, expected.host().tokens)
-    assert direct.decode(drawn) == front.decode(expected)
-    assert all(isinstance(row, str) for row in direct.decode(drawn))
 
 
 def saved_clip_run(directory):

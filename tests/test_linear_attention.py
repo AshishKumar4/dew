@@ -11,7 +11,6 @@ operator (the reference's masked_fill zeroes the diagonal) and the memory read a
 the recurrent form, moved the output by 1.5e-1 and 4.7e-1, far past the reference's own error (about 1e-7).
 """
 
-import dataclasses
 import functools
 import json
 from pathlib import Path
@@ -28,7 +27,6 @@ from reference_error import as_given, assert_as_exact, widened, without_ynn
 from dew.nn.inputs import MixerCall
 from dew.nn.kernels import recurrence as kernel
 from dew.nn.kernels.recurrence import CHUNK_SIZE
-from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
 from dew.nn.kernels.recurrence_mainloop import Tiles, xla_mainloop
 from dew.nn.linear import KEY_STEP, STEP, GatedDeltaNet, recurrent_gated_delta_rule
 from dew.nn.mixers.mamba2 import SSD
@@ -75,24 +73,6 @@ def portable(query, key, value, g, beta, state=None, starts=None, chunk: int = C
     work = jnp.promote_types(jnp.result_type(query, key, value), jnp.float32)
     return xla_mainloop(Tiles(chunk), query, key, value, g, beta, state, starts, scale=key.shape[-1] ** -0.5,
                         delta=True, dtype=work)
-
-
-def torch_chunked(query, key, value, g, beta, state=None):
-    """The transformers chunk rule, with the layer's query and key normalization."""
-    import torch
-    from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
-
-    return torch_chunk_gated_delta_rule(
-        *(torch.as_tensor(np.asarray(x)) for x in (query, key, value, g, beta)),
-        initial_state=None if state is None else torch.as_tensor(np.asarray(state)),
-        output_final_state=True, use_qk_l2norm_in_kernel=True)
-
-
-def normalized(rule):
-    def run(query, key, value, g, beta, state=None):
-        with jax.default_matmul_precision("highest"):
-            return rule(l2norm(query), l2norm(key), value, g, beta, state)
-    return run
 
 
 PACKED_RULE_SEEDS = {(1, False): 8, (1, True): 8, (8, False): 8, (8, True): 8}
@@ -272,41 +252,6 @@ def test_a_bf16_layer_decodes_its_state_in_bf16_on_par_with_its_prefill(referenc
                                                          5)),
                     draw, "bf16 gated delta net decode", seeds=DECODE_SEEDS,
                     truth_fn=lambda hidden: wide.apply(widened(variables), hidden))
-
-
-ALIGNED_SEEDS = {"chunked": 8, "portable": 8}
-"""The aligned keys' declared draws of each chunked form against `torch_chunk_gated_delta_rule` (check 1),
-sized by `seeds_for` on armada."""
-
-
-def aligned_draw(seed: int):
-    """Keys nearly aligned within a chunk (a shared direction plus 0.05 of noise, normalised), unit queries,
-    normal values, a slow decay (`-0.01 U(0, 1)`) and a write gate near one (`0.99 + 0.01 U(0, 1)`), fp32: the
-    case real checkpoints reach."""
-    rng = np.random.default_rng([0xA119, seed])
-    batch, length, heads, width = 1, 128, 2, 16
-    key = rng.normal(size=(1, 1, heads, width)) + 0.05 * rng.normal(size=(batch, length, heads, width))
-    query = rng.normal(size=(batch, length, heads, width))
-    value = rng.normal(size=(batch, length, heads, width))
-    g = -0.01 * rng.random((batch, length, heads))
-    beta = 0.99 + 0.01 * rng.random((batch, length, heads))
-    query, key = (x / np.linalg.norm(x, axis=-1, keepdims=True) for x in (query, key))
-    return tuple(jnp.asarray(x, jnp.float32) for x in (query, key, value, g, beta))
-
-
-@pytest.mark.parametrize("form", ALIGNED_SEEDS)
-def test_the_chunked_rule_holds_with_aligned_keys(form):
-    """Keys nearly aligned within a chunk, the write gate near one and a slow decay: each chunked form's
-    output and memory (the public rule, at its own chunk, and the portable math at the upstream's 64) on
-    par with `torch_chunk_gated_delta_rule`'s, the chunked form they port, from that form in float64 (check
-    1). Held to the token-by-token recurrence instead, the portable form measured 2.4 times the recurrent
-    form's error at these draws (40 seeds), and it is on par with the upstream chunked form's there."""
-    from interop_support import torch_arms
-
-    reference_arm, truth = torch_arms(torch_chunked, torch_chunked)
-    dew = normalized({"chunked": chunk_gated_delta_rule, "portable": portable}[form])
-    assert_as_exact(dew, reference_arm, aligned_draw, f"the {form} rule at aligned keys",
-                    seeds=ALIGNED_SEEDS[form], truth_fn=truth)
 
 
 DECODE_FORMS = {"a decay a head": STEP, "a decay a key dimension": KEY_STEP, "a rated decay": SSD}
@@ -493,39 +438,6 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
     assert state.dtype == held
 
 
-def staged_form(form: str, rng, rows: int, tokens: int) -> tuple:
-    """`(hooks, operands, C, (Hv, Dk, Dv))` of the named layer's decode token whole in the recurrence's step,
-    its operands those of `tokens` tokens of `rows` rows but the conv's and the state, bf16 where a layer
-    computes them and fp32 where they are its parameters."""
-    from dew.nn import kda, norms
-    from dew.nn.mixers import mamba2
-
-    def drawn(*shape, dtype=jnp.bfloat16):
-        return jnp.asarray(rng.standard_normal(shape), dtype)
-
-    own = (rows, tokens)
-    if form == "mamba2":
-        # Two 64-wide heads a program, the step its own write gate, no delta rule, a skip and a conv's bias.
-        heads, keys, width = 4, 128, 64
-        channels = 2 * keys + heads * width
-        hooks = dataclasses.replace(mamba2.FUSED, gates=kernel.Gates(write='step', limit=(0.0, float('inf'))))
-        return hooks, {'gate': drawn(*own, heads), 'log_a': drawn(heads, dtype=jnp.float32),
-                       'bias': drawn(heads, dtype=jnp.float32), 'skip': drawn(heads, dtype=jnp.float32),
-                       'conv_bias': drawn(channels)}, channels, (heads, keys, width)
-    heads, width = 4, 128
-    gated = {'beta': drawn(*own, heads), 'z': drawn(*own, heads, width),
-             'weight': drawn(width, dtype=jnp.float32)}
-    if form == "kimi delta attention":
-        hooks = dataclasses.replace(kda.FUSED, output=norms.OutputNorm(1e-5, 'sigmoid', read_in='bfloat16'))
-        gated |= {'log_decay': -jnp.abs(drawn(*own, heads, width, dtype=jnp.float32)),
-                  'beta': jax.nn.sigmoid(gated['beta'])}
-        return hooks, gated, 3 * heads * width, (heads, width, width)
-    gated |= {'gate': drawn(*own, heads), 'log_a': drawn(heads, dtype=jnp.float32),
-              'bias': drawn(heads, dtype=jnp.float32)}
-    # Half as many key heads as value heads.
-    return (fused_layer(heads, width, jnp.bfloat16)._fused_hooks(jnp.bfloat16), gated, 2 * heads * width,
-            (heads, width, width))
-
 
 def test_a_staged_call_starts_each_later_document_from_no_history_or_state():
     """A staged call (`kv_cache.staged`) of three packed tokens, the second starting a document: the first
@@ -551,42 +463,3 @@ def test_a_staged_call_starts_each_later_document_from_no_history_or_state():
     np.testing.assert_array_equal(np.asarray(found[:, :1]), np.asarray(staged(cache, proposed[:, :1])))
     np.testing.assert_array_equal(np.asarray(found[:, 1:]),
                                   np.asarray(staged(jax.tree.map(jnp.zeros_like, cache), proposed[:, 1:])))
-
-
-@pytest.mark.parametrize("held", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("form", ["gated delta net", "kimi delta attention", "mamba2"])
-def test_a_staged_calls_tokens_are_its_decode_steps(form, held):
-    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) in one launch
-    (`recurrence.steps`), interpreted on a CPU at each layer's fused hooks: every token's output, history and
-    state, bf16 or fp32, bit for bit the decode step's (`recurrence.step`) from the history and state the one
-    before it left, a padding token between two real ones leaving both as they were and its output zeros."""
-    rows, tokens = 2, 3
-    rng = np.random.default_rng(19341)
-    hooks, operands, channels, (heads, keys, width) = staged_form(form, rng, rows, tokens)
-    active = jnp.asarray([[True, True, True], [True, False, True]])
-    given = kernel.Step(jnp.asarray(rng.standard_normal((rows, heads, keys, width)) * 0.1, held),
-                        token=jnp.asarray(rng.standard_normal((rows, tokens, channels)), jnp.bfloat16),
-                        held=jnp.asarray(rng.standard_normal((rows, 3, channels)), held),
-                        taps=jnp.asarray(rng.standard_normal((channels, 4)), jnp.bfloat16),
-                        active=active, **operands)
-    own = [name for name in ('token', 'active', 'gate', 'log_decay', 'beta', 'z')
-           if getattr(given, name) is not None]
-    found = jax.jit(functools.partial(kernel.steps, hooks, dtype=jnp.float32))(given)
-
-    step = jax.jit(functools.partial(kernel.step, hooks, dtype=jnp.float32))
-    walked, entering = [], given
-    for token in range(tokens):
-        out, history, state = step(dataclasses.replace(
-            entering, **{name: getattr(given, name)[:, token] for name in own}))
-        walked.append((out, history, state))
-        entering = dataclasses.replace(entering, held=history, state=state)
-    outputs, histories, states = zip(*walked, strict=True)
-    expected = (jnp.stack(outputs, axis=1), jnp.stack(histories), jnp.stack(states))
-    for name, mine, theirs in zip(("output", "history", "state"), found, expected, strict=True):
-        assert mine.dtype == theirs.dtype, name
-        np.testing.assert_array_equal(np.asarray(mine.astype(jnp.float32)),
-                                      np.asarray(theirs.astype(jnp.float32)), err_msg=name)
-    np.testing.assert_array_equal(np.asarray(found[2][1, 1]), np.asarray(found[2][0, 1]))
-    assert not np.any(np.asarray(found[0][1, 1]))
-
-

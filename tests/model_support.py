@@ -20,7 +20,6 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from dew.inference import RunProcessor, TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.looping import refined_point
-from dew.nn.diffusion_gemma import DiffusionGemma
 from dew.nn.mixers import AttentionMixer
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.nn.mixers.mamba2 import Mamba2Mixer
@@ -47,16 +46,6 @@ class Doubled(CausalTransformer):
 
     def scaled_embeddings(self, x):
         return 2 * super().scaled_embeddings(x)
-
-
-class ScaledBlock(DiffusionGemma):
-    """A user's block decoder that declares a field of its own and computes otherwise: its canvas forward,
-    which a block generation's every step calls, scaled by `factor`."""
-
-    factor: float = 2.0
-
-    def __call__(self, tokens, **fields):
-        return self.factor * super().__call__(tokens, **fields)
 
 
 def as_subclass[ModuleT: nn.Module](model: nn.Module, subclass: type[ModuleT], **fields) -> ModuleT:
@@ -117,12 +106,6 @@ def stacked(scanned: bool):
     from dew.nn.kernels import generation
 
     return generation.chosen(layer_scan="scanned" if scanned else "plain")
-
-
-def ids_beside(variables, vocab_size: int, shape: tuple[int, ...] = (2, 8)):
-    """A check-1 draw of a decoder's arms: seed `seed`'s `variables` and token ids of `shape` below
-    `vocab_size`, drawn by the seed."""
-    return lambda seed: (variables, jax.random.randint(jax.random.key(seed), shape, 0, vocab_size))
 
 
 def recorded_site(path: Path, site: str, inputs_of, truth_fn):
@@ -445,21 +428,6 @@ def streamed_export(writer: str, argument: Path, directory: Path, shard_size: st
                          capture_output=True, text=True, env=env)
     assert run.returncode == 0, run.stderr[-2000:]
     return json.loads(run.stdout.splitlines()[-1])
-
-
-def tokenized_qwen3(directory: Path) -> Path:
-    """`directory`, made to hold the tiny Qwen3 checkpoint (fixtures/hf/qwen3-tiny) beside a
-    tokenizer it ships (fixtures/hf/qwen38-dense-tiny's): a decoder source whose processor is a
-    tokenizer, not bytes."""
-    import shutil
-
-    fixtures = Path(__file__).resolve().parent / "fixtures" / "hf"
-    directory.mkdir()
-    for name in ("config.json", "model.safetensors"):
-        shutil.copyfile(fixtures / "qwen3-tiny" / name, directory / name)
-    for name in ("tokenizer.json", "tokenizer_config.json"):
-        shutil.copyfile(fixtures / "qwen38-dense-tiny" / name, directory / name)
-    return directory
 
 
 LLADA2_BLOCK = 4

@@ -4,7 +4,7 @@ import { live } from '../../live.mjs';
 interface Props {
 	cell: string;
 	// What the cell printed when site/scripts/capture_snippets.py ran it.
-	recording: { text: string; meta: { where: string; dew: string; date: string }; seconds: number };
+	recording: { text: string; meta: { where: string; dew: string }; seconds: number };
 }
 const { cell, recording } = Astro.props;
 const liveEnabled = Boolean(live.endpoint && live.turnstileSitekey);
@@ -20,7 +20,7 @@ const liveEnabled = Boolean(live.endpoint && live.turnstileSitekey);
 		</div>
 		<div class="live-text-result">
 			<div class="live-text-output" data-text-output><pre>{recording.text}</pre></div>
-			<p class="sampler-status" data-text-status aria-live="polite">Recorded on {recording.meta.where} with Dew <a href={`https://github.com/AshishKumar4/dew/commit/${recording.meta.dew}`}><code>{recording.meta.dew.slice(0, 7)}</code></a> on {recording.meta.date}, in {Math.round(recording.seconds)} s.{liveEnabled && ' Run the cell on a live CPU kernel.'}</p>
+			<p class="sampler-status" data-text-status aria-live="polite">Recorded on {recording.meta.where} in {Math.round(recording.seconds)} s · Dew <a href={`https://github.com/AshishKumar4/dew/commit/${recording.meta.dew}`}><code>{recording.meta.dew.slice(0, 7)}</code></a></p>
 		</div>
 	</div>
 	<div class="turnstile-holder" data-text-turnstile></div>

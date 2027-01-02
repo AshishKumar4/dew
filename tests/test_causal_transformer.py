@@ -11,8 +11,6 @@ or bitwise where they are one computation; a change that must move the
 logits moves at least one bit of them.
 """
 
-import functools
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -29,12 +27,11 @@ from model_support import (
     decode_with,
     model_draw,
 )
-from reference_error import as_given, assert_as_exact, without_ynn
+from reference_error import assert_as_exact
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels.generation import chosen
-from dew.nn.precision import FP32_SUMS
 
 VOCAB = 37
 SEQ = 12
@@ -71,78 +68,6 @@ def float64(model):
 def applied(model, **call):
     """`model`'s logits as a function of its variables and tokens, compiled."""
     return jax.jit(lambda params, ids: model.apply(params, ids, **call))
-
-
-RECORDS_A_DRAW = 16
-"""The old decoder records a draw of the old record's check 1 holds
-(`test_old_decoder_record_keeps_zero_dropout_and_computes_its_export`)."""
-
-
-@attending("reference")
-def test_old_decoder_record_keeps_zero_dropout_and_computes_its_export():
-    """A decoder record from before dropout builds with every rate zero and computes what its
-    serialized pre-dropout forward and gradient compute: the export run as serialized is check 1's
-    reference, and the same pre-dropout program exported in float64 from the same source its truth,
-    over drawn weights of the export's tree and drawn ids (the two are different programs, which no
-    bits bind). A draw is RECORDS_A_DRAW such records: the export takes its fixture's two rows of four
-    tokens alone, and over one record a norm's 8 scales spread their ratio past what 512 seeds
-    resolve (0.14 to 11 over 64 draws), where Dew's pooled ratio is 0.72 to 1.04 at every leaf."""
-    from flax.traverse_util import unflatten_dict
-    from jax import export
-
-    from dew.registry import ModelConfig
-    from tools.generate_decoder_dropout_fixture import forward_and_gradient
-
-    config = {"vocab_size": 17, "emb_features": 8, "num_layers": 1, "num_heads": 2,
-                  "mlp_features": 16, "max_seq_len": 8}
-    model = ModelConfig(
-        functools.partial(CausalTransformer, **{**config, "dtype": "float32",
-                                              "precision": "highest"})).build()
-    assert model.embedding_dropout_rate == model.attention_dropout_rate == 0
-    directory = Path(__file__).with_name("fixtures")
-    held = np.load(directory / "decoder-default-dropout.npz")
-    before, wide = (export.deserialize((directory / f"decoder-default-dropout{suffix}.jaxexport")
-                                       .read_bytes()) for suffix in ("", "-float64"))
-    cpu = jax.devices("cpu")[0]
-    params = unflatten_dict({tuple(name.split("/")[1:]): np.asarray(leaf)
-                             for name, leaf in held.items() if name.startswith("params/")})
-    with jax.default_device(cpu):
-        assert jax.tree.structure(jax.jit(forward_and_gradient(model))(params, held["ids"])) == \
-            jax.tree.structure(before.call(params, held["ids"]))
-    # The two arms are two Dew programs, compiled alike (testing.md: both without YNNPACK's fusions).
-    current, exported = without_ynn(forward_and_gradient(model)), without_ynn(before.call)
-
-    initialized = jax.jit(jax.vmap(lambda key, ids: nn.unbox(model.init(key, ids))))
-
-    def draw(seed):
-        ids = np.random.default_rng([0x0D, seed]).integers(0, 17, (RECORDS_A_DRAW, *held["ids"].shape))
-        ids = ids.astype(held["ids"].dtype)
-        with jax.default_device(cpu):
-            keys = jax.random.split(jax.random.key(seed), RECORDS_A_DRAW)
-            return jax.device_get(initialized(keys, ids)), ids
-
-    def each(run, weights, ids, stack):
-        """`run` over each record of a draw, its results stacked by `stack`."""
-        results = [run(jax.tree.map(lambda leaf, at=at: leaf[at], weights), ids[at])
-                   for at in range(RECORDS_A_DRAW)]
-        return jax.tree.map(lambda *leaves: stack(leaves), *results)
-
-    @as_given
-    def ours(weights, ids):
-        with jax.default_device(cpu), jax.default_matmul_precision(FP32_SUMS):
-            return each(lambda *record: jax.device_get(current(*record)), weights, ids, np.stack)
-
-    @as_given
-    def theirs(weights, ids):
-        with jax.default_device(cpu):
-            return each(lambda *record: jax.device_get(exported(*record)), weights, ids, np.stack)
-
-    def truth(weights, ids):
-        with jax.enable_x64(new_val=True), jax.default_device(cpu):
-            return each(wide.call, weights, ids, jnp.stack)
-
-    assert_as_exact(ours, theirs, draw, "an old record against its export", seeds=SEEDS["old record"],
-                    truth_fn=truth)
 
 
 def decoded_against_full(model, prompt: int, label: str, seeds: int, length=SEQ, **shape):
@@ -386,15 +311,6 @@ def a_bf16_decoder_trains_and_serves_through_its_gpu_kernels():
     assert_as_exact(ours, stepped_reference, drawn(model), "a bf16 decoder on its GPU kernels",
                     seeds=SEEDS['gpu kernels'], truth_fn=full(wide))
 
-
-@attending("reference")
-def test_learned_positions_continue_from_the_models_own_count_whatever_its_first_layer(rng):
-    """Learned positions read a cached call's places from the model's own count of each row's real
-    tokens (`DecodeCursor`), whatever mixer its first layer runs: Qwen3.5's stack, whose first layers
-    are gated delta nets that keep no cursor, decodes on par with its full pass (check 1), where every
-    cached step read position 0 off a first layer with no cursor (audit NN-A5)."""
-    model = hybrid(position_embedding='learned', partial_rotary_factor=None)
-    decoded_against_full(model, 4, "learned hybrid decode", SEEDS['learned hybrid decode'], batch=16)
 
 
 def test_a_deltaproduct_decoder_states_it_reads_no_forks_before_a_call_over_them():

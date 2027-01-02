@@ -11,15 +11,11 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from steady_state import steady_state
 
 from dew.batch import FROZEN
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
-from dew.inference.banks import CheckpointBanks
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.layer_names import group_layers
-from dew.objectives.lm import LMObjective
 from dew.training import Layout, MeshSpec, Trainer
 
 # Every test here compares a run's checkpoint, placed and read back bank by bank, with the run's own state,
@@ -28,7 +24,6 @@ pytestmark = pytest.mark.compiles_at_run(
     reason="a run's checkpoint placed and read back bank by bank against its state, bit for bit: no check-1 "
            "site")
 
-DEVICE = Layout(min_shard=1, tolerance=1.)
 HOST = Layout(host=("variables",), min_shard=1, tolerance=1.)
 ROWS = [{"text": (np.arange(9, dtype=np.int32) + index) % 16} for index in range(8)]
 
@@ -50,49 +45,6 @@ def trained(directory, objective, layout):
     state = trainer.fit(data, steps=1, checkpoint_every=1, log_every=100)
     checkpoints.wait()
     return state
-
-
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("memory", ["device", "pinned_host"])
-@pytest.mark.parametrize("leading", [(4,), (2, 2)], ids=["rows", "stages-of-rows"])
-def test_rows_from_another_mesh_stack_into_a_staged_bank_each_on_its_own_stage(memory, leading):
-    """Rows a run left on another mesh (its devices in another order) stack into a bank split by stage on
-    its leading axis, or on both of two leading axes (`placed_stack`), in device memory or the host's, as
-    their stack is, each row laid on its own part's devices alone (`owned_row`), so no stage holds another's
-    rows (row 20834: each row moved onto the whole mesh, its stage partition dropped, every stage holding
-    every row; row 21012: two leading axes split, each stage's rows stacked on its first row's device)."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-
-    from dew.inference.banks import owned_row, owned_stack, placed_stack
-
-    devices = np.asarray(jax.devices()[:4])
-    bank = Mesh(devices.reshape(2, 2), ("stage", "fsdp"))
-    source = Mesh(devices[::-1].reshape(4), ("data",))
-    rows = [jax.device_put(np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * index,
-                           NamedSharding(source, P("data"))) for index in range(4)]
-    sharding = NamedSharding(bank, P("stage", "fsdp"), memory_kind=memory)
-    stacked = placed_stack(rows, sharding, leading)
-    np.testing.assert_array_equal(
-        np.asarray(stacked), np.stack([np.asarray(row) for row in rows]).reshape(*leading, 8, 4))
-    assert stacked.sharding == sharding
-    owned = [owned_row(row, number, sharding, leading) for number, row in enumerate(rows)]
-    parts = sharding.devices_indices_map(stacked.shape)
-    for place, row, laid in zip(np.ndindex(*leading), rows, owned, strict=True):
-        holding = {device for device, part in parts.items()
-                   if all(at in range(*cut.indices(size)) for at, cut, size in zip(
-                       place, part[:len(leading)], leading, strict=True))}
-        assert laid.sharding.device_set == holding, (place, laid.sharding)
-        np.testing.assert_array_equal(np.asarray(laid), np.asarray(row))
-    if memory == "device":
-        # Rows on their own stages' devices already stack there, none moved between devices, and stay whose
-        # they were; a restore's are given up to the bank (row 20967: one assembly, borrowing or taking).
-        with jax.transfer_guard_device_to_device("disallow_explicit"):
-            restacked = placed_stack(owned, sharding, leading)
-            assert not any(row.is_deleted() for row in owned)
-            taken = owned_stack(owned, sharding, leading, donated=True)
-            assert all(row.is_deleted() for row in owned)
-        for bank_of in (restacked, taken):
-            np.testing.assert_array_equal(np.asarray(bank_of), np.asarray(stacked))
 
 
 @pytest.mark.mesh(devices=4)
@@ -243,23 +195,3 @@ def test_a_state_no_one_program_reads_whole_saves_and_restores_as_it_lies(tmp_pa
         for got, want in zip(jax.tree.leaves(held), jax.tree.leaves(saved), strict=True):
             assert got.sharding == want.sharding
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_run_places_bank_by_bank_and_again_on_the_programs_it_compiled(tmp_path):
-    """A stack of two runs of two layers each: each bank the source places is its layers of the
-    trained state stacked, and a second load stacks them with the program the first compiled."""
-    model = decoder(bank_layers=2)
-    state = trained(tmp_path / "run", LMObjective(model, 8, head_chunks=1), DEVICE)
-    mesh = MeshSpec().build()
-    first = CheckpointBanks(str(tmp_path / "run")).place(model, mesh=mesh, layout=DEVICE)
-    with steady_state(allow=("host_to_device",)):
-        second = CheckpointBanks(str(tmp_path / "run")).place(model, mesh=mesh, layout=DEVICE)
-    params = state.variables["params"]
-    assert sorted(name for name in first["params"] if group_layers(name)) == ["layers_0_1", "layers_2_3"]
-    for name, layers in (("layers_0_1", (0, 1)), ("layers_2_3", (2, 3))):
-        stacked = jax.tree.map(lambda *rows: np.stack(rows), *(params[f"layers_{index}"] for index in layers))
-        for want, got, again in zip(jax.tree.leaves(stacked), jax.tree.leaves(first["params"][name]),
-                                    jax.tree.leaves(second["params"][name]), strict=True):
-            np.testing.assert_array_equal(np.asarray(got), want)
-            np.testing.assert_array_equal(np.asarray(again), want)

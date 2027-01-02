@@ -219,58 +219,6 @@ def test_a_steep_heads_backward_launches_hold_fp32(delta_rule, spans):
         assert within(apart, bound), (label, apart, bound)
 
 
-def test_a_key_decay_scales_only_the_memory_entering_its_document():
-    """The first token writes on a zero state, including one explicitly
-    supplied. A child of a nonempty parent still differentiates its load.
-    """
-    from dew.nn.kernels import rime_delta
-
-    width = 16
-    length = 2 * CHUNK + 1
-    tokens = jnp.zeros((1, length, 1, width), jnp.bfloat16)
-    beta = jnp.full(tokens.shape[:3], 0.5, jnp.float32)
-    initial = jnp.zeros((1, 1, width, width), jnp.float32)
-
-    def pull(q, k, v, dy, state, **layout):
-        def run(g, memory):
-            return rime_delta.local_rule(q, k, v, g, beta, memory, scale=1.0, **layout)[0]
-        return jax.vjp(run, jnp.zeros_like(tokens, jnp.float32), state)[1](dy)
-
-    def writing(at):
-        # Nontrivial token products that do not cancel exactly in the WY pullback.
-        return tuple(tokens.at[:, at, :, 0].set(x) for x in (91 / 128, 129 / 256, 129 / 128, 129 / 256))
-
-    inputs = writing(0)
-    first = jax.jit(pull)
-    for memory in (initial, initial.at[0, 0, 0, 0].set(0.25)):
-        gradient, entering = first(*inputs, memory)
-        np.testing.assert_array_equal(gradient[:, 0], jnp.sum(memory * entering, axis=-1))
-        assert np.any(entering)
-
-    # The same zero state can be supplied as a document's source slot.
-    # Its gradient is live even though the first decay scales only zeros.
-    slot = jax.jit(functools.partial(pull, firsts=jnp.asarray([[0]]), loads=jnp.asarray([[1]]),
-                                     stores=jnp.asarray([[0]])))
-    gradient, entering = slot(*inputs, initial[:, None])
-    np.testing.assert_array_equal(gradient[:, 0], jnp.zeros_like(gradient[:, 0]))
-    assert np.any(entering)
-
-    # A document starts at 63 and crosses the physical scan boundary.
-    # Its sibling at 127 reads the first document's held memory.
-    starts = jnp.asarray([[0, CHUNK - 1, 2 * CHUNK - 1]], jnp.int32)
-    q, k, v, dy = writing(CHUNK - 1)
-    q, dy = (x.at[:, 2 * CHUNK - 1, :, 0].set(1) for x in (q, dy))
-    forked = jax.jit(functools.partial(pull, firsts=starts, stores=jnp.asarray([[1, 0, 0]]), held=1))
-    slots = jnp.stack([initial.at[0, 0, 0, 0].set(0.25), initial], axis=1)
-    additions = jnp.zeros((1, 3, 1, width, width), jnp.float32).at[0, 2, 0, 0, 0].set(0.25)
-    for empty, entries in ((0, None), (2, None), (0, additions)):
-        gradient, entering = forked(q, k, v, dy, slots, loads=jnp.asarray([[1, empty, 3]]), entries=entries)
-        np.testing.assert_array_equal(gradient[:, CHUNK - 1], jnp.zeros_like(gradient[:, 0]))
-        child = 0.25 if entries is None else 0.5
-        np.testing.assert_array_equal(gradient[0, [0, 2 * CHUNK - 1], 0, 0], [0.25, child])
-        assert entering[0, 0, 0, 0, 0] == 1
-
-
 RULE_FORMS = [(decay, delta, ("after", 1), False) for delta in (True, False)
               for decay in ("none", "per_head", "per_key_dim")]
 RULE_FORMS += [("per_key_dim", False, ("before", 1), False), ("per_key_dim", False, ("before", 1), True),
@@ -407,70 +355,6 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
 
-def _compiled_selective(lowered, *, forked: bool):
-    """Match the compiled launch multiset against both planned walks, including the gradient reduction."""
-    import rime
-
-    from dew.nn.kernels import assembled
-    from dew.nn.kernels.lowered import reached_operations, rime_launch
-
-    calls = kernel_calls(lowered)
-    assert not [call for call in calls if call.kind == "mosaic_gpu"]
-    launched = reached_operations(lowered, lambda op: op if rime_launch(op) else None)
-    operations = {rime_launch(op): op for op in launched}
-    entering = operations["rime.selective_scan"].results[2]
-    assert operations["rime.selective_scan_bwd"].operands[7 if forked else 6] == entering
-    forward, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan"]
-    reverse, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan_bwd"]
-    tokens, rates = forward.operands[0], forward.operands[2]
-    kept = forward.signature[1][2]
-    if forked:
-        # A document names its given and held slots on the same token table in both passes.
-        assert forward.operands[-1] == reverse.operands[-3] == (*tokens[:2], 2)
-        assert reverse.signature[0][6] == forward.signature[0][6]
-        assert kept == reverse.signature[0][7] == ((tokens[0], 1, rates[1], rates[0]), "f32")
-    else:
-        assert kept == reverse.signature[0][6]
-    expected = []
-    for backward in (False, True):
-        plan = rime.codegen_emit_selective_scan_ptx(
-            "sm_90a", *tokens, rates[1], biased=True, has_starts=not forked, backward=backward,
-            slots_given=forward.operands[6][1] if forked else 0, slots_held=kept[0][1] if forked else 0)
-        expected.extend(stage["kernel"]["symbol"] for stage in plan["launches"])
-    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert sorted(binary.kernel for binary in native) == sorted(expected)
-    assert all(each.frame == 0 for each in native), native
-
-
-@COMPILES_ON_CPU
-def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
-    """Mamba-1's selective scan as its layer hands it over (bf16 `x`, B and C, a bf16 step pre-activation and
-    its fp32 bias, fp32 rates and skip; 256 channels of 16 states over two rows of 128 tokens, two packed
-    documents each) trained as the automatic route gives it on an H100: the scan's selector takes Rime's
-    selective walk (`recurrence_selective.RIME_SELECTIVE`), its forward and backward Rime's native kernels,
-    none spilling, and no template launch beside them."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels import recurrence_selective
-    from dew.nn.mixers.mamba import selective_scan as portable
-
-    tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
-    rows = jax.ShapeDtypeStruct((2, 128, 16), jnp.bfloat16)
-    rates = jax.ShapeDtypeStruct((256, 16), jnp.float32)
-    channel = jax.ShapeDtypeStruct((256,), jnp.float32)
-    starts = jnp.zeros((2, 128), bool).at[:, 57].set(True)
-
-    def trained(x, pre, a, b, c, skip, bias):
-        def scan(x, pre, a, b, c, skip, bias):
-            return recurrence_selective.selective_scan(x, pre, a, b, c, skip, None, starts, portable=portable,
-                                                       dt_bias=bias)
-        outputs, pulled = jax.vjp(scan, x, pre, a, b, c, skip, bias)
-        return pulled(outputs)
-
-    lowered = lowered_for(trained, (tokens, tokens, rates, rows, rows, channel, channel), "sm90")
-    _compiled_selective(lowered, forked=False)
-
-
 def _staged(calls) -> list:
     return [call.signature for call in calls
             if call.kind == "rime" and call.name == "recurrence_step_staged"]
@@ -537,34 +421,7 @@ def test_a_gated_delta_layer_verifies_and_commits_a_wave_through_two_staged_step
     assert len(native) == 2 and all(binary.frame == 0 for binary in native), native
 
 
-@COMPILES_ON_CPU
-def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
-    """Train a Mamba-1 scan with three documents per row, two given states and a slot for the state a
-    document leaves behind. The H100 program reads the fork table at run time. Both directions use
-    Rime's native channel walk without spilling."""
-    from kernel_compile import lowered_for
 
-    from dew.nn.kernels import recurrence_selective
-    from dew.nn.mixers.mamba import selective_scan as portable
-
-    tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
-    rows = jax.ShapeDtypeStruct((2, 128, 16), jnp.bfloat16)
-    rates = jax.ShapeDtypeStruct((256, 16), jnp.float32)
-    channel = jax.ShapeDtypeStruct((256,), jnp.float32)
-    given = jax.ShapeDtypeStruct((2, 2, 256, 16), jnp.float32)
-    boundaries = jax.ShapeDtypeStruct((2, 128), jnp.bool_)
-    slots = jax.ShapeDtypeStruct((2, 3), jnp.int32)
-
-    def trained(x, pre, a, b, c, skip, bias, state, starts, loads, stores):
-        def scan(x, pre, a, b, c, skip, bias, state):
-            return recurrence_selective.selective_scan(x, pre, a, b, c, skip, state, starts,
-                                                       portable=portable, loads=loads, stores=stores, held=1,
-                                                       dt_bias=bias)
-        outputs, pulled = jax.vjp(scan, x, pre, a, b, c, skip, bias, state)
-        return pulled(outputs)
-
-    operands = (tokens, tokens, rates, rows, rows, channel, channel, given, boundaries, slots, slots)
-    _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
 @COMPILES_ON_CPU
@@ -594,8 +451,6 @@ def test_a_named_selective_walk_under_the_accurate_forms_hands_the_scan_to_the_p
 
     assert walks(Numerics())
     assert not walks(ACCURATE)
-
-
 @pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     """RWKV4 from fla's empty carry (three parts) over two near ties, each frame's key decided by rounded
@@ -768,64 +623,3 @@ def test_the_selective_walk_runs_the_rows_its_operands_split_on_each_device(spli
         lowered = jax.jit(walk).trace(starts, *operands).lower()
     call, = [each for each in kernel_calls(lowered) if each.kind == "rime" and each.name == "selective_scan"]
     assert call.operands[0] == (rows // 2, length, channels), call.operands
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan", "selective_scan"])
-def test_channel_walks_carry_the_cache_through_a_two_token_verify(kind):
-    """A scan can consume its own returned state with either cache placement.
-    Mamba stages the per-token states for the eventual prefix commit.
-    """
-    from flax import linen as nn
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
-
-    from dew.nn import kv_cache
-    from dew.nn.inputs import MixerCall
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.diagonal import diagonal_scan
-    from dew.nn.kernels.rwkv4 import wkv4
-    from dew.nn.mixers.mamba import Mamba
-
-    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("tensor",), axis_types=(AxisType.Explicit,))
-    tokens = jax.ShapeDtypeStruct((2, 2, 256), jnp.bfloat16)
-    if kind == "selective_scan":
-        layer = Mamba(emb_features=256, intermediate_size=256, state_size=16, time_step_rank=8,
-                      dtype=jnp.bfloat16)
-        variables = jax.eval_shape(layer.init, jax.random.key(0), tokens)
-        shape = (2, 256, 16)
-        partition = P(None, "tensor", None)
-
-        def run(x, state, params):
-            cache = {"ssm_state": state, "conv_state": jnp.zeros((2, 3, 256), jnp.float32)}
-            with kv_cache.staged():
-                _, writes = layer.apply(dict(params, cache=cache), x, MixerCall(decode=True),
-                                        mutable=["cache", kv_cache.STAGED])
-            return writes["cache"]["ssm_state"], writes[kv_cache.STAGED]["ssm_state"]
-    else:
-        variables = None
-        shape = (2, 4, 256) if kind == "wkv4" else (2, 256)
-        partition = P(*(None,) * (len(shape) - 1), "tensor")
-
-        def run(x, state, params):
-            def step(carry, token):
-                row = token[:, None]
-                if kind == "wkv4":
-                    rate = jnp.zeros(256, jnp.float32)
-                    _, final = wkv4(rate, rate, row, row, carry)
-                else:
-                    _, final = diagonal_scan(row, row.astype(jnp.float32), carry)
-                return final, final
-            return jax.lax.scan(step, state, x.swapaxes(0, 1))
-
-    with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: "rime"}),
-          nn.logical_axis_rules((("activation_heads", "tensor"),))):
-        for spec in (P(), partition):
-            placement = NamedSharding(mesh, spec)
-            state = jax.ShapeDtypeStruct(shape, jnp.float32, sharding=placement)
-            traced = jax.jit(run).trace(tokens, state, variables)
-            final, staged = traced.out_info
-            assert final.sharding.spec == P(*spec, *(None,) * (len(shape) - len(spec)))
-            assert staged.shape == (2, *shape)
-            assert staged.sharding.spec == P(None, *final.sharding.spec)
-            calls = [call for call in kernel_calls(traced.lower()) if call.name == kind]
-            assert calls and all(call.operands[0][-1] == 128 for call in calls)

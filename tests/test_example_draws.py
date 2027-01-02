@@ -87,7 +87,6 @@ def test_a_meanflow_update_read_as_halves_is_on_par_with_its_whole_batch():
 
 
 
-
 def test_a_shortcut_update_read_as_halves_runs_its_teacher_over_its_bootstrapping_rows_alone():
     """A shortcut model's update of 32 examples, its first 8 bootstrapping (one in `bootstrap_every`, 4),
     read as halves: the teacher takes its two half steps over the first half's 8 such rows alone, and none

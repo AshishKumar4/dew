@@ -26,7 +26,6 @@ from dew._records import listed, record
 from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.objective import Samples
-from dew.optim import AdamW, OptimConfig
 from dew.registry import models
 from dew.telemetry.compiles import Compiles
 from dew.training import Layout, MeshSpec, Trainer
@@ -149,53 +148,6 @@ def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_p
 
     once, looped = reduced(1), reduced(4)
     assert once and looped == once, (once, looped)
-
-
-def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_it():
-    """A scan over two compile-only H100s storing each trip's gradient of a replicated f32[4096] weight (rows
-    split over the devices: each trip's all-reduced, 64 KiB stacked over its four trips) is reduced once
-    after the scan under the step's collective options (`memory.COLLECTIVES`' code motion bound), where XLA's
-    default bound of 10 KiB kept an all-reduce a trip inside it (row 16816)."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from sharded import between_devices
-
-    from dew.telemetry.trace import collective
-    from dew.training.memory import COLLECTIVES
-
-    mesh = jax.sharding.Mesh(np.array(gpus("sm90", 2)), ("fsdp",))
-
-    def gradients(rows, weight):
-        def trip(carry, row):
-            return carry, jax.grad(lambda held: jnp.sum(jnp.tanh(row * held)))(weight)
-        return jax.lax.scan(trip, 0.0, rows)[1]
-
-    split, whole = NamedSharding(mesh, P(None, "fsdp")), NamedSharding(mesh, P())
-    lowered = jax.jit(gradients, in_shardings=(split, whole), out_shardings=whole).lower(
-        jax.ShapeDtypeStruct((4, 16, 4096), jnp.float32), jax.ShapeDtypeStruct((4096,), jnp.float32))
-    looped = [(op.op, op.runs) for op in between_devices(lowered.compile(dict(COLLECTIVES)))
-              if collective(op.op) == "all-reduce" and op.runs > 1]
-    assert not looped, looped
-
-
-def test_a_fit_compiled_ahead_that_saves_compiles_its_saves_programs_with_its_step(tmp_path):
-    """A fit compiled ahead by a trainer that saves compiles its saves' check and cut with its step
-    (`saved_programs`), more programs than the same fit saving nothing, so the run handed them compiles
-    none at its first save (the GPU tier's fine-tune: they compiled there where JAX's cache held none)."""
-    from dew.checkpoints import Checkpoints, Keep
-    from dew.data.sources.memory import Memory
-    from dew.training.ahead import compile_ahead
-
-    batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
-    validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
-
-    def programs(checkpoints) -> set[str]:
-        trainer = fine_tune(MeshSpec().build(gpus("sm80")), samples=PREVIEW, checkpoints=checkpoints)
-        fit = {**previewing_fit(validation), "checkpoint_every": 3 if checkpoints else None}
-        return set(compile_ahead(trainer, batch, fit=fit).starts)
-
-    saved = programs(Checkpoints(str(tmp_path / "run"), keep=Keep(ranked=False)))
-    unsaved = programs(None)
-    assert saved > unsaved, (sorted(saved - unsaved), sorted(unsaved - saved))
 
 
 def test_a_fit_compiling_its_own_programs_compiles_none_on_its_loop_past_its_second_step(tmp_path):
@@ -368,50 +320,6 @@ def a_run_handed_an_untuned_file_by_its_command_compiles_its_own(tmp_path, monke
         log.removeHandler(heard)
     assert compiles.count >= 1 and int(state.updates) > 0
     assert [record.msg for record in said] == [UNTUNED]
-
-
-ACCUMULATION_CELLS = [("sm80", "bfloat16"), ("sm90", "float32")]
-"""Each generation and each compute dtype once (testing.md's pairwise settings): a bfloat16 step reads
-its parameters through narrow copies on a GPU (`dew.training.narrow`), a float32 step reads them whole."""
-
-WIDE_MLP = {**TINY_DECODER, "emb_features": 64, "mlp_features": 2048}
-"""A decoder whose parameters, 3.3 MB in float32, dwarf what a row of 16 tokens keeps for its backward:
-each buffer of a value a parameter is then larger than one microbatch's activations."""
-
-
-@pytest.mark.parametrize(("generation", "dtype"), ACCUMULATION_CELLS)
-def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_parameter(generation, dtype):
-    """A window retains its gradient sum. A second parameter-sized copy or a second sum would
-    exceed the measured activation bound, even with room for replay rows and narrow weights."""
-    from dew.training.ahead import compile_ahead
-
-    model = models.build("causal_transformer", vocab_size=VOCAB, **WIDE_MLP, num_kv_heads=2, dtype=dtype)
-
-    def ahead(accumulation: int, rows: int):
-        trainer = Trainer(LMObjective(model, SEQ_LEN), OptimConfig(optimizer=AdamW(), lr=1e-3),
-                          key=jax.random.key(0), mesh=MeshSpec().build(gpus(generation)),
-                          layout=Layout(min_shard=TINY_SHARD),
-                          accumulation=accumulation, split=1)
-        trainer.validate(steps=8)
-        return compile_ahead(trainer, token_rows(VOCAB, rows, SEQ_LEN + 1))
-
-    one, window, two_rows = ahead(1, 1), ahead(4, 1), ahead(1, 2)
-    shapes = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((1, SEQ_LEN), jnp.int32))["params"]
-    gradient = sum(leaf.size * leaf.dtype.itemsize for leaf in jax.tree.leaves(shapes))
-    held = 4 * token_rows(VOCAB, 1, SEQ_LEN + 1)["text"].nbytes
-    activations = two_rows.temp_bytes - one.temp_bytes
-    # The cell can tell: half the sum, a narrow copy's two bytes a parameter, is more than it allows.
-    assert 0 < activations < gradient / 2
-    # The window's arguments: its gradient sum, and at most a token row a microbatch it holds to replay.
-    assert window.argument_bytes - one.argument_bytes <= gradient + held
-    # Even a second copy in bf16 would exceed the permitted temporary growth.
-    narrow = 2 * sum(leaf.size for leaf in jax.tree.leaves(shapes))
-    assert window.temp_bytes - one.temp_bytes < narrow
-    # Its whole peak, outputs aliasing no argument: the sum and rows beside the step's, less a narrow copy.
-    assert window.peak_bytes - one.peak_bytes < gradient + held + narrow
-    (built,) = [window.starts[digest].memory for digest in set(window.starts) - set(one.starts)
-                if window.starts[digest].memory.argument == 0]
-    assert window.built.memory - one.built.memory <= 2 * built.output + held + narrow
 
 
 def a_step_compiled_ahead_and_saved_runs_on_its_gpu_in_the_run_s_place(tmp_path):

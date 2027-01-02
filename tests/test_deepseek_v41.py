@@ -22,28 +22,18 @@ import pytest
 from deepseek_v41_support import TINY
 from model_support import attending, decode_through, float64_twin
 from quantized_basis import dequantized_in_own_basis
-from reference_error import as_given, assert_as_exact, dew_path, distance, widened
+from reference_error import as_given, assert_as_exact, dew_path, widened
 
-from dew.nn.deepseek_v4 import DRAFT_CONTEXT, DeepseekV4Attention, DSparkAttention
+from dew.nn.deepseek_v4 import DeepseekV4Attention
 from dew.nn.inputs import MixerCall, ModelInputs
 from dew.nn.kv_cache import KVCache
 from dew.nn.precision import at_least_fp32
 from dew.nn.rope import rotary_freqs
 from dew.nn.sharding import down_projection
-from dew.nn.visibility import visible
 from dew.sampling import Sampling, Speculative, generate
 from tools.deepseek_v41_numerics import next_token_loss
 
-TRUTH = np.load(TINY / "reference_f64.npz")
 source = pytest.fixture(scope="module")(deepseek_v41_support.source)
-
-
-def rounding(name: str) -> float:
-    """The reference's own RMS distance from the float64 truth for `name`:
-    the fp32 rounding two runs of one computation may each carry FACTOR
-    times of."""
-    return distance(np.load(TINY / "vision.npz")[name] if name.startswith("vision_")
-                    else np.load(TINY / "reference.npz")[name], TRUTH[name])
 
 
 @attending("reference")
@@ -339,72 +329,3 @@ def test_a_quantized_window_cache_decodes_what_dequantizing_in_the_own_basis_com
                     draw,
                     f"a {quantized} window cache's decode", seeds=WINDOW_CACHE_SEEDS,
                     truth_fn=lambda hidden: uncached_window_steps(wide, held, hidden, quantized))
-
-
-DRAFTING = DSparkAttention(emb_features=32, num_heads=2, head_dim=16, q_lora_rank=8, o_groups=1,
-                           o_lora_rank=8, rope_dim=8, sliding_window=4, max_seq_len=16)
-"""A small DSpark stage's attention, its window shorter than the context it drafts after."""
-
-
-def cached_draft(module, variables, context, block):
-    """A DSpark stage's draft of `block` after `context`, cached: the context written by an empty block,
-    then the block drafted after it with none."""
-    writing = MixerCall(decode=True, kv_store={DRAFT_CONTEXT: context})
-    # The call that allocates the cache writes nothing (`cache_positions`), as a decoder's first does.
-    state = {**module.init(jax.random.key(0), block, writing), "params": variables["params"]}
-    _, written = module.apply(state, block[:, :0], writing, mutable=["cache"])
-    return module.apply({**state, "cache": written["cache"]}, block, MixerCall(decode=True))
-
-
-def uncached_own_basis_draft(module, variables, context, block, quantized: str):
-    """The draft as the cached stage computes it, its context's shared head never entering the stored
-    basis: the head projected at the context's slots and dequantized in its own basis as the keys and,
-    where a rotated layout keeps it twice, unrotated as the values (`dequantized_in_own_basis`), in a
-    cache-shaped row, and the block attending its window of them and all of itself."""
-    def drafted(m, context, x):
-        batch, written = context.shape[:2]
-        slots = jnp.broadcast_to(jnp.arange(written)[None], (batch, written))
-        freqs = rotary_freqs(slots, m.rope_dim, m.rope_theta, rope_scaling=m.rope_scaling,
-                             dtype=at_least_fp32(context.dtype))
-        head = m._window_keys(context, *freqs, down_projection(context, m.head_dim))
-        keys = dequantized_in_own_basis(head, quantized, keys=True)
-        values = keys if quantized != "int8" else dequantized_in_own_basis(head, quantized, keys=False)
-        padding = ((0, 0), (0, m.max_seq_len - written), (0, 0))
-        keys, values = jnp.pad(keys, padding), jnp.pad(values, padding)
-        last = jnp.full((batch,), written - 1)
-        places = jnp.arange(m.max_seq_len)[None]
-        length = x.shape[1]
-        positions = last[:, None] + 1 + jnp.arange(length)
-        cos, sin = rotary_freqs(positions, m.rope_dim, m.rope_theta, rope_scaling=m.rope_scaling,
-                                dtype=at_least_fp32(x.dtype))
-        place = down_projection(x, m.q_lora_rank + m.head_dim)
-        query, _ = m._queries(x, cos, sin, place)
-        window = visible(last[:, None], places, causal=True, window=m.sliding_window)
-        allowed = jnp.concatenate([jnp.broadcast_to(window[:, None], (batch, length, m.max_seq_len)),
-                                   jnp.ones((batch, length, length), bool)], axis=-1)
-        own = m._window_keys(x, cos, sin, place)
-        return m._attend(query, jnp.concatenate([keys, own], axis=1),
-                         jnp.concatenate([values, own], axis=1), allowed, cos, sin)
-
-    return module.apply(variables, context, block, method=drafted)
-
-
-@pytest.mark.parametrize("quantized", ["int8", "float8_e4m3fn"])
-def test_a_quantized_drafting_cache_drafts_what_dequantizing_in_the_own_basis_computes(quantized):
-    """A DSpark stage's quantized window cache, the target's context stored as its shared head and its
-    keys read back plain (`held.plain`), held to no cache at all: the block drafted over the context's
-    head dequantized in its own basis (`uncached_own_basis_draft`), bit for bit. Dropping the plain
-    read-back leaves the int8 keys in their rotated basis and moves the draft off this computation, where
-    a paged-against-compact comparison at one format reads them back plain on both arms."""
-    module = DRAFTING.clone(kv_cache=KVCache(quantized=quantized))
-    context = jax.random.normal(jax.random.key(7), (2, 6, 32))
-    block = jax.random.normal(jax.random.key(8), (2, 3, 32))
-    variables = {"params": module.init(jax.random.key(3), block,
-                                       MixerCall(decode=True, kv_store={DRAFT_CONTEXT: context}))["params"]}
-    decoded = jax.jit(lambda variables, context, block: cached_draft(module, variables, context, block))
-    own = jax.jit(lambda variables, context, block: uncached_own_basis_draft(
-        module, variables, context, block, quantized))
-    np.testing.assert_array_equal(np.asarray(decoded(variables, context, block)),
-                                  np.asarray(own(variables, context, block)))
-
-

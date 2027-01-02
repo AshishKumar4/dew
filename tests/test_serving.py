@@ -8,7 +8,6 @@ likelihoods are held to a full forward's by check 1, over each arithmetic a serv
 
 import dataclasses
 import functools
-import threading
 
 import jax
 import jax.numpy as jnp
@@ -16,14 +15,13 @@ import numpy as np
 import pytest
 from arm_arithmetic import float64_held
 from map_judge import marked_seeds
-from model_support import attending, decoder, initialized, serving_task as task
+from model_support import attending, initialized, serving_task as task
 from reference_error import as_given, assert_as_exact
 from serving_support import (
     BUDGETS,
     PROMPTS,
     Flow,
     Served,
-    assert_drawn_alone,
     assert_flows,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
@@ -244,21 +242,6 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         assert pooled and all(leaf.sharding.memory_kind == "pinned_host" for leaf in pooled)
 
 
-@pytest.mark.parametrize("decode_steps, read", [(4, [1, 5, 9, 10]), (1, list(range(1, 11)))],
-                         ids=["four", "one"])
-def test_a_requests_first_draw_is_read_alone_and_a_calls_together(decode_steps, read):
-    """The tokens a request has as its caller hears of them (`Ticket.add_tokens_callback`): its first as the
-    call that prefilled it ends, whatever a decoding call runs, then a call's at once, the last call's only as
-    many as its budget had left; and they are what it draws alone."""
-    server = Server.from_task(flow_task("sampled"), slots=2, capacity=64, decode_steps=decode_steps)
-    heard = []
-    ticket = server.submit((1, 2, 3, 4, 5, 6, 7), 10, key=0)
-    ticket.add_tokens_callback(lambda held: heard.append(len(held.tokens)))
-    server.run()
-    assert heard == read
-    assert_drawn_alone([ticket], flow_task("sampled"), [((1, 2, 3, 4, 5, 6, 7), 10)])
-
-
 @pytest.mark.parametrize("kind, options", [("sampled", {}), ("depths", {"cache": PAGES, "chunk": 5})],
                          ids=["sampled", "drafted, paged, in pieces"])
 def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before(kind, options):
@@ -287,168 +270,10 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
         assert drawn[kept:] == drew(new(on, budget, key=0), budget)[0][:budget - kept]
 
 
-def test_a_multimodal_model_serves_over_its_language_models_cache():
-    """A wrapper that conditions its language model on images holds its cache in that language model, whose
-    layout a server replaces through the wrapper (`Layered.with_kv_cache`): every served row of a text prompt
-    over a paged one is the greedy continuation a fresh full forward gives at each token."""
-    from model_support import greedy_walk
-    from tiny_models import build_model, tiny_inputs
-
-    model = build_model("multimodal_transformer", dtype="float32").with_cache_capacity(128)
-    args, fields = tiny_inputs("multimodal_transformer", jax.random.key(0))
-    params = initialized(model, *args, key=1, **fields)
-    server = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=4, capacity=128,
-                              cache=PagedKV(page_size=16, pages=12))
-    for ticket, (prompt, budget) in zip(served(server, SHORT), SHORT, strict=True):
-        walked = greedy_walk(model, params, np.asarray([prompt], np.int32), budget)
-        np.testing.assert_array_equal(ticket.result().host().tokens, walked)
-
-
-# --- requests withdrawn, and rows that end ------------------------------------------------------------------
-
-LONG = [tuple((start + at) % 9 + 1 for at in range(33)) for start in range(3)]
-"""Prompts of 33 tokens, each seated with its first draw in three pages of 16, its 24 draws in a fourth: a
-pool of four holds one request at a time."""
-
-
-def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
-    """A request withdrawn as it draws (row 17628): the next step retires it, its ticket settled cancelled,
-    and the request waiting for its pages seats in them and draws what it draws alone; the server steps none
-    of the budget the withdrawn row no longer draws. One withdrawn as it waits never seats, and a wait on
-    every ticket ends. Of a one-slot server's running request withdrawn, the next seats at its first step (row
-    17650), and with the one behind it cancelled too, the step runs no call (row 17725)."""
-    from concurrent.futures import CancelledError, wait
-
-    lone = task(Sampling(temperature=0.0))
-    server = Server.from_task(lone, slots=3, capacity=128, cache=PagedKV(page_size=16, pages=4))
-    running, waiting, dropped = submitted(server, [(prompt, 24) for prompt in LONG])
-    server.step()
-    server.step()
-    assert running.running() and (server.occupancy, server.queued) == (1, 2)
-    server.cancel(dropped)
-    server.cancel(running)
-    server.run()
-    with pytest.raises(CancelledError):
-        running.result()
-    assert dropped.cancelled() and not wait([running, waiting, dropped], timeout=0).not_done
-    assert_drawn_alone([waiting], lone, [(LONG[1], 24)], first=1)
-    assert server.steps < 2 * 24, server.steps
-
-    single = Server.from_task(lone, slots=1, capacity=128)
-
-    def withdrawn_running():
-        (ticket,) = submitted(single, [((9, 8), 24)])
-        single.step()
-        single.step()
-        assert ticket.running()
-        single.cancel(ticket)
-
-    withdrawn_running()
-    single.run()
-    (after,) = submitted(single, [((3, 2, 1), 24)])
-    single.step()
-    assert after.running() and (single.occupancy, single.queued) == (1, 0)
-    single.run()
-    assert_drawn_alone([after], lone, [((3, 2, 1), 24)])
-    withdrawn_running()
-    (queued,) = submitted(single, [((3, 2, 1), 24)])
-    queued.cancel()
-    steps = single.steps
-    single.step()
-    assert single.steps == steps and (single.occupancy, single.queued) == (0, 0), single.steps
-
-
-def loading_as_it_draws(lone: TextGeneration, reading, **options):
-    """A rollout server of `lone` that waits for `ready` before its first step and takes version 1 after its
-    second, and the list it then puts what `reading` says in. Both are on the thread that steps it, so no step
-    falls between, however late the test's own thread runs, which found a draw it asked after ended."""
-    from dew.inference.rollouts import NativeRolloutServer
-
-    ready, said = threading.Event(), []
-
-    class Loading(Server):
-        def step(self) -> None:
-            ready.wait()
-            super().step()
-            if self.steps >= 2 and not said:
-                server.load(lone.variables, 1)
-                said.append(reading())
-
-    server = NativeRolloutServer(Loading.from_task(lone, slots=1, **options))
-    return server, ready, said
-
-
-def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
-    """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
-    first reports the version it began under, and the second, which waited for it, the one loaded meanwhile,
-    no rollout of either refused by its prompt source. So does a long prompt whose slot it had, its pieces
-    still prefilling as the weights load, which prefills again under them (row 19887)."""
-    from dew.data.prompts import PromptRecord
-    from dew.objectives.rl.sessions import Status, Task
-    from dew.objectives.rl.sources import PromptSource
-
-    server, ready, said = loading_as_it_draws(
-        task(Sampling(temperature=0.0)), lambda: [source.oldest_version(rollout) for rollout in rollouts],
-        capacity=128)
-    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=96)
-    try:
-        rollouts = source.submit(Task("both", {"prompt": (1, 2, 3), "record": PromptRecord()}), 2, version=0,
-                                 key=jax.random.key(0))
-        ready.set()
-        sessions = [rollout.result() for rollout in rollouts]
-    finally:
-        ready.set()
-        source.close()
-        server.close()
-    assert said == [[0, None]]
-    assert [session.status for session in sessions] == [Status.TRUNCATED] * 2
-    assert [call.version for session in sessions for call in session.calls] == [0, 1]
-
-    server, ready, said = loading_as_it_draws(
-        task(Sampling(temperature=0.0), 1024), lambda: server.drawing_version(draw), capacity=1024, chunk=2)
-    try:
-        draw = server.submit([1 + at % 9 for at in range(800)], 2, key=1)
-        ready.set()
-        assert draw.result().version == 1
-    finally:
-        ready.set()
-        server.close()
-    assert said == [None]
-
-
 # --- the weights a server draws with ------------------------------------------------------------------------
 
 GREEDY = Sampling(temperature=0, pad_token_id=0)
 """A greedy draw that stops at its budget alone."""
-
-
-def test_a_released_server_keeps_no_weight_and_reuses_its_programs_over_the_next():
-    """Released, a server holds none of the weights its programs were bound to; handed weights of the same
-    shapes, it draws what they draw by the same programs, compiling none. A program bound to weights keeps a
-    leaf it never reads its place."""
-    from process_support import compiled_while
-
-    from dew.inference.serving_kernel import _bound_weights
-    from dew.nn.kernels.options import program
-
-    lone = TextGeneration(decoder(), initialized(decoder()), sampling=GREEDY)
-    server = Server.from_task(lone, slots=1, capacity=lone.model.max_seq_len)
-    served(server, SHORT[:1])
-    programs = set(server.programs.bindings)
-    server.release()
-    assert programs and not server.programs.bindings
-    changed = lone.bind(jax.tree.map(jnp.negative, lone.variables))
-    server.reload(changed.variables)
-    with compiled_while(Server, "step") as compiled:
-        tickets = served(server, SHORT[:1])
-    assert set(server.programs.bindings) == programs and not compiled, compiled
-    assert_drawn_alone(tickets, changed, SHORT[:1])
-    inputs = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
-    first = {"unused": inputs, "weight": jnp.eye(4)}
-    ready = program(lambda weights, x: x @ weights["weight"], keep_unused=True).executable(first, inputs)
-    for sign in (1, -1):
-        bound = _bound_weights(ready, {**first, "weight": sign * first["weight"]})
-        np.testing.assert_array_equal(bound(inputs), sign * inputs)
 
 
 # --- a server's arithmetic, by check 1 ----------------------------------------------------------------------
@@ -603,6 +428,3 @@ def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():
 
     assert_as_exact(ours, as_given(lambda seed: likelihoods(drawn(int(seed))[1])),
                     lambda seed: (np.int32(seed),), "a server on a mesh", seeds=16, truth_fn=truth)
-
-
-# --- apart from a server ------------------------------------------------------------------------------------

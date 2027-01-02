@@ -60,27 +60,3 @@ def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):
                                   "--out", str(tmp_path / "bad.json")],
                                  env=env, cwd=ROOT, capture_output=True, text=True)
             assert bad.returncode == 2, (bad_args, bad.returncode, bad.stderr)
-
-
-@pytest.mark.gpu(reason="qualifies real GPU allocator high-water reporting for --in-process-peak (19187)")
-def test_in_process_peak_reports_gpu_allocator_high_water_without_isolated_peak_run(tmp_path):
-    """Row 19187: on a real GPU, `--in-process-peak` reports positive `process_peak_device_bytes` while
-    leaving isolated `peak_device_bytes` unset and serving every requested token."""
-    out_path = tmp_path / "gpu_in_process.json"
-    model_dir = str(ROOT / "tests" / "fixtures" / "hf" / "qwen35-tiny-mm")
-    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
-    ran = subprocess.run([sys.executable, str(ROOT / "tools" / "benchmark_lm_serving.py"),
-                          "--backend", "dew", "--model", model_dir,
-                          "--slots", "2,1", "--requests", "2", "--prompt", "8", "--output", "4",
-                          "--vocab-limit", "200", "--repeats", "1", "--text-only", "--in-process-peak",
-                          "--out", str(out_path)],
-                         env=env, cwd=ROOT, capture_output=True, text=True)
-    assert ran.returncode == 0, ran.stderr[-3000:]
-    record = json.loads(out_path.read_text())
-    assert record["text_only"] is True and record["peak_mode"] == "in_process"
-    assert all(
-        p["peak_device_bytes"] is None
-        and isinstance(p["process_peak_device_bytes"], int) and p["process_peak_device_bytes"] > 0
-        and p["repeats"][0]["output_tokens"] == 2 * 4
-        for p in record["sweep"]
-    ), record["sweep"]

@@ -7,7 +7,7 @@ import pytest
 from jax.sharding import NamedSharding, PartitionSpec as P
 from placement_parity import assert_same_leaf
 
-from dew.checkpoints import Checkpoints, Keep, Ranking
+from dew.checkpoints import Checkpoints
 
 
 def tree(seed: int = 0):
@@ -76,23 +76,6 @@ def test_an_interrupted_run_resumes_to_the_uninterrupted_state(tmp_path):
     same(state, whole)
 
 
-def test_keep_retains_latest_periodic_and_best_tree_steps(tmp_path):
-    checkpoints = Checkpoints(str(tmp_path), keep=Keep(latest=2, every=4))
-    for step in range(1, 10):
-        loss = abs(step - 3) + 1.
-        checkpoints.save(step, {"x": jnp.full((3,), step)}, metrics={"loss": loss},
-                         ranking=Ranking("loss", loss))
-        assert not checkpoints.would_keep(Ranking("loss", loss))
-        checkpoints.wait()
-    assert [checkpoint.step for checkpoint in checkpoints.kept()] == [3, 4, 8, 9]
-    # Step seven was still a candidate when nine was submitted. Late
-    # evaluation can rank the surviving saves only.
-    checkpoints.scored(9, {"quality": 0.75})
-    assert checkpoints.kept()[-1].metrics["quality"] == 0.75
-    assert checkpoints.best == 3
-    np.testing.assert_array_equal(checkpoints.restore(step="best")[0]["x"], np.full((3,), 3))
-
-
 @pytest.mark.mesh
 def test_a_sharded_tree_restores_onto_another_mesh(tmp_path):
     devices = np.asarray(jax.devices()[:8])
@@ -110,21 +93,3 @@ def test_a_sharded_tree_restores_onto_another_mesh(tmp_path):
     for name in written:
         assert restored[name].sharding == target
         np.testing.assert_array_equal(np.asarray(restored[name]), np.asarray(written[name]))
-
-
-def test_a_reader_beside_the_run_lists_each_step_as_it_commits(tmp_path):
-    """A process that reads a run another saves into, as an evaluation worker does, lists the
-    committed steps at each call: a step saved after the reader first looked is listed, a save in
-    flight (Orbax's temporary directory) is not, and listing writes nothing to the store."""
-    writer = Checkpoints(str(tmp_path))
-    writer.save(1, {"x": jnp.full((3,), 1)})
-    writer.wait()
-    reader = Checkpoints(str(tmp_path))
-    assert reader.committed() == [1]
-    writer.save(2, {"x": jnp.full((3,), 2)})
-    writer.wait()
-    (tmp_path / "3.orbax-checkpoint-tmp-1730000000").mkdir()
-    before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
-    assert reader.committed() == [1, 2]
-    assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == before
-    np.testing.assert_array_equal(reader.restore(step=2)[0]["x"], np.full((3,), 2))

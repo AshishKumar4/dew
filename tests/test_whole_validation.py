@@ -21,7 +21,7 @@ from dew import Evaluation
 from dew.batch import VALID_ROWS
 from dew.data import Loading
 from dew.data.dataset import DataPartition, rows_of
-from dew.objectives.base import Ratio, Step
+from dew.objectives.base import Step
 from dew.objectives.lm import Perplexity
 from dew.registry import objectives
 
@@ -213,78 +213,3 @@ def assert_the_metric_over_every_record(report: dict, count: int = RECORDS) -> N
     assert report["records"] == count
     assert_computes_the_oracle(np.log([report["perplexity"]]), np.asarray([report["unbatched"]]),
                                "the cross entropy", roundings=report["roundings"])
-
-
-def named_records(mesh=None) -> list[tuple[str, int, int]]:
-    """Each record a validation pass scored, as a metric read it: its name, a string no accelerator
-    holds, and its tags, a list of a length of its own, which no batch stacks, so a batch carries
-    a column of them as a list, beside the label the objective produced from what the devices
-    hold. The pass runs on `mesh`, a pool's spanning its processes (`tests/test_multiprocess.py`),
-    or this process's."""
-    from affine_run import FEATURES, Features
-
-    from dew.artifacts import Representations
-    from dew.data.compile import compile
-    from dew.data.pipeline import Pipeline
-    from dew.data.sources import Memory
-
-    records = Memory(tuple({"x": np.full(FEATURES, index, np.float32), "y": np.full(2, index, np.float32),
-                            "index": np.int32(index), "name": f"record {index}",
-                            "tags": [f"tag {index}"] * (index % 3 + 1)}
-                           for index in range(RECORDS)))
-    data = compile(Pipeline(records).repeat().batch(ROWS), validation=Pipeline(records).batch(ROWS),
-                   objective=Features().data(), read="memory",
-                   loading=Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1))
-
-    class Names:
-        name, reads = "names", Representations
-
-        def __init__(self):
-            self.seen = []
-
-        def __call__(self, artifact, batch):
-            self.seen += [(str(name), len(tags), int(label)) for name, tags, label in zip(
-                batch["name"], batch["tags"], artifact.labels, strict=True)]
-            return 0.0, 1
-
-        def merge(self, accumulated, contribution):
-            return accumulated[0] + contribution[0], accumulated[1] + contribution[1]
-
-        def finalize(self, accumulated):
-            return accumulated[0] / accumulated[1]
-
-    objective, names = Features(), Names()
-    Evaluation.run(objective, objective.init(jax.random.key(0)), data.val, key=0, metrics=(names,), mesh=mesh)
-    return names.seen
-
-
-def depth_reports(mesh=None, *, loss: bool = False, warm: bool = False) -> list[str]:
-    """The scores a validation pass names whose host `evaluate` reports a pass's depth of the last process's
-    batch alone (a diagnostic of its own rows), with its loss statistics where the pass asks its `loss`,
-    each process scoring a batch of its own on `mesh` (its own devices, in `tests/test_multiprocess.py`'s
-    pool): every process finalizes the depths any one reported, in one order, and reads each depth's loss
-    home in one round, so the pass ends on each (rows 19827, 19918), the root scoring the depths it
-    reported; a `warm` pass, which scores nothing, reads them home alike."""
-    from affine_run import FEATURES, Features
-
-    from dew import Mean
-    from dew.artifacts import Representations
-    from dew.data.dataset import replayed
-    from dew.objectives.passes import PassReports
-
-    class Diagnosed(Features):
-        def evaluate(self, params, batch, step):
-            produced = super().evaluate(params, batch, step)
-            if jax.process_index() < jax.process_count() - 1:
-                return produced
-            statistics = Ratio(jnp.asarray(1.0), jnp.asarray(1.0)) if loss else None
-            return produced, PassReports(((statistics, produced),), depths=(3,))
-
-    rows = Mean(lambda artifact, batch: (float(len(artifact.labels)), 1.0), reads=Representations,
-                name="rows", better="higher")
-    batch = {"x": np.ones((ROWS, FEATURES), np.float32), "y": np.ones((ROWS, 2), np.float32),
-             "index": np.arange(ROWS, dtype=np.int32)}
-    objective = Diagnosed()
-    stream = replayed(lambda _: iter([batch]))
-    return sorted(Evaluation.run(objective, objective.init(jax.random.key(0)), stream, key=0, metrics=(rows,),
-                                 mesh=mesh, loss=loss, warm=warm).scalars)

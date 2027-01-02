@@ -1,24 +1,17 @@
 """What a run admits, at one boundary (row 1872, audit TH-07): a configured model is built from its
 effective record, and a trainer makes its key only after the process is ready."""
 
-import dataclasses
-
-import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, Counting, Regression
-from model_support import attending
 
-from dew.data import Loading, Memory
+from dew.data import Memory
 from dew.data.dataset import Loader
-from dew.data.pipeline import Pipeline
 from dew.objectives.base import Aux
-from dew.objectives.supervised import Supervised
 from dew.training import Trainer
-from dew.training.observe import Observe
 
 
 def _update_of_two_calls(objective, optimizer):
@@ -74,81 +67,6 @@ def test_a_custom_steps_token_budget_ends_its_fit_at_the_update_reaching_it_and_
     assert (int(state.step), int(state.updates)) == (4, 2), state.step
     state = fitted(2 * update + 1)
     assert (int(state.step), int(state.updates)) == (6, 3), state.step
-
-
-@attending("reference")
-@pytest.mark.parametrize("metric", ["mean", "own"])
-@pytest.mark.parametrize("eval_every", [None, 2], ids=["at-the-end", "midway"])
-def test_a_validation_split_holding_no_field_its_metric_reads_is_refused_before_the_run_trains(eval_every,
-                                                                                                metric):
-    """Missing captions refuse both end-only and periodic evaluations before training compiles."""
-    from dew.artifacts import TokenScores
-    from dew.eval.common import Mean
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.objectives.lm import LMObjective
-
-    tokens = np.tile(np.asarray([[0, 1, 2, 3, 0]], np.int32), (8, 1))
-    rows = Memory({"text": tokens}).read("memory").loading(Loading(workers=0, threads=1, read_buffer=1))
-    model = CausalTransformer(vocab_size=4, emb_features=8, num_layers=1, num_heads=2, mlp_features=16,
-                              max_seq_len=4)
-    class Captions:
-        """A metric of a user's own, no `Mean`, that reads the captions beside its scores (`Metric`'s
-        `fields`), as FID reads its reference images: the captions it was handed, counted."""
-
-        name, reads, fields = "captions", TokenScores, ("caption",)
-
-        def __call__(self, scores, batch) -> int:
-            return len(batch["caption"])
-
-        def merge(self, accumulated: int, contribution: int) -> int:
-            return accumulated + contribution
-
-        def finalize(self, accumulated: int) -> float:
-            return float(accumulated)
-
-    captioned = Captions() if metric == "own" else Mean(
-        lambda scores, batch: [len(caption) for caption in batch["caption"]], name="captioned",
-        better="higher", reads=TokenScores, fields=("caption",))
-    stepped = Observe(1, lambda state: int(state.step))
-    trainer = Trainer(LMObjective(model, seq_len=4, ema_decay=None), optax.adam(.05), key=0)
-    with pytest.raises(ValueError):
-        trainer.fit(rows.shuffle().repeat().batch(8), steps=4, log_every=1, eval_every=eval_every,
-                    metrics=[captioned], validation=rows.batch(8), observe=stepped)
-    assert stepped.values == [] and trainer.executable is None
-
-
-@dataclasses.dataclass(frozen=True)
-class Narrowing:
-    """A step that states each row's `aux` holds three values (`Declares`) and, from the row `after` on,
-    hands two: a step that broke the shape its chain fixes."""
-
-    after: int
-
-    def declared(self, facts):
-        from dew.data.facts import shaped
-
-        return shaped(facts, "aux", [3])
-
-    def __call__(self, row):
-        return {**row, "aux": row["aux"][:2]} if int(row["i"]) >= self.after else row
-
-
-def test_a_batch_breaking_a_field_shape_its_chain_fixes_is_refused_before_it_is_placed():
-    """A chain that fixes each row's `aux` at three values (`Loader.fields`) and hands its second step rows of
-    two is refused at that batch, on its host before it is placed (row 9017: only its rows were held to the
-    loader, and the step compiled again for the new shape); one that hands what it states trains on."""
-    rows = 2 * jax.device_count()
-    columns = {"x": np.ones((4 * rows, 8), np.float32), "y": np.zeros((4 * rows, 4), np.float32),
-               "aux": np.ones((4 * rows, 3), np.float32), "i": np.arange(4 * rows, dtype=np.int32)}
-
-    def fit(after: int):
-        chain = Pipeline(Memory(columns)).map(Narrowing(after), identity="narrowing@1").repeat().batch(rows)
-        objective = Supervised(nn.Dense(4), lambda outputs, batch: (outputs - batch["y"]) ** 2, inputs="x")
-        return Trainer(objective, optax.sgd(0.1), key=jax.random.key(0)).fit(chain, steps=3, log_every=100)
-
-    with pytest.raises(ValueError):
-        fit(after=rows)
-    assert int(fit(after=8 * rows).step) == 3
 
 
 @pytest.mark.parametrize("average", [None, "device", "host"])

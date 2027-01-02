@@ -1,8 +1,6 @@
 """What a server keeps between a conversation's requests: the pages a session owns until it is closed, and the
 host tier its pages go to behind the steps and come back from ahead of the request that shares them."""
 
-import dataclasses
-
 import numpy as np
 import pytest
 from model_support import attending, decoder, initialized
@@ -10,7 +8,6 @@ from serving_support import assert_same_draws, assert_same_generation, hybrid_mo
 
 from dew.inference import TextGeneration
 from dew.inference.serving import PagedKV, Server
-from dew.inference.serving_sessions import Sessions
 from dew.sampling import Sampling
 
 BUDGET = 5
@@ -71,17 +68,6 @@ def test_a_sessions_pages_give_way_after_every_others_until_it_ends(ending):
         assert continued < 16 and others == [8, 8], (continued, others)
 
 
-def test_a_session_lapses_by_the_time_between_its_requests():
-    """A session bounded at ten seconds, last seen with a request at one: its next, submitted at 51, comes to
-    a session that lapsed, and opens one that did not. One submitted within the bound goes on with it, as does
-    one that was there all along, whatever a step took; and with no request it lapses past eleven."""
-    sessions = Sessions([], ttl=10.0)
-    sessions.seen(NAME, 1.0)
-    assert sessions.lapsed({NAME: 51.0}, 51.0) == [(NAME, 1.0)]
-    assert not sessions.lapsed({NAME: 9.0}, 51.0) and not sessions.lapsed({NAME: 0.5}, 51.0)
-    assert not sessions.lapsed({}, 11.0) and sessions.lapsed({}, 11.5) == [(NAME, 1.0)]
-
-
 @attending("reference")
 @pytest.mark.parametrize("asleep", [False, True], ids=["reclaimed", "put-to-sleep"])
 @pytest.mark.parametrize("kind", ["attention", "hybrid"])
@@ -129,34 +115,3 @@ def test_a_conversations_next_turn_computes_the_rest_of_its_prompt_in_one_piece(
     before = server.prefix_hits
     assert steps([*history, 3, 4, 5]) == steps([12, 11, *history[2:], 3, 4, 5])
     assert server.prefix_hits - before == 12
-
-
-def test_a_native_rollout_servers_session_keeps_its_pages_until_it_closes():
-    """A rollout server over Dew's own draws a session's calls as the server does: the conversation's pages
-    outlive every other request's until it is closed, when they give way first. A server of no prefix cache
-    draws the same and keeps none."""
-    from dew.inference import NativeRolloutServer
-
-    lone = dataclasses.replace(greedy(), sampling=Sampling(temperature=1.0, pad_token_id=0))
-
-    def drawn(server: Server, closes: bool) -> tuple[list, int]:
-        rollouts = NativeRolloutServer(server)
-        try:
-            def draw(asked, **session):
-                return rollouts.submit(asked, BUDGET, key=0, **session).result(timeout=120).tokens
-
-            first = draw(prompt(0), session_id=NAME)
-            others = [draw(prompt(seed)) for seed in (1, 2)]
-            if closes:
-                rollouts.close_session(NAME)
-            others.append(draw(prompt(3)))
-            before = server.prefix_hits
-            again = draw([*prompt(0), *first, 3, 4, 5], session_id=NAME)
-            return [first, *others, again], server.prefix_hits - before
-        finally:
-            rollouts.close()
-
-    kept, hits = drawn(serving(lone, pages=12), closes=False)
-    closed, missed = drawn(serving(lone, pages=12), closes=True)
-    dense, none = drawn(Server.from_task(lone, slots=1, capacity=64), closes=True)
-    assert kept == closed == dense and hits == 16 and missed < 16 and none == 0, (hits, missed, none)

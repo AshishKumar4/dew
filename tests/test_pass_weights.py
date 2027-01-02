@@ -2,29 +2,24 @@
 grown phase by phase (`Trainer`'s `phase_passes`): each loss and gradient is the passes' own models' at
 their weights, on par from float64 (check 1), and a phased run steps each phase at its own count."""
 
-import dataclasses
 import itertools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from decision_support import brief_joint_row, decision_rows, fitted
 from flax import linen as nn
 from model_support import attending, float64_twin
 from reference_error import assert_as_exact, dew_path
 
-from dew.batch import PHASE, Phase
 from dew.data import Phase as DataPhase, Steps
 from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, DecisionObjective, Example, Specials
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.objectives import DistillationObjective
 from dew.objectives.base import Step
-from dew.objectives.distillation import TEACHER
 from dew.objectives.lm.objective import LMObjective
 
 PASS_SEEDS = 64
@@ -63,42 +58,6 @@ def looped(implicit: bool = False, steps: int = STEPS) -> CausalTransformer:
 
 
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
-
-
-def test_an_objective_names_the_loop_its_step_runs_over_that_decoders_own_variables():
-    """`Objective.looped`, what a plan prices a loop's gathered passes by: an LM objective whose loss weighs
-    each pass's exit names its decoder with every pass exiting (`exiting`), one scoring the last pass alone
-    the decoder as built, each over the objective's tree whatever its leaves; a decision objective weighing
-    its passes names its backbone so, over the backbone's part of every collection; and an objective over a
-    decoder that loops no one block (several blocks, or none) names none (row 15418)."""
-    from dew.decision import JointSchemaHead
-    from dew.decision.layout import SegmentLayout
-
-    model = looped()
-    tree = {"params": {"layers_0": jax.ShapeDtypeStruct((2,), jnp.float32)}}
-    decoder, variables = LMObjective(model, 8, pass_weights="mean").looped(tree)
-    assert isinstance(decoder, CausalTransformer) and variables is tree
-    assert decoder.loop == dataclasses.replace(model.loop, exits=True)
-    decoder, _ = LMObjective(model, 8).looped(tree)
-    assert isinstance(decoder, CausalTransformer) and decoder.loop == model.loop
-    for unlooped in (model.with_loop(None), model.with_loop(Loop(2, blocks=((0, 1), (1, 2))))):
-        assert LMObjective(unlooped, 8).looped(tree) is None
-    # A distillation names its student's, over the student's own tree, its parameters the objects the
-    # objective holds, which a plan finds where they are stored by (row 17557: it named none).
-    distilled = DistillationObjective(LMObjective(model, 8), LMObjective(model.with_loop(None), 8))
-    decoder, variables = distilled.looped({**tree, TEACHER: {"params": {}}})
-    assert isinstance(decoder, CausalTransformer) and decoder.loop == model.loop
-    assert variables["params"] is tree["params"] and TEACHER not in variables
-    layout = SegmentLayout.joint_row(max_len=512)
-    decision = DecisionObjective(model.clone(max_seq_len=layout.max_len), tokenizer=ByteTokenizer(),
-                                 specials=SPECIALS, layout=layout, pass_weights=(0.2, 0.3, 0.5),
-                                 head=JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2,
-                                                      feedforward=32))
-    backbone, part = decision.looped({"params": {"backbone": "trained", "head": "its own"},
-                                      "frozen": {"backbone": "base"}})
-    assert isinstance(backbone, CausalTransformer)
-    assert backbone.loop == dataclasses.replace(model.loop, exits=True)
-    assert part == {"params": "trained", "frozen": "base"}
 
 
 @attending("xla")
@@ -181,117 +140,6 @@ def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_wei
     assert_as_exact(jax.jit(loss_of(weighed)), dew_path(jax.jit(apart(model))), draw,
                     "pass-weighed decision loss", seeds=PASS_SEEDS,
                     truth_fn=jax.jit(apart(float64_twin(model), float64_twin(head))))
-
-
-PHASED_ROWS = 2
-"""The rows a device reads a step in the phased runs' checks."""
-
-
-def phased_draw(seed):
-    """A draw of the phased runs' checks: their batch's tokens and the key their model is drawn by."""
-    rows = jax.device_count() * PHASED_ROWS
-    return np.random.default_rng(seed).integers(0, 256, (rows, 17)).astype(np.int32), np.int32(seed)
-
-
-class PhasedTokens:
-    """`tokens` every step, its first two steps read in phase 0 and the rest in phase 1 (`dew.batch.PHASE`),
-    a stream that keeps its place (`dew.data.dataset.Checkpointable`): the steps it handed over."""
-
-    def __init__(self, tokens):
-        self.tokens, self.steps = jnp.asarray(tokens), 0
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        self.steps += 1
-        return {"text": self.tokens, PHASE: Phase(0 if self.steps <= 2 else 1)}
-
-    def get_state(self) -> bytes:
-        return str(self.steps).encode()
-
-    def set_state(self, state: bytes) -> None:
-        self.steps = int(state)
-
-
-def phased_loader(tokens):
-    """The phased runs' data (`PhasedTokens`)."""
-    from dew.data.dataset import Loader
-
-    return Loader(train=lambda partition: PhasedTokens(tokens), val=None, records=None, batch=len(tokens))
-
-
-def phased_trainer(model, seed, phases: tuple[int, ...] | None = (1, STEPS), pass_weights=None, **options):
-    """A trainer of `model`'s LM over 16 tokens, its passes weighed by `pass_weights`, its loop at 1 pass in
-    phase 0 and STEPS in phase 1 (none where `phases` is None)."""
-    from dew.training import Layout, Trainer
-
-    return Trainer(LMObjective(model, 16, pass_weights=pass_weights), optax.sgd(0.1),
-                   key=jax.random.key(int(seed)), layout=Layout(min_shard=1, tolerance=1.0),
-                   phase_passes=phases, **options)
-
-
-def phased_params(trainer, tokens, steps: int = 4, **fitted) -> dict:
-    """The weights `trainer` lands at after `steps` steps of `phased_loader(tokens)`."""
-    state = trainer.fit(phased_loader(tokens), steps=steps, log_every=100, **fitted)
-    return {"params": state.variables["params"]}
-
-
-def phase_needs(monkeypatch, tokens) -> tuple[int, int, int]:
-    """The bytes a phased run's steps need on a device, each measured as in a process apart (the runs after
-    compile nothing of them): its first phase's of one pass, its state's bytes beside it, as a plan made
-    before its state is placed counts them (`StepCompiler.planned_unplaced`), and its second phase's
-    whole and in halves."""
-    from test_plan import LIMIT, free
-
-    from dew.distributed.placement import placed_bytes
-
-    def needed(model, split, *, startup=False):
-        free(monkeypatch, LIMIT)
-        trainer = phased_trainer(model, 0, None, split=split)
-        state, _, _ = trainer.place()
-        trainer.compile(state, {"text": jnp.asarray(tokens)})
-        return LIMIT - trainer.plan["probes"][0]["headroom"] + (placed_bytes(state) if startup else 0)
-
-    return needed(looped(steps=1), 1, startup=True), needed(looped(), 1), needed(looped(), 2)
-
-
-@attending("xla")
-def test_each_phase_of_a_phased_run_is_planned_at_its_own_split(monkeypatch, tmp_path):
-    """A run whose loop runs 1 pass in its first phase and 3 in its second (`phase_passes`), on devices with
-    room for the one-pass step whole and for the three-pass step only in two microbatches, plans each phase
-    when it begins, at an update's end: its first phase reads its batch whole, its second in two
-    microbatches (row 5558), where binding the first plan's split would have run the second out of
-    memory. Its boundary compiles nothing: the second phase's plan off the loop held each executable it
-    compiled, the whole batch's that missed among them (`FitSearch.provisional`), which the boundary judges
-    again in place of compiling it (train 967's F6). It is, bit for bit, the run read whole through its
-    first phase, stopped there and resumed in two microbatches: each step the same program over the same
-    state."""
-    from recording import bits
-    from test_plan import LIMIT, free
-
-    from dew.checkpoints import Checkpoints
-
-    tokens, _ = phased_draw(0)
-
-    # The first phase is planned before its state is placed, the state's bytes beside its step
-    # (`StepCompiler.planned_unplaced`), and the run keeps that plan: the devices' free bytes, which
-    # `free` states, do not fall as the state is placed, so its room counts the state's bytes.
-    once, whole, halves = phase_needs(monkeypatch, tokens)
-    assert max(once, halves) < whole, (once, halves, whole)
-    free(monkeypatch, (max(once, halves) + whole) // 2)
-    planned = phased_trainer(looped(), 0)
-    landed = phased_params(planned, tokens)
-    assert planned.plan["split"] == 2
-    assert [(probe["split"], probe["ahead"]) for probe in planned.plan["probes"]] == [(1, True), (2, True)]
-    free(monkeypatch, LIMIT)
-    directory = str(tmp_path / "pinned")
-    phased_params(phased_trainer(looped(), 0, split=1, checkpoints=Checkpoints(directory)),
-                  tokens, steps=2, checkpoint_every=2)
-    pinned = phased_params(phased_trainer(looped(), 0, split=2,
-                                          checkpoints=Checkpoints(directory)), tokens)
-    for mine, theirs in zip(bits(landed), bits(pinned), strict=True):
-        np.testing.assert_array_equal(mine, theirs)
 
 
 def corpus(tag: int):

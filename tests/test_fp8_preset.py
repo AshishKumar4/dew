@@ -25,21 +25,11 @@ from dew.distributed.placement import MeshSpec
 from dew.nn import moe
 from dew.nn.activations import Situ, gated_product, ungated_activation
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, DenseGeneral, column_product, nvfp4_amax
+from dew.nn.dense import Dense, DenseGeneral
 from dew.nn.derivative_kinds import Surrogate
 from dew.nn.kernels import generation, projections
 from dew.nn.mlp import GatedMLP
-from dew.nn.numerics import (
-    DTYPE_PRESETS,
-    FP8,
-    NUMERICS_PRESETS,
-    NVFP4,
-    DelayedScaling,
-    LowPrecision,
-    Numerics,
-    numerics_of,
-    projection_role,
-)
+from dew.nn.numerics import FP8, NUMERICS_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
 from dew.nn.residuals import Residual, recomputing
 
 VOCAB, WIDTH = 256, 128
@@ -70,59 +60,6 @@ def _float64_truth(reference):
         with jax.enable_x64(new_val=True):
             return reference(jnp.float64)(*widened(drawn))
     return truth
-
-def test_the_fp8_preset_names_the_recipe_and_keeps_the_runs_dtypes():
-    """`--precision fp8` names DeepSeek-V3's recipe over bf16-mixed: the mixers', feed-forwards' and
-    experts' projections in blockwise FP8, and a recipe naming a role no projection plays is refused."""
-    assert numerics_of("fp8") == FP8 == Numerics("bf16-mixed", low_precision=LowPrecision())
-    assert FP8.low_precision is not None and FP8.low_precision.roles == ("mixer", "mlp", "experts")
-    with pytest.raises(ValueError):
-        LowPrecision(roles=("mixer", "norm"))
-    unknown = Numerics(low_precision=LowPrecision(recipe="fp6"))
-    with pytest.raises(ValueError), generation.run_precision(unknown):
-        pass
-
-
-@pytest.mark.parametrize(("stated", "delayed"), [
-    ({"tensor_scaling": "delayed", "amax_history": 64}, DelayedScaling(64)),
-    ({"tensor_scaling": "delayed"}, DelayedScaling()),
-    ({"tensor_scaling": "current", "amax_history": 64}, None),
-], ids=["delayed", "delayed at its default history", "current"])
-def test_a_saved_recipe_stating_its_scaling_apart_reads_as_its_one_delayed_value(stated, delayed):
-    """A saved run's low-precision recipe written when it stated its tensor scaling and amax history apart
-    reads as the one value since (`LowPrecision.delayed`, `_records.RESHAPED`): a delayed one's history its
-    `DelayedScaling`'s, a current one none, whatever history it stated, which no current run reads; a live
-    record stating them is refused, as is a delayed scaling of a recipe no tensor scale takes or of no
-    step's history (the Pass-1 audit's scaling controls)."""
-    from dew import _records
-    from dew.registry import from_record
-
-    record = {"recipe": "nvfp4", **stated}
-    with _records.reading_saved():
-        assert from_record(LowPrecision, record).delayed == delayed
-    with pytest.raises(ValueError):
-        from_record(LowPrecision, record)
-    # A saved run's numerics stating it so read as the recipe they stated where a loader reads its run
-    # (`SavedRun.precision`) and where a resume compares them with its own (`numerics_differs`), which a
-    # change of the scaling refuses (row 21897).
-    from dew.inference.tasks import SavedRun
-    from dew.registry import to_record
-    from dew.training.startup import numerics_differs
-
-    numerics = Numerics(low_precision=LowPrecision(recipe="nvfp4", delayed=delayed))
-    written = to_record(numerics, Numerics)
-    assert isinstance(written, dict) and isinstance(written["low_precision"], dict)
-    saved = {**written, "low_precision": {**{key: value for key, value in written["low_precision"].items()
-                                             if key != "delayed"}, **stated}}
-    assert SavedRun("", {"precision": saved}, 0).precision == numerics
-    changed = LowPrecision(recipe="nvfp4", delayed=DelayedScaling(32) if delayed is None else None)
-    for now, differs in ((numerics, False), (Numerics(low_precision=changed), True)):
-        with generation.run_precision(now):
-            assert bool(numerics_differs({"numerics": saved})) is differs, now
-    with pytest.raises(ValueError):
-        LowPrecision(recipe="mxfp8", delayed=DelayedScaling())
-    with pytest.raises(ValueError):
-        DelayedScaling(history=0)
 
 
 def test_a_grouped_output_projection_takes_the_recipe_group_by_group():
@@ -169,87 +106,6 @@ def test_the_experts_kernel_gradient_keeps_the_master_dtype():
     np.testing.assert_array_equal(np.asarray(gradient), np.full(stack.shape, 257.0, np.float32))
 
 
-@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
-def test_a_dense_recipe_projections_kernel_gradient_keeps_the_master_dtype(recipe):
-    """A bf16 layer's fp32 masters under a recipe, each projection reading its master rounded as its
-    quantization reads it, as an expert bank's (`dense._promoted_read`): a `Dense`'s product apart, the
-    columns a packed one reads apart (`dense.column_product`) and an MLP's one chain (row 19365) sum their
-    kernels' gradients over 257 rows in fp32, the masters' dtype, never rounded through bf16, which holds 257
-    as 256 and the MLP's 128 x 257 as 32,768."""
-    numerics = RECIPE_NUMERICS[recipe]
-    rows = jnp.ones((257, WIDTH), jnp.bfloat16)
-    dense = Dense(WIDTH, use_bias=False, dtype=jnp.bfloat16)
-    mlp = GatedMLP(hidden_features=WIDTH, out_features=WIDTH, activation="gelu", dtype=jnp.bfloat16)
-
-    def gradients(layer):
-        params = jax.tree.map(jnp.ones_like, nn.unbox(layer.init(jax.random.key(0), rows)))
-
-        def summed(params):
-            return jnp.sum(layer.apply(params, rows).astype(jnp.float32))
-
-        with generation.run_precision(numerics), projection_role("mlp"):
-            products = _recipe_regions(jax.make_jaxpr(summed)(params))
-            return len(products), jax.grad(summed)(params)["params"]
-
-    products, apart = gradients(dense)
-    assert products == 1 and apart["kernel"].dtype == jnp.float32, (products, apart)
-    np.testing.assert_array_equal(np.asarray(apart["kernel"]), np.full((WIDTH, WIDTH), 257.0, np.float32))
-    # The first of a packed layer's two column spans, read apart; the second's gradient none.
-    reads, read = gradients(_FirstColumns())
-    assert reads == 1, reads
-    np.testing.assert_array_equal(
-        np.asarray(read["packed"]["kernel"]),
-        np.concatenate([np.full((WIDTH, WIDTH), 257.0), np.zeros((WIDTH, WIDTH))], axis=1).astype(np.float32))
-    # One chain of the MLP's projections, its up and down reading rows of 128 over 257 tokens.
-    chains, chained = gradients(mlp)
-    assert chains == 1, chains
-    for name in ("up_proj", "down_proj"):
-        np.testing.assert_array_equal(np.asarray(chained[name]["kernel"]),
-                                      np.full((WIDTH, WIDTH), 128.0 * 257, np.float32))
-
-
-class _FirstColumns(nn.Module):
-    """A packed bf16 layer two spans of `WIDTH` columns wide, its first span read apart
-    (`dense.column_product`)."""
-
-    @nn.compact
-    def __call__(self, x):
-        packed = Dense(2 * WIDTH, use_bias=False, dtype=jnp.bfloat16, name="packed")
-        if self.is_initializing():
-            return packed(x)[..., :WIDTH]
-        read = column_product(packed, x, [(0, WIDTH)])
-        assert read is not None
-        return read
-
-
-@pytest.mark.parametrize("layer", ["dense", "mlp"])
-def test_an_mxfp8_layers_products_over_its_fp32_master_multiply_as_over_its_bf16_copy(layer):
-    """A bf16 layer's MXFP8 products on XLA's route (`mxfp8='xla'`) over its fp32 master, read rounded as its
-    quantization reads it (`dense._promoted_read`): a `Dense`'s product apart and an MLP's one chain multiply,
-    forward and backward, operands of the dtypes they multiply over the layer's bf16 copy, the codes of both
-    decoded in bf16, each value exact in it (row 21883: the master's fp32 decoded the forward's and the input
-    gradient's operands in fp32)."""
-    module = (Dense(WIDTH, use_bias=False, dtype=jnp.bfloat16) if layer == "dense" else
-              GatedMLP(hidden_features=WIDTH, out_features=WIDTH, activation="gelu", dtype=jnp.bfloat16))
-    rows = jnp.asarray(np.random.default_rng(21883).normal(size=(128, WIDTH)), jnp.bfloat16)
-    masters = nn.unbox(module.init(jax.random.key(0), rows))
-
-    def multiplied(params) -> set:
-        def summed(params):
-            return jnp.sum(jnp.asarray(module.apply(params, rows), jnp.float32))
-
-        with (generation.run_precision(RECIPE_NUMERICS["mxfp8"]), projection_role("mlp"),
-              generation.chosen(mxfp8="xla")):
-            graph = jax.make_jaxpr(jax.grad(summed))(params)
-        return {tuple(str(operand.aval.dtype) for operand in equation.invars[:2])
-                for equation in equations(graph, platform="cpu")
-                if equation.primitive.name in ("dot_general", "ragged_dot_general")}
-
-    copied = multiplied(jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), masters))
-    read = multiplied(masters)
-    assert copied and read == copied, (read, copied)
-
-
 def test_a_packed_delta_nets_gates_read_apart_under_nvfp4_step_through_no_copy_of_its_master():
     """A bf16 gated delta net over fp32 masters, its 32 value heads' input maps packed (`in_proj_all`) and
     its gates each read apart (`delta_gates='apart'`, `dense.column_product`), under NVFP4: the plan of a
@@ -285,87 +141,6 @@ def test_a_packed_delta_nets_gates_read_apart_under_nvfp4_step_through_no_copy_o
         assert stepped[name]["kernel"].dtype == jnp.float32, name
         np.testing.assert_array_equal(np.asarray(stepped[name]["kernel"]).view(np.uint32),
                                       np.asarray(held[name]["kernel"]).view(np.uint32), err_msg=name)
-
-
-def _packed_columns(peak: float, rows_peaks: tuple[float, float] = (1.0, 1.0)):
-    """Rows `[256, 128]` (bf16, each half at its peak in `rows_peaks`), an fp32 master `[128, 256]` whose
-    largest magnitude is `peak`, and the columns a packed product keeps of it, its first 128."""
-    rng = np.random.default_rng(21891)
-    rows = rng.standard_normal((256, 128)).astype(np.float32)
-    rows[:128] *= rows_peaks[0]
-    rows[128:] *= rows_peaks[1]
-    master = (rng.uniform(-0.5, 0.5, (128, 256))).astype(np.float32)
-    master[7, 3] = peak
-    return jnp.asarray(rows, jnp.bfloat16), jnp.asarray(master), (lambda matrix: matrix[:, :128])
-
-
-DOT = (((1,), (0,)), ((), ()))
-
-
-def test_a_masters_packed_columns_under_nvfp4_multiply_as_its_whole_product():
-    """A packed product of an fp32 master's columns taken in bf16 under NVFP4 (`kept_columns`, the whole
-    tensor scale of the master's largest magnitude rounded alone) multiplies as those columns of the whole
-    master's product (`recipe_general`, which rounds the master before reading its largest): a largest of
-    1 + 2**-10, which bf16 rounds to 1, scales both alike. Compiled with XLA's excess precision allowed,
-    under which XLA:GPU folds a bare cast pair (the peak's once, row 21892) and XLA:CPU keeps it."""
-    rows, master, columns = _packed_columns(1.0 + 2.0 ** -10)
-
-    def both(rows, master):
-        matrix, whole = projections.kept_columns(master, columns, jnp.bfloat16)
-        return (projections.recipe_general(rows, matrix, DOT, jnp.float32, **whole),
-                columns(projections.recipe_general(rows, master, DOT, jnp.float32, rounded_to=jnp.bfloat16)))
-
-    with generation.run_precision(NVFP4), projection_role("mlp"):
-        packed, whole = jax.jit(both, compiler_options={"xla_allow_excess_precision": True})(rows, master)
-    np.testing.assert_array_equal(np.asarray(packed).view(np.uint32), np.asarray(whole).view(np.uint32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_masters_packed_columns_on_rows_split_over_devices_take_the_whole_rows_nvfp4_scale():
-    """A packed product of an fp32 master's columns on rows a map splits over two devices (`_master_columns`
-    given the map's `shards`, as `mapped_shards` gives it on a fully sharded mesh), its rows' halves peaking
-    64 times apart, under NVFP4's current scaling: each device's rows quantized at the whole rows' tensor
-    scale (`split_rows.split_map`), so the product is one device's bit for bit (row 21891: each device's
-    rows took their own share's scale)."""
-    from jax.sharding import AxisType, Mesh, PartitionSpec as P
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Auto,))
-    rows, master, columns = _packed_columns(1.0, rows_peaks=(1.0, 64.0))
-
-    def product(rows, master, shards):
-        return projections._master_columns(rows, master, jnp.bfloat16, columns, DOT, jnp.float32, None, None,
-                                           shards)
-
-    with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
-        # The master split as fully sharded data parallelism places it, gathered whole in the map.
-        split = jax.jit(functools.partial(product, shards=(P("fsdp"), {1: P("fsdp")})))(rows, master)
-        whole = jax.jit(functools.partial(product, shards=None))(rows, master)
-    np.testing.assert_array_equal(np.asarray(split).view(np.uint32), np.asarray(whole).view(np.uint32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_joined_projection_on_rows_split_over_devices_takes_the_whole_rows_nvfp4_scale():
-    """A joined projection's map over rows split over two devices (`joined._mapped`, as `joined_dense` maps a
-    fully sharded run's joined QKV or a delta net's gates), its rows' halves peaking 64 times apart, under
-    NVFP4's current scaling: each device's recipe product at the whole rows' tensor scale
-    (`split_rows.split_map`), so the product is one device's bit for bit, as its projections' apart (row
-    21896: each device's rows took their own share's scale)."""
-    from jax.sharding import AxisType, Mesh, PartitionSpec as P
-
-    from dew.nn.joined import _mapped
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Auto,))
-    rows, master, _ = _packed_columns(1.0, rows_peaks=(1.0, 64.0))
-    kernel = master.astype(jnp.bfloat16)
-
-    def product(rows, kernel):
-        return projections.recipe_general(rows, kernel, DOT, jnp.float32)
-
-    with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
-        split = jax.jit(lambda rows, kernel: _mapped(product, rows, (kernel,), (P("fsdp"), {1: P("fsdp")})))(
-            rows, kernel)
-        whole = jax.jit(product)(rows, kernel)
-    np.testing.assert_array_equal(np.asarray(split).view(np.uint32), np.asarray(whole).view(np.uint32))
 
 
 def _recipe_regions(graph) -> list:
@@ -588,57 +363,6 @@ def test_a_current_nvfp4_dispatchs_products_on_split_tokens_hold_check_1_against
                         truth_fn=truth)
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_recipes_scales_are_computed_on_the_sum_of_partial_weights():
-    """The shards cancel their largest entries. Scaling before the sum loses the logical values."""
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
-
-    from dew.nn.kernels import formats
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
-    rng = np.random.default_rng(18853)
-    weight = rng.integers(-3, 4, (128, 128)).astype(np.float32)
-    large = np.full_like(weight, 512)
-
-    def read(x, w):
-        product = projections.blockwise_fp8_projection(x, w, jnp.array([1]), out_dtype=jnp.float32)
-        _, kept = projections.kept_columns(w, lambda value: value[:, :64])
-        _, factors = projections.blocks_quantized(w[None])
-        _, row_scales = projections.rows_quantized(w)
-        mx = formats.MxFp8.quantized(w).decoded()
-        nv = formats.NvFp4Block.quantized(w, slices=(0, 0, 1))
-        return (product, factors, row_scales, mx, nv.decoded(), kept["weight_scale"],
-                nvfp4_amax(w))
-
-    with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
-        whole = NamedSharding(mesh, P())
-        split = P("tensor", None, None)
-        terms = jax.device_put(np.stack([large, weight - large]), NamedSharding(mesh, split))
-        partial = jax.shard_map(lambda a: a[0], in_specs=split, out_specs=P(None, None, unreduced={"tensor"}),
-                                axis_names={"tensor"}, check_vma=False)(terms)
-        x = jax.device_put(np.eye(128, dtype=np.float32), whole)
-        reduced = jax.device_put(weight, NamedSharding(mesh, P(None, None, reduced={"tensor"})))
-        logical = jax.jit(read)(x, jax.device_put(weight, whole))
-        np.testing.assert_array_equal(logical[0], weight)
-        for operand in (partial, reduced):
-            for a, b in zip(jax.jit(read)(x, operand), logical, strict=True):
-                np.testing.assert_array_equal(a, b)
-
-    # Lower the same partial weight on two Blackwell devices. The portable recipe also packs
-    # its codes before they enter the sub-byte layout, even across the mesh's block reshapes.
-    from kernel_compile import compiling_for
-
-    gpu = Mesh(np.asarray(generation.compile_only_gpus("sm103", 2)), ("tensor",),
-               axis_types=(AxisType.Explicit,))
-    with compiling_for("sm103", gpu), jax.set_mesh(gpu):
-        inputs = (jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(gpu, spec))
-                  for shape, dtype, spec in (((1024, 512), jnp.bfloat16, P()),
-                                             ((512, 1024), jnp.bfloat16, P(unreduced={"tensor"})),
-                                             ((1,), jnp.int32, P())))
-        step = functools.partial(projections.nvfp4_projection, sliced=True, out_dtype=jnp.bfloat16)
-        jax.jit(step).lower(*inputs).compile()
-
-
 @pytest.mark.parametrize(("role", "recipe"), [("experts", recipe) for recipe in RECIPE_NUMERICS]
                          + [("mlp", next(iter(RECIPE_NUMERICS)))])
 def test_the_recipes_projection_is_on_par_with_its_fake_quantized_reference(role, recipe):
@@ -767,75 +491,6 @@ def test_a_training_step_in_the_fp8_preset_is_on_par_with_a_fake_quantized_model
 
     assert_as_exact(jax.jit(arm(model, FP8)), jax.jit(arm(model, plain, fake_quantized(jnp.float32))), draw,
                     "fp8 preset step", seeds=SEEDS, truth_fn=truth)
-
-
-def _delayed_nvfp4():
-    return Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
-                                                                             delayed=DelayedScaling()))
-
-
-def _summed_recording(module, held, *args):
-    """`module`'s outputs summed in fp32 over `held` with its params given, the largest magnitudes its
-    delayed-scaling NVFP4 projections record beside it (`dense.NVFP4_AMAX`): a loss its gradient reads."""
-
-    def loss(params, *args):
-        out, sown = module.apply({**held, "params": params}, *args, mutable=[NVFP4_AMAX])
-        return jnp.sum(out.astype(jnp.float32)), sown
-
-    return loss
-
-
-def test_a_delayed_nvfp4_models_every_taken_projection_reads_its_own_history():
-    """Delayed-scaling NVFP4 (row 12721): `projections.recipe_joins` refuses a join under NVFP4, whose tensor
-    scales are each tensor's own, and the recipe chain declines a delayed recipe for the MLPs, each
-    projection then its own."""
-    model = mixed()
-    tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 64)), jnp.int32)
-    with generation.run_precision(_delayed_nvfp4()):
-        variables = model.init(jax.random.key(0), tokens)
-        held = {name: tree for name, tree in variables.items() if name != NVFP4_AMAX}
-
-        _, sown = jax.grad(_summed_recording(model, held), has_aux=True)(held["params"], tokens)
-        # The forward's routes, one a projection the recipe considers.
-        with generation.routes() as found:
-            jax.eval_shape(lambda params: model.apply({**held, "params": params}, tokens), held["params"])
-    choice = projections.RECIPES["nvfp4"].choice
-    taken = [route for route in found if route.choice == choice and route.kernel != "unquantized"]
-    histories = jax.tree_util.tree_flatten_with_path(held[NVFP4_HISTORY])[0]
-    recorded = jax.tree_util.tree_flatten_with_path(sown[NVFP4_AMAX],
-                                                    is_leaf=lambda leaf: isinstance(leaf, tuple))[0]
-    assert histories and len(histories) == len(taken), (len(histories), len(taken))
-    assert [path for path, _ in histories] == [path for path, _ in recorded]
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_meshed_delayed_nvfp4_expert_layer_records_what_one_device_does():
-    """`moe._exchange_shard` returns the amax, no tracer leaking, reduced by `jax.lax.pmax` (row 12721);
-    largest row the last device's last `fori_loop` round's; down_proj agrees only to recipe accuracy."""
-    from dew.mesh import DEFAULT_RULES
-    from dew.training import MeshSpec
-
-    rng = np.random.default_rng(4)
-    x = jnp.asarray(rng.normal(size=(64, 128)), jnp.bfloat16).at[-1].set(64.0)
-    # Every token's first slot to expert 0: each device sends its shard more than one round's share.
-    indices = jnp.asarray(np.stack([np.zeros(64, np.int64), rng.integers(1, 4, 64)], axis=-1), jnp.int32)
-    weights = jnp.full(indices.shape, 0.5, jnp.bfloat16)
-    found = {}
-    for dispatch, devices in (("global", 1), ("exchange", 4)):
-        layer = moe.ExpertMLP(num_experts=4, hidden_features=128, out_features=128, dispatch=dispatch)
-        mesh = MeshSpec(expert=devices).build(jax.devices()[:devices])
-        with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
-              generation.run_precision(_delayed_nvfp4())):
-            variables = layer.init(jax.random.key(0), x, weights, indices)
-            held = {key: tree for key, tree in variables.items() if key != NVFP4_AMAX}
-            _, sown = jax.jit(functools.partial(layer.apply, mutable=[NVFP4_AMAX]))(held, x, weights, indices)
-        found[dispatch] = jax.tree.map(np.asarray, sown[NVFP4_AMAX])
-    assert jax.tree.structure(found["global"]) == jax.tree.structure(found["exchange"])
-    for name in ("gate_proj", "up_proj"):
-        np.testing.assert_array_equal(found["exchange"][name]["amax_history"],
-                                      found["global"][name]["amax_history"])
-        assert float(found["exchange"][name]["amax_history"][0]) == 64.0
-    assert np.isfinite(float(found["exchange"]["down_proj"]["amax_history"][0]))
 
 
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])

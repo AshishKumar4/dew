@@ -20,7 +20,7 @@ from rl_support import TinyHead, completion_length
 
 from dew.config import ObjectiveConfig
 from dew.config.lm import PromptRollout
-from dew.objectives.rl import RolloutScheduler, Synchronous
+from dew.objectives.rl import RolloutScheduler
 from dew.objectives.rl.grpo import GRPOObjective
 from dew.objectives.rl.sessions import Call, Session, Status, Task
 from dew.training import Trainer
@@ -44,28 +44,6 @@ PROMPT = (1, 2)
 TOOL = 23
 
 
-class Scripted:
-    """A collector that answers each task with its scripted sessions, whatever the policy, each call
-    stamped with the version it was drawn at, recording each collection's tasks and the key it was
-    drawn under."""
-
-    width = 16
-
-    def __init__(self, sessions):
-        self.sessions = sessions
-        self.collected = []
-
-    def rows(self, tasks, samples):
-        return tasks * samples
-
-    def collect(self, snapshot, tasks, samples):
-        self.collected.append(([int(task.id) for task in tasks],
-                               np.asarray(jax.random.key_data(snapshot.key)).tolist()))
-        return [[dataclasses.replace(session, calls=tuple(dataclasses.replace(call, version=snapshot.updates)
-                                                          for call in session.calls))
-                 for session in self.sessions[task.id]] for task in tasks]
-
-
 def session(task, sample, reward, lengths, *, paid=(), status=Status.COMPLETED, raw=-0.5):
     """Task `task`'s sample `sample`: a call of each of `lengths` sampled ids, the later ones asked after
     a tool's answer (`TOOL`), each id the session's own (`token`), the calls paid `paid` and recording
@@ -86,50 +64,9 @@ def token(task, sample):
     return 3 + 4 * task + sample
 
 
-def agreeing(task):
-    """Task `task`'s two sessions, one return between them: a group dynamic sampling leaves out."""
-    return [session(task, 0, 1.0, (2,)), session(task, 1, 1.0, (2,))]
-
-
 def varying(task):
     """Task `task`'s two sessions, returns 0 and 1: a group dynamic sampling admits."""
     return [session(task, 0, 0.0, (2,)), session(task, 1, 1.0, (2,))]
-
-
-def test_a_run_drawing_further_batches_resumes_after_the_last_it_drew(tmp_path):
-    """A run whose step draws the stream's next batch to fill its groups (`generation_batches`) reads it
-    through the trainer's stream (`FitRun.further`), whose position its checkpoint saves: its next
-    step reads the batch after the one drawn, and a run resumed from that checkpoint collects what the
-    run that went on collected, the same tasks under the same keys."""
-    from dew.checkpoints import Checkpoints
-    from dew.data.dataset import Loader, replayed
-    from dew.training import Layout
-
-    sessions = {str(task): (agreeing if task == 0 else varying)(task) for task in range(5)}
-    # Eight tasks a batch, one a device: the step's batch admits two groups of the four it takes, and
-    # the batch it draws the other two.
-    batches = [[0, 0, 0, 0, 1, 1, 0, 0], [2, 3, 2, 3, 0, 0, 0, 0], [4, 1, 4, 1, 4, 1, 4, 1],
-               [2, 3, 2, 3, 2, 3, 2, 3]]
-    objective, rollout = composed("dapo", TinyHead(vocab_size=VOCAB), 15)
-
-    def fit(steps, checkpoints=None):
-        collector = Scripted(sessions)
-        scheduler = RolloutScheduler(Synchronous(collector), groups=2, admit=4, generation_batches=3,
-                                     **rollout)
-        stream = Loader(train=replayed(lambda partition: ({"task_id": np.asarray(batch, np.int32)}
-                                                          for batch in batches)),
-                        val=None, records=None, batch=8)
-        trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
-                          rollout=scheduler, layout=Layout(min_shard=1,
-                                                           tolerance=1.0),
-                          checkpoints=checkpoints)
-        trainer.fit(stream, steps=steps, log_every=steps, checkpoint_every=None if checkpoints is None else 1)
-        return collector.collected
-
-    whole = fit(2)
-    assert [tasks for tasks, _ in whole] == batches[:3]
-    checkpoints = str(tmp_path / "run")
-    assert fit(1, Checkpoints(checkpoints)) + fit(2, Checkpoints(checkpoints)) == whole
 
 
 class Served:

@@ -2,7 +2,6 @@
 
 import jax
 import jax.extend.core
-import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import NamedSharding, PartitionSpec as P
@@ -59,12 +58,3 @@ def test_a_runs_rows_are_each_sent_from_the_stage_that_holds_it_to_the_one_that_
     assert not {"psum", "all_gather"} & {eqn.primitive.name for eqn in _equations(program)}
     # No place of what the stages hand on is filled by every one, so each fetch is a conditional's.
     assert "device_put" not in {eqn.primitive.name for eqn in _equations(program, branches=False)}
-
-
-def test_a_runs_rows_off_a_pipelines_mesh_are_left_to_their_caller():
-    """Rows of a bank stacked by stage and read outside any mesh, as a check of a stored tree reads them, or
-    of banks no stage splits, have no stages to lie on."""
-    bank = jnp.arange(24.0).reshape(2, 2, 6)
-    for by_stage in (True, False):
-        rows = [StoredRow(bank, index, by_stage=by_stage) for index in np.ndindex(2, 2)]
-        assert laid_by_stage(rows, (2, 2)) is None

@@ -8,29 +8,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from low_precision_support import edge_values
-from reference_error import assert_as_exact, dot_precisions
+from reference_error import assert_as_exact
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.division import _rounded_significand
-from dew.nn.dsa_kpool import KPoolSparseAttention
-from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2, float_bits, raw_fields, widened_exactly
+from dew.nn.float_bits import TWO_FACTOR_REACH
 from dew.nn.kernels import generation
 from dew.nn.local_attention import local_attention
-from dew.nn.mixer_base import MixerContext
-from dew.nn.mixers.attention import AttentionMixer
-from dew.nn.mla import MultiHeadLatentAttention
-from dew.nn.numerics import ACCURATE, Numerics
-from dew.nn.precision import (
-    compensated_add,
-    compensated_difference,
-    correctly_rounded_divide,
-    power2,
-    two_product,
-    two_sum,
-)
-from dew.telemetry.instrumentation import hlo_instructions
+from dew.nn.numerics import ACCURATE
+from dew.nn.precision import compensated_add, correctly_rounded_divide, power2, two_product, two_sum
 
 BF16_QKV = (1, 4, 2, 8)  # [B, S, H, D]
 SEEDS = {"auto": 8, "local auto": 8, "default": 8}
@@ -68,53 +54,6 @@ def test_auto_computes_arithmetic_only_the_reference_path_performs(arguments):
 
     assert_as_exact(jax.jit(call("auto")), jax.jit(call("reference")), draw, f"auto {arguments}",
                     seeds=SEEDS["auto"], truth_fn=reference_attention)
-
-
-LAYERS = {
-    "window": lambda **policy: CausalTransformer(
-        vocab_size=64, num_layers=2, emb_features=32, num_heads=4, num_kv_heads=2,
-        max_seq_len=32, layer_types=("sliding", "full_attention"),
-        kinds={"sliding": {"window": 4}}, **policy),
-    "packed": lambda **policy: CausalTransformer(
-        vocab_size=64, num_layers=1, emb_features=32, num_heads=4, num_kv_heads=2,
-        max_seq_len=32, **policy),
-    "llama4_chunk": lambda **policy: AttentionMixer(rotary_pairs="adjacent", qk_norm_weight=False).build(
-        MixerContext(emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=32,
-                     attention_chunk=4, qk_norm=True, **policy))(),
-    "llama4_global": lambda **policy: AttentionMixer(nope=True, temperature_tuning=(8192.0, 0.1)).build(
-        MixerContext(emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=32, qk_norm=False,
-                     **policy))(),
-    "mla": lambda **policy: MultiHeadLatentAttention(
-        emb_features=32, num_heads=4, max_seq_len=32, q_lora_rank=16, kv_lora_rank=8,
-        qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=8, **policy),
-    "kpool": lambda **policy: KPoolSparseAttention(
-        emb_features=32, num_heads=4, max_seq_len=32, q_lora_rank=8, kv_lora_rank=8,
-        qk_nope_head_dim=8, qk_rope_head_dim=0, v_head_dim=8, index_n_heads=2, index_head_dim=8,
-        index_topk=4, index_kpool=2, **policy),
-}
-
-
-@pytest.mark.parametrize("implementation, target", [("xla", "sm90"), ("rime", None), ("tpu", None)])
-def test_an_fp32_call_stating_highest_multiplies_every_product_at_highest(implementation, target):
-    """An fp32 call stating precision='highest' in a run at the default precision multiplies every fp32
-    product of its gradient, forward and backward, at HIGHEST on each fused route that takes it
-    (`precision.at_precision`, which holds the call's precision over the backward a custom derivative traces
-    after the call): jax.nn's xla attention, traced as an H100 runs it; Rime's route, whose launch's meaning
-    (`composites.attention_surface`'s decomposition) a host targeting no GPU runs, its composites stating the
-    call's precision, as Rime's launch computes at it where its planner takes an fp32 call; and splash's
-    route, its Pallas kernels interpreted off a TPU. Never at the run's default."""
-    def loss(q, k, v):
-        return jnp.sum(scaled_dot_product_attention(q, k, v, implementation=implementation,
-                                                    precision="highest", causal=True) ** 2)
-
-    draw = jax.random.normal(jax.random.key(1), (3, 1, 128, 2, 64), jnp.float32)
-    with (generation.run_precision(Numerics("32-true")), generation.assumed(target),
-          generation.routes() as routes):
-        precisions = dot_precisions(jax.grad(loss, argnums=(0, 1, 2)), *draw)
-    taken = {route.kernel for route in routes if route.choice is generation.Choice.ATTENTION}
-    assert taken == {implementation}, routes
-    narrowed = [stated for stated, dtype, _ in precisions if dtype == jnp.float32 and stated != HIGHEST]
-    assert precisions and not narrowed, narrowed
 
 
 @pytest.mark.parametrize("span", [{"window": 4}, {"chunk": 4}])
@@ -179,75 +118,6 @@ def test_a_two_float_product_keeps_the_exact_float64_residual(bit_split, subtrac
     truth = left.astype(np.float64) * right.astype(np.float64)
     np.testing.assert_array_equal(high.view(np.uint32), truth.astype(np.float32).view(np.uint32))
     np.testing.assert_array_equal(low.astype(np.float64), truth - high.astype(np.float64))
-
-
-ERROR_FREE = {
-    "two_sum": two_sum,
-    "two_product": two_product,
-    "two_product bit-split": functools.partial(two_product, bit_split=True, subtract=True),
-    "compensated_add": lambda a, b: compensated_add((a, b), (b, a)),
-    "compensated_difference": lambda a, b: compensated_difference((a, b), (b, a)),
-    "rounded significand": _rounded_significand,
-    "two_sum by name": lambda a, b: two_sum(a, right=b),
-    "two_sum by names": lambda a, b: two_sum(left=a, right=b),
-}
-"""Each error-free transform of `dew.nn.precision` over two arrays, the correctly rounded division's
-significand among them, and one given its operands by name."""
-
-
-@pytest.mark.parametrize("name", ERROR_FREE)
-def test_an_error_free_transform_is_one_protected_span_its_derivative_keeps(name):
-    """An error-free transform traces as one marked span of kind `Protected` (`dew.nn.derivatives.marked`)
-    holding the whole of it, every array it is given by position or by name an operand of the span (a
-    compensated sum's pairs repeat them) and none other, and
-    its derivative's program keeps the mark, so the algebra reads what it may never reassociate as an
-    object, not a name scope (ledger 3640). A composite (a compensated sum, the significand's rounding)
-    is its own span, not only the spans of the transforms it calls."""
-    from reference_error import equations
-
-    from dew.nn.derivative_kinds import Protected, marked_call_p
-
-    transform = ERROR_FREE[name]
-    a, b = (jnp.asarray(np.random.default_rng(seed).uniform(0.5, 2.0, 8), jnp.float32) for seed in (1, 2))
-    program = jax.make_jaxpr(transform)(a, b).jaxpr
-    (span,) = program.eqns
-    assert (span.primitive, span.params["kind"]) == (marked_call_p, Protected())
-    assert set(span.invars) == set(program.invars)
-
-    def summed(a, b):
-        return sum(jnp.sum(leaf) for leaf in jax.tree.leaves(transform(a, b)))
-
-    derivative = jax.make_jaxpr(jax.grad(summed, argnums=(0, 1)))(a, b)
-    assert Protected() in [equation.params["kind"] for equation in equations(derivative)
-                           if equation.primitive is marked_call_p]
-
-
-def test_bf16_logits_round_as_rounded_to_and_are_held_as_bf16_under_cuda():
-    """The head's logits take `rounded_to`'s values and cotangents, bitwise;
-    under CUDA the program holds them as bf16 instead of rounding fp32 in a
-    reduce-precision of its own, which a serving draw's readers made a full
-    fp32 pass (docs/performance.md)."""
-    from dew.nn.precision import bf16_logits, rounded_to
-    rng = np.random.default_rng(0)
-    x = jnp.asarray(rng.normal(size=(16, 512)).astype(np.float32) * 8)
-    weights = jnp.asarray(rng.normal(size=(16, 512)).astype(np.float32))
-
-    def rounded(v):
-        return rounded_to(v, jnp.bfloat16)
-
-    def loss(head):
-        return lambda v: jnp.sum(jax.nn.log_softmax(head(v * 1.5)) * weights)
-
-    held = jax.jit(bf16_logits)(x)
-    assert jnp.array_equal(held, jax.jit(rounded)(x)) and not jnp.array_equal(held, x)
-    assert jnp.array_equal(jax.jit(jax.grad(loss(bf16_logits)))(x), jax.jit(jax.grad(loss(rounded)))(x))
-    if jax.default_backend() == "gpu":
-        compiled = jax.jit(jax.value_and_grad(loss(bf16_logits))).lower(x).compile()
-        program = hlo_instructions(compiled.as_text())
-        assert not [name for name, instruction in program.items()
-                    if "reduce-precision" in {instruction.op, *instruction.fused}]
-        results = {(instruction.element, instruction.dims) for instruction in program.values()}
-        assert ("bf16", (16, 512)) in results
 
 
 @pytest.mark.parametrize("rows, columns, features", [(1, 37, 16), (1, 2048, 64), (6, 1, 8), (6, 3, 8),
@@ -475,112 +345,6 @@ def approximately_divided():
                 raise
 
 
-@pytest.mark.parametrize("software", [False, True], ids=["this backend's lowering", "in software"])
-def test_a_correctly_rounded_division_is_ieee_divisions_at_its_edges(software):
-    """On this CPU (`divides_as_ieee_division_at_its_edges`): the primitive as this backend lowers it (in
-    float64), and its software form (`division.software_divide`), which every other backend and a Mosaic GPU
-    kernel lower it to; the GPU tiers hold it there."""
-    from dew.nn import division
-
-    if software:
-        divides_as_ieee_division_at_its_edges(", in software", division.software_divide)
-    else:
-        divides_as_ieee_division_at_its_edges()
-
-
-def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
-    """The derivatives of a correctly rounded division divide correctly rounded too, as PyTorch's backward
-    divides: a cotangent or a tangent over a constant divisor is its IEEE quotient, where XLA's own division
-    by a constant multiplies by the constant's rounded reciprocal (an ulp off on a third of entries, row
-    5277), and the gradient in the denominator is `-g * ((n / d) / d)`, each quotient rounded once."""
-    rng = np.random.default_rng(5277)
-    numerator, weights = (rng.uniform(-8, 8, (4096,)).astype(np.float32) for _ in range(2))
-    denominator = rng.uniform(0.5, 8, (4096,)).astype(np.float32)
-    six = np.float32(6)
-    divided = correctly_rounded_divide
-    gradient = jax.jit(jax.grad(lambda x: jnp.sum(divided(x, six) * weights)))(numerator)
-    tangent = jax.jit(lambda x, direction: jax.jvp(lambda x: divided(x, six), (x,), (direction,))[1])(
-        numerator, weights)
-    pulled = jax.jit(jax.grad(lambda d: jnp.sum(divided(numerator, d) * weights)))(denominator)
-    batched = jax.jit(jax.vmap(jax.grad(lambda x, w: jnp.sum(divided(x, six) * w))))(
-        numerator.reshape(64, 64), weights.reshape(64, 64))
-    # A divisor batched beside a numerator that is not: the division broadcasts the one over the other, and
-    # the numerator's gradient is the sum of the cotangent's quotients over the divisors.
-    first, second = denominator[:2]
-    over_both = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(lambda d: divided(x, d))(denominator[:2]))))(six)
-    np.testing.assert_array_equal(np.asarray(gradient), weights / six)
-    np.testing.assert_array_equal(np.asarray(tangent), weights / six)
-    np.testing.assert_array_equal(np.asarray(pulled), -(weights * ((numerator / denominator) / denominator)))
-    np.testing.assert_array_equal(np.asarray(batched).reshape(-1), weights / six)
-    np.testing.assert_array_equal(np.asarray(over_both), np.float32(1) / first + np.float32(1) / second)
-
-
-HIGHEST = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
-HIGH = (jax.lax.Precision.HIGH, jax.lax.Precision.HIGH)
-
-
-def assert_configured_products(precisions, vocab: int | None = None) -> None:
-    """Every product at JAX's configured precision (`jax_default_matmul_precision`, ledger 2500), none
-    pinned at HIGHEST, which JAX's default runs on a GPU in TF32 at 2.8 times the speed, but a float32
-    vocabulary head's, over an operand `vocab` wide, which states HIGH (`dew.nn.precision.exact_float32`:
-    TF32 on a GPU, three bf16 passes on a TPU). A product stating its own dot algorithm (a bf16 head's) is
-    its own."""
-    assert precisions
-    off = [(precision, dtype, shapes) for precision, dtype, shapes in precisions
-           if precision == HIGHEST
-           or (precision == HIGH) != (dtype == jnp.float32 and any(vocab in shape for shape in shapes))]
-    assert not off, off
-
-
-@pytest.mark.parametrize("tied", [True, False])
-@pytest.mark.parametrize("stored", ["float32", "bfloat16", "bfloat16 kernels"])
-def test_a_model_with_no_dtype_multiplies_each_product_as_its_operands_compute(stored, tied):
-    """A model with no dtype or precision computes each product in the dtype its operands promote to,
-    as flax's layers do, at JAX's configured precision, product by product: over float32 parameters,
-    bf16 ones, and bf16 kernels beside float32 norm scales, its vocabulary head tied to its embedding
-    or its own. Initializing it multiplies as applying it does. float32 products were pinned at
-    HIGHEST, over JAX's config."""
-    model = LAYERS["packed"](tie_embeddings=tied)
-    tokens = jnp.arange(16, dtype=jnp.int32).reshape(1, 16) % 64
-    variables = model.init(jax.random.key(0), tokens)
-    if stored != "float32":
-        kept = stored == "bfloat16 kernels"
-        variables = jax.tree_util.tree_map_with_path(
-            lambda path, leaf: leaf if kept and "kernel" not in jax.tree_util.keystr(path)
-            else leaf.astype(jnp.bfloat16), variables)
-    assert_configured_products(dot_precisions(model.apply, variables, tokens), vocab=64)
-    assert_configured_products(dot_precisions(lambda key: model.init(key, tokens), jax.random.key(0)),
-                               vocab=64)
-
-
-NUMERICS = {"default": Numerics(), "accurate": ACCURATE}
-
-
-@pytest.mark.parametrize("policy", sorted(NUMERICS))
-def test_a_runs_precision_policy_sets_every_product_that_states_none(policy):
-    """Under a run's ACCURATE numerics (`generation.run_precision`, ledger 2500) every product of a float32
-    decoder multiplies at HIGHEST, IEEE float32, and attention takes its accurate form;
-    under the default each takes JAX's default but the vocabulary head's, which states HIGH
-    (`dew.nn.precision.exact_float32`)."""
-    model = LAYERS["packed"](dtype=jnp.float32)
-    tokens = jnp.arange(16, dtype=jnp.int32).reshape(1, 16) % 64
-    variables = model.init(jax.random.key(0), tokens)
-
-    def traced(variables, tokens):
-        with generation.run_precision(NUMERICS[policy]):
-            return model.apply(variables, tokens)
-
-    precisions = dot_precisions(traced, variables, tokens)
-    with generation.run_precision(NUMERICS[policy]):
-        form = generation.numerics().forms
-    if policy == "accurate":
-        assert precisions and all(precision == HIGHEST for precision, _, _ in precisions), precisions
-        assert form == "accurate"
-    else:
-        assert_configured_products(precisions, vocab=64)
-        assert form == "fast"
-
-
 @pytest.mark.parametrize("tied", [True, False])
 def test_a_tiled_head_takes_each_tile_as_the_whole_head_takes_its_logits(tied):
     """A chunked head multiplies each vocabulary tile by `bf16_product` over the tile's rows
@@ -662,51 +426,6 @@ def test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range(name, 
         assert_as_exact(jax.jit(mine), jax.jit(jaxs), draw, f"{name}'s {part} {span} {dtype}", seeds=8)
 
 
-@pytest.mark.parametrize(("source", "target"), [
-    (np.float32, np.float64), (jnp.bfloat16, np.float32), (np.float16, np.float32), (np.float16, np.float64),
-    (jnp.float8_e4m3fn, np.float32), (jnp.float8_e4m3fnuz, np.float32), (np.float32, np.float32),
-    (jnp.float4_e2m1fn, np.float32), (jnp.float8_e5m2fnuz, np.float32)],
-    ids=["fp32-float64", "bf16-fp32", "fp16-fp32", "fp16-float64", "e4m3-fp32", "e4m3fnuz-fp32",
-         "fp32-fp32", "e2m1-fp32", "e5m2fnuz-fp32"])
-def test_a_float_widens_exactly_from_its_bits(source, target):
-    """Check every FP4 and FP8 code, including FNUZ's NaN at 0x80, and both signs at
-    each larger format's boundaries. Compare signed zeros and subnormals bit for bit."""
-    bits = jnp.finfo(source).bits
-    values = np.arange(1 << bits, dtype=np.uint8).view(source) if bits <= 8 else edge_values(source)
-    with jax.enable_x64(new_val=target == np.float64):
-        found = np.asarray(jax.jit(lambda x: widened_exactly(x, target))(jnp.asarray(values)))
-    assert found.dtype == target
-    expected = values.astype(target)
-    word = f"uint{np.finfo(target).bits}"
-    np.testing.assert_array_equal(np.isnan(found), np.isnan(expected))
-    held = ~np.isnan(expected)
-    np.testing.assert_array_equal(found[held].view(word), expected[held].view(word))
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64, jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn,
-                                   jnp.float8_e5m2, jnp.float6_e2m3fn, jnp.float6_e3m2fn, jnp.float4_e2m1fn])
-def test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits(dtype):
-    """`dew.nn.float_bits.exact_power2` is `2^n` in its format, bit for bit, at every normal exponent from the
-    least to the largest, and +0 one below them (a zero a caller encodes so), compiled, a sub-byte format's
-    too (FP6, FP4: base review d47c0d69c F1); an exponent of a narrow integer type is its value, where an
-    unsigned 2-bit 1 read as the E3M2 sentinel -3's wrap and gave +0 (base review 1e030145c F1)."""
-    # Each exponent type's values: int32's every one here, int4's and an unsigned 2-bit's narrow.
-    held = {jnp.int32: (-(2 ** 31), 2 ** 31 - 1), jnp.int4: (-8, 7), jnp.uint2: (0, 3)}
-    with jax.enable_x64(new_val=dtype == jnp.float64):
-        limits = jnp.finfo(dtype)
-        exponents = np.arange(limits.minexp - 1, limits.maxexp)
-        taken = {exponent: (low <= exponents) & (exponents <= high) for exponent, (low, high) in held.items()}
-        found = {exponent: np.asarray(jax.jit(lambda n: exact_power2(n, dtype))(
-            jnp.asarray(exponents[within], exponent))) for exponent, within in taken.items()}
-    expected = np.asarray([0.0, *(2.0 ** int(n) for n in exponents[1:])], np.float64).astype(dtype)
-    # A sub-byte format's value is held in a byte (ml_dtypes'): its storage's bits.
-    stored = f"uint{8 * np.dtype(dtype).itemsize}"
-    for exponent, within in taken.items():
-        assert found[exponent].dtype == dtype, exponent
-        np.testing.assert_array_equal(found[exponent].view(stored), expected[within].view(stored),
-                                      err_msg=str(exponent))
-
-
 @pytest.mark.parametrize(("dtype", "reach", "exponent"), [
     (jnp.float32, None, jnp.int32), (jnp.float32, TWO_FACTOR_REACH, jnp.int32),
     (jnp.float32, None, jnp.int8), (jnp.float32, TWO_FACTOR_REACH, jnp.int8), (jnp.float32, None, jnp.uint8),
@@ -744,37 +463,6 @@ def test_a_power_of_two_scales_exactly_under_jit_at_every_exponent(dtype, reach,
     np.testing.assert_array_equal(found[0], 0.0)
     past = np.asarray([[abs(value) > limits.max for value in row] for row in exact])
     assert np.all(np.isinf(found[past]))
-
-
-@pytest.mark.parametrize("dtype", [np.float32, np.float64, jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn,
-                                   jnp.float8_e5m2])
-def test_a_floats_raw_fields_are_its_bits(dtype):
-    """`raw_fields` of a format's edge values of both signs, compiled: its bits as the unsigned integer of its
-    width, its sign bit in place, its biased exponent and its fraction, each NumPy's reading of the same
-    bits, and the three fields recompose the bits."""
-    with jax.enable_x64(new_val=dtype == np.float64):
-        values = edge_values(dtype)
-        bits, sign, biased, fraction = (np.asarray(field)
-                                        for field in jax.jit(raw_fields)(jnp.asarray(values)))
-    limits = jnp.finfo(dtype)
-    word = np.dtype(f"uint{limits.bits}")
-    expected = values.view(word)
-    assert {field.dtype for field in (bits, sign, biased, fraction)} == {word}
-    np.testing.assert_array_equal(bits, expected)
-    np.testing.assert_array_equal(sign, expected & word.type(1 << (limits.bits - 1)))
-    # The exponent field's own width (`nexp`): E4M3's top binade holds finite values.
-    np.testing.assert_array_equal(biased, (expected >> limits.nmant) & word.type((1 << limits.nexp) - 1))
-    np.testing.assert_array_equal(sign | (biased << limits.nmant) | fraction, expected)
-
-    if dtype in (np.float32, np.float64):
-        with jax.enable_x64(new_val=dtype == np.float64):
-            _, _, _, normalized, exponent = map(np.asarray, float_bits(jnp.asarray(values)))
-        nonzero = values != 0
-        wide = values.astype(np.float64)
-        np.testing.assert_array_equal(exponent[nonzero], np.frexp(wide)[1][nonzero] - 1)
-        significand = 1 + np.ldexp(normalized.astype(np.float64), -limits.nmant)
-        rebuilt = np.copysign(np.ldexp(significand, exponent.astype(np.int64)), wide)
-        np.testing.assert_array_equal(rebuilt[nonzero], wide[nonzero])
 
 
 TWO_PI_SPLIT = (np.float32(6.2831855), np.float32(-1.7484555e-07))

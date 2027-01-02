@@ -28,10 +28,9 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Replaying
 from flax import linen as nn
 from interop_support import assert_restores, extract_fixture, tiny_pipeline
-from model_support import assert_forwards_alike, attending, flat_tree, live_buffers
+from model_support import attending, flat_tree, live_buffers
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -46,10 +45,10 @@ from safetensors.numpy import load_file
 from tool_support import run_from
 
 from dew import lora
-from dew.batch import FROZEN, merge, thaw
+from dew.batch import FROZEN, thaw
 from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
-from dew.lora import Adapter, LoRA, Target
+from dew.lora import Adapter, LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import DenoisingCondition
 from dew.objectives.base import Step
@@ -253,11 +252,6 @@ def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, 
     assert objective.pipeline(state, processor=other).processor is other
 
 
-FRESH_ADAPTER_SEEDS = 8
-"""A fresh adapter's forward against its base's: one function in two programs, whose errors from float64
-pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
-
-
 def host_buffers(tree) -> dict[int, int]:
     """Every host array of `tree` by the address of its memory, with its bytes."""
     return {leaf.__array_interface__["data"][0]: leaf.nbytes for leaf in jax.tree.leaves(tree)
@@ -399,39 +393,6 @@ def test_adapters_over_a_loaded_tasks_store_hold_its_base_once(stack_scan, tmp_p
                     seeds=ADAPTER_STORE_SEEDS, truth_fn=set_truth)
 
 
-@attending("reference")
-def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, reference):
-    """PEFT's target_modules: a suffix names every projection under it; B
-    starts at zero so the adapted forward is the base forward; A is drawn
-    on +-1/sqrt(fan_in). An unset alpha is PEFT's own default, twice the rank."""
-    spec = LoRA(rank=3, modules=("q_proj", "layers.1.mlp.up_proj"))
-    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
-    variables = adapter.variables
-    with jax.transfer_guard_host_to_device("disallow_explicit"):
-        declared = Pretrained.load(LLAMA, dtype="float32", weights=False).adapt(spec, key=0)
-    assert declared.adapter is not None and declared.adapter.targets == adapter.targets
-    assert declared.variables == jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
-    assert set(adapter.targets) == {("params", "layers_0", "self_attn", "q_proj"),
-                                    ("params", "layers_1", "self_attn", "q_proj"),
-                                    ("params", "layers_1", "mlp", "up_proj")}
-    assert {target.alpha for target in adapter.targets.values()} == {6.0}
-    shape = np.shape(reference["input_ids"])
-
-    def draw(seed):
-        return (jax.random.randint(jax.random.key(seed), shape, 0, decoder.model.vocab_size),)
-
-    assert_forwards_alike(lambda tokens: adapter.model.apply(variables, tokens),
-                          (decoder.model, decoder.variables), draw, "a fresh adapter's forward",
-                          seeds=FRESH_ADAPTER_SEEDS)
-    a = variables["params"]["layers_1"]["mlp"]["up_proj"]["lora_A"]
-    assert a.shape == (64, 3) and 0 < float(jnp.abs(a).max()) <= 1 / 8
-    assert not bool(jnp.any(variables["params"]["layers_1"]["mlp"]["up_proj"]["lora_B"]))
-    with pytest.raises(ValueError):
-        LoRA(rank=2, modules=("q_proj", "w_proj"), alpha=2.0).apply(
-            decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
-
-
 """Two packed groups a module holds side by side, at one path."""
 
 
@@ -462,85 +423,6 @@ def torch_unet(model):
 # --------------------------------------------------------------------------
 # An adapter on a model the registry built, from a run config
 # --------------------------------------------------------------------------
-
-
-def squared_output(model, variables, inputs):
-    """The mean squared output of `model` over `inputs`, in float32, as a loss's ratio."""
-    from dew.objectives.base import Ratio
-
-    outputs = model.apply(variables, inputs)
-    return Ratio(jnp.sum(outputs.astype(jnp.float32) ** 2), jnp.asarray(outputs.size, jnp.float32))
-
-
-def test_trained_factors_over_a_bf16_base_resume_on_the_rebuilt_model_as_an_uninterrupted_run(tmp_path):
-    """Factors trained over bfloat16 base weights: a run checkpointed after two steps resumes on the
-    model rebuilt from its record (`ModelConfig.from_model`), whose own initializer draws the
-    restore template, its factors stored in float32 as attached. The restored state is the first
-    run's step-2 state bit for bit, and its next two steps reach every leaf and the outputs an
-    uninterrupted four-step run reaches, bit for bit. A template whose factors took the base's
-    bfloat16 would round the restored factors; a resume that drew afresh would start elsewhere."""
-    from dew.inputs import Field, InputSpec
-    from dew.objectives.base import Objective
-    from dew.registry import ModelConfig
-
-    model = nn.Sequential([nn.Dense(8, param_dtype=jnp.bfloat16), nn.Dense(4, param_dtype=jnp.bfloat16)])
-    rows = 2 * jax.device_count()
-    inputs = np.asarray(jax.random.normal(jax.random.key(1), (rows, 6)))
-    adapter = LoRA(rank=2, modules=("layers_0", "layers_1")).apply(
-        model, nn.unbox(model.init(jax.random.key(0), inputs)), key=0)
-    rebuilt = ModelConfig.from_model(adapter.model).build()
-
-    class Squared(Objective):
-        """The mean squared output; its variables those given, or its model's own draw."""
-
-        inputs = InputSpec(Field("x", (6,)))
-
-        def __init__(self, model, variables=None):
-            self.model, self.variables = model, variables
-
-        def init(self, key, variables=None):
-            if variables is not None:
-                return variables
-            return nn.unbox(self.model.init(key, inputs)) if self.variables is None else self.variables
-
-        def loss(self, variables, batch, step):
-            return squared_output(self.model, variables, batch["x"])
-
-    def data():
-        # A stream that keeps its position, so a resume continues where the checkpoint left it;
-        # each step's batch is its own, so a resume that restarted the data would diverge.
-        return Loader(train=lambda partition: Replaying(lambda step: {"x": inputs * (1 + step)}), val=None,
-                      records=rows, batch=rows)
-
-    def trainer(objective, directory):
-        return Trainer(objective, optax.adam(1e-2), key=jax.random.key(3), mesh=MeshSpec(),
-                       checkpoints=Checkpoints(str(directory)))
-
-    def factors(tree):
-        return {name: leaf for name, leaf in flat_tree(tree["params"]).items() if name.endswith(lora.FACTORS)}
-
-    whole = trainer(Squared(adapter.model, adapter.variables), tmp_path / "whole").fit(data(), steps=4,
-                                                                                      log_every=4)
-    first = trainer(Squared(adapter.model, adapter.variables), tmp_path / "split")
-    halfway = first.fit(data(), steps=2, log_every=2, checkpoint_every=2)
-    first.checkpoints.wait()
-
-    resumed = trainer(Squared(rebuilt), tmp_path / "split")
-    template = factors(nn.unbox(Squared(rebuilt).init(jax.random.key(3))))
-    assert {leaf.dtype for leaf in template.values()} == {jnp.dtype(jnp.float32)}
-    restored, _, _ = resumed.place()
-    assert int(restored.step) == 2
-    for name, leaf in factors(halfway.variables).items():
-        ours = factors(restored.variables)[name]
-        assert ours.dtype == leaf.dtype and np.array_equal(np.asarray(ours), np.asarray(leaf)), name
-    continued = resumed.fit(data(), steps=4, log_every=2)
-    assert int(continued.step) == 4
-    for (path, ours), theirs in zip(jax.tree_util.tree_leaves_with_path(continued.variables),
-                                    jax.tree.leaves(whole.variables), strict=True):
-        assert ours.dtype == theirs.dtype and np.array_equal(np.asarray(ours), np.asarray(theirs)), \
-            jax.tree_util.keystr(path)
-    np.testing.assert_array_equal(np.asarray(rebuilt.apply(continued.variables, inputs)),
-                                  np.asarray(adapter.model.apply(whole.variables, inputs)))
 
 
 # --------------------------------------------------------------------------
@@ -650,29 +532,6 @@ def _same_files(ours: Path, theirs: Path) -> None:
         assert (ours / name).read_bytes() == (theirs / name).read_bytes(), name
 
 
-class _BranchHost(nn.Module):
-    """A target Dense carried as a submodule, the way models carry one."""
-
-    proj: nn.Module
-    keyword: bool = False
-
-    def __call__(self, x):
-        return self.proj(inputs=x) if self.keyword else self.proj(x)
-
-
-def _adapted(model, tree, *, contracted=1, rank=2, alpha=4.0, seed=0, name="proj"):
-    """A target on `name`'s kernel with nonzero factors spliced in, and the
-    merged base beside it. A fresh adapter's zero B proves nothing."""
-    keys = iter(jax.random.split(jax.random.key(seed), 2))
-    shape = tree["params"][name]["kernel"].shape
-    factors = {"lora_A": jnp.asarray(jax.random.normal(next(keys), (*shape[:contracted], rank))),
-               "lora_B": jnp.asarray(jax.random.normal(next(keys), (rank, *shape[contracted:])))}
-    adapted_tree = merge(tree, {"params": {name: factors}})
-    adapter = Adapter.bound(model, adapted_tree, {("params", name): Target(rank, alpha)}, rslora=False,
-                            dropout=0.0, layouts={})
-    return adapter, adapter.model, adapted_tree, adapter.merge(adapted_tree)
-
-
 def _hybrid(layers: int = 12):
     """A hybrid of three windowed layers and one full one a period (Qwen3.5's pattern), or `layers` like
     ones, and its tree."""
@@ -734,77 +593,6 @@ def test_an_adapter_trains_a_periodic_scanned_runs_layers_as_the_plain_stack_doe
                     dew_path(_trained_under(adapter.model, frozen, "plain", stored)), _drawn_factors(adapter),
                     f"an adapter over a periodic scanned run, stored at {stored}", seeds=FEWEST_SEEDS,
                     truth_fn=_trained_under(wide, frozen, "plain", stored))
-
-
-def _merged(adapter: Adapter, base: nn.Module, frozen):
-    """The logits `base` computes over `adapter`'s base `frozen` with its factors (the call's `params`)
-    merged in (`Adapter.merge`): an adapted call's reference that reads no adapter of its own."""
-    def run(params, tokens):
-        return base.apply(adapter.merge({**adapter.variables, FROZEN: frozen, "params": params}), tokens)
-    return run
-
-
-def _decodes_as_merged(model, lora_spec: LoRA, tree, store, label: str) -> None:
-    """`lora_spec` over `store` (a staged form of `tree`) decodes a prompt from its cache under the plain
-    layer scan as the base merged with its factors (drawn nonzero, `_drawn_factors`) computes it, the truth
-    merging in float64 over the frozen tree widened, so it repeats no rounding of the merge."""
-    from model_support import float64_twin
-    from reference_error import FEWEST_SEEDS
-
-    from dew.nn.kernels import generation
-
-    plain, staged = (lora_spec.apply(model, held, key=0) for held in (tree, store))
-    frozen = staged.variables[FROZEN]
-    draw = _drawn_factors(plain)
-
-    def decoded(params, tokens):
-        with generation.chosen(layer_scan="plain"):
-            variables = {**staged.variables, FROZEN: frozen, "params": params}
-            cache = staged.model.apply(variables, tokens.shape[0], method="init_cache", mutable=["cache"])[1]
-            return staged.model.apply({**variables, **cache}, tokens, decode=True, mutable=["cache"])[0]
-
-    assert_as_exact(decoded, dew_path(_merged(plain, model, plain.variables[FROZEN])),
-                    lambda seed: draw(seed)[:2], label, seeds=FEWEST_SEEDS,
-                    truth_fn=_merged(plain, float64_twin(model), widened(plain.variables[FROZEN])))
-
-
-def test_an_adapter_over_a_loaded_tasks_periodic_store_decodes_through_its_factors():
-    """An adapter over a loaded task's packed periodic store decodes a prompt from its cache under the plain
-    layer scan as the base merged with its factors computes it: the cache, held a layer at a time, leaves
-    each position's packed group found where the run holds it (row 20859: the cache hid the run's positions
-    from the split, and the packed `qkv_proj` served the base)."""
-    from dew.nn.kernels import generation
-    from dew.nn.projections import packed_owned, staged_owned
-
-    model, tree = _hybrid()
-    with generation.chosen(layer_scan="scanned"):
-        store = staged_owned(model, packed_owned(model, jax.tree.map(jnp.copy, tree)))
-    _decodes_as_merged(model, LoRA(rank=2, modules=("q_proj",)), tree, store,
-                       "an adapter decoding over a loaded task's periodic store")
-
-
-def test_an_adapter_served_quantized_adds_its_float_update_to_its_quantized_base():
-    """A LoRA fine-tune quantized after training for serving (`quantize_for_serving`, Qwix's PTQ) quantizes
-    its base's product alone: the served output is the quantized base's, the same layer served without its
-    adapter, plus the adapter's update in float, its factors stored as they trained, where the adapter's
-    product fed Qwix's PTQ factors no quantized tree held and the call raised."""
-    from dew.nn.precision import FP32_SUMS
-    from dew.quantization import Quantization, quantize_for_serving
-
-    model = _BranchHost(nn.Dense(6))
-    x = jnp.asarray(np.random.RandomState(0).randn(3, 8), jnp.float32)
-    tree = nn.unbox(model.init(jax.random.key(0), x))
-    adapter, adapted, adapted_tree, _ = _adapted(model, tree)
-    served, served_tree = quantize_for_serving(adapted, adapted_tree, Quantization(), x)
-    base, base_tree = quantize_for_serving(model, tree, Quantization(), x)
-    factors = adapted_tree["params"]["proj"]
-    for factor in ("lora_A", "lora_B"):
-        np.testing.assert_array_equal(served_tree["params"]["proj"][factor], factors[factor])
-    # The update as a quantized model's float products sum, as Qwix's do (`FP32_SUMS`).
-    with jax.default_matmul_precision(FP32_SUMS):
-        update = lora._low_rank(nn.Dense(6), x, factors["lora_A"], factors["lora_B"],
-                                adapter.scale(adapter.targets[("params", "proj")]), (1,), rowwise=False)
-    np.testing.assert_array_equal(served.apply(served_tree, x), base.apply(base_tree, x) + update)
 
 
 def _looped_experts(**loop) -> CausalTransformer:

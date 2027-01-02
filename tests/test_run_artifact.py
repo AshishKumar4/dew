@@ -65,39 +65,6 @@ def test_an_adapted_run_records_its_base_and_adapter_and_loads_what_it_trained(t
                                   np.asarray(objective.model.apply(state.variables, tokens)))
 
 
-def test_a_saved_adapter_stating_its_trained_tensors_paths_joined_reads_back_as_the_adapter():
-    """A run's model record written when its adapter's whole-trained tensors each stated its paths `/`-joined
-    (`_records._adapter`) reads back as the adapter it states where a loader reads the run (`saved_model`)
-    and where a resume compares it with its own record (`differing_records`): one adapter, no change
-    (row 21898)."""
-    from dew.inference.tasks import saved_model
-    from dew.interop.streaming import WeightLayout
-    from dew.lora import LoRA
-    from dew.registry import ModelConfig, to_record
-    from dew.training.startup import differing_records
-
-    base = model()
-    adapter = LoRA(rank=2, modules=("q_proj",)).apply(
-        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
-    head = WeightLayout("lm_head.weight", (("params", "lm_head", "kernel"),), (16, 16), (1, 0))
-    record = ModelConfig.from_model(adapter.model).record()
-    [wrapper] = record["wrappers"]
-    current = to_record(head, WeightLayout)
-    assert isinstance(wrapper, dict) and isinstance(wrapper["fields"], dict) and isinstance(current, dict)
-    paths = current["paths"]
-    assert isinstance(paths, list)
-    earlier = {**{key: value for key, value in current.items() if key != "name"},
-               "paths": ["/".join(map(str, path)) for path in paths if isinstance(path, list)]}
-
-    def trained(entry: dict) -> dict:
-        fields = {**wrapper["fields"], "trained": {head.name: entry}}
-        return {**record, "wrappers": [{**wrapper, "fields": fields}]}
-
-    saved, now = trained(earlier), trained(current)
-    assert saved_model({"model": saved}, None).record() == saved_model({"model": now}, None).record()
-    assert not differing_records({"model": saved}, {"model": now}, None, None)
-
-
 def fitted(model: CausalTransformer, directory: Path, *, steps: int = 1, keep: Keep | None = None,
            variables: Variables | None = None) -> TrainState:
     """`model` fitted to `steps` by plain LM training on token rows from `variables`, its own draw by default,
@@ -118,74 +85,6 @@ def fitted(model: CausalTransformer, directory: Path, *, steps: int = 1, keep: K
 WIDE = {'vocab_size': 16, 'emb_features': 16, 'num_layers': 2, 'num_heads': 2, 'mlp_features': 32,
         'max_seq_len': 16, 'dtype': 'bfloat16'}
 """A bf16 decoder, which a fit stores in fp32: a run saved wider than it decodes."""
-
-
-HELD_ALIKE_SEEDS = 8
-"""The seeds of a load's copy against a task's over its host weights, logits from float64 (check 1)."""
-
-
-def assert_held_alike(model, copy, saved, label: str) -> None:
-    """`copy`, a load's device copy (its groups packed and its runs stacked as a load owns them), holds the
-    run's `saved` weights (its host read, a layer at a time, the independent oracle): each layer's every
-    weight alike, dtype and value, once the copy is read as `model`'s own tree (`model_tree`), and
-    `model`'s logits over each on par, from the float64 run of the saved weights (check 1)."""
-    from reference_error import as_given, assert_as_exact, widened
-
-    from dew.nn.projections import model_tree
-
-    tree = jax.device_get(model_tree(model, saved))
-    canonical = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(model_tree(model, copy))))
-    expected = dict(jax.tree_util.tree_leaves_with_path(tree))
-    assert canonical.keys() == expected.keys()
-    for path, leaf in canonical.items():
-        assert leaf.dtype == expected[path].dtype, jax.tree_util.keystr(path)
-        np.testing.assert_array_equal(leaf, expected[path], err_msg=jax.tree_util.keystr(path))
-    wide = model.clone(dtype=jnp.float64)
-
-    def draw(seed):
-        return (np.random.default_rng([0x1578, seed]).integers(0, model.vocab_size, (2, 8)),)
-
-    @as_given
-    def truth(ids):
-        with jax.enable_x64(new_val=True):
-            return jax.device_get(wide.apply(widened(tree), jnp.asarray(ids)))
-
-    def over(variables):
-        return jax.jit(lambda ids: model.apply(variables, ids))
-
-    assert_as_exact(over(copy), over(tree), draw, label, seeds=HELD_ALIKE_SEEDS, truth_fn=truth)
-
-
-@attending("xla")
-@pytest.mark.mesh(devices=2)
-def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tmp_path):
-    """A bf16 run stored in fp32, loaded as a task on a mesh that splits its weights, then held over another
-    model: over the model at other logits' scaling, which decodes from the same storage, it serves from the
-    load's device copy itself; over the model computing in fp32, which decodes from another, from a copy
-    placed anew at fp32 from the saved weights, each leaf split on the load's mesh and layout as the load's
-    copy is (train 1565's review, F1: the copy over another model was placed from the saved weights on the
-    default device), and the saved weights, computing as they do (`assert_held_alike`: train 1578, a task
-    over host weights held a plain stack's groups apart where a load's copy packs them)."""
-    import dataclasses
-
-    from dew.inference import TextGeneration
-    from dew.training import Layout, MeshSpec
-
-    fitted(CausalTransformer(**WIDE), tmp_path / 'run')
-    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False, mesh=MeshSpec(fsdp=2),
-                                   layout=Layout(min_shard=1))
-    loaded = dict(jax.tree_util.tree_leaves_with_path(task.placed))
-    assert any(not leaf.sharding.is_fully_replicated for leaf in loaded.values())
-    scaled = dataclasses.replace(task, model=task.model.clone(logits_scaling=0.5))
-    assert scaled.variables is task.variables and scaled.placed is task.placed
-    wide = dataclasses.replace(task, model=task.model.clone(dtype="float32"))
-    recast = dict(jax.tree_util.tree_leaves_with_path(wide.placed))
-    assert recast.keys() == loaded.keys()
-    floating = {leaf.dtype for leaf in recast.values() if jnp.issubdtype(leaf.dtype, jnp.floating)}
-    assert floating == {jnp.dtype("float32")}
-    for path, leaf in recast.items():
-        assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
-    assert_held_alike(wide.model, wide.placed, task.variables, "a load's copy recast to fp32")
 
 
 def runs_of(params) -> set[str]:

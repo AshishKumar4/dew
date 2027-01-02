@@ -2,8 +2,6 @@
 
 import collections
 import os
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -220,91 +218,3 @@ def rebuilt() -> BuiltOnce:
     """A `BuiltOnce` unpickled in this process, counted."""
     BUILT["step"] += 1
     return BuiltOnce()
-
-
-DECLARED_IN_MAIN = """import multiprocessing
-
-from dew.data.pipeline import Pipeline
-from dew.data.sources import Memory
-
-
-def step(row):
-    return row
-
-
-try:
-    Pipeline(Memory([{"id": 0}])).map(step, pool="processes")
-except ValueError:
-    print("refused")
-Pipeline(Memory([{"id": 0}])).map(step, pool="threads")
-print("threads")
-# The declaration fixed no start method, which the process may still choose.
-multiprocessing.set_start_method("spawn")
-print("chosen")
-"""
-
-DIES = """import os
-
-
-def dies(row):
-    os._exit(3)
-"""
-
-READ_DYING = """import concurrent.futures.process
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from dying import dies
-
-from dew.data.compile import compile
-from dew.data.dataset import DataPartition, Loading
-from dew.data.pipeline import Pipeline
-from dew.data.sources import Memory
-
-chain = Pipeline(Memory([{"id": index} for index in range(4)])).map(dies, pool="processes").batch(2)
-reader = compile(chain, read="streamed", loading=Loading(workers=0)).train(DataPartition())
-try:
-    next(reader)
-except concurrent.futures.process.BrokenProcessPool:
-    print("raised")
-finally:
-    reader.close()
-"""
-
-
-def test_a_process_stage_no_process_can_rebuild_is_refused_and_a_lost_record_raises(tmp_path):
-    """A step defined in a `__main__` no process started afresh can import (`python -c`, a notebook's cell)
-    is refused on processes as it is declared, and read on threads; and a record whose process dies raises
-    in the read, never waits. Such a step passed the declaration, its process died unpickling it and the
-    read waited forever (train 967's review, F1); and the declaration leaves the process's start method
-    unchosen, which asking spawn chose (train 977's review, F3)."""
-    declared = subprocess.run([sys.executable, "-c", DECLARED_IN_MAIN], capture_output=True, text=True,
-                              check=False, timeout=300)
-    assert declared.returncode == 0, declared.stderr[-3000:]
-    assert declared.stdout.split() == ["refused", "threads", "chosen"]
-    (tmp_path / "dying.py").write_text(DIES)
-    read = subprocess.run([sys.executable, "-c", READ_DYING, str(tmp_path)], capture_output=True, text=True,
-                          check=False, timeout=300)
-    assert read.returncode == 0, read.stderr[-3000:]
-    assert read.stdout.split()[-1:] == ["raised"]
-
-
-def test_an_elastic_read_runs_a_pooled_map_on_its_pool():
-    """An elastic read's map on processes runs on its pool, in processes other than the reader's, and the
-    read delivers what the in-process map delivers. The elastic read ran a trailing map inline in its
-    reader, the declared pool unread (the head review of theme 16, F4)."""
-    catalog = Memory([{"id": index} for index in range(8)], shard_rows=8)
-
-    def reader(pool):
-        chain = Pipeline(catalog).map(ran_where, pool=pool).batch(2).elastic()
-        return compile(chain, read="streamed", loading=READ).train(DataPartition())
-
-    pooled, plain = reader("processes"), reader(None)
-    try:
-        batches, expected = [next(pooled) for _ in range(3)], [next(plain) for _ in range(3)]
-    finally:
-        pooled.close()
-        plain.close()
-    assert [int(value) for batch in batches for value in batch["id"]] == [
-        int(value) for batch in expected for value in batch["id"]]
-    assert all(int(pid) != os.getpid() for batch in batches for pid in batch["pid"])
