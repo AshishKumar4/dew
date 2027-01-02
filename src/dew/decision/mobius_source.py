@@ -181,9 +181,9 @@ class MobiusSource(SourceKind):
         fields = _records.record(json.loads(path.read_text()), DECISION_CONFIG)
         if fields.get("format_id") not in (FORMAT_ID, METEOR_FORMAT_ID):
             return None
-        if (directory / "ia3.safetensors").is_file():
-            raise ValueError(f"{directory} carries IA3 adapters (ia3.safetensors), which Dew reads none of")
         read = MobiusConfig.read(fields)
-        return readout_release(directory, read.codes, read.token_ids, read.loop, read.temperatures,
-                               lambda labels, _: layout(labels, question_list=read.question_list,
-                                                        shared_state=read.shared_state))
+        return dataclasses.replace(
+            readout_release(directory, read.codes, read.token_ids, read.loop, read.temperatures,
+                            lambda labels, _: layout(labels, question_list=read.question_list,
+                                                     shared_state=read.shared_state)),
+            refused={"ia3.safetensors": "IA3 adapters the format's engine applies beside its decoder"})

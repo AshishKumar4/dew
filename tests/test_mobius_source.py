@@ -21,7 +21,6 @@ from dew.decision import Choice, Decide, Noul, Score
 from dew.decision.calibration import Calibration
 from dew.decision.glide_source import GlideSource
 from dew.decision.layout import SegmentLayout
-from dew.decision.mobius_source import MobiusSource
 from dew.decision.task import Budget
 from dew.eval.calibration import softmax
 
@@ -123,13 +122,16 @@ def test_a_d4_release_reads_its_language_model_alone_under_its_prompt_recurrence
                          softmax(held, temperature)[None], key, scaled=1e-5)
 
 
+METEOR = {"format_version": 1, "format_id": "meteor-code-readout-v1", "prompt": "meteor", "temperature": 1.25,
+          "attention_mode": "noncausal_full_attention", "pooling": "last"}
+
+
 @attending("xla")
 def test_a_meteor_release_reads_each_question_whole_and_refuses_adapters_beside_it(tmp_path):
     """A `meteor-code-readout-v1` release reads each question a row of its own, the row whole both ways,
     under its one temperature, no question list; an `ia3.safetensors` beside it is refused, not read."""
     meteor = tmp_path / "meteor"
-    release(meteor, {"format_version": 1, "format_id": "meteor-code-readout-v1", "prompt": "meteor",
-                     "temperature": 1.25, "attention_mode": "noncausal_full_attention", "pooling": "last"})
+    release(meteor, METEOR)
     assert GlideSource.describe(meteor) is None
     task = served(meteor, counts=(2,))
     assert isinstance(task.layout, SegmentLayout)
@@ -142,7 +144,37 @@ def test_a_meteor_release_reads_each_question_whole_and_refuses_adapters_beside_
     assert len(answers["a"].probabilities) == 3 and 0.0 <= answers["b"].noul <= 1.0
     save_file({"scale": np.ones((4,), np.float32)}, str(meteor / "ia3.safetensors"))
     with pytest.raises(ValueError):
-        MobiusSource.describe(meteor)
+        served(meteor)
+
+
+HUB_LOAD = """import sys
+
+from dew.decision import Decide
+
+try:
+    Decide.from_pretrained(sys.argv[1], param_dtype="float32")
+except ValueError:
+    print("refused")
+"""
+
+
+def test_a_release_on_the_hub_carrying_adapters_is_refused_before_any_of_its_weights_is_fetched(tmp_path):
+    """A release on the Hub whose `ia3.safetensors` its metadata snapshot does not fetch is refused as its
+    commit lists it, before any of its weights is fetched, not loaded without its adapters."""
+    import subprocess
+    import sys
+
+    from local_hub import LocalHub, hub_environment
+
+    meteor = tmp_path / "meteor"
+    release(meteor, METEOR)
+    save_file({"scale": np.ones((4,), np.float32)}, str(meteor / "ia3.safetensors"))
+    with LocalHub({"local/meteor": {path.name: path for path in meteor.iterdir() if path.is_file()}}) as hub:
+        ran = subprocess.run([sys.executable, "-c", HUB_LOAD, "local/meteor"], capture_output=True, text=True,
+                             env=hub_environment(hub, tmp_path), check=False, timeout=600)
+    assert ran.returncode == 0, ran.stderr[-3000:]
+    assert ran.stdout.split()[-1:] == ["refused"]
+    assert not any(request.sent for request in hub.served if (request.file or "").endswith(".safetensors"))
 
 
 def test_a_component_taken_text_only_that_wraps_no_language_model_is_refused():

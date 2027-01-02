@@ -84,6 +84,10 @@ class CompositeSource:
     bundle: Callable[..., Pretrained]
     tokenizer_folder: str
     fields: Mapping[str, object] = field(default_factory=dict)
+    refused: Mapping[str, str] = field(default_factory=dict)
+    """Files a release may carry beside what its bundle reads, by name, each what it holds: a source whose
+    inventory lists any, fetched here or not, is refused (`pretrained._composite_description`), Dew
+    reading none of it."""
 
 
 class SourceKind:

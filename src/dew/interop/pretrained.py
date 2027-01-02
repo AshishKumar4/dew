@@ -1636,7 +1636,8 @@ def load_processor(source: sources.SourceReference, model: nn.Module, *, run: st
     else:
         root = Path(copied)
     directory = source.directory(root)
-    description = _composite_description(directory)
+    description = _composite_description(source if copied is None else replace(
+        source, name=copied, revision=None), root)
     component = None if description is None else description.backbone
     if component is None:
         config = _source_config(source.name, directory, source.revision)
@@ -2086,19 +2087,23 @@ def _source_metadata(requested: sources.SourceReference, selected: list, fallbac
     commit = None if os.path.isdir(requested.name) else directory.name
     reference = replace(requested, revision=commit, subfolder=requested.subfolder or None)
     composite = (None if selected or fallback is not None
-                 else _composite_description(reference.directory(directory), overrides))
+                 else _composite_description(reference, directory, overrides))
     return directory, reference, composite
 
 
-def _composite_description(directory: Path,
+def _composite_description(source: sources.SourceReference, root: Path,
                            overrides: Mapping[str, object] | None = None) -> CompositeSource | None:
     """A registered composite's metadata under the load's `overrides`, without reading or placing its
-    weights."""
+    weights: `source`'s at the snapshot `root`, refused where its inventory lists a file its bundle reads
+    none of (`CompositeSource.refused`), which a metadata snapshot does not fetch."""
     from dew.registry import source_kinds
 
     for provider in source_kinds.values():
-        description = provider.describe(directory, overrides)
+        description = provider.describe(source.directory(root), overrides)
         if description is not None:
+            for name, held in description.refused.items():
+                if source.lists(root, name):
+                    raise ValueError(f"{source.spelled()} carries {held} ({name}), which Dew reads none of")
             return description
     return None
 
@@ -2297,7 +2302,7 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
     from dew.interop.safetensors_io import read_weights
 
     folder = Path(directory)
-    description = _composite_description(folder)
+    description = _composite_description(sources.SourceReference(str(folder)), folder)
     component = (NativeComponent(_source_config(str(folder), folder, None)) if description is None
                  else description.backbone)
     if component is None:

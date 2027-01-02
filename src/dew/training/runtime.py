@@ -386,10 +386,10 @@ def starting(notice: PreemptionNotice) -> contextlib.AbstractContextManager[None
 
 def stopping_point() -> None:
     """A point between the programs a fit's start plans and compiles (each candidate its search asks, before
-    it compiles), which every process of its pool passes alike: raises `StartupPreempted` where the fit's
-    preemption notice stops it here (`PreemptionNotice.reached`, agreed over the pool), its compiles' programs
-    dropped and nothing trained, so the checkpoint it started from is its latest complete state; nothing
-    outside a fit's start. A start held past its grace period compiled candidates nobody would run."""
+    it compiles, and the start's end, past its last: `FitRun.noticed_start`), which every process of its pool
+    passes alike: raises `StartupPreempted` where the fit's preemption notice stops it here
+    (`PreemptionNotice.reached`, agreed over the pool), its compiles' programs dropped and nothing trained, so
+    the checkpoint it started from is its latest complete state; nothing outside a fit's start. A start held past its grace period compiled candidates nobody would run."""
     notice = _STARTING.get()
     if notice is not None and notice.reached():
         raise StartupPreempted

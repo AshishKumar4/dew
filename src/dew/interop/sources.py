@@ -151,8 +151,16 @@ class SourceReference:
 
         selected = (Path(self.subfolder or "") / filename).as_posix()
         remote = not (os.path.isdir(self.name) or constants.HF_HUB_OFFLINE
-                      or os.path.lexists(root / selected)) and selected in repo_files(self.name, root)
+                      or os.path.lexists(root / selected)) and self.lists(root, filename)
         return None if remote else self.file(root, filename)
+
+    def lists(self, root: Path, filename: str) -> bool:
+        """Whether the pinned source at the snapshot `root` holds a component file, fetched here or not: a
+        directory's own, a Hub commit's as it lists them (`repo_files`), a metadata snapshot holding none
+        of its weights."""
+        selected = (Path(self.subfolder or "") / filename).as_posix()
+        return os.path.lexists(root / selected) or (
+            not os.path.isdir(self.name) and selected in repo_files(self.name, root))
 
     @contextmanager
     def streamed(self, root: Path, filename: str) -> Iterator[IO[bytes]]:

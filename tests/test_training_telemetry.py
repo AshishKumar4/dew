@@ -190,3 +190,33 @@ def test_a_notice_reaching_a_run_as_it_plans_stops_it_there_with_nothing_trained
                          text=True, check=False, timeout=600)
     assert ran.returncode == PREEMPTED_EXIT, (ran.returncode, ran.stderr[-3000:])
     assert ran.stdout.splitlines()[-1].split() == ["0", "None"]
+
+
+NOTICED_PAST_ITS_LAST_CHECK = """import signal
+
+from dew.training._fit import FitRun
+from dew.training.startup import Startup
+
+run = FitRun(0.0, Startup(), current=3)
+
+
+def start():
+    signal.raise_signal(signal.SIGTERM)  # the notice, as the start compiles its last program
+    return "trained"
+
+
+print(run.noticed_start(start), run.preempted)
+"""
+
+
+def test_a_notice_reaching_a_run_as_its_start_compiles_its_last_program_stops_it_before_its_first_step():
+    """A notice that reaches a run past the last point its start plans a program at, as it compiles its last,
+    stops it as the start ends, preempted at the step it started from, where it went on to train, committing
+    a whole window before its next check."""
+    import subprocess
+    import sys
+
+    ran = subprocess.run([sys.executable, "-c", NOTICED_PAST_ITS_LAST_CHECK], capture_output=True, text=True,
+                         check=False, timeout=600)
+    assert ran.returncode == 0, ran.stderr[-3000:]
+    assert ran.stdout.splitlines()[-1].split() == ["None", "3"]
