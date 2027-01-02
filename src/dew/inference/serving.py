@@ -461,7 +461,7 @@ class Server:
                     padded.update(self._lanes_taken(sorted(widths)))
             return padded
 
-        # What the room is judged by compiles at once, before each is judged in turn: one prompt's steps, and
+        # What the room is judged by compiles first, before each is judged in turn: one prompt's steps, and
         # two's where every number compiles.
         own, judges = (False, 2) if self.sizes.repeatable else (True, 1)
         self.programs.judged(size for size in admitted(fitted=False, own=own) if size.rows <= judges)

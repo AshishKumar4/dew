@@ -15,6 +15,7 @@ from serving_support import admission_bytes, assert_drawn_alone, drawn_alone, dr
 from dew.inference import TextGeneration
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_kernel import AdmittedSize
+from dew.inference.serving_programs import Programs
 from dew.nn.kernels import options
 from dew.sampling import Sampling
 from dew.training.ahead import stand_in_gpus
@@ -138,6 +139,22 @@ def test_a_prepared_server_compiles_the_width_it_is_told_and_waits_on_no_other(k
     assert server.prefix_hits and server.preempted
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, [opening, *rest], strict=True)):
         assert drew(ticket.result(), budget) == drew(drawn_alone(kind, prompt, budget, key, 56), budget), key
+
+
+def test_a_server_prepares_one_width_after_another(monkeypatch):
+    """A server told of prompts of two widths compiles the narrower one's steps, the decoding step's with them,
+    then the wider one's: no round of compiles holds both (every width's at once crashed a B300's server)."""
+    compile, rounds = Programs.compile, []
+
+    def recorded(self, calls, *, movers=False):
+        calls = list(calls)
+        rounds.append({None if call.size is None else call.size.piece.width for call in calls})
+        return compile(self, calls, movers=movers)
+
+    server = Server.from_task(flow_task("sampled"), slots=4, capacity=128, cache=DenseKV())
+    monkeypatch.setattr(Programs, "compile", recorded)
+    server.prepare([100, 56])
+    assert rounds == [{None, 64}, {128}]
 
 
 # --- what its devices have room for -------------------------------------------------------------------------
