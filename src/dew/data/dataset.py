@@ -1981,16 +1981,10 @@ class PhasedStream(_PhaseClock, Cursored):
         place = None if saved is None else _position.decode(saved)
         if place is None:
             return self.get_state()
-        phase, records = min(len(place.completed), len(self._ends)), place.records
+        phase = min(len(place.completed), len(self._ends))
         for index in range(len(self._ends)):
             self._resolve(index, place.completed[index][1] if index < phase else None)
-        tokens = tuple(int(end) for end in self._tokens[:phase] if end is not None)
-        shifts = tuple(place.shifted.get(index, 0) for index in range(phase))
-        opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
-        completed = tuple((self._order(index, opened), place.completed[index][1]) for index in range(phase))
-        return _position.encode(_position.Global(
-            records=records, order=self._order(phase, opened), completed=completed, tokens=tokens,
-            origin=opened[phase], shifts=shifts if any(shifts) else ()))
+        return self.placed(place.records, saved)
 
     def skipped(self, state: bytes) -> int:
         """The records before `state`, a batch ramp's count, of the batch its phase's order reads it inside
@@ -2021,7 +2015,8 @@ class PhasedStream(_PhaseClock, Cursored):
         return None if records is None else self._start(last) + self._shift(last) + records
 
     def placed(self, records: int, saved: bytes | None = None) -> bytes:
-        """This run's position on the step clock where its progress has read `records` records, the phase
+        """This run's position where its progress has read `records` records (on the token clock, past the
+        phase ends its commits reached, `restarted`), the phase
         that reads the next opened at its own start, its order's reader shifted by the records the run had
         read of it (`restarted`; a ramp's, `RampedStream.restarted`), at a phase's end the next phase at its
         start; each phase before it past the shift an earlier restart opened it past, as the run's position
@@ -2032,8 +2027,11 @@ class PhasedStream(_PhaseClock, Cursored):
         shifts = tuple(held.get(index, 0) for index in range(phase))
         opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
         completed = tuple((self._order(index, opened), self._start(index + 1)) for index in range(phase))
+        # The committed tokens the phases it finished on the token clock ended by (`ending`).
+        tokens = () if self._tokens is None else tuple(int(end) for end in self._tokens[:phase]
+                                                       if end is not None)
         return _position.encode(_position.Global(
-            records=records, order=self._order(phase, opened), completed=completed,
+            records=records, order=self._order(phase, opened), completed=completed, tokens=tokens,
             origin=opened[phase], shifts=shifts if any(shifts) else ()))
 
     def _order(self, phase: int, shifts: Mapping[int, int]) -> str:
