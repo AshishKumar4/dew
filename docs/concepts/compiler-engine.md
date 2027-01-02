@@ -54,12 +54,11 @@ Rime's cost engine (`rime-facts`, exposed via `dew._rime.cost` and `dew._rime.fa
 $$\hat{t}(x) = \max\Bigl(t_{\text{floor}}(x),\; t_{\text{roofline}}(x) \cdot \exp\bigl(r_{\text{bounded}}(x)\bigr)\Bigr)$$
 
 1. **Exact hardware floors and `ExactSum`:** `ExactRate` stores each hardware pipe's throughput as a GCD-reduced `u128` rational `units / cycles` (`Capacity::min_cycles = ceil(work * den / num)`), taking the maximum across tensor pipes, L1/shared memory, L2 slices, DRAM channels, and TMA ports matching `nvgpu-lean`'s `NV.Bounds`. All graph objective sums accumulate in 34-limb `ExactSum` so traversal order never alters MILP tie-breaking.
-2. **Bounded learned residuals on 23 dimensionless physics ratios:** `ResidualCalibrator` fits a deterministic bootstrap ensemble of L2-regularized regression trees (with optional pairwise LambdaMART ranking loss and split-conformal 80%/95% uncertainty widening) over 23 dimensionless ratios grouped into five physical families:
-   - **Bottleneck shares (5):** `share_dram`, `share_l2`, `share_smem`, `share_tensor`, `share_alu` (each pipe's fraction of the roofline bound).
-   - **Wave and occupancy shape (5):** `log_waves`, `tail` (last-wave SM under-fill), `active_warps_ratio`, `regs_pressure`, `smem_pressure`.
-   - **Tile and reduction geometry (5):** `log_tile_elems`, `aspect_ratio`, `k_steps_log`, `split_k_factor`, `cta_cluster_ratio`.
-   - **Memory traffic and reuse (4):** `arithmetic_intensity_log`, `l2_hit_est`, `tma_chunk_efficiency`, `epilogue_bytes_ratio`.
-   - **Pipeline and launch overhead (4):** `stages_log`, `warp_group_ratio`, `launch_overhead_share`, `sync_barrier_ratio`.
+2. **Bounded learned residuals on 23 dimensionless physics ratios (`RESIDUAL_FEATURE_NAMES`):** `ResidualCalibrator` fits a deterministic bootstrap ensemble of L2-regularized regression trees (with optional pairwise LambdaMART ranking loss and split-conformal 80%/95% uncertainty widening) over 23 dimensionless ratios grouped into four families:
+   - **Pipe bottleneck shares (8):** `share_dram`, `share_l2`, `share_shared`, `share_tensor16`, `share_tensor_narrow` (aggregating `fp8`, `nvfp4`, and `nvfp4_k96`), `share_tf32`, `share_mufu`, `share_issue`.
+   - **Intensity, waves, launches, and occupancy pressure (8):** `log_intensity_over_balance`, `log_waves`, `tail` (last-wave SM under-fill), `log_launches`, `occupancy_threads`, `regs_pressure`, `regs_per_thread`, `smem_pressure`.
+   - **Arithmetic mix and clock (4):** `narrow_tensor_share`, `exp_per_flop`, `reductions_per_byte`, `clock_ratio`.
+   - **Base-model provenance and scale (3):** `log_rime_over_lean`, `rime_priced` (`1.0` for Rime-priced launches, `0.0` for lean-only fallback), `log_seconds_scale`.
 
    Raw `ptxas` covariates are deliberately omitted because they overfit compiler versions and degrade held-out generalization. Multi-launch graph ranking (`GraphScheduleRanker`) caps its learned residual via $\delta = B \cdot \tanh(\text{raw} / B)$ so out-of-distribution subgraphs can never explode or emit NaN/Inf.
 3. **`nvgpu-lean` as spec source, SASS tie-breaker, and synthetic data engine:** `rime-facts` reads `nvgpu-lean`'s sourced `facts-*.json` hardware parameters, uses Monte Carlo finalist pruning (`bounds::select_candidates`) so only candidates with overlapping uncertainty bands are compiled to SASS and timed off-GPU in `nvgpu-lean`'s C++ `tsim` engine, and fuses the analytic prior $(\mu_a, \sigma_a^2)$ with `tsim`'s calibrated observation $(\mu_s, \sigma_s^2)$ in log space:
@@ -77,12 +76,12 @@ Instead of hand-coding separate raw-PTX strings per kernel family and GPU genera
 
 - **`rime-cute` layout and swizzle algebra:** represents every tensor view as a hierarchical `IntTuple` shape/stride `Layout` closed under `coalesce`, `complement`, `compose`, `logical_divide`, `zipped_divide`, and `logical_product`. Shared-memory tiles apply Hopper/Blackwell `B128` XOR swizzling (`Swizzle<3, 4, 3>`, mapping row $r$, 16-byte chunk $c$ to bank-shifted chunk $c \oplus (r \bmod 8)$ so every 8-row tensor-core load hits 32 distinct banks with zero conflicts, proved in `Rime.Ptx.swizzle_banks`), pack disjoint stage buffers through `SmemStorage` overlays, and index Blackwell 128x4 sub-byte FP4/MXFP8 block scales via bijective `PackedLayout` coordinates `((32, 4, M/128), (4, K_sf/4))`. Matrix descriptors are proved bit-for-bit consistent with `nvgpu-lean`'s `wgmma` and `tcgen05` decoders.
 - **Device-agnostic `TiledProgram` (`rime-schedule`):** represents multi-CTA grid remaps (`SwizzleGroup` for L2 locality, `CausalBandPartition` for causal attention balance), 1-CTA and 2-CTA `cta_group::2` cluster TMEM column ownership, reductions, and prologue/epilogue hooks once, lowering to both NVIDIA PTX (`sm_80` through `sm_120a`) and Google Cloud TPU Mosaic MLIR (`rime-mosaic-tpu` for `v5e`, `v5p`, `v6e`, `tpu7x`).
-- **One `certify_kernel` funnel (`rime-ptx`):** every emitted NVIDIA kernel runs through `codegen::opt::optimize_kernel` (a 9-pass target-parameterized SSA/PTX optimizer: idle-barrier elimination, prefix convergence, loop-invariant code motion, dominated GVN, algebraic simplification, address folding, dead-code elimination, load/compute sinking, and live-interval register coalescing), static IR/ABI/TMA transaction verification (`check_transactions`), and abstract-interpreter happens-before protocol and pipeline-overlap auditing (`audit_protocol`). The protocol auditor rejects five defect classes statically before `ptxas` runs:
-  1. `needed-waits`: a tensor-core or async TMA read lacks a dominating `mbarrier` or `wait_group` edge.
-  2. `loads-in-flight`: issued async copies exceed the pipeline's stage count and overwrite unread slots.
-  3. `live-buffers`: simultaneous shared-memory or TMEM lifetimes overlap inside `SmemStorage`.
-  4. `release-before-store`: a shared/TMEM buffer is released to the producer before every consumer read completes.
-  5. `coalesced-stores`: epilogue stores emit non-contiguous per-thread sectors when a coalesced vectorized store is legal.
+- **One `certify_kernel` funnel (`rime-ptx`):** every emitted NVIDIA kernel runs through `codegen::opt::optimize_kernel` (a 9-pass target-parameterized SSA/PTX optimizer: idle-barrier elimination, prefix convergence, loop-invariant code motion, dominated GVN, algebraic simplification, address folding, dead-code elimination, load/compute sinking, and live-interval register coalescing), static IR/ABI/TMA transaction verification (`check_transactions`), and abstract-machine execution over ABI-derived launches (`audit_protocol`). Beyond verifying synchronization safety and full output-byte coverage across every launch, `audit_protocol` enforces five asynchronous pipeline-overlap rules (`pipeline::OverlapRule`) that reject correct-but-serialized kernels before `ptxas` runs:
+  1. `needed-waits`: a load or tensor product may only have waited for completions that free the memory it writes, produce what it reads or supply its address, and what earlier operations in its queue may wait for (catching unnecessary serializing waits).
+  2. `loads-in-flight`: a loop of loads keeps at least two in flight simultaneously, unless a second stage does not fit in shared memory.
+  3. `live-buffers`: every allocated shared-memory stage and every tensor-memory column (up to `tcgen05.alloc` rounding) holds live values simultaneously with all others at some point (catching wasted over-allocated stages or TMEM columns).
+  4. `release-before-store`: no store executes between a warp's last load of a tile from tensor memory and its release of that tensor-memory buffer.
+  5. `coalesced-stores`: a lane does not fill 16 aligned bytes with consecutive scalar stores that a 16-byte vector store could replace, nor emit scalar reductions where the target supports vector reductions.
 
   On Dew's compile path, `OuterProgram` also parses compiled ELF cubins to reject spilling configs before execution.
 
@@ -100,16 +99,16 @@ Today's default GPU path loads `librime_xla.so` dynamically from the pinned `rim
 
 Dynamic training workloads, looped decode steps, ragged KV caches, and MoE routing normally force either host-loop stalls between launches or duplicating separate CUDA graphs per shape bucket. Rime Stage 6 (`rime-graph`, `rime-runtime`, `rime-pjrt-cuda`, bundled in the `rime` wheel as the opt-in `rime_cuda` JAX PJRT plugin) compiles an entire multi-device StableHLO step into **one monolithic shape-polymorphic CUDA graph**:
 
-- **4 KiB `DynamicWorkHeader` (`<1 µs` O(1) host patch):** a fixed-address mapped/pinned device page partitioned into three 64-byte cache lines plus trailing variable-length pointer tables:
+- **4 KiB `DynamicWorkHeader` (`#[repr(C, align(64))]`, `<1 µs` O(1) host patch):** a fixed-address 4 KiB mapped/pinned device page partitioned into three active 64-byte cache lines (`0..191`, followed by `reserved: [u32; 976]` padding to 4096 bytes):
 
-| Cache line | Byte offset | Fields patched per replay |
+| Cache line | Byte offset | Fields (`OFF_*` ABI layout) |
 |---|---:|---|
-| Line 0 (grid and batch geometry) | `0..63` | `abi_version`, `active_rows`, `num_tiles_x`, `num_tiles_y`, `num_tiles_z`, `k_slices`, `decode_steps`, `loop_passes` |
-| Line 1 (device control and MoE) | `64..127` | `branch_selector`, `early_exit_mask_ptr`, `moe_active_tokens`, `moe_active_experts`, `kv_page_size`, `flags` |
-| Line 2 (descriptor tables) | `128..191` | `row_kv_ptr` (`RowKv` per-row cursors and page-table bases), `stage_tiles_ptr`, `moe_offsets_ptr`, `aux_state_ptr` |
+| Line 0 (global dynamic shape and control state) | `0..63` | `version` (`0`), `flags` (`4`), `step_seq` (`8`, `u64`), `active_rows` (`16`), `num_tiles_x` (`20`), `num_tiles_y` (`24`), `num_tiles_z` (`28`), `decode_steps` (`32`), `loop_passes` (`36`), `early_exit_mask` (`40`), `branch_selector` (`44`), `moe_active_tokens` (`48`), `moe_active_experts` (`52`), `kv_active_slots` (`56`), `reserved0` (`60`) |
+| Line 1 (device-updated loop and early-exit scratch) | `64..127` | `decode_iter` (`64`), `loop_iter` (`68`), `early_exit_flag` (`72`), `reserved_cl1` (`[u32; 13]`) |
+| Line 2 (side-table addresses and capacities) | `128..191` | `row_kv_table` (`128`, `u64`, 12-byte `RowKv { reads, start, page_offset }` entries), `row_kv_capacity` (`136`), `stage_tiles_table` (`144`, `u64`), `stage_tiles_capacity` (`152`), `aux_table` (`160`, `u64`), `aux_capacity` (`168`) |
 
-  Before replaying the graph, the host writes the updated fields in `<1 µs` with zero graph duplication and zero per-node `cuGraphExecKernelNodeSetParams` overhead.
-- **Persistent dynamic work scaling and ~20 ns idle-CTA exit:** persistent `TiledProgram` kernels launch at a fixed full-chip grid, read `num_tiles_{x,y,z}` from Line 0 of `DynamicWorkHeader` on entry, and exit excess CTAs immediately via an early branch (`bra.uni exit`) in ~20 ns.
+  Before replaying the graph, the host patches the updated Line 0 fields (and side-table entries when needed) in `<1 µs` with zero graph duplication and zero per-node `cuGraphExecKernelNodeSetParams` overhead.
+- **Persistent dynamic work scaling and ~20 ns idle-CTA exit:** persistent `TiledProgram` kernels launch at a fixed full-chip grid, read their bound `u32` tile limit (such as `OFF_NUM_TILES_X` at byte offset `20` in Line 0) from `DynamicWorkHeader` on entry, and exit excess CTAs immediately in ~20 ns.
 - **Device-side `WHILE`/`IF`/`SWITCH` and PDL edges:** CUDA Graph conditional nodes drive loops and branches entirely on device, while Programmatic Dependent Launch (`griddepcontrol.launch_dependents` / `griddepcontrol.wait`) overlaps the next kernel's launch setup with the tail of the previous kernel.
 - **Verified workspace packing and deadlock-free NCCL:** `rime-graph` computes minimal waits and packs transient tensors into non-overlapping static workspaces (proved in `Rime.Graph.Check`), and verifies identical branch conditions (`alike.rs`) plus cross-rank collective turn ordering (`Rime.Graph.Ranks`) so multi-GPU graphs never hang waiting on a diverging rank.
 
