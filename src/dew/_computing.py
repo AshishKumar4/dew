@@ -15,10 +15,13 @@ from dew.registry import Annotation, Configured, RecordRead, record_read, to_rec
 class ComputesAs(Protocol):
     """A model class whose fields' record reads as what it computes before two are compared
     (`computing_parts`): a decoder's attention kinds at the placement they resolve to
-    (`dew.nn.backbones.causal_transformer.CausalTransformer.computing_record`)."""
+    (`dew.nn.backbones.causal_transformer.CausalTransformer.computing_record`); unless `resolved`, as a record
+    written now states those fields, whole (a kind following its decoder's placement stating so, None, never
+    a placement an earlier default left unsaid, `dew.registry.ModelConfig.field_records`)."""
 
     @classmethod
-    def computing_record(cls, fields: Mapping[str, object]) -> Mapping[str, object]: ...
+    def computing_record(cls, fields: Mapping[str, object], *, resolved: bool = True
+                         ) -> Mapping[str, object]: ...
 
 
 _DESCENDED = frozenset({"bound", "built", "called", "constructed", "unnamed"})

@@ -636,6 +636,24 @@ def test_a_named_resume_compares_decoders_by_the_placement_their_attention_compu
     assert not _model_changes(ModelConfig.read(current, dtypes=False), current, current)
 
 
+@pytest.mark.parametrize(("stated", "placed"), [({}, (True, True)), ({"alibi": False}, (True, False))],
+                         ids=["following its decoder", "stating no ALiBi"])
+def test_a_point_overriding_a_decoders_placement_places_the_attention_kinds_following_it(stated, placed):
+    """A run whose attention kind is a bare record and whose point overrides its decoder's placement
+    (`RunConfig.override`, a sweep's) places that kind as the point says where it follows its decoder, and as
+    it states where it states its own (ALiBi off): the run's record states a following kind's positions as
+    following (None), not the placement the default resolved them to (row 21902)."""
+    from dew.config.lm import LMRunConfig
+    from dew.nn.mixers import AttentionMixer
+    from dew.registry import ModelConfig
+
+    mixer = {"class": "attention", "fields": stated}
+    config = LMRunConfig(model=ModelConfig(functools.partial(CausalTransformer, **TINY, mixer=mixer)))
+    built = config.override({"model.position_embedding": "alibi"}).model.build()
+    assert isinstance(built.mixer, AttentionMixer), built.mixer
+    assert built.mixer.positions(built.position_embedding) == placed
+
+
 def test_a_decoders_export_reads_back_an_attention_kind_by_the_placement_it_computes():
     """An export's read-back (`refuse_rebuilt`) holds a decoder's attention kind to the placement it
     computes: one stating a rotary decoder's rotation and no ALiBi reads back as one stating none, and one

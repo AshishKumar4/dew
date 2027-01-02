@@ -603,11 +603,12 @@ class CausalTransformer(LinearProducts):
         return tuple(self.layer_types)
 
     @classmethod
-    def computing_record(cls, fields: Mapping[str, object]) -> Mapping[str, object]:
-        """`fields`, a decoder's record as two are compared (`dew._computing`), its kinds placed."""
+    def computing_record(cls, fields: Mapping[str, object], *, resolved: bool = True) -> Mapping[str, object]:
+        """`fields`, a decoder's record as two are compared (`dew._computing`), its kinds placed; unless
+        `resolved`, as one written now states it, each kind whole, one following its placement stating so."""
         from dew.nn.mixers.attention import placed_fields
 
-        return placed_fields(cls, fields)
+        return placed_fields(cls, fields, resolved=resolved)
 
     def kind_of(self, layer_type: str) -> "ResolvedKind":
         """Return the `ResolvedKind` of `layer_type`, with the model's defaults where the kind is unset.
