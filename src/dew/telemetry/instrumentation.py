@@ -2035,7 +2035,7 @@ class Exchanged(NamedTuple):
         """Each of them, whatever it carries."""
         return [*self.gathers, *self.unweighed, *self.others]
 
-    def record(self) -> list[dict[str, JSON]]:
+    def record(self) -> list[JSON]:
         """Each kind of collective a call runs, by kind, as a run records it: its `runs`, the `bytes` of their
         results a device holds, and of those the `overlappable` ones, whose schedule places a launch between
         their start and completion. The schedule's opportunity: a trace alone measures what ran beside what.

@@ -278,7 +278,7 @@ def _scheduled(held: JSON) -> str:
     if held is None:
         return "unread: its compile states no schedule"
 
-    def said(entry: Mapping[str, JSON]) -> str:
+    def said(entry: Mapping[str, object]) -> str:
         if entry["runs"] is None:
             return f"{entry['kind']}, an unstated number of times"
         whole, beside = (number(entry[name], name) / 1e6 for name in ("bytes", "overlappable"))
@@ -495,8 +495,8 @@ class ProfileReport:
             lines.append(f"  work          {self.flops / 1e12:10.4f} TFLOP a step{rated}")
         if self.tokens_per_s is not None:
             lines.append(f"  tokens        {self.tokens_per_s:10.1f} real tokens a second")
-        lines += [f"  collectives   {role}: {_scheduled(held)}" for role, held in
-                  record(self.exchanges or {}, "exchanges").items()]
+        if isinstance(self.exchanges, dict):
+            lines += [f"  collectives   {role}: {_scheduled(held)}" for role, held in self.exchanges.items()]
         lines.append("  checkpoints, validation and logging: none inside the window")
         if self.kernels is not None:
             lines.append(f"  {kernel_summary(self.kernels)}")

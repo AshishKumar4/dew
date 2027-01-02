@@ -58,9 +58,10 @@ def declared_section(wrapper: str, section: str, *, default: bool = False) -> st
     if wrapper not in CONFIG_MAPPING or section not in CONFIG_MAPPING[wrapper].sub_configs:
         return None
     held = CONFIG_MAPPING[wrapper].sub_configs[section]
-    if not (isinstance(held, type) and issubclass(held, PretrainedConfig)):
-        held = getattr(CONFIG_MAPPING[wrapper](), section, None) if default else None
-    return getattr(held, "model_type", None) or None
+    if isinstance(held, type) and issubclass(held, PretrainedConfig):
+        return held.model_type or None
+    built = getattr(CONFIG_MAPPING[wrapper](), section, None) if default else None
+    return built.model_type or None if isinstance(built, PretrainedConfig) else None
 
 
 def flag(config: Mapping[str, object], name: str, *, default: bool) -> bool:

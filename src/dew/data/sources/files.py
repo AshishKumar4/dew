@@ -35,7 +35,7 @@ from fsspec.spec import AbstractFileSystem
 from fsspec.utils import infer_compression
 
 from dew import _records
-from dew._records import integer, record, text
+from dew._records import integer, text
 from dew.batch import Batch
 from dew.data.dataset import Ranges, Records, closed
 from dew.data.declared import Declared, HeldFile, mirrored

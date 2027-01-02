@@ -189,9 +189,12 @@ class LaunchedStep(NamedTuple):
         or whose compile states none of it."""
         from dew.training.repricing import program_exchanges
 
-        read = {role: None if (program := held()) is None else program_exchanges(program, mesh)
-                for role, held in self.programs}
-        return {role: None if found is None else found.record() for role, found in read.items()}
+        recorded: dict[str, JSON] = {}
+        for role, held in self.programs:
+            program = held()
+            found = None if program is None else program_exchanges(program, mesh)
+            recorded[role] = None if found is None else found.record()
+        return recorded
 
     def report(self) -> KernelReport | None:
         """Its `KernelReport` over every role's launches (`launched_report`), each waited for; None where a

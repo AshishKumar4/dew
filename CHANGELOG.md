@@ -53,6 +53,16 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - The index of a published data generation is as long as its rows. An input that made k rows stored its whole
   completion k times. Generations already published read as they did.
 - `dew.data.compile.compile` no longer takes `rejections`, which refused every value but its default.
+- `RunConfig.profile` and `dew profile` report what each of the step's programs exchanges between its devices:
+  each kind of collective, how often a call runs it, its bytes, and those the compile schedules compute beside.
+  The report's exposed communication is measured; these are what the schedule leaves to hide.
+  `dew.telemetry.instrumentation.exchanged` reads the same of any compiled step, and `collective_overlap`,
+  which read less of it, is gone.
+- An export through a writer of its own that writes record shards reads back. Its files have no row counts in
+  the manifest, which every indexed read refused. A token export in a record codec this Dew has no reader for
+  is refused, as any export's is.
+- A multimodal config whose text, vision or audio section names no `model_type` reads as the type its config
+  class gives that section, as transformers reads it.
 
 - Automatic loading starts a loading worker only where the host's memory holds the corpus it would be sent, as
   the worker unpickles it, for a run's validation as for its training. A read held in memory

@@ -66,7 +66,7 @@ class Rung(RungOptions):
         return tuple(module for at, module in enumerate(self.modules) if at not in self.frozen)
 
     @staticmethod
-    def standing(objective: Objective, options: RungOptions) -> Rung:
+    def standing[LossT, EffectsT](objective: Objective[LossT, EffectsT], options: RungOptions) -> Rung:
         """Where `objective` stands, its step compiled under `options`."""
         entries = objective.program_key()
         return Rung(modules=tuple(entry.module for entry in entries), tile=head_tile_of(objective),
@@ -155,7 +155,7 @@ def plans_read(rung: Mapping[str, object]) -> dict[PlanKey, Plan]:
     rungs: dict[PlanKey, JSON] = {(layout, None): json_value(held, f"rung of {layout}") for layout, held
                                   in record(rung.get('shapes', {}), 'rung shapes').items()}
     splits = {key: integer(split, f"split of {key[0]}") for key, split in entries('splits').items()}
-    return {key: Plan(record(held, f"rung of {key[0]}"), splits.get(key))
+    return {key: Plan(json_value(record(held, f"rung of {key[0]}"), "rung"), splits.get(key))
             for key, held in {**rungs, **entries('programs')}.items()}
 
 

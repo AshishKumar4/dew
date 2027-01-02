@@ -362,7 +362,7 @@ def boxed_record(boxed: Mapping[tuple[str, ...], LogicalAxes] | None) -> list[di
     return [{"path": list(path), "names": list(names)} for path, names in (boxed or {}).items()]
 
 
-def boxed_read(recorded: object) -> dict[tuple[str, ...], LogicalAxes]:
+def boxed_read(recorded: JSON) -> dict[tuple[str, ...], LogicalAxes]:
     """The axes `boxed_record` wrote, by path: none of a step that recorded none."""
     def named(entry: JSON, key: str) -> tuple[tuple[str, ...], LogicalAxes]:
         fields = record(entry, key)
