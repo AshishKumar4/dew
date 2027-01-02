@@ -96,6 +96,25 @@ def _shapes_and_dtypes(variables: object) -> object:
 
 
 @attending("xla")
+def test_a_hub_pipeline_bound_to_saved_variables_fetches_its_latent_statistics_alone(tmp_path: Path) -> None:
+    """A FLUX.2 pipeline on a Hub nothing was downloaded from, bound to a saved run's variables, encodes as
+    its local copy does, to the bit: its autoencoder's latent statistics are the only payload it fetches. It
+    looked for the autoencoder's weight file, which such a load never downloads."""
+    from local_hub import LocalHub
+
+    source = extract_fixture(FIXTURES / "flux2_source.tar.xz", tmp_path / "flux2", "pipeline") / "pipeline"
+    sample = np.random.default_rng(0x14).uniform(-1, 1, (1, 16, 16, 3)).astype(np.float32)
+    np.save(tmp_path / "sample.npy", sample)
+    repos, root = {"acme/flux2": _files(source)}, tmp_path / "hub"
+    with LocalHub(repos) as hub:
+        _hub_loaded(root, hub, "acme/flux2", "bound", options={"dtype": "float32"},
+                    encode={"directory": str(source), "sample": str(tmp_path / "sample.npy")})
+    bound, local = np.load(root / "bound" / "latent.npy")
+    np.testing.assert_array_equal(bound, local)
+    _weightless(hub, "acme/flux2", repos["acme/flux2"], ("bn.running_mean", "bn.running_var"))
+
+
+@attending("xla")
 def test_single_file_loads_without_weights_across_storage_dtypes_and_borrowed_shards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
