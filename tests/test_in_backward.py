@@ -2,6 +2,7 @@
 4796): the same step as the one that takes the whole gradient first, without holding it."""
 
 import dataclasses
+import functools
 from collections.abc import Mapping
 
 import jax
@@ -122,31 +123,55 @@ def test_a_run_updating_in_its_backward_moves_as_the_whole_steps_update_would(ba
                         conditioning=RUN_CONDITIONING)
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_run_reading_frozen_rows_where_they_lie_updates_its_weights_in_its_backward():
-    """A scanned run of three layers held by stage (`StackView.stage_form`), one leaf of each layer frozen on
-    its stored layer beside it, as `thaw` joins a frozen base into the parameters, which the scan reads a row
-    an iteration where it lies (`LAYER_ROWS`), updates its trained weights in its backward
-    (`dew.nn.in_backward.scanned_run`): each layer's step the one the whole gradient of the ordinary scan,
-    reading the same rows, takes, and each layer's norm its trained weights' gradient's alone, the rows never
-    differentiated."""
+PERIODIC = {"num_layers": 4, "layer_types": ("sliding_attention", "full_attention") * 2,
+            "kinds": {"sliding_attention": {"window": 4}}}
+"""A decoder of four layers whose scan repeats a period of two (`PipelineStage`), its norms and its layers
+under its positions."""
+
+
+def _frozen_stage(**fields):
+    """A decoder held by stage as a one-stage state holds it (`StackView.stage_form`), one leaf of each layer
+    frozen on its stored layer beside its run, as `FROZEN` keeps a frozen base that `thaw` joins into the
+    parameters and the scan reads a row an iteration where it lies (`LAYER_ROWS`): the decoder, its stage
+    site, its run's name, its trained parameters and its frozen rows."""
     from flax.traverse_util import flatten_dict, unflatten_dict
 
-    from dew.nn import in_backward
     from dew.nn.backbones.layer_names import stacked_rows
 
-    scanned = decoder()
-    ids = jnp.zeros((2, SEQ), jnp.int32)
-    layered = nn.unbox(scanned.init(jax.random.key(0), ids))["params"]
+    scanned = decoder(**{"num_layers": 3, **fields})
+    layered = nn.unbox(scanned.init(jax.random.key(0), jnp.zeros((2, SEQ), jnp.int32)))["params"]
     [site] = scanned.stage_sites({"params": layered}, 1)
     staged = site.view.stage_form("params", layered, stacked_rows)
     [run] = staged["stages"]
-    bank = flatten_dict(staged["stages"][run])
-    frozen = sorted(bank)[0]
-    rows = {name: unflatten_dict({frozen: flatten_dict(layered[name])[frozen]})
-            for name in (f"layers_{index}" for index in range(3))}
-    trained = {**{name: tree for name, tree in staged.items() if name not in rows},
-               "stages": {run: unflatten_dict({path: leaf for path, leaf in bank.items() if path != frozen})}}
+    layers = [f"layers_{index}" for index in range(scanned.num_layers)]
+    # A layer's first leaf, under each position of a period's bank.
+    inner = sorted(flatten_dict(layered[layers[0]]))[0]
+    rows = {name: unflatten_dict({inner: flatten_dict(layered[name])[inner]}) for name in layers}
+    bank = {path: leaf for path, leaf in flatten_dict(staged["stages"][run]).items()
+            if path[-len(inner):] != inner}
+    return scanned, site, run, {**staged, "stages": {run: unflatten_dict(bank)}}, rows
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("fields", [{}, PERIODIC], ids=["like layers", "a period of two"])
+def test_a_run_reading_frozen_rows_where_they_lie_updates_its_weights_in_its_backward(fields):
+    """A scanned run held by stage, one leaf of each layer frozen on its stored layer (`_frozen_stage`), which
+    the scan reads a row an iteration where it lies (`LAYER_ROWS`), updates its trained weights in its
+    backward (`dew.nn.in_backward.scanned_run`), a run of like layers and one repeating a period alike: each
+    layer's step the one the whole gradient of the ordinary scan, reading the same rows, takes, and each
+    slot's norm, where its row owner lays it (`RunRows.norms`), its trained weights' gradient's alone, the
+    rows never differentiated."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.batch import FROZEN
+    from dew.nn import in_backward
+    from dew.nn.backbones.decoder_stages import row_owners
+    from dew.nn.sharding import held_by_stage
+
+    scanned, site, run, trained, rows = _frozen_stage(**fields)
+    with held_by_stage([site]):
+        owner = row_owners({"params": trained, FROZEN: rows})[("stages", run)]
+    count = jax.tree.leaves(trained["stages"][run])[0].shape[1]
     tokens = jax.random.randint(jax.random.key(1), (2, SEQ), 0, VOCAB)
 
     def loss(params, extra):
@@ -156,18 +181,54 @@ def test_a_run_reading_frozen_rows_where_they_lie_updates_its_weights_in_its_bac
     def update(path, index, gradient, weights, moments):
         return jax.tree.map(jnp.subtract, weights, gradient), {}
 
-    plan = in_backward.InBackward(update=update, moments=())
-    norms = {"stages": {run: {"sumsq": jnp.zeros((1, 3)), "nonfinite": jnp.zeros((1, 3))}}}
+    plan = in_backward.InBackward(update=update, moments=(), norms_at=lambda path: owner.norms)
+    zeros = {"sumsq": jnp.zeros((1, count)), "nonfinite": jnp.zeros((1, count))}
+    norms = {"stages": {run: functools.reduce(lambda held, key: {key: held}, reversed(owner.norms), zeros)}}
     with in_backward.planned(plan):
         moved, written = jax.jit(jax.grad(loss, argnums=(0, 1)))(trained, {in_backward.NORMS: norms})
     assert plan.handled, "the run updates in its backward"
     gradient = jax.jit(jax.grad(loss))(trained, {})["stages"][run]
     taken = flatten_dict(jax.tree.map(jnp.subtract, moved["stages"][run], trained["stages"][run]))
     for path, leaf in flatten_dict(gradient).items():
-        assert_rows_near(taken[path].reshape(3, -1), -leaf.reshape(3, -1), str(path), scaled=1e-6)
-    squares = sum(jnp.sum(jnp.square(leaf.reshape(3, -1)), axis=1) for leaf in jax.tree.leaves(gradient))
-    assert_rows_near(written[in_backward.NORMS]["stages"][run]["sumsq"].reshape(3, 1), squares[:, None],
-                     "norms", scaled=1e-6)
+        assert_rows_near(np.asarray(taken[path]).reshape(count, -1), -np.asarray(leaf).reshape(count, -1),
+                         str(path), scaled=1e-6)
+    squares = sum(np.sum(np.square(np.asarray(leaf).reshape(count, -1)), axis=1)
+                  for leaf in jax.tree.leaves(gradient))
+    held = written[in_backward.NORMS]["stages"][run]
+    held = functools.reduce(lambda tree, key: tree[key], owner.norms, held)
+    assert_rows_near(np.asarray(held["sumsq"]).reshape(count, 1), np.reshape(squares, (count, 1)), "norms",
+                     scaled=1e-6)
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_steps_plan_takes_a_run_reading_its_frozen_base_as_rows_and_none_holding_it_in_its_bank():
+    """The runs a step updates in its backward (`Transaction.planned`) are those whose trained weights are
+    their bank alone (`_in_backward_runs`): a run whose frozen base `FROZEN` keeps on its stored layers, which
+    its scan reads as rows, is planned; one whose frozen leaves lie in a bank beside its trained ones, which
+    `thaw` would join into the weights its walk moves, is not, and its step trains as before."""
+    from dew.batch import FROZEN
+    from dew.nn.backbones.layer_names import stacked_rows
+    from dew.nn.sharding import held_by_stage
+    from dew.objectives.base import Aux
+    from dew.state import TrainState
+    from dew.training.transaction import Transaction
+
+    scanned, site, run, trained, rows = _frozen_stage()
+    optimizer = optax.adamw(1e-2, weight_decay=0.1)
+    transaction = Transaction(LMObjective(scanned, SEQ, ema_decay=None), optimizer, 1,
+                              (jax.ShapeDtypeStruct((), jnp.float32), Aux({})))
+
+    def planned(frozen):
+        zero = jnp.zeros((), jnp.int32)
+        state = TrainState(step=zero, microstep=zero, updates=zero,
+                           variables={"params": trained, FROZEN: frozen}, opt_state=optimizer.init(trained),
+                           ema=None, key=jax.random.key(0), scale=None, window_size=jnp.ones((), jnp.int32))
+        with held_by_stage([site]):
+            return transaction.planned(state)
+
+    taken = planned(rows)
+    assert taken is not None and set(taken.runs) == {("stages", run)}, taken
+    assert planned(site.view.stage_form(FROZEN, rows, stacked_rows)) is None
 
 
 @pytest.mark.usefixtures("scanned_stacks")

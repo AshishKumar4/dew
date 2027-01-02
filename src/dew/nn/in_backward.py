@@ -203,6 +203,10 @@ class InBackward:
     update: Callable[[tuple[str, ...], jax.Array, Tree, Tree, Mapping[str, Tree]],
                      tuple[Tree, dict[str, Tree]]]
     moments: tuple[str, ...]
+    norms_at: Callable[[tuple[str, ...]], tuple[str, ...]] = lambda path: ()
+    """Where each run holds its norms (`NORMS`) inside it, by its path as the model traces it: the step's own
+    reading of its state (`dew.nn.backbones.stack_view.RunRows.norms`, a period's under its first
+    position), the run's root by default."""
     handled: list[tuple[str, ...]] = dataclasses.field(default_factory=list)
     shapes: dict[tuple[str, ...], tuple[tuple[int, ...], ...]] = dataclasses.field(default_factory=dict)
     """The shapes of what each run's call reads, by its path, as its trace sees them (`_registered`): under
@@ -344,6 +348,21 @@ def _pulled(back: Callable, dx):
     return gradient, dx, dflowed, squares, bad
 
 
+def _shared_arrays(shared: Sequence[object], constant: Sequence[bool] | None
+                   ) -> tuple[list, Callable[[Sequence[object]], tuple], tuple[bool, ...]]:
+    """What every layer of a run reads (`scanned_run`'s `shared`) as the arrays that cross its rule, its other
+    leaves (a static field of the attention metadata) the rule's own; `shared` again from them; and which of
+    them the layers differentiate: the floating ones of an element `constant` does not hold still."""
+    def array(leaf) -> bool:
+        return isinstance(leaf, jax.Array | np.ndarray)
+
+    arrays, shared_of = holes(tuple(shared), array)
+    stills = [still for element, still in zip(shared, constant or (False,) * len(shared), strict=True)
+              for _ in holes(element, array)[0]]
+    return arrays, shared_of, tuple(bool(jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)) and not still
+                                    for leaf, still in zip(arrays, stills, strict=True))
+
+
 def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: Tree | None,
                 moments: Mapping[str, Tree], norms: Tree, x: jax.Array, per_layer: tuple | jax.Array | None,
                 shared: Sequence[object], constant: Sequence[bool] | None = None) -> jax.Array:
@@ -359,18 +378,7 @@ def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: 
     current = plan()
     assert current is not None, "a run updates in its backward only inside a step's plan"
     traced = _Traced()
-
-    def array(leaf) -> bool:
-        return isinstance(leaf, jax.Array | np.ndarray)
-
-    # What every layer reads crosses the rule as its arrays; its other leaves (a static field of the
-    # attention metadata) are the rule's own.
-    arrays, shared_of = holes(tuple(shared), array)
-    stills = [still for element, still in zip(shared, constant or (False,) * len(shared), strict=True)
-              for _ in holes(element, array)[0]]
-    # Which of them the layers differentiate: the floating ones of an element not held constant.
-    flows = tuple(bool(jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)) and not still
-                  for leaf, still in zip(arrays, stills, strict=True))
+    arrays, shared_of, flows = _shared_arrays(shared, constant)
 
     flowing, merged = functools.partial(_flowing, flows=flows), functools.partial(_merged, flows=flows)
 

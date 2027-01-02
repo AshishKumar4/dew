@@ -84,7 +84,6 @@ from ..sharding import (
 from .decoder_block import DecoderBlock, RematPolicy, scan_unroll, scanned_remat
 from .layer_names import (
     LAYER_ROWS,
-    LAYERS,
     array_rows,
     group_layers,
     group_name,
@@ -1764,16 +1763,13 @@ def _updated_in_backward(run: nn.Module, x, attention_metadata, remat: RematPoli
     count = jax.tree.leaves(weights)[0].shape[0]
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
-    # are, which the layer's call takes as the ordinary scan's does. Its rows (`LAYER_ROWS`, a frozen base's
-    # read where they lie) every layer reads whole, its own at its index, joined into the collections they
-    # belong to (`_rows_joined`) and read again from the index in the backward (`_rows_recomputed`), as the
-    # ordinary scan reads them; none differentiated.
+    # are, which the layer's call takes as the ordinary scan's does; its rows (`LAYER_ROWS`, a frozen base's)
+    # whole, its own read at its index and again in the backward as the ordinary scan reads them
+    # (`_rows_joined`, `_rows_recomputed`), none differentiated. Its norms lie where the plan lays them.
     updated = {"params", in_backward.MASTERS, in_backward.NORMS, LAYER_ROWS, *current.moments}
     constants = {name: tree for name, tree in held.items() if name not in updated}
-    rows = held.get(LAYER_ROWS)
-    # A period's norms lie under its first position, as its layers do (`PipelineStage.position`).
-    norms = held[in_backward.NORMS]
-    norms = norms[run.position(0)] if isinstance(run, PipelineStage) else norms
+    path, rows = (*current_component(), *run.path), held.get(LAYER_ROWS)
+    norms = functools.reduce(lambda tree, key: tree[key], current.norms_at(path), held[in_backward.NORMS])
 
     def updating(apply, rngs):
         def applied(weights_i, carry, own, metadata, held, rows):
@@ -1788,13 +1784,13 @@ def _updated_in_backward(run: nn.Module, x, attention_metadata, remat: RematPoli
                 return apply(variables, rng_i, carry, train=True, decode=False, kv_store=None,
                              per_layer_input=None, attention_metadata=metadata)[0]
 
+        kept = jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat))
         policy = (_rows_recomputed(remat) if rows is not None
-                  else None if remat is not None and not remat.recompute
-                  else jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)))
+                  else None if remat is not None and not remat.recompute else kept)
         layer = applied if policy is None else jax.checkpoint(fixed_remat(applied), policy=policy,
                                                               prevent_cse=False)
         return in_backward.scanned_run(
-            (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
+            path, layer, weights, held.get(in_backward.MASTERS),
             {name: held[name] for name in current.moments}, norms, x,
             (rngs, constants, None if rows is None else jnp.arange(count)),
             (attention_metadata, ambient(), rows), constant=(False, False, True))
@@ -2083,12 +2079,6 @@ class PipelineStage(nn.Module):
         return self.block(self.offset + index, name)
 
     @nn.nowrap
-    def position(self, index: int) -> str:
-        """The name of this stage's layer `index`, a periodic run's position: the key each of the run's
-        collections holds that position's layers under (`StackView`)."""
-        return f'{LAYERS}{index}'
-
-    @nn.nowrap
     def defers_gated_write(self) -> bool:
         """Pipeline stages materialize gated writes at stage exit."""
         return False
@@ -2105,7 +2095,7 @@ class PipelineStage(nn.Module):
         return False
 
     def setup(self):
-        self.layers = [self._block(index, self.position(index)) for index in range(len(self.specs))]
+        self.layers = [self._block(index, f'layers_{index}') for index in range(len(self.specs))]
 
     @nn.compact
     def __call__(self, x, per_layer_input=None, attention_metadata=None, *, train: bool | None = None,

@@ -325,8 +325,8 @@ def _grouped(group_of: GroupOf, encoded: Encoded, asked: Mapping[str, Question],
             continue
         groups[slot], keys, held = found
         for shown, option in enumerate(laid.order):
-            if held[option] is not None:
-                canonical[slot, shown] = keys.index(held[option])
+            if (key := held[option]) is not None:
+                canonical[slot, shown] = keys.index(key)
     return groups, canonical
 
 

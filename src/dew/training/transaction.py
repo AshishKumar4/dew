@@ -607,6 +607,12 @@ def _in_backward_runs(variables: Variables) -> dict[tuple[str, ...], RunRows]:
             if "rows" not in rows.held["params"] and "bank" not in rows.held.get(FROZEN, frozenset())}
 
 
+def _norms_at(runs: Mapping[tuple[str, ...], RunRows]) -> Callable[[tuple[str, ...]], tuple[str, ...]]:
+    """Where each of `runs` holds its norms inside it (`InBackward.norms_at`), by its path as the model traces
+    it: its row owner's (`RunRows.norms`), where `_run_norms` lays them."""
+    return lambda path: runs[_state_path(path)].norms
+
+
 def _state_path(path: tuple[str, ...]) -> tuple[str, ...]:
     """A scanned run's path in a one-stage state (`_in_backward_runs`) from its module's path in the model."""
     return (*path[:-1], "stages", path[-1])
@@ -1910,8 +1916,8 @@ class Transaction:
             return jax.tree.map(pooled, held, gradient), {}
 
         read = {in_backward.MASTERS: previous.gradient, in_backward.NORMS: self._run_norms(params, runs)}
-        return _Planned(in_backward.InBackward(update=accumulate, moments=()), read, pooling=pooling,
-                        runs=runs)
+        return _Planned(in_backward.InBackward(update=accumulate, moments=(), norms_at=_norms_at(runs)), read,
+                        pooling=pooling, runs=runs)
 
     def planned(self, state: TrainState) -> _Planned | None:
         """The plan by which the runs a one-stage scanned state holds stacked update or accumulate in their
@@ -1985,7 +1991,8 @@ class Transaction:
                                                                                    strict=True)}
 
         read = {**dict(zip(names, copies, strict=True)), in_backward.NORMS: self._run_norms(params, runs)}
-        return _Planned(in_backward.InBackward(update=update, moments=names), read, runs=runs)
+        return _Planned(in_backward.InBackward(update=update, moments=names, norms_at=_norms_at(runs)), read,
+                        runs=runs)
 
     def realize_planned(self, planned: _Planned) -> Callable[[Variables, Batch, Step], Realization]:
         """`realize`, differentiating the collections `planned` adds beside the parameters, whose
