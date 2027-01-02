@@ -43,7 +43,6 @@ from dew.decision.layout import Labels, SegmentLayout, Specials
 from dew.decision.objective import DecisionObjective
 from dew.decision.sources import PretrainedDecision
 from dew.decision.task import Decide
-from dew.interop.layouts import Unwritable
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 
@@ -323,13 +322,17 @@ def test_a_cell_of_the_workflow_holds_the_conservation_contract(cell, backbone, 
     assert_fp32_reduction_bound(np.sum(probabilities), 1.0, np.sum(np.abs(probabilities)), len(INTENTS))
     # Export then reload is identical: a task a release format writes (`release_plan`) reads back from its
     # release as the bundle it released (`Decide.of`), every weight and answer bit for bit, as the joint
-    # checkpoint's release does (tests/test_decision_joint_checkpoint.py); one none writes is refused whole.
+    # checkpoint's release does (tests/test_decision_joint_checkpoint.py); one none writes is released as Dew's
+    # own record of the task, which answers as it did.
     if cell.released:
         assert_released_as_its_bundle(task, tmp_path / "release", requests, contexts)
     else:
-        assert isinstance(task.release_plan(), Unwritable)
-        with pytest.raises(ValueError):
-            task.save_pretrained(tmp_path / "release")
+        task.save_pretrained(tmp_path / "release")
+        again = dew.pipeline(str(tmp_path / "release"))
+        assert isinstance(again, Decide) and again.layout == task.layout
+        [released] = again(requests, contexts=contexts)
+        np.testing.assert_array_equal(np.asarray(released["intent"].probabilities),
+                                      np.asarray(choice.probabilities))
 
 
 def assert_released_as_its_bundle(task: Decide, directory: Path, requests: list, contexts: list) -> None:

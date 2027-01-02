@@ -314,7 +314,9 @@ def test_a_step_read_in_two_microbatches_trains_and_logs_its_reward_and_policy_t
     from dew.data.dataset import Loader
     from dew.nn.backbones.dit import SimpleDiT
 
-    count = jax.device_count()
+    from dew.batch import VALID_ROWS
+
+    count = 2 * jax.device_count()
     model = SimpleDiT(output_channels=1, patch_size=2, emb_features=8, num_layers=1, num_heads=2, mlp_ratio=2)
     objective = FlowGRPOObjective(model, Process(FlowMatchingScheduler(), FlowMatchPredictionTransform()),
                                   InputSpec(Field("image", (4, 4, 1))), guidance=None, beta=0.1)
@@ -322,8 +324,11 @@ def test_a_step_read_in_two_microbatches_trains_and_logs_its_reward_and_policy_t
                           groups=2, steps=3)
     initial = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(93),
                       rollout=rollout).place()[0]
-    collected = rollout(initial, {"image": np.zeros((count, 4, 4, 1), np.uint8)}, jax.random.key(94),
+    # The last source row repeats another to fill the batch, and its samples count nowhere.
+    collected = rollout(initial, {"image": np.zeros((count, 4, 4, 1), np.uint8),
+                                  VALID_ROWS: np.arange(count) < count - 1}, jax.random.key(94),
                         objective=objective)
+    np.testing.assert_array_equal(collected[VALID_ROWS], np.arange(2 * count) < 2 * count - 2)
     tracker = RecordingTracker()
     trainer = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(93), split=2,
                       tracker=tracker)
@@ -336,3 +341,4 @@ def test_a_step_read_in_two_microbatches_trains_and_logs_its_reward_and_policy_t
     (logged,) = [scalars for _, scalars in tracker.scalars if "train/reward" in scalars]
     for name in ("train/reward", "train/pg", "train/transition_kl", "train/actor/clipfrac"):
         assert np.isfinite(logged[name]), name
+    np.testing.assert_allclose(logged["train/reward"], np.mean(np.arange(2 * count - 2)), rtol=1e-6)

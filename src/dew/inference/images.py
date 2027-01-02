@@ -523,7 +523,7 @@ class TextToImage(SavedRunTask, InItsForm):
         return [inputs(request) for request in requests]
 
     def _walked(self, prepared: Sequence[DenoisingInputs], walking: _Walking, requests: Sequence[jax.Array],
-                streams: jax.Array | None = None) -> Images:
+                streams: jax.Array | jax.ShapeDtypeStruct | None = None) -> Images:
         """The walks of `prepared` inputs under `walking`, each drawing its request's: the solver's state
         built on the grid, then the walk, each step's clean prediction sent to its request's stream where
         `streams` names them (`ImageRequest.on_step`). One request walks through a lone call's own

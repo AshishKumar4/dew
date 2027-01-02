@@ -169,6 +169,34 @@ def test_a_control_run_rolled_back_inside_an_update_rewinds_its_simulator_with_i
     assert simulator.resets == (2 if not rewinds and epochs == 1 else 1), simulator.resets
 
 
+@pytest.mark.parametrize("walks", [RewindingWalks, HostWalks])
+def test_a_run_validates_on_its_own_simulator_only_where_that_rewinds(walks):
+    """A PPO rollout's next collection reads the same steps whether or not a validation flew the run's own
+    simulator between: the flights leave its environments where they stood. A simulator that cannot be put
+    back is refused as the split is made."""
+    from dew.objectives.rl.run import flights
+    from dew.training import Trainer
+
+    def collected(validates: bool):
+        objective = ControlPPOObjective(ActorCritic(1, (16, 16), (32, 32)), 1, discount=0.9,
+                                        entropy_cost=1e-3)
+        simulator = walks(4)
+        rollout = ControlRollout(objective, simulator, unroll_length=3, epochs=1, minibatches=1)
+        state = Trainer(objective, optax.adam(3e-3), key=jax.random.key(5)).initial_state()
+        rollout(state, {}, jax.random.key(0), objective=objective)
+        if validates:
+            score = flights(objective, simulator, 8, reached=(), drawn=False, own=True)
+            assert np.isfinite(score(state.variables, jax.random.key(5))["return"])
+        return rollout(state, {}, jax.random.key(1), objective=objective)
+
+    if walks is HostWalks:
+        with pytest.raises(ValueError):
+            collected(True)
+        return
+    for one, other in zip(jax.tree.leaves(collected(False)), jax.tree.leaves(collected(True)), strict=True):
+        np.testing.assert_array_equal(one, other)
+
+
 def test_a_pool_is_refused_a_rollout_that_checkpoints_its_state_as_its_run_starts(tmp_path):
     """A trainer over a rollout that checkpoints the state it carries, made from an integer seed before
     its process joins a pool (made without opening JAX's backend, which a pool forms only before), is

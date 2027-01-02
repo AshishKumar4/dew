@@ -223,6 +223,80 @@ def test_a_running_rollout_goes_stale_by_the_weights_that_began_it():
         scheduler.close()
 
 
+def test_closing_a_prompt_source_finishes_the_running_reward_and_cancels_the_rest():
+    """A source closed with one reward running, one draw landed behind it and one still drawing: the running
+    one's rollout completes, the others are cancelled with their waiters told and the draw withdrawn, and a
+    draw that lands after the close, or a task submitted after it, is scored by nobody."""
+    import threading
+    from concurrent.futures import wait
+
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import Draw
+    from dew.objectives.rl.sources import PromptSource
+
+    draws, scoring, release = [], threading.Event(), threading.Event()
+
+    class Drawing:
+        def submit(self, prompt, budget, **named):
+            del prompt, budget, named
+            draws.append(Future())
+            return draws[-1]
+
+        def cancel(self, futures):
+            del futures
+
+    def reward(text, record):
+        del text, record
+        scoring.set()
+        assert release.wait(30)
+        return 1.0
+
+    source = PromptSource(Drawing(), reward, decode=str, max_new_tokens=4, scorers=1)
+    task = Task("prompt", {"prompt": (1, 3), "record": PromptRecord()})
+    running, queued, drawing = source.submit(task, 3, version=0, key=jax.random.key(0))
+    drawn = Draw((1, 3), (4,), (-0.5,), "stop", 0)
+    draws[0].set_result(drawn)
+    assert scoring.wait(30)
+    draws[1].set_result(drawn)
+    closing = threading.Thread(target=source.close)
+    closing.start()
+    assert not wait([queued, drawing], timeout=30).not_done
+    assert queued.cancelled() and drawing.cancelled() and draws[2].cancelled()
+    release.set()
+    closing.join(30)
+    assert not closing.is_alive() and running.result(timeout=30).reward == 1.0
+    with pytest.raises(RuntimeError):
+        source.submit(task, 1, version=0, key=jax.random.key(1))
+
+
+@pytest.mark.parametrize("routed", [(True, False), (False, True), (True, True), (False, False)])
+@pytest.mark.parametrize("keyed", [False, True])
+def test_a_sessions_rows_keep_which_of_its_calls_recorded_their_routing(routed, keyed):
+    """A two-call session written as verl rows and read back: each call holds the experts it recorded, or
+    none where it recorded none, whichever of the two did."""
+    import json
+
+    from dew.objectives.rl.verl import from_verl, to_verl
+
+    experts = np.arange(6).reshape(6, 1, 1)
+    prompts, tokens = ((1, 2, 3), (1, 2, 3, 4, 5, 6)), ((4, 5), (7,))
+    calls = tuple(
+        Call(prompt, drawn, (-0.5,) * len(drawn), "stop", 1, routed_experts=None if not held else
+             {"decoder": experts[:len(prompt) + len(drawn) - 1]} if keyed else
+             experts[:len(prompt) + len(drawn) - 1])
+        for prompt, drawn, held in zip(prompts, tokens, routed, strict=True))
+    written = Session(task="0", group="0", sample=0, attempt=0, calls=calls, status=Status.COMPLETED,
+                      reward=1.0)
+    rows = json.loads(json.dumps(to_verl([written])))
+    (read,) = from_verl(rows)
+    assert read.session == written
+    for one, other in zip(read.session.calls, calls, strict=True):
+        assert (one.routed_experts is None) == (other.routed_experts is None)
+        for left, right in zip(jax.tree.leaves(one.routed_experts), jax.tree.leaves(other.routed_experts),
+                               strict=True):
+            np.testing.assert_array_equal(left, right)
+
+
 SPLIT_STEPS = 3
 """The steps of the runs whose packed rows are read whole and in microbatches."""
 

@@ -2265,7 +2265,9 @@ def _shrunk_plain_head(config: Mapping[str, object], remote: Path | None) -> boo
     probed = verify.shallow(source, verify.shrink(config, source))
     fields = {key: value for key, value in probed.items() if key != "model_type"}
     model = source.causal_lm(source.configured({**fields, "experts_implementation": _experts()})).float()
-    return _plain_head(model.eval(), model.get_output_embeddings())
+    head = model.get_output_embeddings()
+    assert head is not None, "the loaded class has output embeddings (`load`)"
+    return _plain_head(model.eval(), head)
 
 
 def _host_cost(weights: bool, by_name: Mapping[str, np.ndarray] | None) -> str:

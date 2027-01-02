@@ -57,7 +57,7 @@ from dew.interop.layouts import (
 )
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
-from dew.nn.backbones.layer_plan import LayerKind
+from dew.nn.backbones.layer_plan import LayerKind, ResolvedKind
 from dew.nn.gemma3n import AltUp
 from dew.nn.mixers import AttentionMixer
 from dew.registry import Configured
@@ -304,7 +304,7 @@ def _gemma4_pattern() -> ConfigPart[CausalTransformer]:
     return ConfigPart(read, write)
 
 
-def _gemma4_kinds(model: CausalTransformer, role: str) -> list[LayerKind]:
+def _gemma4_kinds(model: CausalTransformer, role: str) -> list[ResolvedKind]:
     """The kinds of `model`'s layers of `role` (`kind_role`), each geometry one, in their layers' order."""
     return [model.kind_of(name) for name in dict.fromkeys(model.per_layer_types) if kind_role(name) == role]
 
@@ -374,7 +374,8 @@ def _gemma4_geometry(*, k_eq_v: bool) -> ConfigPart[CausalTransformer]:
             layers = [(dim, heads) if role == 'full_attention' else own for role in roles]
         sharers = _trailing_sharers(hf_config, len(roles), 0) or ()
         for index in sharers:
-            provider = max((at for at in range(sharers[0]) if roles[at] == roles[index]), default=None)
+            provider = max((at for at in range(len(roles) - len(sharers)) if roles[at] == roles[index]),
+                           default=None)
             if provider is not None and layers[provider] != layers[index]:
                 refuse(f'per_layer_config.{index}', f'it reads the keys and values of layer {provider}, '
                                                     f'whose heads have another geometry, {layers[provider]}')

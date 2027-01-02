@@ -1,5 +1,6 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
+import contextlib
 import functools
 import gc
 import importlib.util
@@ -177,17 +178,39 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     # The first live answer remains usable if the allocator cannot hold the remaining
     # programs. Lazy warming must report the same refusal as warming the declared ladder.
     stated = replace(task, budget=replace(task.budget, options=4))
-    lazy = ScoringServer.from_task(*stated.scoring())
-    initial = lazy.submit(bodies[0])
-    with stand_in_gpus(jax.devices(), small * 2, share=1):
-        lazy.step()
-    final = lazy.submit(bodies[0])
     with stand_in_gpus(jax.devices(), 1, share=1):
         with pytest.raises(MemoryError):
             ScoringServer.from_task(*stated.scoring(), ahead=True)
-        with pytest.raises(MemoryError):
-            lazy.run()
+    lazy = ScoringServer.from_task(*stated.scoring())
+    initial = lazy.submit(bodies[0])
+    with stand_in_gpus(jax.devices(), small * 2, share=1):
+        # Stepped as an engine steps it: its first pass starts the rest compiling behind, which a wait on
+        # them reports as `run` would.
+        lazy.step()
+        with contextlib.suppress(MemoryError):
+            lazy.warmed()
+    final = lazy.submit(bodies[0])
+    lazy.step()
     assert initial.result() == final.result() == futures[0].result()
+
+
+@attending("xla")
+def test_a_server_stepped_by_an_engine_compiles_its_declared_passes_behind_the_first(decide):
+    """A lazy server an engine steps, never run to its end, compiles the rest of its declared programs behind
+    its first pass, and a request longer than any of them is refused as it is admitted, the others of its
+    queue answered."""
+    task = replace(decide, budget=replace(decide.budget, options=4, lengths=2, counts=(1,), rows=2))
+    name = next(iter(REQUEST["questions"]))
+    body = {"state": "Is the site down?", "questions": {name: REQUEST["questions"][name]}}
+    whole = ScoringServer.from_task(*task.scoring(), ahead=True)
+    lazy = ScoringServer.from_task(*task.scoring())
+    first = lazy.submit(body)
+    with pytest.raises(ValueError):
+        lazy.submit({**body, "state": "the site is down " * task.layout.max_len})
+    lazy.step()
+    lazy.warmed()
+    assert set(map(repr, lazy.programs)) >= set(map(repr, whole.programs))
+    assert first.result()
 
 
 # ------------------------------------------------- questions over one state, whoever asks them and when

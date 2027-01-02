@@ -799,6 +799,7 @@ def _prefilled_apart(model: nn.Module, params: Variables, pad_id: int, placement
         left, real = _pieces_prefilled(merge_sized(model, slots), params, pad_id, placement, own,
                                        progress, _rows_first(lent, back=True), None)
         return _rows_first(left), real
+    assert isinstance(placement, Paged)
     return _pages_prefilled_apart(model, params, pad_id, placement, slots, admission, progress, lent)
 
 

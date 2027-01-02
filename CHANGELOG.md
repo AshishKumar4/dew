@@ -4,6 +4,42 @@ Dew's releases, newest first. The version is `dew.__version__`, and a
 release's tag is that version with a `v` in front (`v0.1.0`). A release's
 notes are frozen once it is cut: its section's sha256 is recorded in
 tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
+- A decision request longer than any pass its server declares is refused as it is submitted
+  (`dew.data.pipeline.Refused`). It failed its pass, and the requests beside it. A server's passes reach the
+  layout's `max_len` whatever `Budget.tokens` is above it.
+- A decision task whose head no release format holds, a loaded GLiDE among them, saves with `save_pretrained`
+  as Dew's own release, which `dew.pipeline` reads back whole. It was refused.
+- An image string in a request may be a `data:` URL, as chat clients send one.
+- A server an `Engine` steps compiles the programs its budget declares behind its first pass. It did only under
+  `run()`.
+- An image server refuses a request of more prompts than a pass holds (`TextToImage.scoring(images=...)`) as it
+  is submitted, and serves keys of two PRNG implementations in passes of their own.
+- `Autoguidance` and `prepare(conditions={})` need no unconditional branch.
+- `VLLMGenerateServer` refuses a policy that records a head of likeliest tokens, which its route does not
+  return, and `NativeRolloutServer` a task of `n` above 1. Both lost them silently.
+- Tool episodes refuse `eos_token_ids=()` with no stop string, which told no ended turn from a cut one.
+- `PromptSource.close` cancels the rollouts whose reward has not started and withdraws their draws. A draw that
+  landed later raised, and a waiter on its rollout never returned.
+- `FlowRollout` marks the samples of filler rows, as `NFTRollout` does, so the reward a step logs leaves them
+  out. Only process 0 copies every sample of a pool home, each process its own rows of the walks.
+- Raw likelihoods a server or an episode reports keep the width they were computed at, fp64 for an fp64 model.
+- Requests that name their own `loop_passes` keep a paged server's steps as narrow as its busy rows.
+- verl rows keep which of a session's calls recorded their expert routing. A call that recorded none read back
+  another's, or lost the others'.
+- A run validates on its own simulator where that rewinds (`dew.rl.simulator.Rewindable`), its rollout's
+  environments left where they stood. It was refused.
+- A `DreamerRollout(checkpointed_replay=True)` run in x64 resumes its running returns at fp64.
+- A generation run holds the files of its source's media processor, so it reloads once the source is moved or
+  gone, and a run saved with a user's subclass of a run tokenizer's or a source's processor says, as it loads,
+  that it reads the base in its place.
+- A masked-diffusion run over a model that names no mask token reloads, under its process's.
+- `Pretrained.load` reads each Gemma 4 layer's head geometry from its own `per_layer_config` entry. Every full
+  layer took the last entry's. An entry of a layer the model lacks is refused.
+- `Pretrained.load(..., fallback="torchax", trust_remote_code=True)` runs the source's own modeling code.
+- `PretrainedAutoencoder` reads an AutoencoderKL stored in shards, at the one commit its revision names.
+- A FLUX.2 pipeline bound to saved variables reads its latent statistics alone of its autoencoder's weights.
+- A pipeline refuses a height or width that is no whole number of its latent tokens. FLUX.2 at 520 by 520
+  decoded 512 by 512.
 
 ## Unreleased
 

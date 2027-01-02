@@ -610,7 +610,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
     def warmed(self) -> None:
         """Wait for the programs compiling behind the passes, raising what they failed by, as `run` does
         where it ends: an engine's close (`dew.inference.engine.Warming`)."""
-        if (unmade := self._joined(lambda waiting: waiting())) is not None:
+        if (unmade := self._joined(lambda work: work())) is not None:
             raise unmade
 
     def reload(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables) -> None:

@@ -11,6 +11,7 @@ import json
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
@@ -305,6 +306,29 @@ def sources(tmp_path_factory):
                                                     trust_remote_code=True)
         return made[name]
     return source
+
+
+@attending("reference")
+def test_the_torchax_forward_runs_a_sources_own_code_only_where_the_load_allows_it(tmp_path):
+    """A causal LM whose classes are its repository's own, loaded through transformers' forward on purpose:
+    with its code allowed it computes its own model's logits, by its shapes alone too, and without it the
+    load is refused."""
+    from transformers import AutoModelForCausalLM
+
+    directory = tmp_path / "renamed"
+    write_source(directory, "renamed")
+    with pytest.raises(Exception, match="trust_remote_code"):
+        Pretrained.load(directory, dtype="float32", fallback="torchax")
+    shapes = Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True,
+                             weights=False)
+    loaded = Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True)
+    assert jax.tree.map(jnp.shape, shapes.variables) == jax.tree.map(jnp.shape, loaded.variables)
+    reference = AutoModelForCausalLM.from_pretrained(directory, trust_remote_code=True, dtype=torch.float32)
+    ids = np.arange(1, 9)[None]
+    with torch.no_grad():
+        expected = reference(torch.from_numpy(ids)).logits.numpy()
+    np.testing.assert_allclose(np.asarray(loaded.model.apply(loaded.variables, jnp.asarray(ids))), expected,
+                               atol=1e-4)
 
 
 @attending("reference")

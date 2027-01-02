@@ -3,7 +3,7 @@
 import functools
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
 
 from dew._records import finite, listed, record as section
@@ -29,15 +29,15 @@ holds no infinity (row 17694: a greedy draw's padded head refused its journal's 
 _NULL = dict.fromkeys(_ABSENT)
 
 
-def _heads(draw: Mapping[str, object], held: Mapping[str, object], written: Mapping[str, object]
-           ) -> dict[str, object]:
+def _heads(draw: Mapping, held: Mapping[str, float | None], written: Mapping[str, float | None]
+           ) -> Mapping[str, object]:
     """`draw`'s fields, each head entry `held` names by its field as `written` has it."""
     return {**draw, **{name: [[written[name] if entry == held[name] else entry for entry in row]
                               for row in rows]
                        for name in _ABSENT if (rows := draw.get(name)) is not None}}
 
 
-def _plain(value) -> object:
+def _plain(value) -> Mapping[str, object] | Sequence:
     """What JSON writes of a record's value it has no form for: a policy as the registry records it (a
     function by its import path), another dataclass its fields, a draw's absent head entries null, and an
     array, a draw's routing, as `routing_json` does (nested lists, an object of them by site)."""

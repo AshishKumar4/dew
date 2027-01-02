@@ -277,7 +277,7 @@ def make_block_run(directory, fixture="diffusion-gemma-workflow", scale=0.0, tok
     return objective, state
 
 
-def make_masked_run(directory):
+def make_masked_run(directory, *, named=True, processor=RunProcessor):
     """A masked-diffusion run directory: the committed llada-tiny weights under
     a checkpoint that records the objective and its byte tokenizer."""
     from pathlib import Path
@@ -288,9 +288,10 @@ def make_masked_run(directory):
 
     fixture = Path(__file__).resolve().parent / "fixtures/hf/llada-tiny"
     source = Pretrained.load(fixture, dtype="float32")
-    objective = MaskedDiffusionObjective(source.model, MDLM(mask_id=120)(), 8,
+    model = source.model if named else source.model.clone(mask_token_id=None)
+    objective = MaskedDiffusionObjective(model, MDLM(mask_id=120)(), 8,
                                          variables=source.variables, ema_decay=None,
-                                         processor=RunProcessor(ByteTokenizer()))
+                                         processor=processor(ByteTokenizer()))
     state = Trainer(objective, optax.sgd(0.05), key=jax.random.PRNGKey(19)).initial_state()
     checkpoints = Checkpoints(str(directory))
     checkpoints.save(0, state, None, artifact=objective.inference_record())
@@ -300,7 +301,9 @@ def make_masked_run(directory):
 @pytest.mark.parametrize("make,task_type,prompt,budget", [
     (make_lm_run, "TextGeneration", "the ", None),
     (make_block_run, "BlockGeneration", [[1, 5, 7]], 3),
-    (make_masked_run, "MaskedGeneration", "ab", None)])
+    (make_masked_run, "MaskedGeneration", "ab", None),
+    # A bidirectional decoder that names no mask token trains under its process's, and reloads under it.
+    (functools.partial(make_masked_run, named=False), "MaskedGeneration", "ab", None)])
 def test_every_saved_text_kind_constructs_through_its_own_task_class(
         tmp_path, make, task_type, prompt, budget):
     """`dew.pipeline` is the dispatch and nothing else: for each saved text
@@ -317,6 +320,61 @@ def test_every_saved_text_kind_constructs_through_its_own_task_class(
     np.testing.assert_array_equal(drawn.host().tokens, expected.host().tokens)
     assert direct.decode(drawn) == front.decode(expected)
     assert all(isinstance(row, str) for row in direct.decode(drawn))
+
+
+class Shouting(RunProcessor):
+    """A user's processor: the run tokenizer's over the upper case of each text."""
+
+    def encode(self, text, *args, **named):
+        return super().encode(text.upper(), *args, **named)
+
+
+def test_a_run_whose_processor_overrides_the_run_tokenizers_says_its_reload_reads_the_base(tmp_path, caplog):
+    """A run saved with a subclass of the run tokenizer's processor loads with the base one, and its load
+    says which class it stands in for; one saved with the base says nothing."""
+    from dew.inference import tasks
+
+    make_masked_run(tmp_path / "base")
+    make_masked_run(tmp_path / "shouting", processor=Shouting)
+    with caplog.at_level("WARNING"):
+        tasks.MaskedGeneration.from_run(str(tmp_path / "base"), ema=False)
+    assert not [record for record in caplog.records if record.name == "dew.inference.tasks"]
+    with caplog.at_level("WARNING"):
+        task = tasks.MaskedGeneration.from_run(str(tmp_path / "shouting"), ema=False)
+    assert type(task.processor) is RunProcessor
+    assert any(Shouting.__name__ in record.getMessage() for record in caplog.records)
+
+
+@attending("reference")
+def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_served_beside(tmp_path):
+    """Two requests of one prompt and steps whose keys are of two PRNG implementations, queued together,
+    each draw what their lone calls draw; one of more prompts than a pass holds is refused as it is
+    submitted, the queue served all the same; and a guide that is a weaker model alone walks prepared
+    conditions without an unconditional branch."""
+    from dew.inference import ScoringServer
+    from dew.inference.images import ImageRequest
+    from dew.sampling.guidance import Autoguidance
+
+    saved_clip_run(tmp_path)
+    pipe = TextToImage.from_run(str(tmp_path), ema=False)
+    server = ScoringServer.from_task(*pipe.scoring(images=2))
+    keys = [jax.random.key(3), jax.random.key(3, impl="rbg")]
+    futures = [server.submit(ImageRequest("a bird", key, steps=2)) for key in keys]
+    with pytest.raises(ValueError):
+        server.submit(ImageRequest(["a bird", "a cat", "a dog"], keys[0], steps=2))
+    server.run()
+    for key, future in zip(keys, futures, strict=True):
+        alone = pipe(["a bird"], key=key, steps=2).host().images
+        np.testing.assert_allclose(np.asarray(future.result().images), alone, atol=2e-2)
+    assert not np.array_equal(futures[0].result().images, futures[1].result().images)
+
+    prepared = dataclasses.replace(pipe.prepare(["a bird"], key=1, steps=2), unconditional=None)
+    guided = dataclasses.replace(pipe, variables={**pipe.variables, "guide": {
+        "params": pipe.variables["params"]}})
+    alone = pipe(prepared, key=2, steps=2, guidance=None).host().images
+    # The guide is the model itself, so the walk it guides is the model's own.
+    np.testing.assert_allclose(guided(prepared, key=2, steps=2,
+                                      guidance=Autoguidance(2.0, pipe.model)).host().images, alone, atol=2e-2)
 
 
 def saved_clip_run(directory):

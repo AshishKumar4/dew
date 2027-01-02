@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TypedDict
 
-from dew._records import JSON, finite, integer, integers, record as section
+from dew._records import JSON, finite, integer, integers, json_value, record as section
 from dew.data.prompts import PromptRecord
 from dew.inference.rollouts import routing_head, routing_json, routing_record, routing_rows
 from dew.registry import from_record, record_fields, recorded_names
@@ -111,7 +111,8 @@ def _unrouted(call: Call, column: bool) -> dict[str, JSON]:
     the column covers a call that recorded none, and nothing where the column tells it."""
     if column == (call.routed_experts is not None):
         return {}
-    return {"routed_experts": None if call.routed_experts is None else routing_json(call.routed_experts)}
+    return {"routed_experts": None if call.routed_experts is None else
+            json_value(routing_json(call.routed_experts), "routed_experts")}
 
 
 def to_verl(trajectories: Sequence[Session | VerlTrajectory]) -> list[VerlRow]:

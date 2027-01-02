@@ -982,6 +982,14 @@ class Programs:
         (_, state, left, failed), said = self.agreed("a step's seconds", timed, lambda ran: ran[0])
         return max(said), state, left, failed
 
+    def narrowed(self, said: Sequence[Mapping]) -> None:
+        """Read `narrowest` off the decoding steps every process, as each `said`, has compiled: of the ones at
+        its rows' own counts of a loop's passes where any row has one, else of the others."""
+        if not self.sizes.repeatable:
+            counted = any(held["counted"] for held in said)
+            self.narrowest = min((step.rows for step in held_by_all(held["decodes"] for held in said)
+                                  if step.counted == counted), default=self.sizes.group)
+
     def step_of(self, call: Call) -> Step:
         """The step `call` runs."""
         return call.size, self._held(call)

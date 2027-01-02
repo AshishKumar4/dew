@@ -433,6 +433,33 @@ def test_a_biased_qwen3_export_carries_its_biases_into_transformers(tmp_path, rn
         assert np.array_equal(np.asarray(leaf), np.asarray(flat_tree(variables["params"])[path])), path
 
 
+@attending("reference")
+def test_a_gemma4_whose_full_layers_differ_in_key_heads_reads_each_layer_at_its_own(tmp_path):
+    """A Gemma 4 decoder one of whose full-attention layers has fewer key/value heads than the others: each
+    layer's keys are as wide as its own entry says, the logits are transformers', and the export states each
+    layer's geometry again, which transformers reads."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    fields = {**_without("model_type")(fixture_config("gemma4-e2b")), "num_kv_shared_layers": 0,
+              "per_layer_config": {"1": {"head_dim": 32, "num_key_value_heads": 1}, "3": {"head_dim": 32},
+                                   "5": {"head_dim": 32}}}
+    reference = AutoModelForCausalLM.from_config(AutoConfig.for_model("gemma4_text", **fields)).float()
+    source, export = tmp_path / "source", tmp_path / "export"
+    reference.save_pretrained(source, safe_serialization=True)
+    reference.config.to_json_file(source / "config.json", use_diff=False)
+    model, variables = fp32_decoder(source)
+    leaves = flat_tree(variables["params"])
+    assert [np.prod(leaves[f"layers_{index}.self_attn.k_proj.kernel"].shape[1:])
+            for index in (1, 3, 5)] == [32, 64, 64]
+    PretrainedDecoder.from_model(model, variables).save(export)
+    for directory in (source, export):
+        theirs, truth = transformers_arms(transformers_model(directory), causal_logits)
+        assert_as_exact(lambda ids: model.apply(variables, ids), theirs, fixture_ids(FIXTURES / "gemma4-e2b"),
+                        "a heterogeneous gemma4's logits", seeds=EXPORT_READ_SEEDS, truth_fn=truth)
+    again, _ = fp32_decoder(export)
+    assert again == model
+
+
 LLADA_MOE = ('llada-moe-tiny', 'llada-moe-v2-tiny', 'llada2-tiny', 'llada21-tiny', 'llada22-tiny')
 
 

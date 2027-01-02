@@ -26,14 +26,7 @@ from dew.interop.weights import placed
 from dew.nn.vision.inkling import InklingVision
 from dew.registry import Record, towers
 
-from .common import (
-    ProjectorLayout,
-    TowerLayout,
-    _vision_section,
-    attention_maps,
-    axial_rope_part,
-    tower_size,
-)
+from .common import ProjectorLayout, TowerLayout, _vision_section, attention_maps, axial_rope_part, tower_size
 
 _TENSORS = MappingProxyType({
     "embeddings.patch_embedding.weight": ("patch_embed", "kernel"),

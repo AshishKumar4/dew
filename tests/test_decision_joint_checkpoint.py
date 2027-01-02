@@ -128,8 +128,9 @@ def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
     if kind == "slot":
         from dew.decision.layout import SegmentLayout
 
-        with pytest.raises(ValueError):
-            replace(bundle, layout=SegmentLayout.joint_row()).release_plan()
+        # The slot files hold no joint row, which Dew's own release of the task states.
+        joint = replace(bundle, layout=SegmentLayout.joint_row()).release_plan()
+        assert joint.envelope is not None and joint.envelope.task is not None
     if kind != "laya":
         backbone = bundle.backbone()
         assert not hasattr(backbone, "head_variables")
