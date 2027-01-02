@@ -48,5 +48,5 @@ STARCODER2 = DecoderFamily(
     routes=spelled(GPT_MLP),
     preserve_source_layout=False,
     padding_idx=True,
-    defaults={'norm_epsilon': 1e-5, 'max_position_embeddings': 4096},
+    defaults={'norm_epsilon': 1e-5, 'num_key_value_heads': 2, 'max_position_embeddings': 4096},
 )

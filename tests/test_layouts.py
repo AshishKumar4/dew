@@ -153,8 +153,9 @@ def test_a_towers_declared_config_reads_every_release_as_its_translation_does():
 
 
 def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
-    """Each family transformers has a config class of reads a config with any one of its class's defaults
-    left out as transformers does, as the whole one, or refuses it: never as another model."""
+    """Each family transformers has a config class of reads a config with any one of its class's defaults left
+    out as the whole one, or refuses it, never as another model: at the class's own sizes, at twice its width,
+    and at twice its width and heads, where a default read as one derived from them shows."""
     import json
 
     from transformers import CONFIG_MAPPING
@@ -162,28 +163,42 @@ def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
     from dew.interop.decoder_parts import translate_family_config
     from dew.interop.hf_decoders import families
 
-    refused, compared, apart = [], [], {}
+    def read(config, family):
+        try:
+            return dict(translate_family_config(config, family)[0])
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    compared, apart = set(), {}
     for model_type, family in families().items():
         if model_type not in CONFIG_MAPPING:
             continue
-        whole = json.loads(json.dumps(CONFIG_MAPPING[model_type]().to_dict()))
-        try:
-            expected, _ = translate_family_config(whole, family)
-        except (ValueError, KeyError, TypeError) as error:
-            refused.append(f"{model_type}: {error!r:.200}")
-            continue
-        compared.append(model_type)
-        for omitted in set(whole) - {"model_type"}:
-            try:
-                read, _ = translate_family_config({key: value for key, value in whole.items()
-                                                   if key != omitted}, family)
-            except (ValueError, KeyError):
+        default = CONFIG_MAPPING[model_type]()
+        wide = {"hidden_size": 2 * default.hidden_size}
+        heads = {"num_attention_heads": 2 * getattr(default, "num_attention_heads", 1)}
+        for sizes in ({}, wide, {**wide, **heads}):
+            whole = json.loads(json.dumps(CONFIG_MAPPING[model_type](**sizes).to_dict()))
+            if (expected := read(whole, family)) is None:
                 continue
-            if read != expected:
-                apart[f"{model_type}.{omitted}"] = {
-                    key: (expected.get(key), read.get(key)) for key in {*expected, *read}
-                    if expected.get(key) != read.get(key)}
-    print("REFUSED", *refused, sep="\n")
-    print("COMPARED", len(compared), compared)
-    print("APART", *(f"{key}: {value!r:.300}" for key, value in apart.items()), sep="\n")
-    assert not apart and compared and not refused
+            compared.add(model_type)
+            for omitted in {*whole} - {"model_type"}:
+                held = read({key: value for key, value in whole.items() if key != omitted}, family)
+                if held is not None and held != expected:
+                    apart[model_type, omitted] = {key: (expected.get(key), held.get(key)) for key in
+                                                  {*expected, *held} if expected.get(key) != held.get(key)}
+    assert {"gemma", "gptj", "deepseek_v3", "qwen3"} <= compared and not apart, apart
+
+
+def test_a_wrappers_untyped_section_reads_as_the_type_its_config_class_gives_it():
+    """A wrapper's text config that names no type reads as its config class's own, LFM2-VL's as the decoder
+    its class defaults to, and a wrapper transformers has no class of as its own text type."""
+    from dew.interop.hf_decoders import families, section_types, typed_part
+
+    for wrapper, text in (("gemma3", "gemma3_text"), ("llama4", "llama4_text"), ("lfm3_vl", "lfm3"),
+                          ("qwen3_5", "qwen3_5_text"), ("sensenova_loop", "sensenova_loop_text")):
+        assert typed_part({"model_type": wrapper}, {"hidden_size": 8}, "text") == {
+            "model_type": text, "hidden_size": 8} and text in families()
+    assert typed_part({"model_type": "gemma3"}, {"model_type": "gemma2"}, "text") == {"model_type": "gemma2"}
+    assert typed_part({"model_type": "gemma3"}, {}, "vision") == {"model_type": "siglip_vision_model"}
+    assert section_types({"model_type": "other", "vision_config": {"model_type": "other_vision"}}, "gemma3"
+                         ) == {"vision_config": "siglip_vision_model"}

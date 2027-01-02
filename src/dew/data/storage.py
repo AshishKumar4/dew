@@ -185,7 +185,7 @@ class ExportManifest:
     """An export's committed manifest (`EXPORT_MANIFEST`), its `fields` as `commit_export` wrote them, read
     by name by every reader of an export: its files', their records' and their metadata's."""
 
-    fields: Mapping[str, JSON]
+    fields: Mapping[str, object]
 
     @classmethod
     def of(cls, root: Store) -> Self | None:
@@ -219,7 +219,7 @@ class ExportManifest:
         return codec == ENCODED
 
     @functools.cached_property
-    def files(self) -> tuple[Mapping[str, JSON], ...]:
+    def files(self) -> tuple[Mapping[str, object], ...]:
         """Each file's entry, in the order its records are read: its `path` under the export, its bytes and
         digest, and, where its writer counted them, its `rows` and its `lengths` index's own entry."""
         return _records.listed(self.fields["files"], "export files", read=_records.record,
@@ -233,22 +233,22 @@ class ExportManifest:
         return tuple(_records.integer(entry["rows"], "export shard rows") for entry in self.files)
 
     @property
-    def metadata(self) -> Mapping[str, JSON]:
+    def metadata(self) -> Mapping[str, object]:
         """What its producer said of its rows."""
         return _records.record(self.fields.get("metadata", {}), "export metadata")
 
     @property
-    def facts(self) -> Mapping[str, JSON]:
+    def facts(self) -> Mapping[str, object]:
         """What it states of its records, none of them read: its producer's metadata, the rules its rows were
         counted by where it kept them, its rows and its format."""
         rules = {"count_rules": self.fields["count_rules"]} if "count_rules" in self.fields else {}
         return {**self.metadata, **rules, "rows": self.fields["rows"], "format": self.format}
 
-    def content(self) -> Mapping[str, JSON]:
+    def content(self) -> Mapping[str, object]:
         """Its fields with each file where it is placed (`export_place`), not where its writer put it, so two
         exports of the same rows hold the same content, which the manifest's order, places, sizes and hashes
         say alike."""
-        def placed(entry: Mapping[str, JSON]) -> dict[str, JSON]:
+        def placed(entry: Mapping[str, object]) -> dict[str, object]:
             """`entry` with its path, and its length index's, where the export places them."""
             return {key: (export_place(fact) if key == "path" and isinstance(fact, str)
                           else placed(fact) if key == "lengths" and isinstance(fact, Mapping) else fact)

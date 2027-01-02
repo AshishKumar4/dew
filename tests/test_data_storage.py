@@ -237,10 +237,11 @@ def test_an_exports_records_are_read_in_the_codec_its_manifest_names(tmp_path, r
 
     import numpy as np
 
-    from dew.data import Loading, Memory, TokenFiles
+    from dew.data import Loading, Memory
     from dew.data.compile import compile
     from dew.data.dataset import DataPartition
     from dew.data.sinks import export
+    from dew.data.sources import TokenFiles
     from dew.data.storage import EXPORT_MANIFEST
 
     root = tmp_path / "records"

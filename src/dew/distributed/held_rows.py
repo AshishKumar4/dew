@@ -112,7 +112,7 @@ class TableRows(NamedTuple):
     def record(self) -> dict[str, JSON]:
         """The entry as a checkpoint's step records it (`recorded`)."""
         collection, *path = self.names
-        return {"collection": collection, "path": path, "axis": self.axis, "rows": self.rows,
+        return {"collection": collection, "path": [*path], "axis": self.axis, "rows": self.rows,
                 "rank": self.rank, **({} if self.held is None else {"held": self.held})}
 
     @classmethod

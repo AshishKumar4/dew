@@ -258,7 +258,7 @@ MIMO_V2_FLASH = DecoderFamily(
     padding_idx=True,
     # MiMoV2FlashConfig's defaults for the fields its decoder reads.
     defaults={'max_position_embeddings': 131072, 'head_dim': 192, 'num_key_value_heads': 4,
-              'sliding_window': 128, 'rms_norm_eps': 1e-5},
+              'sliding_window': 128, 'rms_norm_eps': 1e-5, 'n_routed_experts': 256},
 )
 
 

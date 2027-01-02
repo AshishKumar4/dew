@@ -253,6 +253,9 @@ GPTJ = DecoderFamily(
     'gptj', 'GPTJForCausalLM',
     routes=_GPTJ_ROUTES, head_rows=_GPTJ_ROWS, prepare=_gptj_prepare, preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    # GPTJConfig's sizes and rates, its keys GPT-2's.
+    defaults={'vocab_size': 50400, 'n_positions': 2048, 'n_embd': 4096, 'n_layer': 28, 'n_head': 16,
+              'resid_pdrop': 0.0, 'embd_pdrop': 0.0, 'attn_pdrop': 0.0},
 )
 
 OPENAI_GPT_CONFIG = ConfigLayout(

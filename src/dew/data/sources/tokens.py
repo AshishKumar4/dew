@@ -8,7 +8,7 @@ from functools import cached_property
 
 import numpy as np
 
-from dew._records import integer
+from dew._records import integer, record, text
 from dew.batch import Batch
 from dew.data.dataset import Ranges, Records
 from dew.data.declared import Declared
@@ -175,18 +175,21 @@ class TokenFiles(Dataset):
         declared = []
         try:
             for entry in committed.files:
-                if entry.get("lengths") is None:
+                stated = entry.get("lengths")
+                if stated is None:
                     raise FileNotFoundError(
                         f"token export needs the producer's lengths; export with length_field="
                         f"{self.field or 'text'!r}"
                     )
-                lengths = root.child(entry["lengths"]["path"])
-                index = ArrayIndex(lengths.url, self.storage_options, Declared(lengths, entry["lengths"]))
+                held = record(stated, "export lengths")
+                lengths = root.child(text(held["path"], "export lengths path"))
+                index = ArrayIndex(lengths.url, self.storage_options, Declared(lengths, held))
                 indexes.append(index)
                 if index.values.ndim != 2 or index.values.shape[1] != LENGTH_INDEX_WIDTH:
                     raise ValueError("token export index needs length and cumulative end columns")
-                paths.append(root.child(entry["path"]).url)
-                declared.append(Declared(root.child(entry["path"]), entry))
+                shard = root.child(text(entry["path"], "export file path"))
+                paths.append(shard.url)
+                declared.append(Declared(shard, entry))
         except BaseException:
             for index in indexes:
                 index.close()

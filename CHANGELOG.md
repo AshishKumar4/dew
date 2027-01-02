@@ -61,6 +61,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - An export through a writer of its own that writes record shards reads back. Its files have no row counts in
   the manifest, which every indexed read refused. A token export in a record codec this Dew has no reader for
   is refused, as any export's is.
+- A source config that leaves out a field reads at its config class's default. Twenty-one decoder families
+  read some such field as another value: Gemma's heads at their share of the width, not 256, GPT-J at GPT-2's
+  depth and context, Qwen3-MoE and Gemma 2 and 3 with a key head for every query head, and DeepSeek-V3.2
+  without its router's groups and scale.
 - A multimodal config whose text, vision or audio section names no `model_type` reads as the type its config
   class gives that section, as transformers reads it.
 

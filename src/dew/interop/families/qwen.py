@@ -38,6 +38,7 @@ from dew.interop.decoder_parts import (
     DecoderFields,
     Leaves,
     Renames,
+    RopeSpelling,
     config_flag,
     declared_depths,
     kind_mixers,
@@ -245,7 +246,7 @@ QWEN3_NEXT = DecoderFamily(
     packed=FUSED_EXPERTS,
     preserve_source_layout=True,
     padding_idx=True,
-    defaults={'max_position_embeddings': 32768},
+    defaults={'num_key_value_heads': 2, 'head_dim': 256, 'max_position_embeddings': 32768},
 )
 
 QWEN3_5_MOE_TEXT = DecoderFamily(
@@ -269,7 +270,7 @@ QWEN3_5_MOE_TEXT = DecoderFamily(
     packed=FUSED_EXPERTS,
     preserve_source_layout=True,
     padding_idx=True,
-    defaults={'max_position_embeddings': 32768},
+    defaults={'num_key_value_heads': 2, 'head_dim': 256, 'max_position_embeddings': 32768},
     prediction_counts=('mtp_num_hidden_layers',),
 )
 
@@ -294,7 +295,7 @@ QWEN3_5_TEXT = DecoderFamily(
     prediction_depth=qwen_mtp_depth,
     preserve_source_layout=True,
     padding_idx=True,
-    defaults={'max_position_embeddings': 32768},
+    defaults={'num_key_value_heads': 4, 'head_dim': 256, 'max_position_embeddings': 32768},
     prediction_counts=('mtp_num_hidden_layers',),
 )
 
@@ -309,7 +310,7 @@ QWEN3_MOE = DecoderFamily(
     'Qwen3MoeForCausalLM',
     preserve_source_layout=True,
     # Qwen3MoeConfig's defaults for the fields its decoder reads.
-    defaults={'max_position_embeddings': 32768},
+    defaults={'num_key_value_heads': 4, 'max_position_embeddings': 32768},
     padding_idx=True,
 )
 
@@ -318,8 +319,9 @@ QWEN3_VL_MOE_TEXT = DecoderFamily(
     # Qwen3-MoE's, its router renormalizing its selected weights whatever norm_topk_prob states:
     # Qwen3VLMoeTextTopKRouter always divides them by their sum (modeling_qwen3_vl_moe.py, transformers
     # 5.17), and its config reads no such field.
-    ConfigLayout(_every_layer_window(), decoder_layout(DecoderSpelling(qk_norm=True)),
-                 qwen_experts(count=128, top_k=8, width=768, normalized=None),
+    ConfigLayout(_every_layer_window(), decoder_layout(DecoderSpelling(
+                     rope=RopeSpelling(theta=500000.0), qk_norm=True, tie_embeddings=True)),
+                 qwen_experts(count=60, top_k=4, width=1408, normalized=None),
                  unread('norm_topk_prob')),
     # A text decoder read from a Qwen3-VL-MoE release (`hf_decoders.TEXT_FAMILIES`), never the family a
     # model exports as: it exports as Qwen3-MoE.
@@ -330,7 +332,7 @@ QWEN3_VL_MOE_TEXT = DecoderFamily(
     packed=FUSED_EXPERTS,
     preserve_source_layout=True,
     # Qwen3VLMoeTextConfig's defaults for the fields its decoder reads.
-    defaults={'max_position_embeddings': 128000},
+    defaults={'num_key_value_heads': 16, 'max_position_embeddings': 128000},
     padding_idx=True,
 )
 """Qwen3-VL-MoE's text decoder: Qwen3-MoE's (`QWEN3_MOE`), its release storing each projection over every

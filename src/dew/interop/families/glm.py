@@ -370,8 +370,9 @@ GLM5_NEXT_TEXT = DecoderFamily(
     'Glm5NextTextForCausalLM',
     routes=GLM5_NEXT_ROUTES, prediction_depth=layer_depth,
     preserve_source_layout=True,
-    # The config class's norm epsilon.
-    defaults={'rms_norm_eps': 1e-5, 'pad_token_id': 154820},
+    # Glm5NextTextConfig's defaults for the fields its decoder and routing read.
+    defaults={'rms_norm_eps': 1e-5, 'pad_token_id': 154820, 'max_position_embeddings': 1048576,
+              'n_shared_experts': 1, 'routed_scaling_factor': 2.5},
     padding_idx=True,
 )
 
@@ -409,7 +410,8 @@ GLM_MOE_DSA = DecoderFamily(
     routes=DEEPSEEK_ROUTES, prediction_depth=layer_depth,
     preserve_source_layout=True,
     export_nulls=('q_lora_rank',),
-    # The config class's norm epsilon.
-    defaults={'max_position_embeddings': 202752, 'rms_norm_eps': 1e-5},
+    # GlmMoeDsaConfig's defaults for the fields its decoder and routing read.
+    defaults={'max_position_embeddings': 202752, 'rms_norm_eps': 1e-5, 'q_lora_rank': 2048,
+              'n_shared_experts': 1, 'routed_scaling_factor': 2.5},
     padding_idx=True,
 )
