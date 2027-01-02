@@ -501,7 +501,7 @@ def unrecorded(record: Mapping[str, JSON]) -> list[str]:
     """Why each chain of a run's class `record` (`RunConfig.record`) is not recorded (`_chain_record`), none
     where the record rebuilds them all: a run built in Python with a step the record cannot describe trains
     as built, and its run.json, which says why, refuses to rebuild it."""
-    def reasons(chain: JSON) -> list[str]:
+    def reasons(chain) -> list[str]:
         if not isinstance(chain, Mapping):
             return []
         splits = chain.get("splits")

@@ -679,7 +679,11 @@ class Processor:
         if np.any(text < 0) or np.any(text >= self.vocab_size):
             raise ValueError("input_ids must lie in the text vocabulary, including any hard media ranges, "
                              "save the placeholders media fill")
-        held: Callable[[np.ndarray], Any] = host_array if on_host else jnp.asarray
+        read: Callable[..., Any] = host_array if on_host else jnp.asarray
+
+        def held(field: np.ndarray) -> jax.Array:
+            return read(field)
+
         prepared = ModelInputs(
             held(tokens.astype(np.int32)),
             {name: held(field) for name, field in token_fields.items()},

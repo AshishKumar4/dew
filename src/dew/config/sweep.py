@@ -133,7 +133,7 @@ def _searched(search: Search) -> dict[str, JSON]:
         return {"unstated": str(reason)}
 
 
-def _alike(mine: JSON, theirs: JSON) -> bool:
+def _alike(mine: JSON, theirs: JSON | Space) -> bool:
     """Whether two records are one JSON text, mappings in any order: a `True` is no 1 there, nor a 1 a 1.0,
     which compare equal here and train apart."""
     return json.dumps(mine, sort_keys=True) == json.dumps(theirs, sort_keys=True)

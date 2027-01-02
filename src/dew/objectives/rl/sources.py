@@ -184,6 +184,11 @@ class EnvironmentSource:
         with self._lock:
             self._handles.pop(future, None)
 
+    @property
+    def _sessions(self) -> SessionServer | None:
+        """The server where it keeps a session's cache between its draws, else None."""
+        return self.server if isinstance(self.server, SessionServer) else None
+
     def _draw(self, context: tuple[int, ...], key: jax.Array, handle: _Handle,
               counted_by: Mapping[str, int]) -> Future[Draw] | None:
         """One call on the server, with the count of a looped model's passes `submit` admitted
@@ -192,10 +197,9 @@ class EnvironmentSource:
         handle.wake.clear()
         if handle.cancelled:
             return None
-        server, tokens = self.server, self.max_new_tokens
-        pending = (server.submit(context, tokens, key=key, session_id=handle.binding, **counted_by)
-                   if isinstance(server, SessionServer) else
-                   server.submit(context, tokens, key=key, **counted_by))
+        sessions, tokens = self._sessions, self.max_new_tokens
+        pending = (self.server.submit(context, tokens, key=key, **counted_by) if sessions is None else
+                   sessions.submit(context, tokens, key=key, session_id=handle.binding, **counted_by))
         handle.first = handle.first or pending
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
@@ -235,8 +239,8 @@ class EnvironmentSource:
         try:
             return self._run(task, identity, version, key, handle, counted_by)
         finally:
-            if handle.first is not None and isinstance(self.server, SessionServer):
-                self.server.close_session(handle.binding)
+            if handle.first is not None and (sessions := self._sessions) is not None:
+                sessions.close_session(handle.binding)
 
     def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
              counted_by: Mapping[str, int]) -> Session:

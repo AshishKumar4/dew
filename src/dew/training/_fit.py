@@ -386,7 +386,7 @@ class FitPlan:
 
         log_every, eval_every, checkpoint_every = written
         logged = cadence(log_every, "log_every")
-        if not logged or isinstance(logged, AtSteps):
+        if not logged or isinstance(logged, AtSteps | PassEnds):
             raise ValueError(f"log_every must be a positive cadence, got {log_every!r}")
         saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else passing(
             checkpoint_every, "checkpoint_every")
