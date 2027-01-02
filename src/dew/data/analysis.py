@@ -1065,19 +1065,18 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
             break
         eager += held
     tokens = source.tokens if isinstance(source, Mixture) else None
-    by_tokens = tokens is not None
     stated = tokens is not None and all(_states_its_targets(child, weighed_field(tokens)) for child in nested)
     # A mixture or a concatenation is read by index only where each member is; a mixture by tokens only where
     # its draws are a fixed schedule, its members' targets stated or a memory read's to measure: one drawing
     # by its deficit as its members stream (`dew.data.lowering._Build.combined`, `TokenDeficit`) spans none.
     indexed = (read != "streamed" and all(child.indexed for child in lowered)
-               and not (by_tokens and not stated and read != "memory"))
+               and not (tokens is not None and not stated and read != "memory"))
     per_share, indexed, passes_at, needs_index = _checked(
         pipeline, read, ancestry, eager, indexed=indexed, validation=validation, promotion=promotion,
         sealing=sealing)
     if read != "streamed":
         _regrouped(pipeline, read, eager)
-    per_share = per_share or (by_tokens and not stated)
+    per_share = per_share or (tokens is not None and not stated)
     per_share = per_share or any(child.per_share for child in lowered)
     lowered = tuple(_cut(child, per_share, validation) for child in lowered)
     if joined:

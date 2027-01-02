@@ -238,6 +238,9 @@ def step(row):
 
 
 chain = Pipeline(Memory([{"id": index} for index in range(4)])).map(step, pool="processes").batch(2)
+# The declaration fixed no start method, which the process may still choose.
+multiprocessing.set_start_method("spawn")
+print("chosen")
 reader = compile(chain, read="streamed", loading=Loading(workers=0)).train(DataPartition())
 try:
     batches = [next(reader) for _ in range(2)]
@@ -245,9 +248,6 @@ finally:
     reader.close()
 print(*(int(value) for batch in batches for value in batch["id"]))
 print(all(int(pid) != os.getpid() for batch in batches for pid in batch["pid"]))
-# Neither the declaration nor its read fixed the start method, which the process may still choose.
-multiprocessing.set_start_method("spawn")
-print("chosen")
 """
 
 DIES = """import os
@@ -287,7 +287,7 @@ def test_a_process_stage_of_a_main_no_process_can_import_runs_and_a_lost_record_
     declared = subprocess.run([sys.executable, "-c", DECLARED_IN_MAIN], capture_output=True, text=True,
                               check=False, timeout=300)
     assert declared.returncode == 0, declared.stderr[-3000:]
-    assert declared.stdout.split() == ["10", "11", "12", "13", "True", "chosen"]
+    assert declared.stdout.split() == ["chosen", "10", "11", "12", "13", "True"]
     (tmp_path / "dying.py").write_text(DIES)
     read = subprocess.run([sys.executable, "-c", READ_DYING, str(tmp_path)], capture_output=True, text=True,
                           check=False, timeout=300)

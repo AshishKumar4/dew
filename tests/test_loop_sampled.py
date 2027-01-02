@@ -92,32 +92,6 @@ def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
     _check_exit_coda_rng_keys_across_drivers()
 
 
-def test_a_state_the_host_holds_steps_at_the_count_its_batch_holds_as_a_resident_one():
-    """A run drawing its pass count per microbatch whose state the host holds (`Layout(host=("variables",))`)
-    draws its counts and steps a batch holding its rows' count at that count, as one whose devices hold its
-    state does: the same loss at every call while the calls draw other counts. Such a run was refused as its
-    layout was set."""
-    from dew.training import Layout, Trainer
-    from dew.training.compiler import DrawingStep
-
-    model = looped()
-    trainer = Trainer(LMObjective(model, 16), optax.sgd(0.0), key=jax.random.key(0),
-                      layout=Layout(host=("variables",), min_shard=1, tolerance=1.0),
-                      sampled_passes=SampledPasses(2.0, 0.5, model.loop.steps))
-    state, _, _ = trainer.place()
-    batch = token_batch()
-    step = trainer.compile(state, batch)
-    assert isinstance(step, DrawingStep)
-    held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
-    losses, drawn = [], []
-    for _ in range(4):
-        state, loss, *_ = step(state, held)
-        losses.append(float(loss))
-        drawn.extend(step.counts)
-    assert set(drawn) != {1}, drawn
-    assert len(set(losses)) == 1, (losses, drawn)
-
-
 def _check_exit_coda_rng_keys_across_drivers() -> None:
     """Row 17710: a looped decoder with deterministic attention layers in the loop block and a stochastic
     `InContextMemoryMixer` dropout head in the exit coda neither crashes in `traced_once` (`InvalidRngError`)

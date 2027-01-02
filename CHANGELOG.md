@@ -25,8 +25,6 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `dew.io.publish` carries the scores an evaluation published for the step late, so a downloaded run resumes
   with them; a run config's `Wandb(publish=True)` publishes the save the run ended on where `restore_best`
   returns an earlier model.
-- `Trainer(sampled_passes=..., layout=Layout(host=("variables",)))` trains, each microbatch at the count it
-  draws.
 - A `TokenScores` artifact keeps its correctness mask beside its losses and weights, and an MLflow run keeps
   every preview reported at one step.
 - A batch's document table and row counts stay whole over a sequence axis, and a preference pair's tokens

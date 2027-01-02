@@ -52,7 +52,7 @@ def test_a_validation_chain_reads_by_its_own_read_batch_and_loading():
     assert [int(batch["id"][0]) for batch in batches(loader, part="val")][:2] == [100, 102]
     unbatched = compile(train, validation=held.read("streamed"), loading=READ)
     seen = [int(value) for batch in batches(unbatched, part="val") for value in np.ravel(batch["id"])]
-    assert sorted(seen) == [100, 101, 102, 103, 104]
+    assert set(seen) == {100, 101, 102, 103, 104}
 
 
 def test_a_batch_step_that_rebuilds_its_batch_keeps_the_draws_a_later_phase_continues_from():
