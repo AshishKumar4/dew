@@ -179,11 +179,17 @@ def test_a_release_on_the_hub_carrying_adapters_is_refused_before_any_of_its_wei
 
 def test_a_component_taken_text_only_that_wraps_no_language_model_is_refused():
     """A release's native component taken text_only whose config is a decoder of its own, no media wrapper,
-    is refused, not read whole."""
+    is refused, not read whole; a media bundle its family reads whole (Kimi K2.5's) routes its text
+    decoder."""
     from dew.interop.composite import NativeComponent
     from dew.interop.pretrained import _component_route
+    from dew.interop.routes import DecoderRoute
 
     decoder = json.loads((WRAPPER / "config.json").read_text())["text_config"]
     with pytest.raises(ValueError):
         _component_route(NativeComponent(decoder, text_only=True), "decoder", remote=None, pinned=None,
                          overrides=None)
+    bundle = json.loads((WRAPPER.parent / "kimi-k25-tiny" / "config.json").read_text())
+    routed = _component_route(NativeComponent(bundle, text_only=True), "bundle", remote=None, pinned=None,
+                              overrides=None)
+    assert isinstance(routed.route, DecoderRoute) and routed.language is None
