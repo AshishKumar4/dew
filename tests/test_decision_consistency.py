@@ -134,7 +134,7 @@ def test_a_groups_members_are_shown_in_orders_no_other_member_of_it_shows(none):
     drawn in place of a member's right option stands for it there as in its loss's slots
     (`_canonical_keys`): such a member and one asked as it is show two orders too."""
     # Room for a row whose questions each take a drawn option more, which a read then lays out as drawn.
-    layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [TWINS], rows=2)
+    layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [TWINS] * 2, rows=2)
     head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
     objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
                                   specials=SPECIALS, layout=layout, head=head, consistency=0.5,
