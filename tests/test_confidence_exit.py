@@ -32,9 +32,8 @@ from dew.decision import (
     Text,
 )
 from dew.decision.head import JointSchemaHead, LabelReadout
-from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import SegmentLayout
-from dew.decision.task import PassTokens
+from dew.decision.task import PassTokens, one_a_window
 from dew.inference.scoring import ScoringServer
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -289,7 +288,7 @@ def _laid(asked):
     looped, _ = _tasks("labels", _variables("labels", 0))
     rows = [row for laid in looped.rows([("the page is down", questions) for questions in asked])
             for row in laid]
-    return rows, DecisionInputs.collate(rows, SPECIALS.pad)
+    return rows, one_a_window(rows)
 
 
 def _sure(asked, rows, inputs, logits: np.ndarray, threshold: float) -> tuple[list[bool], list[bool]]:

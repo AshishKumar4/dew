@@ -15,9 +15,9 @@ from reference_error import as_given, assert_as_exact, widened, without_ynn
 
 from dew.decision import Decide
 from dew.decision.images import Images
-from dew.decision.inputs import DecisionInputs
 from dew.decision.model import DecisionModel
 from dew.decision.questions import ChoiceAnswer, Question
+from dew.decision.task import one_a_window
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -122,7 +122,7 @@ def test_two_requests_of_alike_images_join_one_pass_each_scored_as_alone(tmp_pat
             forwards[key] = without_ynn(decide.model.logits)
         forward = forwards[key]
         encoded = [row.encoded for row in rows]
-        inputs = DecisionInputs.collate(encoded, decide.specials.pad)
+        inputs = one_a_window(encoded)
         scores = np.asarray(forward(held, inputs, media=Images.joined(
             decide.processor, [(row.encoded, row.media) for row in rows])))
         return [scores[index, :len(row.questions)] for index, row in enumerate(encoded)]

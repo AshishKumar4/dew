@@ -1,30 +1,27 @@
 """The batch a decision model reads (`DecisionInputs`): a window's laid-out rows (`dew.decision.layout`'s
-`Encoded`) collated into the arrays its backbone, head and loss take, packed windows of whole rows or
-rows padded to the longest, with each question's place in them, its option slots compacted where a
-caller fixes their count (`compacted`), and the coordinates its tokens stand at (`dew.layout.Coordinates`).
+`Encoded`) as the arrays its backbone, head and loss take, packed windows of whole rows or of one each,
+with each question's place in them, its option slots compacted where a caller fixes their count
+(`compacted`), and the coordinates its tokens stand at (`dew.layout.Coordinates`).
 A layout says how a row is written; this module says what a batch of them is."""
 
 from __future__ import annotations
 
 import dataclasses
 from collections.abc import Sequence
-from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
 from flax import struct
 
-from dew.batch import POSITIONS_FIELD, VALIDITY_FIELD
-from dew.decision.layout import Encoded, question_fields
+from dew.decision.layout import Encoded
 from dew.layout import Coordinates, Forks, coordinates
-from dew.nn.inputs import host_array, pad_token_rows
 
 
 def question_owners(segments, spans, questions, spans_in_context: bool, xp=np, rows=None):
     """The `[B, Q]` row each question of packed windows belongs to, 0 for a padding slot: the row the
     packer placed it in (`rows`, `PackedRows`' `question_rows`), or where none is given the row its
     span starts in, and where the spans are the context's (`DecisionInputs.spans_in_context`) the
-    window's one row (`DecisionInputs.collate`). `xp` is the array namespace, NumPy for host geometry
+    window's one row (`dew.decision.task.one_a_window`). `xp` is the array namespace, NumPy for host geometry
     and `jax.numpy` in a trace, so the model's question grouping and the counted FLOPs read one owner."""
     if rows is not None:
         return xp.where(questions, xp.asarray(rows), 0).astype(segments.dtype)
@@ -36,11 +33,11 @@ def question_owners(segments, spans, questions, spans_in_context: bool, xp=np, r
 
 @struct.dataclass
 class DecisionInputs:
-    """A batch of laid-out rows: packed windows of whole rows, or rows padded to the longest.
+    """A batch of laid-out rows: packed windows of whole rows, or of one row each.
 
     - `tokens` `[B, L]` ids, `segments` `[B, L]` each token's row in its
       window, numbered from 1 in window order and 0 on the padding after the
-      last (`Pack`); a padded batch is windows of one row each (`collate`);
+      last (`Pack`);
     - `positions` `[B, L]` each token's place in its row (None: counted from
       0 along it), and in the parallel layout `slots` `[B, L]` each token's
       option slot, 0 for the tokens every option shares;
@@ -146,94 +143,6 @@ class DecisionInputs:
         """Return the `[B, Q, K]` first token of each option slot, where a marker layout scores it."""
         return self.option_spans[..., 0]
 
-    @classmethod
-    def collate(cls, rows: Sequence[Encoded], pad: int, *, questions: int | None = None,
-                options: int | None = None, context_length: int | None = None, width: int | None = None,
-                attention: tuple[tuple[tuple[int, ...], ...], int] | None = None,
-                whole_blocks: bool = False) -> DecisionInputs:
-        """Right-pad `rows` into one batch (`pad_token_rows`), one row a window, its question
-        and option slots to the widest.
-
-        `questions` and `options` widen those slots further, and `width` the
-        tokens (`pad_token_rows`, which no row may exceed), to shapes a caller
-        keeps fixed. The real options a row holds take the batch's most, rounded
-        up to `OPTION_TILE`, where that is fewer than the grid's slots (`compacted`).
-        With a `context_length`, each row's context (`Encoded.context`, none
-        where it holds none) is padded to that many tokens. Rows in streams are read as their layout's
-        `attention` says (`Layout.attention`), and each row's one block is the whole row where
-        `whole_blocks` (`dew.decision.task.whole_blocks_of`), as a packed window's (`laid_out`).
-        The batch is laid out on the host alone, as NumPy arrays.
-        """
-        positioned = rows[0].positions is not None
-        if any((row.positions is not None) != positioned for row in rows):
-            raise ValueError("one batch lays its rows out one way, at their positions or in order")
-        in_context = rows[0].spans_in_context
-        if any(row.spans_in_context != in_context for row in rows):
-            raise ValueError("one batch reads its rows' schemas one way, in the row or as its context")
-        blocked = rows[0].blocks is not None
-        if any((row.blocks is not None) != blocked for row in rows):
-            raise ValueError("one batch reads its rows one way, in blocks or in order")
-        # Parallel options' slots beside their positions; a row of questions over one state, positions alone.
-        fields = {POSITIONS_FIELD: [row.positions or () for row in rows]} if positioned else {}
-        if rows[0].slots is not None:
-            fields["slots"] = [row.slots or () for row in rows]
-        if blocked:
-            fields["blocks"] = [row.blocks or () for row in rows]
-        streamed = rows[0].streams is not None
-        if any((row.streams is not None) != streamed for row in rows) or streamed != (attention is not None):
-            raise ValueError("one batch reads its rows one way, in their layout's streams or in order")
-        if streamed:
-            fields["streams"] = [row.streams or () for row in rows]
-        forked = rows[0].forked is not None
-        if any((row.forked is not None) != forked for row in rows):
-            raise ValueError("one batch lays its rows out one way, over one state or a question a row")
-        if forked:
-            fields["forked"] = [row.forked or () for row in rows]
-        tokens, padded = pad_token_rows([row.tokens for row in rows], pad_id=pad, padding_side="right",
-                                        fields=fields or None, width=width)
-        valid = padded.get(VALIDITY_FIELD, np.ones(tokens.shape, bool))
-        count = max(questions or 1, *(len(row.questions) for row in rows))
-        documents, parents, depth, joint = None, None, 1, False
-        if forked:
-            from dew.decision.shared_state import collated_forks
-
-            numbered = np.where(valid, padded["forked"], 0)
-            documents, parents, depth, joint = collated_forks(rows, numbered, count)
-        width = max(options or 1, *(len(laid.options) for row in rows for laid in row.questions))
-        labelled = labelled_rows(rows)
-        laid = [question_fields(row, count, width, labelled) for row in rows]
-        stacked = {name: np.stack([fields[name] for fields in laid]) for name in laid[0]}
-        along: dict[str, Any] = {name: host_array(value) for name, value in stacked.items()}
-        real_options = stacked["options"]
-        most = int(real_options.reshape(len(rows), -1).sum(axis=1).max())
-        held = -(-max(most, 1) // OPTION_TILE) * OPTION_TILE
-        indexed = [compacted(row, held) for row in real_options] if held < count * width else None
-        slots_of, slotted = ((None, None) if indexed is None else
-                             (np.stack([slot for slot, _ in indexed]),
-                              np.stack([real for _, real in indexed])))
-        context = lengths = None
-        if context_length is not None:
-            held = [row.context or () for row in rows]
-            if max(map(len, held)) > context_length:
-                raise ValueError(f"a row's context holds {max(map(len, held))} tokens, more than the "
-                                 f"{context_length} the backbone's cross-attention reads")
-            context = np.asarray([[*tokens, *[pad] * (context_length - len(tokens))] for tokens in held],
-                                  np.int32)
-            lengths = np.asarray([len(tokens) for tokens in held], np.int32)
-        along |= {
-            "tokens": host_array(tokens), "segments": valid.astype(np.int32),
-            "positions": np.asarray(padded[POSITIONS_FIELD], np.int32) if positioned else None,
-            "slots": np.asarray(padded["slots"], np.int32) if "slots" in fields else None,
-            "option_slots": slots_of, "slotted": slotted, "context": context, "context_lengths": lengths,
-            # The padding is in no block, and no stream.
-            "blocks": np.where(valid, padded["blocks"], -1).astype(np.int32) if blocked else None,
-            "streams": np.where(valid, padded["streams"], -1).astype(np.int32) if streamed else None,
-            "documents": documents, "parents": parents}
-        return cls(**along, fork_depth=depth, joint_forks=joint,
-                   reads=None if attention is None else attention[0],
-                   fragments=1 if attention is None else attention[1],
-                   spans_in_context=in_context, whole_blocks=whole_blocks and blocked)
-
 
 def labelled_rows(rows: Sequence[Encoded]) -> bool:
     """Whether `rows`' options stand under labels (`Labels`), read at an answer cue; one batch reads
@@ -245,7 +154,7 @@ def labelled_rows(rows: Sequence[Encoded]) -> bool:
 
 
 OPTION_TILE = 128
-"""What a batch's option slots round up to when its caller fixes none (`DecisionInputs.collate`)."""
+"""What a batch's option slots round up to when its caller fixes none (`dew.decision.task.one_a_window`)."""
 
 
 def compacted(options: np.ndarray, slots: int) -> tuple[np.ndarray, np.ndarray]:

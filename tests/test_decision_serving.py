@@ -24,10 +24,9 @@ from test_decision_packing import LABELS, SEVERITY, SPECIALS, TEAM, TOKENIZER, U
 from dew.checkpoints import Checkpoints
 from dew.decision import Choice, ConfidenceExit, Decide, Example
 from dew.decision.head import LabelReadout
-from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import AnswerCue, Instructions, OptionLines, SegmentLayout, State, Text, Values
 from dew.decision.objective import DecisionObjective
-from dew.decision.task import Budget, whole_blocks_of
+from dew.decision.task import Budget, one_a_window, whole_blocks_of
 from dew.inference import Engine, ScoringServer
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -319,7 +318,7 @@ def test_an_image_rows_grid_states_its_whole_row_block_as_a_packed_window_does()
     whole = replace(ASKED, split="whole")
     for layout in (whole, ASKED):
         rows = layout.rows(TOKENIZER, SPECIALS, TICKET, {"team": TEAM})
-        inputs = DecisionInputs.collate(rows, SPECIALS.pad, whole_blocks=whole_blocks_of(layout))
+        inputs = one_a_window(rows, whole_blocks=whole_blocks_of(layout))
         assert inputs.blocks is not None and inputs.whole_blocks == (layout is whole)
         real = np.asarray(inputs.blocks)[np.asarray(inputs.valid)]
         assert (len(np.unique(real)) == 1) == (layout is whole)

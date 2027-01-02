@@ -1213,10 +1213,9 @@ class Decide(SavedRunTask, InItsForm):
         encoded = [row.encoded for row in planned.rows]
         seen = [(row.encoded, row.media) for row in planned.rows if row.media is not None]
         # Laid out on the host, its images too, as a text pass's windows are.
-        inputs = DecisionInputs.collate(
-            encoded, self.specials.pad, questions=shape.questions, options=planned.options,
-            context_length=self.context_length, width=shape.length, attention=self.layout.attention,
-            whole_blocks=whole_blocks_of(self.layout))
+        inputs = one_a_window(
+            encoded, questions=shape.questions, options=planned.options, context_length=self.context_length,
+            width=shape.length, attention=self.layout.attention, whole_blocks=whole_blocks_of(self.layout))
         held = self.variables if variables is None else variables
         media = Images.joined(self.processor, seen)
         # On the default device, uncommitted: an image's patches are no rows a mesh splits by.
@@ -2378,6 +2377,38 @@ def laid_out(batch: Mapping[str, object], max_segments: int, *, spans_in_context
                           fragments=1 if attention is None else attention[1], max_segments=max_segments,
                           spans_in_context=spans_in_context, whole_blocks=whole_blocks and "blocks" in batch,
                           fork_depth=fork_depth, joint_forks=joint_forks)
+
+
+def one_a_window(rows: Sequence[Encoded], *, questions: int | None = None, options: int | None = None,
+                 context_length: int | None = None, width: int | None = None,
+                 attention: tuple[tuple[tuple[int, ...], ...], int] | None = None,
+                 whole_blocks: bool = False) -> DecisionInputs:
+    """`rows`, each a window of its own, laid as the packer lays a window (`placed_windows`, `PackedRows`) on
+    the host: what a pass of images reads, whose rows share none. `questions`, `options` and `width` widen
+    its question slots, its option slots and its tokens to shapes a caller keeps fixed, each else the widest
+    row's; the real options take the batch's most, rounded up to `OPTION_TILE`, where that is fewer than the
+    grid's slots (`compacted`)."""
+    from dew.data.packing import placed_windows
+    from dew.decision.rows import PackedRows, model_row
+
+    count = max(questions or 1, *(len(row.questions) for row in rows))
+    slots = max(options or 1, *(len(laid.options) for row in rows for laid in row.questions))
+    length = max(width or 1, *(len(row.tokens) for row in rows))
+    documents = [model_row(row, slots, context_length) for row in rows]
+    held = tuple(name for name, value in documents[0].items()
+                 if name in ("tokens", "positions", "slots", "blocks", "streams", "forked", "forked_parents"))
+    along = tuple((name, context_length if name == "context" else count) for name in documents[0]
+                  if name not in held)
+    windows = placed_windows(documents, range(len(rows)), Pack(length, held, segments=1, along=along))
+    most = max(sum(len(laid.options) for laid in row.questions) for row in rows)
+    compact = -(-max(most, 1) // OPTION_TILE) * OPTION_TILE
+    chained, in_context = "forked_parents" in held, rows[0].spans_in_context
+    read = PackedRows(length, compact if compact < count * slots else None, in_context,
+                      documents=count + 1 if "forked" in held else None)
+    fields = [read.map(window) for window, _ in windows]
+    return laid_out({name: np.stack([window[name] for window in fields]) for name in fields[0]}, 1,
+                    spans_in_context=in_context, whole_blocks=whole_blocks, attention=attention,
+                    fork_depth=count if chained else 1, joint_forks=chained, on_host=True)
 
 
 def whole_blocks_of(layout: Layout) -> bool:
