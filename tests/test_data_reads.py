@@ -5,6 +5,8 @@ and the files, disk and zones a read or a command holds to."""
 import itertools
 import json
 import shutil
+import subprocess
+import sys
 import types
 from uuid import uuid4
 
@@ -92,6 +94,41 @@ def test_a_batched_step_that_makes_its_own_rows_ends_the_source_positions():
     with pytest.raises(ValueError):
         compile(chain.map_with_index(lambda index, row: {**row, "at": index}).batch(2), read="indexed",
                 loading=READ)
+
+
+IN_MAIN = """import os
+
+from dew.data.compile import compile
+from dew.data.dataset import DataPartition, Loading
+from dew.data.pipeline import Pipeline
+from dew.data.sources import Memory
+
+offset = 10
+
+
+def step(row):
+    return {"id": row["id"] + offset, "pid": os.getpid()}
+
+
+chain = Pipeline(Memory([{"id": index} for index in range(4)])).map(step, pool="processes").batch(2)
+reader = compile(chain, read="streamed", loading=Loading(workers=0)).train(DataPartition())
+try:
+    batches = [next(reader) for _ in range(2)]
+finally:
+    reader.close()
+print(*(int(value) for batch in batches for value in batch["id"]))
+print(all(int(pid) != os.getpid() for batch in batches for pid in batch["pid"]))
+"""
+
+
+def test_a_step_a_notebook_defines_runs_on_processes():
+    """A step defined in a `__main__` no process started afresh can import (`python -c`, a notebook's cell)
+    runs on processes, handed to them by value with what it reads, as a loading worker's read is. It was
+    refused as it was declared."""
+    ran = subprocess.run([sys.executable, "-c", IN_MAIN], capture_output=True, text=True, check=False,
+                         timeout=300)
+    assert ran.returncode == 0, ran.stderr[-3000:]
+    assert ran.stdout.split() == ["10", "11", "12", "13", "True"]
 
 
 def test_a_fetch_runs_on_its_threads_or_on_processes_and_is_refused_both():
