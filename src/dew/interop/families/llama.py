@@ -18,7 +18,6 @@ from dew.interop.decoder_parts import (
     FUSED_EXPERTS,
     MOE_NAMES,
     DecoderFamily,
-    Packed,
     RopeSpelling,
     every_layer_windowed,
     spelled,
@@ -56,12 +55,12 @@ _GRANITEMOE_NAMES = (
     ('block_sparse_moe', 'mlp'),
 )
 _GRANITEMOE_PACKED = (
-    Packed('.block_sparse_moe.input_linear.weight',
-           ('.block_sparse_moe.experts.gate_proj', '.block_sparse_moe.experts.up_proj'), -1, (0, 2, 1)),
-    Packed('.block_sparse_moe.output_linear.weight',
-           ('.block_sparse_moe.experts.down_proj',), -1, (0, 2, 1)),
+    *(dataclasses.replace(fused, name=f'.block_sparse_moe.{linear}.weight',
+                          parts=tuple(f'.block_sparse_moe{part}' for part in fused.parts))
+      for linear, fused in zip(('input_linear', 'output_linear'), FUSED_EXPERTS, strict=True)),
     *FUSED_EXPERTS,
 )
+"""GraniteMoE's experts, fused as `FUSED_EXPERTS` under its own two Linears, and the shared spelling's."""
 
 
 GRANITEMOE = DecoderFamily(

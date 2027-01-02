@@ -32,8 +32,8 @@ from dew.interop.decoder_parts import (
     DECODER_ROUTES,
     FUSED_EXPERTS,
     LINEAR_FIELDS,
-    MOE_SHARED,
     QWEN35,
+    STACKED_EXPERTS,
     DecoderFamily,
     DecoderFields,
     Leaves,
@@ -216,7 +216,7 @@ def qwen_mtp_depth(name: str, config: Mapping[str, object]) -> int | None:
 
 _QWEN_MOE_NAMES: Renames = (('mlp.shared_expert', 'mlp.shared_experts'),)
 _QWEN_MOE_LEAVES: Leaves = {
-    **{f'mlp.experts.{projection}': ('mlp', 'experts', projection, 'kernel') for projection in MOE_SHARED},
+    **STACKED_EXPERTS,
     'mlp.shared_expert_gate.weight': ('mlp', 'shared_expert_gate', 'kernel'),
 }
 """Qwen3-Next's and Qwen3.5-MoE's experts, each projection one tensor over
