@@ -102,7 +102,7 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
 
 
 @attending("xla")
-@pytest.mark.parametrize("waited", [ScoringServer.warmed, ScoringServer.run])
+@pytest.mark.parametrize("waited", ["warmed", "run"])
 def test_a_compile_that_fails_behind_a_first_pass_is_raised_and_the_server_answers_on(decide, waited):
     """A lazy server whose declared programs do not compile behind its first pass raises that to what waits
     on them, its own run or an engine's close, after it answered the first request; a later one is answered
@@ -120,11 +120,11 @@ def test_a_compile_that_fails_behind_a_first_pass_is_raised_and_the_server_answe
     lazy = ScoringServer.from_task(
         Full(**{each.name: getattr(scored, each.name) for each in fields(scored) if each.init}), variables)
     first = lazy.submit(body)
-    if waited is ScoringServer.warmed:
+    if waited == "warmed":
         # Stepped as an engine steps it: its first pass starts the rest compiling behind.
         lazy.step()
     with pytest.raises(MemoryError):
-        waited(lazy)
+        getattr(lazy, waited)()
     later = lazy.submit(body)
     lazy.step()
     assert first.result() == later.result()
