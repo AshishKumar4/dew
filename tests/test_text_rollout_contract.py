@@ -55,6 +55,8 @@ SEEDS = {'attention cache capacity': 32, 'attention cached scores raw': 8,
          'block_sparse_attention registered scores policy': 8,
          'block_sparse_attention nsa registered scores raw': 8,
          'block_sparse_attention nsa registered scores policy': 8,
+         'block_sparse_attention nsa exclusive registered scores raw': 8,
+         'block_sparse_attention nsa exclusive registered scores policy': 8,
          'deepseek_v4 registered scores raw': 16, 'deepseek_v4 registered scores policy': 16,
          'gated_delta_net registered scores raw': 32, 'gated_delta_net registered scores policy': 64,
          'kimi_delta_attention registered scores raw': 8,
@@ -267,13 +269,17 @@ def test_every_registered_mixer_draws_padded_rows_as_their_unpadded_full_forward
     assert_generation_scores_as_full_forwards(model, f"{kind} registered scores")
 
 
-def test_nsa_attention_draws_padded_rows_as_their_unpadded_full_forwards_score():
+@pytest.mark.parametrize("exclusive", [False, True], ids=["plain", "exclusive"])
+def test_nsa_attention_draws_padded_rows_as_their_unpadded_full_forwards_score(exclusive):
     """NSA's block-selected attention (`selection="nsa"`) in a decoder of its own: a left-padded batch drawn
     through the cache, each step compressing the cache's keys afresh, scores each drawn token on par with a
-    fresh full forward over that row's unpadded tokens (`assert_generation_scores_as_full_forwards`)."""
+    fresh full forward over that row's unpadded tokens (`assert_generation_scores_as_full_forwards`); with
+    `exclusive_self_attention` too, each cached step's own values read at its slots (row 21961)."""
     model = tiny(mixer=mixers.build("block_sparse_attention", selection="nsa", block=2, top_k=1, nsa_stride=1,
-                                    nsa_length=2, nsa_window=2), dtype="float32")
-    assert_generation_scores_as_full_forwards(model, "block_sparse_attention nsa registered scores")
+                                    nsa_length=2, nsa_window=2, exclusive_self_attention=exclusive),
+                 dtype="float32")
+    label = "block_sparse_attention nsa" + (" exclusive" if exclusive else "")
+    assert_generation_scores_as_full_forwards(model, f"{label} registered scores")
 
 
 def test_real_trainer_update_matches_raw_policy_ratio_with_behavior_recorded():

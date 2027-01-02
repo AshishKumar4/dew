@@ -520,6 +520,12 @@ class CausalSelfAttention(nn.Module):
             raise ValueError(f"{self.name}: a looped pass's differential attention pairs its heads with its "
                              f"reference's, which {', '.join(read)} read apart: run it without them")
 
+    def _excluded_values(self, value):
+        """The values whose own token's projection the call's output leaves out (`exclusive_self_attention`,
+        `_output`), None where the attention leaves them out of its own branches itself
+        (`block_sparse.BlockSparseSelfAttention`)."""
+        return value
+
     def _referenced(self, attention: jax.Array, reference: Reference | None) -> jax.Array:
         """The call's heads less their reference's (`differenced`) where it reads one, as they are else."""
         if reference is None:
@@ -975,7 +981,7 @@ class CausalSelfAttention(nn.Module):
             segment_ids, tokens.valid, logical_positions)
         given = None if attention_metadata is None else attention_metadata.rotary_positions
         rotary_positions = places if given is None else given
-        own_value = value
+        own_value = self._excluded_values(value)
         project = functools.partial(self._output, squares=_squares, kv_store=kv_store)
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)

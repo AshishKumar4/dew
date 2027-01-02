@@ -26,6 +26,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew.layout import valid_order
 from dew.nn.activations import logistic, silu
 from dew.nn.attention import AttentionImpl, reference_scores, scaled_dot_product_attention, score_precision
 from dew.nn.dense import Dense
@@ -33,7 +34,7 @@ from dew.nn.documents import CrossDocuments, DocumentWindows, document_windows
 from dew.nn.inspection import INDEXER_COLLECTION, QK
 from dew.nn.kv_cache import cached_validity
 from dew.nn.mixer_base import MixerContext
-from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention, gated
+from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention, exclusive_self_attention, gated
 from dew.nn.mla import indexer_log_target, sow_selection
 from dew.nn.precision import at_least_fp32, float32_einsum, fp32_sum
 from dew.nn.residuals import Residual
@@ -149,7 +150,22 @@ class NsaGeometry(NamedTuple):
     """`[B, Q, initial + local - 1]`: the blocks each query takes whatever their scores, its document's first
     `initial` and the `local - 1` before its own (its own its `chunks.own` run), -1 for none."""
     window: jax.Array
-    """`[B, Q, 2]`: each query's window's run, the `window` keys of its document up to its own."""
+    """`[B, Q, 2]`: each query's window's run, from its document's real key `window - 1` before its own (a
+    hole between them the call's key validity hides) to its own."""
+
+
+def _held(windows: DocumentWindows) -> DocumentWindows:
+    """`windows` of at least one entry: a call shorter than one window's keys holds one dead entry (no
+    document's complete window, `DocumentWindows.live` False), so its tables, reads and selections keep their
+    shapes, its reads gather a slot that no query reads and its selections name an empty run."""
+    dead = max(1 - windows.live.shape[1], 0)
+
+    def padded(x, *, fill):
+        return jnp.pad(x, ((0, 0), (0, dead), *((0, 0),) * (x.ndim - 2)), constant_values=fill)
+
+    return windows._replace(sources=padded(windows.sources, fill=0), first=padded(windows.first, fill=False),
+                            live=padded(windows.live, fill=False), document=padded(windows.document, fill=-1),
+                            window=padded(windows.window, fill=0))
 
 
 def nsa_geometry(keys: int, *, stride: int, length: int, block: int, window: int, initial: int = 1,
@@ -159,10 +175,14 @@ def nsa_geometry(keys: int, *, stride: int, length: int, block: int, window: int
     real ones where `valid` marks them, `slots` `[B, Q]` each query's own key (its index where None), as
     `moba_chunks` reads them: compressed keys of `length` keys every `stride` (arXiv 2502.11089 eq. 7), blocks
     of `block` ranked by eq. 9's spread of their weights (`stride` dividing both), the first `initial` and the
-    `local` ending at a query's own forced (the paper's n counts them), and its window of `window` keys."""
+    `local` ending at a query's own forced (the paper's n counts them), and its window of `window` keys, its
+    document's real ones (a hole `valid` marks in it read by none). A call shorter than a block or a stride
+    holds one dead entry of each table (`_held`)."""
     chunks = moba_chunks(keys, block, segments=segments, valid=valid, slots=slots, rows=rows)
-    segments = jnp.zeros((chunks.rank.shape[0], keys), jnp.int32) if segments is None else segments
-    pieces = document_windows(segments, valid, stride)
+    chunks = chunks._replace(windows=_held(chunks.windows))
+    rows = chunks.rank.shape[0]
+    segments = jnp.zeros((rows, keys), jnp.int32) if segments is None else segments
+    pieces = _held(document_windows(segments, valid, stride))
     blocks, steps, count = chunks.windows, length // stride, pieces.live.shape[1]
     # A compressed key `steps` pieces in turn, all of one document's complete windows.
     last = jnp.minimum(jnp.arange(count) + steps - 1, count - 1)
@@ -187,7 +207,16 @@ def nsa_geometry(keys: int, *, stride: int, length: int, block: int, window: int
                              own[..., None] - jnp.arange(local - 1, 0, -1)], axis=-1)
     forced = jnp.where((taken >= 0) & (taken < own[..., None]), first[..., None] + taken, -1)
     slot = jnp.broadcast_to(jnp.arange(keys), own.shape) if slots is None else slots
-    runs = jnp.stack([jnp.maximum(slot + 1 - window, slot - chunks.rank), slot + 1], axis=-1)
+    # A window's first key the slot of its document's real key `window - 1` before the query's own (its
+    # document's first where nearer): the row's real keys in order, a document's a run of them.
+    real = jnp.ones((rows, keys), bool) if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool),
+                                                                               (rows, keys))
+    order, _ = valid_order(real)
+    counted = jnp.cumsum(real, axis=1, dtype=jnp.int32) - 1
+    first_real = (jnp.take_along_axis(counted, jnp.maximum(slot, 0), axis=1)
+                  - jnp.minimum(chunks.rank, window - 1))
+    start = jnp.take_along_axis(order, jnp.clip(first_real, 0, keys - 1), axis=1)
+    runs = jnp.stack([start, slot + 1], axis=-1)
     return NsaGeometry(pieces, chunks, reach, spread, keep, forced,
                        jnp.where((slot >= 0)[..., None], runs, 0))
 
@@ -208,7 +237,8 @@ def nsa_attention(query: jax.Array, key: jax.Array, value: jax.Array, compressed
                   compressed_value: jax.Array, gates: jax.Array, geometry: NsaGeometry, *, stride: int,
                   length: int, top_k: int, window_key: jax.Array | None = None,
                   window_value: jax.Array | None = None, slots: jax.Array | None = None,
-                  key_valid: jax.Array | None = None, **options) -> jax.Array:
+                  key_valid: jax.Array | None = None, members: int = 1,
+                  own: tuple[jax.Array, jax.Array] | None = None, **options) -> jax.Array:
     """NSA's attention (arXiv 2502.11089 §3), three branches a GQA group over its call's documents
     (`NsaGeometry`), gated: the compressed branch over the compressed keys and values `[B, C, G, D]` each
     query reaches (eq. 7, 8), the selected branch over `key` and `value`'s blocks its weights select
@@ -217,22 +247,49 @@ def nsa_attention(query: jax.Array, key: jax.Array, value: jax.Array, compressed
     two through the template's indexed form (`selected_attention`, `options` its call's), combined by
     `gates` `[B, Q, H, 3]` in XLA (the gate combine a pointwise op, kernel-templates.md §A row 36). `query`
     `[B, Q, G * h, D]`, `key` and `value` `[B, K, G, D]`; `slots` `[B, Q]` each query's own key where the
-    call's queries are not its keys (a cache's), `key_valid` `[B, K]` the call's real keys."""
+    call's queries are not its keys (a cache's), `key_valid` `[B, K]` the call's real keys. A group's heads
+    are `members` interleaved (`paired_heads`: a differential pass's own heads beside its reference's), each
+    member's selecting its blocks apart, as each computes alone. `own`, where given, is each query's own
+    value in the selected branch's values and in the window's `[B, Q, G, D]`, whose projection each branch's
+    output leaves out (`exclusive_self_attention`; the compressed branch's values the selected's
+    compressed)."""
     rows, queries, heads, _ = query.shape
     weights, _ = compressed_agreement(query, compressed_key, stride=stride, length=length,
                                       reach=geometry.reach)
+    groups, compressed = weights.shape[1], weights.shape[-1]
     compressed_out = jnp.einsum("bghqc,bcgd->bqghd", weights, compressed_value.astype(weights.dtype))
-    selected = nsa_selection(weights, geometry, top_k=top_k)
+    # Each member's heads of a group their own selection: the group's heads laid member by member.
+    by_member = jnp.swapaxes(weights.reshape(rows, groups, -1, members, queries, compressed), 2, 3)
+    selected = nsa_selection(by_member.reshape(rows, groups * members, -1, queries, compressed), geometry,
+                             top_k=top_k)
     attend = functools.partial(selected_attention, slots=slots, key_valid=key_valid, **options)
     bounds = window_runs(geometry.chunks.windows)
-    selected_out = attend(query, key, value, selected, bounds, own=geometry.chunks.own)
+    laid = functools.partial(_by_member, groups=groups, members=members)
+    sinks = options.get("sinks")
+    by_member = attend if sinks is None else functools.partial(attend, sinks=laid(sinks, -1))
+    selected_out = laid(by_member(laid(query, 2), key, value, selected, bounds, own=geometry.chunks.own), 2,
+                        back=True)
     # The window's keys alone: no block a selection names, its run its own.
     sliding_out = attend(query, key if window_key is None else window_key,
                          value if window_value is None else window_value,
-                         jnp.full((*selected.shape[:3], 1), -1, jnp.int32), bounds, own=geometry.window)
-    branches = jnp.stack([compressed_out.reshape(rows, queries, heads, -1).astype(selected_out.dtype),
-                          selected_out, sliding_out], axis=-1)
+                         jnp.full((rows, groups, queries, 1), -1, jnp.int32), bounds, own=geometry.window)
+    compressed_out = compressed_out.reshape(rows, queries, heads, -1).astype(selected_out.dtype)
+    if own is not None:
+        compressed_out, selected_out = (exclusive_self_attention(each, own[0])
+                                        for each in (compressed_out, selected_out))
+        sliding_out = exclusive_self_attention(sliding_out, own[1])
+    branches = jnp.stack([compressed_out, selected_out, sliding_out], axis=-1)
     return jnp.sum(branches * gates[..., None, :].astype(branches.dtype), axis=-1)
+
+
+def _by_member(x: jax.Array, axis: int, *, groups: int, members: int, back: bool = False) -> jax.Array:
+    """`x`'s heads on `axis`, `groups` of them each its heads `members` interleaved (`paired_heads`), laid
+    member by member within each group, so each member's heads of a group are one run (or laid back, with
+    `back`)."""
+    axis %= x.ndim
+    split = (groups, members, -1) if back else (groups, -1, members)
+    held = x.reshape(*x.shape[:axis], *split, *x.shape[axis + 1:])
+    return jnp.swapaxes(held, axis + 1, axis + 2).reshape(x.shape)
 
 
 class NsaCompression(nn.Module):
@@ -728,6 +785,11 @@ class BlockSparseSelfAttention(CausalSelfAttention):
             wide_logits=self.ctx.wide_logits, softcap=self.ctx.attn_logit_softcap)
 
 
+    def _excluded_values(self, value):
+        """None under NSA, whose branches leave their own values out themselves (`_nsa`), each of its
+        selected and window heads apart; the layer's values elsewhere."""
+        return None if self.selection == "nsa" else value
+
     def _causal_implies_right_padding(self, metadata, causal: bool) -> bool:
         # InfLLM-V2's dense cut reads the call's keys whole, its padding among them, so a right-padded row's
         # validity reaches it (and its refusal), unelided: a padded row would choose its branch apart from
@@ -799,8 +861,9 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         its groups (`BlockSparseAttentionMixer.build`), the first half the selected branch's and, compressed
         by φ (`NsaCompression`, eq. 7), the compressed branch's, the second the window's, a group's two heads
         side by side so a split of the heads by whole groups keeps each group's pair on one shard; its three
-        gates a sigmoid of a map of the layer's input (`nsa_gate`, eq. 5). A cached call compresses its
-        cache's keys afresh at each step."""
+        gates a sigmoid of a map of the layer's input (`nsa_gate`, eq. 5), one each of its query heads. A
+        cached call compresses its cache's keys afresh at each step. Its exclusive self-attention leaves each
+        branch's own value out of it before the gates combine them (`_excluded_values`)."""
         rows, queries, heads, _ = query.shape
         keys, groups = key.shape[1], key.shape[2] // 2
         (key, window_key), (value, window_value) = (
@@ -816,13 +879,23 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         compressed_key, compressed_value = (
             compress(name=f"nsa_compress_{name}")(nsa_compressed(geometry.pieces, each, steps))
             for name, each in (("key", key), ("value", value)))
-        gate = Dense(3 * heads, dtype=self.ctx.dtype, precision=self.ctx.precision, name="nsa_gate",
-                     kernel_axes=("embed", None))(hidden)
-        gates = logistic(gate.astype(at_least_fp32(gate.dtype))).reshape(rows, queries, heads, 3)
+        gate = Dense(3 * self.ctx.num_heads, dtype=self.ctx.dtype, precision=self.ctx.precision,
+                     name="nsa_gate", kernel_axes=("embed", None))(hidden)
+        gates = logistic(gate.astype(at_least_fp32(gate.dtype))).reshape(rows, queries, self.ctx.num_heads, 3)
+        # A differential pass's heads each beside its reference's (`paired_heads`), a reference head's gates
+        # its own head's, as the call's sinks are (`CausalSelfAttention._call_sinks`).
+        members = heads // self.ctx.num_heads
+        gates = jnp.repeat(gates, members, axis=2)
+        own = None
+        if self.exclusive_self_attention:
+            # Each query's own values, a cached call's at the slots its queries were written to.
+            at = jnp.broadcast_to(jnp.arange(queries), (rows, queries)) if slots is None else slots
+            at = jnp.maximum(at, 0)[:, :, None, None]
+            own = (jnp.take_along_axis(value, at, axis=1), jnp.take_along_axis(window_value, at, axis=1))
         return nsa_attention(
             query, key, value, compressed_key, compressed_value, gates, geometry, stride=self.nsa_stride,
             length=self.nsa_length, top_k=self.top_k, window_key=window_key, window_value=window_value,
-            slots=slots, key_valid=valid,
+            slots=slots, key_valid=valid, members=members, own=own,
             sinks=sinks, dtype=self.ctx.dtype, precision=self.ctx.precision,
             force_fp32_for_softmax=self.ctx.force_fp32_for_softmax, wide_logits=self.ctx.wide_logits,
             softcap=self.ctx.attn_logit_softcap)
