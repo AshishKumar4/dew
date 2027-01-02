@@ -22,13 +22,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   as its arrays hold, one for one sample's shape.
 - `fallback="torchax"` refuses a config that names a class in another repository before it builds any class.
 - An `Engine` that closes, or whose step fails, waits for every kind's programs still compiling.
-- `VLLMGenerateServer` refuses a policy that records a head of likeliest tokens, which its route does not
-  return, and `NativeRolloutServer` a task of `n` above 1. Both lost them silently.
+- `NativeRolloutServer` refuses a task of `n` above 1, whose other continuations a rollout's one draw lost.
 - `EpisodeCollector` takes a sampling that names no EOS over a task that does, as it always drew. It was
   refused.
 - `PromptSource.close` cancels the rollouts whose reward has not started and withdraws their draws. A draw that
-  landed later raised, and a waiter on its rollout never returned. A rollout whose scorer thread does not start
-  raises that, and one its holder cancels is done at once.
+  landed later raised, and a waiter on its rollout never returned. A rollout its holder cancels is done at
+  once, whatever its draw does.
 - `FlowRollout` marks the samples of filler rows, as `NFTRollout` does, so the reward a step logs leaves them
   out. Only process 0 copies every sample of a pool home, each process its own rows of the walks.
 - A PPO run's fit plan prices its actor's vocabulary head tiled, as a GRPO run's does. It priced none.

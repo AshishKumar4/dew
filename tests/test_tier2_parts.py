@@ -308,17 +308,21 @@ def sources(tmp_path_factory):
     return source
 
 
-@pytest.mark.parametrize("auto", ["AutoConfig", "AutoModelForCausalLM"])
-def test_the_torchax_forward_runs_no_code_of_another_repository(tmp_path, auto):
-    """A source whose config names a class in another repository is refused before any of its classes is
-    built, its own code allowed: the load pinned none of the other's."""
-    directory = tmp_path / "renamed"
+def test_the_torchax_forward_refuses_a_class_of_another_repository_before_it_runs_any(tmp_path):
+    """A source whose config names its model's class in another repository is refused before its own code
+    runs, allowed as it is: the load pinned none of the other's. Its config's module ran first."""
+    directory, ran = tmp_path / "renamed", tmp_path / "ran"
     write_source(directory, "renamed")
     config = json.loads((directory / "config.json").read_text())
-    named = {**config["auto_map"], auto: f"elsewhere/other--{config['auto_map'][auto]}"}
+    module, _ = config["auto_map"]["AutoConfig"].split(".")
+    with open(directory / f"{module}.py", "a") as code:
+        code.write(f"\n\nopen({str(ran)!r}, 'w').close()\n")
+    model = "AutoModelForCausalLM"
+    named = {**config["auto_map"], model: f"elsewhere/other--{config['auto_map'][model]}"}
     (directory / "config.json").write_text(json.dumps({**config, "auto_map": named}))
     with pytest.raises(ValueError):
         Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True)
+    assert not ran.exists()
 
 
 @attending("reference")
