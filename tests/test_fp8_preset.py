@@ -25,11 +25,20 @@ from dew.distributed.placement import MeshSpec
 from dew.nn import moe
 from dew.nn.activations import Situ, gated_product, ungated_activation
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.dense import Dense, DenseGeneral
+from dew.nn.dense import NVFP4_AMAX, Dense, DenseGeneral
 from dew.nn.derivative_kinds import Surrogate
 from dew.nn.kernels import generation, projections
 from dew.nn.mlp import GatedMLP
-from dew.nn.numerics import FP8, NUMERICS_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
+from dew.nn.numerics import (
+    DTYPE_PRESETS,
+    FP8,
+    NUMERICS_PRESETS,
+    NVFP4,
+    DelayedScaling,
+    LowPrecision,
+    Numerics,
+    projection_role,
+)
 from dew.nn.residuals import Residual, recomputing
 
 VOCAB, WIDTH = 256, 128
@@ -491,6 +500,41 @@ def test_a_training_step_in_the_fp8_preset_is_on_par_with_a_fake_quantized_model
 
     assert_as_exact(jax.jit(arm(model, FP8)), jax.jit(arm(model, plain, fake_quantized(jnp.float32))), draw,
                     "fp8 preset step", seeds=SEEDS, truth_fn=truth)
+
+
+def _delayed_nvfp4():
+    return Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
+                                                                             delayed=DelayedScaling()))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_meshed_delayed_nvfp4_expert_layer_records_what_one_device_does():
+    """`moe._exchange_shard` returns the amax, no tracer leaking, reduced by `jax.lax.pmax` (row 12721);
+    largest row the last device's last `fori_loop` round's; down_proj agrees only to recipe accuracy."""
+    from dew.mesh import DEFAULT_RULES
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(4)
+    x = jnp.asarray(rng.normal(size=(64, 128)), jnp.bfloat16).at[-1].set(64.0)
+    # Every token's first slot to expert 0: each device sends its shard more than one round's share.
+    indices = jnp.asarray(np.stack([np.zeros(64, np.int64), rng.integers(1, 4, 64)], axis=-1), jnp.int32)
+    weights = jnp.full(indices.shape, 0.5, jnp.bfloat16)
+    found = {}
+    for dispatch, devices in (("global", 1), ("exchange", 4)):
+        layer = moe.ExpertMLP(num_experts=4, hidden_features=128, out_features=128, dispatch=dispatch)
+        mesh = MeshSpec(expert=devices).build(jax.devices()[:devices])
+        with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
+              generation.run_precision(_delayed_nvfp4())):
+            variables = layer.init(jax.random.key(0), x, weights, indices)
+            held = {key: tree for key, tree in variables.items() if key != NVFP4_AMAX}
+            _, sown = jax.jit(functools.partial(layer.apply, mutable=[NVFP4_AMAX]))(held, x, weights, indices)
+        found[dispatch] = jax.tree.map(np.asarray, sown[NVFP4_AMAX])
+    assert jax.tree.structure(found["global"]) == jax.tree.structure(found["exchange"])
+    for name in ("gate_proj", "up_proj"):
+        np.testing.assert_array_equal(found["exchange"][name]["amax_history"],
+                                      found["global"][name]["amax_history"])
+        assert float(found["exchange"][name]["amax_history"][0]) == 64.0
+    assert np.isfinite(float(found["exchange"]["down_proj"]["amax_history"][0]))
 
 
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])

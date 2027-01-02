@@ -103,7 +103,14 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import ahead_on_the_host
-from interop_support import fixture_ids, reference_read, respelled, transformers_arms, transformers_model
+from interop_support import (
+    assert_decodes_as_it_scores,
+    fixture_ids,
+    reference_read,
+    respelled,
+    transformers_arms,
+    transformers_model,
+)
 from model_support import attending, compiled_apply, llada_draw, llada_fields, prediction_logits
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
@@ -472,6 +479,25 @@ def test_llada_moe_trained_exports_reload_and_run(llada_moe_source, tmp_path, de
     generated = reloaded.text_generation()(prompt, 4, key=7, steps=3).host().tokens
     np.testing.assert_array_equal(generated[:, :4], prompt)
     assert generated.shape == (1, 8) and np.all(generated[:, 4:] != model.mask_token_id)
+
+
+@pytest.fixture(scope='module')
+@attending("reference")
+def glm5_next_source():
+    return Pretrained.load(FIXTURES / 'glm5-next-tiny', dtype='float32')
+
+
+@attending("reference")
+@pytest.mark.check1_shards(seeds=8, per_task=2)
+def test_glm5_next_prefill_and_token_steps_match_parallel(glm5_next_source):
+    """A prefill and single-token steps on par with the parallel forward at each step's width from float64
+    over drawn rows that clear its indexer's and its routing's selections (check 1, ledger 2739)."""
+    assert_decodes_as_it_scores(glm5_next_source, "glm5_next decode", seeds=GLM5_DECODE_SEEDS, prefill=4,
+                                length=12, salt=0x2739)
+
+
+GLM5_DECODE_SEEDS = 8
+"""GLM-5 next's cached decode's declared check-1 seeds, sized by `seeds_for` on armada."""
 
 
 def nemotron_step_source(directory, *, seed: int = 7):

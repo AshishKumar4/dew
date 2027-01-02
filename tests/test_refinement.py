@@ -8,11 +8,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from model_support import TINY_DECODER
 from reference_error import assert_computes_the_oracle, assert_fp32_reduction_bound, widened
+from sharded import between_devices
 from test_residual_reads import VOCAB, decoder, ids, moved_reads
 
-from dew.batch import DOCUMENTS_FIELD, LOOP_PASSES, TEXT_KEY
+from dew.batch import DOCUMENTS_FIELD, FROZEN, LOOP_PASSES, TEXT_KEY, freeze, unboxed
 from dew.data import Loading, Memory
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, DataPartition
@@ -24,13 +26,17 @@ from dew.decision.head import LabelReadout
 from dew.decision.layout import Labels, SegmentLayout
 from dew.diffusion.discrete import MDLM
 from dew.diffusion.presets import Flow
+from dew.distributed.placement import Layout
 from dew.inputs import Field, InputSpec
+from dew.mesh import DEFAULT_RULES
 from dew.nn.backbones import SimpleDiT
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.loop_gathering import handed_copies
 from dew.nn.backbones.looping import refined_point as point
-from dew.nn.pass_rules import ResidualReads, TimeReads
-from dew.nn.protocols import REFINEMENT
+from dew.nn.pass_rules import ResidualReads, TimeReads, read_scope
+from dew.nn.protocols import GATHERED_COPY, REFINEMENT
+from dew.nn.sharding import placing
 from dew.objectives.base import TEACHER, Aux, Ratio, Step, Weighted
 from dew.objectives.diffusion import DiffusionObjective, MaskedDiffusionObjective
 from dew.objectives.distillation import DistillationObjective, prediction_of
@@ -48,6 +54,7 @@ from dew.objectives.refinement import (
     walks,
 )
 from dew.sampling import Euler
+from dew.training import MeshSpec
 
 LOOP = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
 """A walk by time of two passes: its first pass's offsets X and its last estimate's Y."""
@@ -265,6 +272,46 @@ def test_a_term_joins_a_normalized_probability_weighted_loss_at_its_predictions_
             stats, aux = whole.loss(both, batch, at)
             exact(np.asarray(whole.reduce_loss(stats)[0] - task.scalar_loss(both, batch, at)[0]),
                   np.asarray(0.6 * 0.5 * reported(aux).mean()[0]), f"a distilled term, gate {gate}")
+
+
+@pytest.mark.mesh(devices=2)
+def test_the_term_costs_one_query_of_the_field():
+    """Teacher continuations reuse block matrices. Frozen whole matrices never move. The reads' own tables
+    (`pass_rules.read_scope`) sum their gradients once a program that reads them, the walk's passes and the
+    field's query each (`sharding.Replicas`, row 19614), never once a layer a pass."""
+    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
+    refined, plain = lm(RefinementLoss(1.0)), lm()
+    query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
+    assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
+
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1, frozen_whole=True)
+
+    def moved(refinement, frozen=False, handed=False, reads=False):
+        objective = LMObjective(decoder(Loop(2, step_norm=False, rule=LOOP.rule, gathered=True)), 12,
+                                refinement=refinement, pad_id=0, token_accuracy=False)
+        variables = unboxed(objective.init(jax.random.key(0)))
+        if frozen:
+            variables = freeze(variables, lambda path: "mlp" not in path)
+        held = variables[FROZEN if frozen else "params"]
+        matrices = {x.shape for path, x in jax.tree_util.tree_leaves_with_path(held) if x.ndim >= 2
+                    and reads == any(read_scope(str(getattr(key, "key", ""))) for key in path)}
+        def loss(params, other):
+            if handed:
+                other[GATHERED_COPY] = handed_copies(params, ("fsdp",), mesh, objective.model.summed_reads)
+            return objective.reduce_loss(objective.loss({**other, "params": params}, batch, step(2))[0])[0]
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            tree = jax.device_put(variables, layout.shardings(mesh, variables))
+            compiled = jax.jit(jax.grad(loss)).lower(tree.pop("params"), tree).compile()
+        moves = {"all-gather"} if frozen else {"all-gather", "reduce-scatter", "all-reduce"}
+        return sum(shape in matrices for op in between_devices(compiled)
+                   if moves & {op.op, *op.fused} for shape in op.shapes)
+
+    baseline = moved(None)
+    assert moved(RefinementLoss(0.5)) == baseline
+    teacher = RefinementLoss(0.5, target_passes=4)
+    assert moved(teacher) <= baseline
+    assert moved(teacher, reads=True) <= 2 * moved(None, reads=True)
+    assert not any(moved(teacher, frozen=True, handed=window) for window in (False, True))
 
 
 def masked_diffusion(refinement: RefinementLoss | None):

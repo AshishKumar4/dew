@@ -3,9 +3,11 @@ other Dew saved (tests/fixtures/positions)."""
 
 import contextlib
 import itertools
+from collections.abc import Callable
 
-from dew.data.dataset import DataPartition
+from dew.data.dataset import DataPartition, Loader
 
+Batches = list[list[int]]
 
 @contextlib.contextmanager
 def positioned(build, partition=None, *, state=None):
@@ -29,3 +31,15 @@ def resumed_pass(loader, steps, stops, batch_value):
             suffix = [batch_value(batch) for batch in itertools.islice(resumed, steps - at)]
             assert suffix == all_steps[at:], at
     return all_steps
+
+
+def resumed_as_read(open_loader: Callable[[], Loader], steps: int, saved: bytes,
+                    ids: Callable[[dict], list[int]], batches: int) -> tuple[Batches, Batches]:
+    """The `batches` (each its `ids`) a read of `open_loader`'s loader stopped after `steps` reads next, and
+    those a read of it restored to the position `saved` reads next."""
+    with positioned(open_loader().train) as first, positioned(open_loader().train) as again:
+        for _ in itertools.islice(first, steps):
+            pass
+        again.set_state(saved)
+        return ([ids(batch) for batch in itertools.islice(first, batches)],
+                [ids(batch) for batch in itertools.islice(again, batches)])

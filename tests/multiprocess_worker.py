@@ -27,7 +27,7 @@ from dew.data import Loading
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
 from dew.inference.images import Images
-from dew.telemetry.records import RECORD_TYPES
+from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 
 # The test model's parameters are far below the production shard threshold, so
@@ -91,6 +91,31 @@ class LossRecorder:
 
     def artifact(self, value, step):
         pass
+
+
+class ScoreRecorder(LossRecorder):
+    """Keeps the validation scores, the artifacts a pass produced and the evaluations the run went on past
+    (`EvaluationFailed`, each its error and traceback)."""
+    def __init__(self):
+        super().__init__()
+        self.scores: dict = {}
+        self.drawn: list = []
+        self.failed: list = []
+
+    def log(self, scalars, step):
+        super().log(scalars, step)
+        self.scores.update({name: float(value) for name, value in scalars.items()
+                            if name.startswith("val/")})
+
+    def artifact(self, value, step):
+        if isinstance(value, EvaluationFailed):
+            self.failed.append(f"{value.phase} at {value.step}: {value.traceback}")
+        if isinstance(value, RECORD_TYPES):
+            return
+        images = getattr(value, "images", None)
+        self.drawn.append({"type": type(value).__name__,
+                           "shape": [] if images is None else list(np.shape(images)),
+                           "captions": list(getattr(value, "captions", ()))})
 
 
 def jepa_objective():
@@ -400,6 +425,89 @@ def mode_fit(args) -> dict:
         "local_path": None if args.local_dir is None else checkpoints.local_path,
         "local_steps": None if args.local_dir is None else sorted(
             int(step) for step in checkpoints._open_local().all_steps()),
+    }
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+PROMPTS = ["a red bird", "two cats on a mat", "a harbour at dawn", "rain on the roof",
+           "bread and jam", "birds at dawn", "a short note", "the sun set"]
+
+
+class GlobalMean:
+    """A metric that reads a whole batch field with numpy.
+
+    The trainer gathers every field before metrics run on process zero, so
+    the scalar covers the complete coordinated global batch.
+    """
+    name = "global_mean"
+
+    def __init__(self):
+        from dew.artifacts import ImageGrid
+
+        self.reads = ImageGrid
+
+    def __call__(self, artifact, batch) -> tuple[float, int]:
+        values = np.asarray(batch["image"], np.float64)
+        return float(values.sum()), values.size
+
+    def merge(self, accumulated, contribution):
+        return accumulated[0] + contribution[0], accumulated[1] + contribution[1]
+
+    def finalize(self, accumulated):
+        return accumulated[0] / accumulated[1]
+
+
+def text_to_image(args):
+    """A tiny text-to-image diffusion objective over the committed CLIP
+    fixture, and this process's share of a batch of its images and prompts."""
+    from dew.diffusion import presets
+    from dew.inputs import Condition, Field, InputSpec
+    from dew.interop.encoders import CLIPText
+    from dew.nn.backbones.dit import SimpleDiT
+    from dew.objectives.diffusion import DiffusionObjective
+
+    encoder = CLIPText.from_pretrained(str(FIXTURES / "clip" / "tiny"))
+    rows = BATCH // args.processes
+    mine = slice(args.process_id * rows, (args.process_id + 1) * rows)
+    # As a run's data holds it (`DiffusionObjective.data`): the prompts' tokens, and the prompts as text.
+    batch = {"image": global_images()[mine],
+             "text": {name: value[mine] for name, value in encoder.tokenize(PROMPTS).items()},
+             "captions": np.asarray(PROMPTS)[mine]}
+    objective = DiffusionObjective(
+        SimpleDiT(patch_size=4, emb_features=32, num_layers=1, num_heads=2, mlp_ratio=1),
+        presets.Flow(),
+        InputSpec(Field("image", (RES, RES, 3)), {"textcontext": Condition(encoder)}),
+        guidance=None, steps=2)
+    return objective, batch
+
+
+def mode_validate(args) -> dict:
+    """A real diffusion validation pass in the pool, scored by the clip metric.
+
+    The artifact and the batch the metric reads are shards of global arrays on
+    every process here, which numpy cannot read at all, so this is the topology
+    a validation that gathers nothing dies in. CLIP and its tokenizer come from
+    the committed tiny fixture, so nothing downloads.
+    """
+    from dew.eval import CLIPDistance
+
+    tiny = str(FIXTURES / "clip" / "tiny")
+    objective, batch = text_to_image(args)
+    scored = ScoreRecorder()
+    trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0),
+                      mesh=MeshSpec(fsdp=args.fsdp_size), layout=SHARDED,
+                      checkpoints=None, tracker=scored)
+    data = Loader(train=lambda partition: iter([batch] * args.steps), val=lambda partition: iter([batch]),
+                   records=BATCH * args.steps, batch=BATCH)
+    state = trainer.fit(data, steps=args.steps, log_every=1, eval_every=args.steps,
+                        metrics=(CLIPDistance(modelname=tiny), GlobalMean()), preview=True)
+    return {
+        "process_index": jax.process_index(),
+        "process_count": jax.process_count(),
+        "step": int(as_numpy(state.step)),
+        "scores": scored.scores,
+        "drawn": scored.drawn,
+        "failed": scored.failed,
     }
 
 
@@ -905,7 +1013,7 @@ MODES = {"matrix": mode_matrix,
          "packed": functools.partial(mode_data, packed=True),
          "inference_pipeline": mode_inference_pipeline,
          "rollout": mode_rollout,
-         "steps": mode_steps, "fit": mode_fit,
+         "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
          "tracked": mode_tracked, "pipeline": mode_pipeline}
 
 

@@ -17,10 +17,13 @@ multiplies the logits after (modeling_clip.py, eager_attention_forward).
 """
 
 import functools
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import numpy as np
+import pytest
 from reference_error import as_given, assert_as_exact
 
 from dew.inputs import CLIPText
@@ -28,6 +31,16 @@ from dew.interop.text_encoders import CLIPModel
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "clip"
 TINY = FIXTURES / "tiny"
+REAL = FIXTURES / "large-patch14"
+
+
+def prompts(directory):
+    return json.loads((directory / "prompts.json").read_text())["prompts"]
+
+
+def image_processor(directory_or_repo):
+    from transformers import CLIPImageProcessorPil
+    return CLIPImageProcessorPil.from_pretrained(str(directory_or_repo))
 
 
 SEEDS = {'tiny text tower': 8, 'tiny encode': 8, 'tiny text projection': 8, 'tiny image embeddings': 8,
@@ -51,6 +64,16 @@ def text_draw(encoder):
     def draw(seed):
         tokens = encoder.tokenize(drawn_prompts(seed))
         return ({name: np.asarray(tokens[name], np.int32) for name in ("input_ids", "attention_mask")},)
+    return draw
+
+
+def image_draw(directory_or_repo, shape):
+    """Check 1's draw of uint8 images of `shape` through `directory_or_repo`'s own processor."""
+    processor = image_processor(directory_or_repo)
+
+    def draw(seed):
+        images = np.random.RandomState(seed).randint(0, 256, shape, dtype=np.uint8)
+        return ({"pixel_values": processor(images=images, return_tensors="np")["pixel_values"]},)
     return draw
 
 
@@ -135,3 +158,33 @@ def test_tiny_checkpoint_text_projection_matches_the_reference():
 
     assert_as_exact_as_transformers(projected, ("text_embeds",), TINY,
                                     text_draw(tower), "tiny text projection")
+
+
+@pytest.mark.network
+def test_the_real_checkpoint_embeddings_match_the_reference():
+    """Both heads of clip-vit-large-patch14, the twenty-four vision layers
+    behind one of them, against what transformers computes for the same
+    drawn prompts and drawn images (check 1)."""
+    repo = json.loads((REAL / "prompts.json").read_text())["repo"]
+    model = CLIPModel.from_pretrained(repo)
+
+    shape = tuple(json.loads((REAL / "prompts.json").read_text())["images"]["shape"])
+    draw = image_draw(repo, shape)
+
+    def embedded(inputs):
+        return {"image_embeds": model.get_image_features(inputs["pixel_values"]),
+                "text_embeds": model.get_text_features(inputs["input_ids"], inputs["attention_mask"])}
+
+    from transformers import CLIPTokenizer
+
+    # The checkpoint's tokenizer alone, padded and truncated as `CLIPText.tokenize` does.
+    tokenizer = CLIPTokenizer.from_pretrained(repo)
+    prompts_of = text_draw(SimpleNamespace(tokenize=lambda texts: tokenizer(
+        texts, padding="max_length", max_length=tokenizer.model_max_length, truncation=True,
+        return_tensors="np")))
+
+    def drawn(seed):
+        # Drawn images and drawn prompts, each its own draw of the seed.
+        return ({**draw(seed)[0], **prompts_of(seed)[0]},)
+
+    assert_as_exact_as_transformers(embedded, ("image_embeds", "text_embeds"), repo, drawn, "real embeddings")

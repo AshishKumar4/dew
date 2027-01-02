@@ -15,7 +15,8 @@ import phase_device_worker
 import pytest
 from affine_run import FEATURES, Affine
 from process_support import run_pool
-from resumed_support import resumed_pass
+from recording import RecordingTracker
+from resumed_support import resumed_as_read, resumed_pass
 from saved_steps import Tokens
 from test_data_mixtures import READ, assert_same, parameters, trainer_of
 
@@ -25,8 +26,10 @@ from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, con
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loader, StepPhases
 from dew.data.pipeline import Pipeline
+from dew.data.plan import PlanChanged
 from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective
+from dew.telemetry.records import StepCompiled
 from dew.training import Trainer
 
 
@@ -160,6 +163,11 @@ def reused_unnamed_phases(appended: bool = False):
     return phases(*head, DataPhase(reused, Steps(6)), DataPhase(unnamed_grain(3000)))
 
 
+POSITIONS = Path(__file__).with_name("fixtures") / "positions"
+"""Positions saved by `tools/positions_saved_by_main.py` of the chains
+`saved_positions_support` builds, and of `reused_unnamed_phases` at step 3."""
+
+
 class Counted(Objective):
     """Squared error of an affine map of each row's first tokens against twice its first two."""
 
@@ -236,12 +244,62 @@ def test_phases_of_elastic_reads_resume_on_another_share_count(shared):
                 assert sorted(i for share in shares for i in _ids(next(share))) == sorted(expected)
 
 
+@pytest.mark.parametrize("saved", ["step_phases", "step_phases_later", "bounded_mixture_strided",
+                                   "bounded_mixture_held", "conditioned_phases", "conditioned_mixture"])
+def test_a_position_main_saved_resumes_as_it_was_read(saved):
+    """A saved position of phases on their own streams, in the first or past it, or of a
+    bounded mixture read while its layout or its held shuffle holds counts, reads on as a read of the same
+    chain does, as do phases and a mix whose steps depend on a condition encoder. An earlier format
+    is refused by its version before the reader tries to compare its phase digests."""
+    from saved_positions_support import SAVED
+
+    loader, steps = SAVED[saved]
+    position = (POSITIONS / "v20" / f"{saved}.position").read_bytes()
+    stopped, restored = resumed_as_read(loader, steps, position, _ids, 8)
+    assert restored == stopped and stopped
+    if saved != "step_phases_later":
+        return
+    previous = (POSITIONS / "main-3113005df" / f"{saved}.position").read_bytes()
+    with own_streams(loader(), DataPartition()) as stream, pytest.raises(PlanChanged) as refused:
+        stream.set_state(previous)
+    assert refused.value.differs == ("version",)
+
+
 # --- a corpus continued in one global order -------------------------------------------------
+
+
+def assert_trained_by_their_phases(report: dict) -> None:
+    """Each run of `phase_device_worker.runs` landed where plain SGD in NumPy lands over the batches its
+    phases read, each through its own phase's device step (`phase_device_worker.expected`: exact, every sum
+    the run takes exact in float32), and each run stopped and resumed where the run nobody stopped did."""
+    whole = {name: np.asarray(value) for name, value in report["whole"].items()}
+    expected = phase_device_worker.expected(list(whole))
+    assert_same(whole, {name: value.astype(np.float32) for name, value in expected.items()}, "NumPy's steps")
+    for run in (name for name in report if name.startswith("resumed")):
+        assert_same({name: np.asarray(value) for name, value in report[run].items()}, whole, run)
 
 
 def pooled(mode: str, directory: Path) -> list[dict]:
     """The report of each of two processes running `phase_device_worker`'s `mode`."""
     return run_pool(mode, directory / "pool", 2, script=Path(phase_device_worker.__file__))
+
+
+@pytest.mark.parametrize("where", ["devices", "host", "pool"])
+def test_phases_ending_in_their_own_device_steps_each_train_through_their_own(tmp_path, where):
+    """Three phases of batches of one shape, the first and the last ending in one device step that reads `a`
+    and crops `x`, the middle one in a step that reads `b` and keeps `x` whole: each phase trains through its
+    own, the step's variables on the devices or the host, or on two processes each placing its share of each
+    batch's rows (a field a phase's step reads placed for it alone), as NumPy's steps over the same batches
+    do, two steps compiled for the three phases; stopped on either side of the first boundary, the run resumes
+    where the run nobody stopped lands."""
+    if where == "pool":
+        for report in pooled("phase_device_fit", tmp_path):
+            assert_trained_by_their_phases(report)
+        return
+    tracker, stops = RecordingTracker(), phase_device_worker.STOPS if where == "devices" else ()
+    assert_trained_by_their_phases(
+        phase_device_worker.runs(tmp_path, host=where == "host", stops=stops, tracker=tracker))
+    assert len([value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]) == 2
 
 
 def committed_phases(first: int = 10**6, second: int = 10**6 + 1, *, elastic: bool = False):
@@ -291,3 +349,18 @@ def test_phases_on_the_committed_token_clock_read_per_share_train_as_phases_swit
                [phase_device_worker.token_runs(tmp_path, 1 if run == "alone" else 2)])
     for report in reports:
         assert_switched_where_committed(report)
+
+
+@pytest.mark.parametrize("elastic", [False, True], ids=["per share", "elastic"])
+def test_phases_on_the_token_clock_saved_at_a_boundary_resume_on_another_process_count_where_elastic(
+        tmp_path, elastic):
+    """Two processes' phases on the committed-token clock, saved where a commit ended the first and the
+    second: each process's share resumes its own, and a share of one process reads on in the third phase where
+    every phase read elastically, and is refused it as another topology's where the first was read per
+    share."""
+    import phase_positions_worker
+
+    mode = "elastic_boundary_positions" if elastic else "boundary_positions"
+    for report in run_pool(mode, tmp_path / "pool", 2, script=Path(phase_positions_worker.__file__)):
+        assert report["own"]
+        assert report["one process"] == ([2, 2] if elastic else ["topology"])

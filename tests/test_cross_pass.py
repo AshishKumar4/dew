@@ -33,6 +33,7 @@ from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.cross_pass import CrossPass, CrossPassMerge
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.pass_rules import TimeReads
+from dew.optim import AdamW
 from dew.registry import mixers
 
 VOCAB = 37
@@ -373,6 +374,68 @@ def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
                     as_given(_prefilled(apart, named, without_ynn)), gated_draw(shared, salt=0xC407),
                     f"{form} shared cache", seeds=SEEDS["shared cache"],
                     truth_fn=_prefilled(apart.clone(dtype=jnp.float64), named))
+
+
+_STEP_DEVICES = 2
+"""The compile-only H100s a step-memory cell's rows split over (`_live_past_args`)."""
+
+
+def _live_past_args(steps: int, messages: CrossPass | None) -> tuple[int, ...]:
+    """Read the ordinary step and its MLP inspection step from the same compilation.
+    The baseline without messages needs only its ordinary step. Its passes read the block where it lies,
+    stated (`Loop.gathered`), as a loop passing messages reads it: no gathered program beside it compiled."""
+    from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH, STEP_LAYOUT
+    from token_support import token_rows
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.objectives.lm import LMObjective
+    from dew.optim import OptimConfig
+    from dew.training import MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+    from dew.training.inspection import Inspection
+
+    inspection = Inspection(modules=("*MLP",), every=1) if messages is not None else None
+    model = CausalTransformer(
+        vocab_size=512, emb_features=MIXER_WIDTH, num_layers=2, num_heads=8, head_dim=MIXER_HEAD,
+        mlp_features=4 * MIXER_WIDTH, max_seq_len=MIXER_LENGTH, dtype="bfloat16",
+        remat=REMAT_POLICIES["full"],
+        loop=Loop(steps, step_norm=False, layers=(0, 2), exit_gate=True, messages=messages,
+                  gathered="sharded"))
+    trainer = Trainer(LMObjective(model, MIXER_LENGTH, exit_entropy=0.1),
+                      OptimConfig(optimizer=AdamW(), lr=1e-3).build(None), key=jax.random.key(0),
+                      mesh=MeshSpec(fsdp=_STEP_DEVICES).build(
+                          compile_only_gpus("sm90", _STEP_DEVICES, 2**36)),
+                      layout=STEP_LAYOUT, inspection=inspection, split=1)
+    ahead = compile_ahead(trainer, token_rows(512, MIXER_ROWS, MIXER_LENGTH + 1))
+    ordinary = ahead.live_bytes - ahead.argument_bytes
+    if inspection is None:
+        return (ordinary,)
+    sampled = ahead.sampled.executable.memory
+    return ordinary, sampled.live - sampled.argument
+
+
+@attending("reference")
+def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes():
+    """Across four extra passes, the excess over a message-free loop may grow by the saved banks
+    and their summed cotangents alone. Hold both the ordinary step and its MLP inspection step
+    to this bound on two compile-only H100s, so a watch cannot defer the merges' gradients. Its attention is
+    XLA's (`attending`), alike in both loops, so the four steps compile without the fused kernel's lowering
+    (about a third of their time on the fleet)."""
+    from step_memory import MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH
+
+    spec = CrossPass(block_size=1, rank=64)
+    # Three passes to seven, each program's later passes under one scan: two passes' one later pass is
+    # traced alone, a scan of one being no program of its own (`looping._Passes.fixed`).
+    bank_bytes = (MIXER_ROWS // _STEP_DEVICES) * MIXER_LENGTH * 2 * MIXER_WIDTH * 2
+
+    def excess(steps):
+        plain, = _live_past_args(steps, None)
+        return tuple(memory - plain for memory in _live_past_args(steps, spec))
+
+    # A tighter layout than the baseline at three passes lends the seven-pass bound nothing.
+    for mode, three, seven in zip(("ordinary", "inspected"), excess(3), excess(7), strict=True):
+        assert seven <= max(three, 0) + 4 * 2 * bank_bytes, (mode, three, seven)
 
 
 def merged_by_hand(params, read, bank, spec: CrossPass, eps: float, dtype=jnp.float64):

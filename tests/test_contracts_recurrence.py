@@ -46,6 +46,7 @@ from dew.nn.kernels import (
     ssd,
 )
 from dew.nn.linear import causal_conv1d
+from dew.nn.mixers.mamba2 import chunk_ssd
 from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
@@ -269,6 +270,37 @@ def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value
                       for at, along in enumerate(drawn))
     cotangent = normal_draw(stream(2), v, *state) if memory else None
     return primals, direction, cotangent
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("taken", list(ORDER_SETS))
+def test_a_split_convs_bias_holds_its_orders(taken):
+    """A conv over a sequence split four ways (`linear.sequence_conv` under `over_sequence`), its replicated
+    bias read widened on every shard (`sharding.widened_whole`: the map's transpose adds the shards' partial
+    sums in fp32 and rounds their total once), on packed rows: every order finite wherever float64's are
+    normal float32s and the unsplit conv's are, at activations and biases scaled to the edge."""
+    from sequence_split_support import SPLIT_ROWS
+
+    from dew.nn.linear import Heads, held_conv1d, over_sequence, sequence_conv
+    from dew.training import MeshSpec
+
+    valid, segments = (jnp.asarray(np.broadcast_to(field, (2, 32))) for field in SPLIT_ROWS["packed"])
+    mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8))
+    taps, bias = normal_draw(2170, (8, 1, 4), (8,))
+    mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
+
+    def split(mixed, bias):
+        return over_sequence(lambda mixed, valid, segments, taps, bias: sequence_conv(
+            mixed, taps, bias, segments, valid), 4, (mixed, valid, segments),
+            (taps.astype(mixed.dtype), bias), heads=Heads(8, 8, {0: 2, 3: 0, 4: 0}))
+
+    def whole(mixed, bias):
+        return held_conv1d(mixed, taps.astype(mixed.dtype), valid, bias=bias, segments=segments)[0]
+
+    # The mesh set around the contract, whose orders trace the split inside their own programs.
+    with jax.set_mesh(mesh):
+        assert_contract(split, (mixed, bias), (direction, jnp.ones_like(bias)), cotangent,
+                        "a split conv's bias", truth_fn=whole, plain_fn=whole, taking=ORDER_SETS[taken])
 
 
 def _selective_order(taken):
@@ -983,6 +1015,28 @@ def _skip_draw(salt, seed, fixture):
                  for i in range(2))
 
 
+@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
+def test_the_automatic_ssd_scan_holds_its_orders(taken):
+    """Every order of Mamba-2's SSD in fp32 as its layer reaches it at an H100's facts (`mamba2.chunk_ssd`,
+    the scan's selector choosing; its composites' decompositions off a GPU): its primal on the kernel the
+    selector takes, every derivative on the binding's (`recurrence_chunk._per_product`, which trains the
+    scan off Rime's linear rule until its launches give each step's decay gradient its own, ledger 21335),
+    the skip added after, against the token recurrence."""
+    def draw(seed, scale):
+        return ssd_draw(2674 + 4096 * seed, scale, heads=1)
+
+    assert_drawn_contract(_automatic_ssd, draw, 1.0, "the automatic ssd scan", truth_fn=plain_ssd,
+                          plain_fn=plain_ssd, taking=PRODUCT_ORDER_SETS[taken], seeds=SIZED_SEEDS)
+
+
+def _automatic_ssd(*operands):
+    """`mamba2.chunk_ssd` on the scan's selector's route at an H100's facts, unjitted as the Rime delta rule's
+    arms are (`_rime_delta_arms`): a derivative traces it through its Python, its launches selected within
+    the target it assumes."""
+    with generation.assumed("sm90" if INTERPRETED else None):
+        return chunk_ssd(*operands, chunk_size=64)
+
+
 def test_the_tpu_ssd_scan_holds_its_orders():
     """Mamba2's chunked scan on a TPU's Pallas kernel (`ssd._chunk_scan`, a custom VJP, interpreted off a
     TPU), its operands the inputs scaled by their steps, each head's gates and each step's decay `A dt`: its
@@ -1010,6 +1064,18 @@ def test_the_tpu_ssd_scan_holds_its_orders():
 
     assert_drawn_contract(tpu, draw, 1.0, "the TPU ssd scan", truth_fn=stepwise_scan,
                           plain_fn=stepwise_scan, without=REVERSE_ONLY, seeds=SIZED_SEEDS)
+
+
+@jax.jit
+def plain_ssd(x, dt, a, b, c, skip, state):
+    """Mamba2's state space recurrence a token at a time: `h_t = exp(dt_t a) h_{t-1} + dt_t x_t b_t`,
+    `y_t = h_t c_t + skip x_t` (`ssd_support.stepwise_scan` of the inputs scaled by their steps), `x`
+    `[B, S, H, P]`, `dt` `[B, S, H]`, `a` and `skip` `[H]`, `b` and `c` `[B, S, G, N]` each serving
+    `H // G` heads, `state` `[B, H, P, N]`. Returns `y` and the final state."""
+    group = x.shape[2] // b.shape[2]
+    b, c = (jnp.repeat(t, group, axis=2) for t in (b, c))
+    y, final = stepwise_scan(dt[..., None] * x, b, c, dt * a, state)
+    return y + skip[:, None] * x, final
 
 
 TAKEN_SETS = tuple(name for name, held in ORDER_SETS.items() if set(held) - {*INTERPRETED_REMAT})

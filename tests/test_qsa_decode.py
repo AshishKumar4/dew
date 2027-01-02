@@ -313,6 +313,38 @@ def test_a_qsa_decoder_hiding_a_key_decodes_on_par_with_its_full_pass(label):
                     seeds=SEEDS[label], truth_fn=full(float64(model)))
 
 
+@attending("reference")
+def test_a_cached_qsa_prefill_of_packed_documents_reads_each_documents_own_keys():
+    """A QSA decoder's cached prefill of two packed documents over 16 slots, windows of four and one kept
+    (`[A, A, A, B, B, B, B]`: its queries' kept keys, seven of seven, past the row's slots, so its selections
+    are packed as bits, `_bits_kept`): B opens off the windows' parity, so its first window's entry (its first
+    slot over the ratio) names A's keys too, and its logits are those of B prefilled alone (check 1), its
+    bits each query's own document's (`piece_bits`' documents), where they took A's keys."""
+    label = "qsa packed documents, cached past its slots"
+    fields = {**QSA_FIELDS, "indexer_budget": 4, "indexer_compress_ratio": 4}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=16)
+    segments = jnp.asarray([[1, 1, 1, 2, 2, 2, 2]], jnp.int32)
+    laid = coordinates(segments=segments, valid=segments > 0, max_segments=2,
+                       positions=jnp.asarray([[0, 1, 2, 0, 1, 2, 3]], jnp.int32))
+
+    def packed(params, ids):
+        cache = allocated_cache(model, params, ids.shape[0])
+        out, _ = model.apply({**params, "cache": cache}, ids, decode=True, coordinates=laid,
+                             mutable=["cache"])
+        return out[:, 3:]
+
+    def alone(model):
+        def run(params, ids):
+            cache = allocated_cache(model, params, ids.shape[0])
+            out, _ = model.apply({**params, "cache": cache}, ids[:, 3:], decode=True, mutable=["cache"])
+            return out
+
+        return jax.jit(run)
+
+    assert_as_exact(jax.jit(packed), alone(model), drawn(model, batch=1, length=7), label,
+                    seeds=SEEDS[label], truth_fn=alone(float64(model)))
+
+
 # Cached and uncached, each key seen and one hidden, each once.
 @pytest.mark.parametrize("cached, hidden", [(True, True), (False, False)],
                          ids=["cached-a-key-hidden", "uncached-every-key"])
