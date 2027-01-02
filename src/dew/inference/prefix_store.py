@@ -30,6 +30,7 @@ import io
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -39,7 +40,7 @@ import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 from weakref import WeakValueDictionary, finalize
 
 import jax
@@ -66,6 +67,49 @@ FORMAT = 1
 """The layout of the store's files: an entry's leaves' bytes in order, then their checksum (`CHECKED`)."""
 CHECKED = 4
 """The bytes of an entry's checksum, a CRC-32 after its leaves."""
+
+
+@dataclasses.dataclass(frozen=True)
+class EntryLayout:
+    """How an entry lies in its file (`FORMAT`): its `leaves`' shapes and dtypes in the order their bytes
+    follow one another, then their checksum (`CHECKED`)."""
+
+    leaves: tuple[tuple[tuple[int, ...], np.dtype], ...]
+
+    @classmethod
+    def of(cls, places: Variables) -> Self:
+        """An entry's of a tree of `places` (`[places, ...]` each leaf), in the tree's order."""
+        return cls(tuple((tuple(leaf.shape[1:]), np.dtype(leaf.dtype)) for leaf in jax.tree.leaves(places)))
+
+    @property
+    def sizes(self) -> list[int]:
+        """Each leaf's bytes."""
+        return [math.prod(shape) * dtype.itemsize for shape, dtype in self.leaves]
+
+    @property
+    def filed(self) -> int:
+        """The bytes of its file."""
+        return sum(self.sizes) + CHECKED
+
+    def framed(self, leaves: Sequence[np.ndarray]) -> list[np.ndarray]:
+        """What its file holds of `leaves`, in order."""
+        parts = [np.ascontiguousarray(leaf).reshape(-1).view(np.uint8) for leaf in leaves]
+        return [*parts, np.frombuffer(_checksum(parts), np.uint8)]
+
+    def read(self, stored: np.ndarray) -> list[np.ndarray] | None:
+        """The leaves a file's `stored` bytes hold; None where it is cut short or damaged."""
+        if len(stored) != self.filed:
+            return None
+        *parts, checksum = np.split(stored, np.cumsum(self.sizes))
+        if checksum.tobytes() != _checksum(parts):
+            return None
+        return [part.view(dtype).reshape(shape)
+                for part, (shape, dtype) in zip(parts, self.leaves, strict=True)]
+
+
+def _checksum(parts: Iterable[np.ndarray]) -> bytes:
+    """The checksum of `parts`' bytes one after another, as an entry's file ends in it."""
+    return functools.reduce(lambda found, part: zlib.crc32(part, found), parts, 0).to_bytes(CHECKED, "little")
 
 
 class Entry:
@@ -112,8 +156,8 @@ class Opening(NamedTuple):
 
     store: PrefixStore
     identity: str
-    leaves: Mapping[Kind, list[tuple[tuple[int, ...], np.dtype]]]
-    """Each kind's leaves' shapes and dtypes, in the order its files hold them."""
+    layouts: Mapping[Kind, EntryLayout]
+    """How each kind's entries lie in their files."""
 
 
 class PrefixStore:
@@ -138,8 +182,8 @@ class PrefixStore:
         self._full = False
         """Whether an entry found no room on the disk, which is said once."""
         self._identity = ""
-        self._leaves: Mapping[Kind, list[tuple[tuple[int, ...], np.dtype]]] = {}
-        """`Opening.leaves` of the directory in use."""
+        self._layouts: Mapping[Kind, EntryLayout] = {}
+        """`Opening.layouts` of the directory in use."""
         self._held: set[str] = set()
         """The files this server found or wrote there and has not found gone since, by their paths under the
         store's: a hint that spares copying an entry off the devices for a file that is there (`wants`), which
@@ -157,14 +201,13 @@ class PrefixStore:
     def opening(self, identity: str, shapes: Mapping[Kind, Variables]) -> Opening:
         """The directory of `identity` (`store_identity`), made where there is none, each kind's entry of its
         `shapes` (one place's); what the store reads and writes is as it was until `use` takes it."""
-        leaves: dict[Kind, list[tuple[tuple[int, ...], np.dtype]]] = {
-            kind: _described(tree) for kind, tree in shapes.items()}
-        largest = max(map(_filed, leaves.values()))
+        layouts = {kind: EntryLayout.of(tree) for kind, tree in shapes.items()}
+        largest = max(layout.filed for layout in layouts.values())
         if self.most is not None and largest > self.most:
             raise ValueError(f"store_bytes ({self.most}) holds none of this server's prefix entries, of up "
                              f"to {largest} bytes each")
         (self.path / identity).mkdir(parents=True, exist_ok=True)
-        return Opening(self, identity, leaves)
+        return Opening(self, identity, layouts)
 
     def use(self, opening: Opening) -> None:
         """Read and write under `opening` from now on. A directory left with no entry goes: a run's reloads
@@ -172,7 +215,7 @@ class PrefixStore:
         if self._identity not in ("", opening.identity):
             with contextlib.suppress(OSError):
                 (self.path / self._identity).rmdir()
-        self._identity, self._leaves = opening.identity, opening.leaves
+        self._identity, self._layouts = opening.identity, opening.layouts
         if self.most is not None and not self._names_most:
             self._named(self.most)
             self._names_most = True
@@ -276,7 +319,7 @@ class PrefixStore:
         name = self._name(kind, digest)
         entry = self._entries.get(name)
         if entry is None:
-            entry = self._entries[name] = Entry(self._readers.submit(self._read, name, self._leaves[kind]))
+            entry = self._entries[name] = Entry(self._readers.submit(self._read, name, self._layouts[kind]))
             entry.reading.add_done_callback(lambda _: self.read_ended())
         return entry
 
@@ -300,15 +343,16 @@ class PrefixStore:
             return
         name = self._name(kind, digest)
         self._writing.add(name)
-        self._writer.submit(self._write, name, leaves).add_done_callback(_reported)
+        self._writer.submit(self._write, name, self._layouts[kind], leaves).add_done_callback(_reported)
 
     def flush(self) -> None:
         """Return once every entry offered so far is written or dropped."""
         self._writer.submit(lambda: None).result()
 
-    def _read(self, name: str, leaves: list[tuple[tuple[int, ...], np.dtype]]) -> list[np.ndarray] | None:
-        """The file `name`'s leaves, now the most recently read; None where it is gone, cut short or
-        damaged, or refused by the disk or its permissions (`_refusal`), which says nothing of the file."""
+    def _read(self, name: str, layout: EntryLayout) -> list[np.ndarray] | None:
+        """The leaves the file `name` holds as `layout` lays them, now the most recently read; None where it
+        is gone, cut short or damaged, or refused by the disk or its permissions (`_refusal`), which says
+        nothing of the file."""
         path = self.path / name
         try:
             stored = np.frombuffer(path.read_bytes(), np.uint8)
@@ -318,9 +362,7 @@ class PrefixStore:
         except OSError as failure:
             self._refusal(failure)
             return None
-        size = _filed(leaves)
-        if len(stored) != size or zlib.crc32(stored[:-CHECKED]) != int.from_bytes(
-                stored[-CHECKED:].tobytes(), "little"):
+        if (found := layout.read(stored)) is None:
             self._held.discard(name)
             _log.warning("a prefix entry was damaged on disk, and is computed again: %s", path)
             with contextlib.suppress(OSError):
@@ -329,25 +371,17 @@ class PrefixStore:
         # By its modification time: a mount may keep no access times (`noatime`).
         with contextlib.suppress(OSError):
             os.utime(path)
-        found, start = [], 0
-        for shape, dtype in leaves:
-            stop = start + _nbytes(shape, dtype)
-            found.append(stored[start:stop].view(dtype).reshape(shape))
-            start = stop
         return found
 
-    def _write(self, name: str, leaves: list[np.ndarray]) -> None:
-        """Write `leaves` as the file `name`, whole or not at all, where no server has or writes it now, once
-        the store has room for it. A disk that takes no more keeps no entry and stops no request."""
+    def _write(self, name: str, layout: EntryLayout, leaves: list[np.ndarray]) -> None:
+        """Write `leaves` as the file `name`, as `layout` lays them, whole or not at all, where no server has
+        or writes it now, once the store has room for it. A disk that takes no more keeps no entry and stops
+        no request."""
         path = self.path / name
-        parts = [np.ascontiguousarray(leaf).reshape(-1).view(np.uint8) for leaf in leaves]
-        checksum = 0
-        for part in parts:
-            checksum = zlib.crc32(part, checksum)
         try:
-            with self._claimed(path, CHECKED + sum(part.size for part in parts)) as file:
+            with self._claimed(path, layout.filed) as file:
                 if file is not None:
-                    for part in (*parts, checksum.to_bytes(CHECKED, "little")):
+                    for part in layout.framed(leaves):
                         file.write(part)
         except NoRoom as failure:
             if not self._full:
@@ -537,20 +571,6 @@ def _reported(written: Future[None]) -> None:
         _log.error("a prefix entry was not stored\n%s", traceback_text(failure))
 
 
-def _filed(leaves: Iterable[tuple[tuple[int, ...], np.dtype]]) -> int:
-    """The bytes of the file that holds an entry of `leaves`."""
-    return CHECKED + sum(_nbytes(shape, dtype) for shape, dtype in leaves)
-
-
-def _nbytes(shape: tuple[int, ...], dtype: np.dtype) -> int:
-    return int(np.prod(shape)) * dtype.itemsize
-
-
-def _described(shapes: Variables) -> list[tuple[tuple[int, ...], np.dtype]]:
-    """Each leaf's shape and dtype of a tree of one place's (`[1, ...]`), the place's axis dropped."""
-    return [(tuple(leaf.shape[1:]), np.dtype(leaf.dtype)) for leaf in jax.tree.leaves(shapes)]
-
-
 def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind, Variables], *,
                    progress: Progress, prng: str | None, lookahead: int, devices: Iterable[Device],
                    alone: bool, tables: HeldRows = NO_TABLES) -> str:
@@ -585,7 +605,7 @@ def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind,
     except Unestablished as refused:
         raise ValueError(f"a prefix store names its pages by what computes them, and {refused}; serve "
                          "without prefix_store, or by settings another process can state") from refused
-    leaves = sorted([kind, [[list(shape), str(dtype)] for shape, dtype in _described(tree)]]
+    leaves = sorted([kind, [[list(shape), str(dtype)] for shape, dtype in EntryLayout.of(tree).leaves]]
                     for kind, tree in shapes.items())
     # Dew's own code is digested whole; a user's, and an installed plugin's, by what the settings read of it.
     name = [FORMAT, served, whole_digest(), tree_digest(variables, tables, alone=alone), leaves]

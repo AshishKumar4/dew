@@ -61,7 +61,7 @@ def _stating(setting: str):
     from flax import linen as nn
 
     from dew import quantization
-    from dew.distributed.held_rows import HeldRows
+    from dew.distributed.held_rows import HeldRows, TableRows
     from dew.nn import inspection, kv_cache, scoped
     from dew.training import compiler, memory, transaction
 
@@ -74,7 +74,7 @@ def _stating(setting: str):
         lambda: inspection.unscaled(jnp.float32(2)), quantization.moving_weights,
         lambda: transaction.example_groups(2, 0), compiler.host_admitted,
         lambda: memory.host_memory_stated(1e10),
-        lambda: HeldRows(((("embedding",), 0, 6, 8),)).reading()), strict=True))[setting]()
+        lambda: HeldRows((TableRows(("embedding",), 0, 6, 8),)).reading()), strict=True))[setting]()
 
 
 @pytest.mark.parametrize("setting", SETTINGS)

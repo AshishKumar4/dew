@@ -38,7 +38,7 @@ def export_rows(model: nn.Module | HeadedModel, variables: Variables, *,
     from dew.nn.backbones.layer_names import StoredRow
 
     tables = HeldRows.placed(variables, lambda: boxed(model), hosted_only=hosted_only)
-    if not any(rows != held for _, _, rows, held in tables.entries):
+    if not any(entry.rows != entry.held for entry in tables.entries):
         return variables
     agreed_reading(lambda: tables.check_padding(variables))
 

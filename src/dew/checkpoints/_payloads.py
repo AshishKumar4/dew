@@ -26,6 +26,7 @@ from dew.checkpoints._state_trees import (
     _with_averages,
 )
 from dew.checkpoints._step_records import entries
+from dew.distributed.held_rows import HeldRows
 
 MODEL, PROFILES, RESUME = "model", "profiles", "resume"
 
@@ -176,6 +177,27 @@ class _StepFacts:
     trees: Mapping[str, Mapping[str, object]] = dataclasses.field(default_factory=dict)
     """Each item's own metadata, which `item_metadata` merges."""
 
+    @property
+    def mapping(self) -> bool:
+        """Whether the step holds a mapping saved in a train state's place."""
+        return bool(self.custom_metadata.get("tree"))
+
+    @property
+    def frozen(self) -> Mapping[str, Mapping[str, str]]:
+        """Each collection the step holds in the frozen store: its entry's digest, by its tree and name."""
+        return self.custom_metadata.get("frozen") or {}
+
+    @property
+    def tables(self) -> HeldRows:
+        """Each host table's own rows and those the step holds (row 19475)."""
+        return HeldRows.recorded(self.custom_metadata.get("held"))
+
+    @property
+    def keys(self) -> Mapping[str, str]:
+        """The implementation of each key the step holds, by its dtype's name (`key_record`); none for a step
+        an earlier Dew wrote."""
+        return self.custom_metadata.get("keys") or {}
+
 
 def _facts(metadata: ocp.metadata.StepMetadata, payloads: tuple[str, ...] = ()) -> _StepFacts:
     """Orbax's metadata of a step, read over the `payloads` it holds (`_held_payloads`), none for a local
@@ -207,7 +229,7 @@ def _refuse_profiles_alone(step: int, facts: _StepFacts) -> None:
 def _refuse_whole_item(step: int, facts: _StepFacts, where: str) -> None:
     """Refuse a train state's resume from a step that holds its whole state as one item (`ONE_ITEM`) and
     is no mapping saved in a train state's place, as an earlier Dew wrote it; its model reads on."""
-    if ONE_ITEM in facts.payloads and not (facts.custom_metadata or {}).get('tree'):
+    if ONE_ITEM in facts.payloads and not facts.mapping:
         raise ValueError(f"step {step} of {where} holds its whole state as one item, as an earlier Dew wrote "
                          "it: resume it with the Dew that wrote it, or start a fresh run from its weights")
 

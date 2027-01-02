@@ -20,6 +20,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -29,9 +30,10 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
 from dew._coordination import agreed
-from dew._records import scoped
+from dew._records import JSON, scoped
 from dew.batch import FROZEN, Variables, unboxed
 from dew.distributed.regions import bounds, host_read, joined, local_parts, local_source
+from dew.mesh import mesh_axes
 from dew.nn.kernels.options import program
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import (
@@ -96,41 +98,70 @@ def declared_shapes(drawn, held) -> dict[Names, tuple[int, ...]]:
     return tables
 
 
+class TableRows(NamedTuple):
+    """One plane of a lookup table along one vocabulary axis: its full path, collection first, the `axis`, its
+    own `rows` and the rows its placement holds (`held`, None where an earlier step recorded its own alone).
+    `rank` is the table's dimensions, 0 where unstated: a reduced optimizer statistic has axes of its own."""
+
+    names: Names
+    axis: int
+    rows: int
+    held: int | None
+    rank: int = 0
+
+    def record(self) -> dict[str, JSON]:
+        """The entry as a checkpoint's step records it (`recorded`)."""
+        collection, *path = self.names
+        return {"collection": collection, "path": path, "axis": self.axis, "rows": self.rows,
+                "rank": self.rank, **({} if self.held is None else {"held": self.held})}
+
+    @classmethod
+    def recorded(cls, entry: Mapping) -> Iterator[TableRows]:
+        """The entry `record` wrote. An earlier step named no collection: its path starts just below the
+        parameters' or the frozen collection's root, never at a suffix of another model's."""
+        held = entry.get("held")
+        for root in (entry["collection"],) if "collection" in entry else ("params", FROZEN):
+            yield cls((root, *entry["path"]), int(entry["axis"]), int(entry["rows"]),
+                      None if held is None else int(held), int(entry.get("rank", 0)))
+
+    @classmethod
+    def planes(cls, group, own: Sequence[int], held: Callable[..., Sequence[int]]) -> Iterator[TableRows]:
+        """Each plane of one lookup `group` (`table_groups`) along each vocabulary axis the boxes in context
+        declare it, at the rows of its dense shape `own`; held at the most of any plane's shape
+        (`held(path, leaf)`). None of a group that is no lookup."""
+        path, leaf = group[0]
+        axes = declared_axes(path, leaf.ndim) if looked_up(path, leaf.ndim) else None
+        for axis, name in enumerate(axes or ()):
+            if name == "vocab":
+                most = max(held(*plane)[axis] for plane in group)
+                yield from (cls(tuple(parameter_path(key)), axis, own[axis], most, len(own))
+                            for key, _ in group)
+
+
 @dataclasses.dataclass(frozen=True)
 class HeldRows:
-    """Each vocabulary's full path, including its collection, its axis, logical rows and placed rows.
-    A placement can need no padding itself and still receive an array or reuse a frozen store that does."""
+    """The rows of every vocabulary a placement holds (`TableRows`), by full path. A placement can need no
+    padding itself and still receive an array or reuse a frozen store that does."""
 
-    entries: tuple[tuple[Names, int, int, int | None], ...] = ()
+    entries: tuple[TableRows, ...] = ()
     prefix: Names = ()
     """The path to a collection being read or written separately from its state."""
-    ranks: tuple[int, ...] = ()
-    """A reduced optimizer statistic has its own axes. Only full parameter mirrors share the layout."""
     source: HeldRows | None = None
     """The sender's declarations during a checkpoint read. They do not describe the destination."""
 
     @classmethod
     def of(cls, layout, mesh, shapes, *, declared: Mapping[Names, tuple[int, ...]]) -> HeldRows:
         """The draw's vocabulary extents, including a device-resident receiver's unpadded ones."""
-        entries, ranks = [], []
+        entries: list[TableRows] = []
         # The model declares its logical rows even where no layout rule splits them.
         with also_boxed(boxed_axes(shapes)):
             for group in table_groups(shapes):
-                path, leaf = group[0]
-                axes = declared_axes(path, len(np.shape(leaf))) or ()
-                if "vocab" not in axes or not looked_up(path, leaf.ndim):
-                    continue
                 # A donor's physical planes may already contain padding. Their
                 # dense declaration fixes the row count, not the donor's mesh.
-                shape = declared.get(tuple(parameter_path(path)), leaf.shape)
-                extents = [layout.held_shape(mesh, key, shape) for key, _ in group]
-                for axis, name in enumerate(axes):
-                    if name == "vocab":
-                        held = max(extent[axis] for extent in extents)
-                        for key, _ in group:
-                            entries.append((tuple(parameter_path(key)), axis, shape[axis], held))
-                            ranks.append(len(shape))
-        return cls(tuple(entries), ranks=tuple(ranks))
+                own = declared.get(tuple(parameter_path(group[0][0])), group[0][1].shape)
+                entries.extend(TableRows.planes(
+                    group, own, lambda path, _, own=own: layout.held_shape(mesh, path, own)))
+        return cls(tuple(entries))
 
     @classmethod
     def placed(cls, held: Variables, draw: Callable[[], Variables], *, hosted_only: bool = True) -> HeldRows:
@@ -140,50 +171,35 @@ class HeldRows:
         from dew.nn.host_memory import on_host
         from dew.quantization import bank_axes
 
-        hosted = [(path, leaf.shape) for group in table_groups(held)
+        hosted = [group for group in table_groups(held)
                   if not hosted_only or any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct)
-                                            and on_host(leaf) for _, leaf in group)
-                  for path, leaf in group]
+                                            and on_host(leaf) for _, leaf in group)]
         if not hosted:
             return cls()
         drawn = draw()
         own = {tuple(parameter_path(path)): np.shape(leaf)
                for path, leaf in jax.tree_util.tree_flatten_with_path(unboxed(drawn))[0]}
-        entries = []
+        entries: list[TableRows] = []
         with boxed(bank_axes(boxed_axes(drawn), held)):
-            for path, shape in hosted:
-                names = tuple(parameter_path(path))
+            for group in hosted:
+                names = tuple(parameter_path(group[0][0]))
                 # The original table supplies the row extent even when a
                 # nested module freezes it or stores its fields separately.
                 table = names[:-1] if QUANTIZATION in names else names
                 original = own[table] if table in own else dense_entry(own.get, table)
-                if original is not None and len(original) == len(shape) and looked_up(path, len(shape)):
-                    entries.extend((names, axis, original[axis], shape[axis])
-                                   for axis, name in enumerate(declared_axes(path, len(shape)) or ())
-                                   if name == "vocab")
+                if original is not None and len(original) == group[0][1].ndim:
+                    entries.extend(TableRows.planes(group, original, lambda _, leaf: leaf.shape))
         return cls(tuple(entries))
 
     @classmethod
     def recorded(cls, record: Sequence[Mapping] | None) -> HeldRows:
         """Logical and physical extents at this step, independent of a shared frozen store."""
-        # Earlier steps omitted the collection. Their path starts just below the root
-        # parameters or frozen collection, never at an arbitrary suffix of another model.
-        entries, ranks = [], []
-        for entry in record or ():
-            roots = (entry["collection"],) if "collection" in entry else ("params", FROZEN)
-            rows = int(entry["rows"])
-            held = int(entry["held"]) if "held" in entry else None
-            for root in roots:
-                entries.append(((root, *entry["path"]), int(entry["axis"]), rows, held))
-                ranks.append(int(entry.get("rank", 0)))
-        return cls(tuple(entries), ranks=tuple(ranks))
+        return cls(tuple(rows for entry in record or () for rows in TableRows.recorded(entry)))
 
-    def record(self) -> list[dict]:
+    def record(self) -> list[dict[str, JSON]]:
         """Each table's path, axis and own rows, as a checkpoint's step records them: what a read onto any
         count of devices compares the table by and holds of it."""
-        return [{"collection": names[0], "path": list(names[1:]), "axis": axis, "rows": rows,
-                 "rank": self.ranks[i] if self.ranks else 0, **({} if held is None else {"held": held})}
-                for i, (names, axis, rows, held) in enumerate(self.entries)]
+        return [entry.record() for entry in self.entries]
 
     def reading(self, source: HeldRows | None = None) -> contextlib.AbstractContextManager[None]:
         """The context in which a checkpoint's read compares these tables by their own rows (`read`): a
@@ -220,14 +236,14 @@ class HeldRows:
             names = ("params", *names[2:])
         if names[:1] == (GATHERED_COPY,):
             names = ("params", *names[1:])
-        for index, (key, axis, rows, held) in enumerate(self.entries):
+        for key, axis, rows, held, declared in self.entries:
             # Optimizers wrap the trained params tree in their own records. No other
             # collection, including a teacher with the same layer names, is a moment.
             mirror = moments and key[:1] == ("params",) and names[1 - len(key):] == key[1:]
             if not (names == key or mirror):
                 continue
             dim = axis + grouped
-            if mirror and self.ranks and self.ranks[index] and rank != self.ranks[index] + grouped:
+            if mirror and declared and rank != declared + grouped:
                 continue
             if grouped <= dim < rank:
                 yield dim, rows, held
@@ -243,7 +259,20 @@ class HeldRows:
     @property
     def pads_parameters(self) -> bool:
         """Whether the optimizer needs a logical view of any trained leaf."""
-        return any(names[0] == "params" and rows != held for names, _, rows, held in self.entries)
+        return any(entry.names[0] == "params" and entry.rows != entry.held for entry in self.entries)
+
+    def spread(self, group, there: Callable[[jax.Array], NamedSharding]) -> list[tuple[int, ...]]:
+        """The shape each plane of one lookup `group` takes where `there` places it: every plane's own rows
+        rounded up to one multiple of the devices that split any of them, so they stay one table's."""
+        path, leaf = group[0]
+        shapes = [list(plane.shape) for _, plane in group]
+        placed = [there(plane) for _, plane in group]
+        for axis, rows, _ in self.axes(tuple(parameter_path(path)), leaf.ndim):
+            devices = math.lcm(*(math.prod(at.mesh.shape[name] for name in mesh_axes(
+                spec_partitions(at.spec, leaf.ndim)[axis])) for at in placed))
+            for shape in shapes:
+                shape[axis] = -(-rows // devices) * devices
+        return [tuple(shape) for shape in shapes]
 
     def held_shape(self, names: Names, shape: Sequence[int], *,
                    legacy: Mapping[int, int] | None = None) -> tuple[int, ...]:

@@ -240,6 +240,17 @@ class HostTier:
         self._held.keep(digest, slot, owned=owned)
         return slot
 
+    def spilled(self, digest: bytes, place: int, owed: Transfers, *, sparing: Container[int] = ()) -> bool:
+        """Keep the entry the device's `place` holds under `digest` in a slot (`kept`), its copy out `owed`
+        but where the slot holds it already (copied there while the place was idle, or read back from it);
+        whether one holds it (none where every slot is read by an owed upload, a live session's or spared, or
+        the tier has none)."""
+        copied = digest in self
+        slot = self.kept(digest, sparing=sparing)
+        if slot is not None and not copied:
+            owed.spills[slot] = place
+        return slot is not None
+
     def read(self, digest: bytes) -> int:
         """The slot of `digest`'s entry for an owed upload, which reads it before any other entry takes it.
         The entry keeps its turn to give way: the device holds it too from here on."""
@@ -393,10 +404,7 @@ class States:
                 self.withdrawn.add(entry)
             return entry
         self._keep(entry, digest)
-        copied = digest in self.host
-        slot = self.host.kept(digest)
-        if slot is not None and not copied:
-            self.transfers.spills[slot] = entry
+        self.host.spilled(digest, entry, self.transfers)
         return entry
 
     def yields(self, digest: bytes) -> None:
@@ -777,13 +785,8 @@ class Pages:
     def _copied(self, page: int, digest: bytes) -> bool:
         """Owe idle `page`'s keys, `digest`'s, a copy on the host where it has none, in a slot no copy of
         this step takes; whether it has one."""
-        if digest in self._on_host:
-            return True
-        slot = self._on_host.kept(digest, sparing=self.transfers.spills)
-        if slot is None:
-            return False
-        self.transfers.spills[slot] = page
-        return True
+        return digest in self._on_host or self._on_host.spilled(digest, page, self.transfers,
+                                                                sparing=self.transfers.spills)
 
     def grow(self, pages: list[int], needed: int) -> bool:
         """A drawing row's `pages` taken on to `needed` pages, fresh ones (a cached page no row holds given
@@ -935,24 +938,15 @@ class Pages:
                 # Its copy back has not run: the host slot, or the store, keeps the page as it was.
                 source, _ = landing
                 self.transfers.uploads.remove((source, page))
-            elif (page in self._transient or not self._spilled(page, digest)) and self.states is not None:
+            elif (page in self._transient or not self._left(page, digest)) and self.states is not None:
                 self.states.drop(digest)
             self._transient.discard(page)
             self._disowned(digest)
         self._holders[page] += 1
         return page
 
-    def _spilled(self, page: int, digest: bytes) -> bool:
-        """Keep reclaimed `page`'s keys in a host slot under `digest`, the one that holds them already (copied
-        there while the page was idle, or read back from it), else a free slot or the first to give way's,
-        whose page is forgotten, and in the prefix store; whether a slot took it (none where every slot is
-        read by an owed upload or a live session's, or the pool keeps no host tier). A state kept after the
-        page (`States`) stays with it."""
+    def _left(self, page: int, digest: bytes) -> bool:
+        """Owe reclaimed `page`'s keys, `digest`'s, to the prefix store and to a host slot; whether a slot
+        holds them (`HostTier.spilled`), a state kept after the page (`States`) staying with it there."""
         self._keep(page, digest)
-        copied = digest in self._on_host
-        slot = self._on_host.kept(digest)
-        if slot is None:
-            return False
-        if not copied:
-            self.transfers.spills[slot] = page
-        return True
+        return self._on_host.spilled(digest, page, self.transfers)
