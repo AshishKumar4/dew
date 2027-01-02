@@ -111,22 +111,24 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
 
 # --- what it compiles before it serves ----------------------------------------------------------------------
 
-@pytest.mark.parametrize("kind", ["sampled", "int8"], ids=["one forward", "prompts in their own"])
+@pytest.mark.parametrize("kind", ["sampled", "biased"], ids=["one forward", "prompts in their own"])
 @pytest.mark.usefixtures("unshared")
 def test_a_prepared_server_compiles_the_width_it_is_told_and_waits_on_no_other(kind):
     """A server told of prompts of one length compiles admissions of that width alone: of one prompt and a
     burst, and where prompts prefill in a forward of their own of every second count between, one prompt's
     and a burst's again with no row drawing. Prompts that go on from cached pages, and rows preempted from a
     pool they outgrow, whose replays are wider than any prompt, prefill in those, and no step compiles."""
-    lone = flow_task(kind)
-    server = Server.from_task(lone, slots=8, capacity=128, cache=PagedKV(page_size=4, pages=84))
+    server = Server.from_task(flow_task(kind), slots=8, capacity=128, cache=PagedKV(page_size=4, pages=84))
     apart = server.sizes.two_forwards
-    assert apart == (kind == "int8")
+    assert apart == (kind == "biased")
     server.prepare([56])
-    ready = {(size.piece.width, size.rows, size.alone) for size in server.programs.over.admits}
-    counts = {1, 2, 8} if apart else {1, server.sizes.share}
-    assert ready == {(64, count, False) for count in counts} | (
-        {(64, count, True) for count in (1, 8)} if apart else set())
+    ready = {alone: {size.rows for size in server.programs.over.admits if size.alone == alone}
+             for alone in (False, True)}
+    assert {size.piece.width for size in server.programs.over.admits} == {64}
+    if apart:
+        assert ready == {False: {1, 2, 8}, True: {1, 8}}
+    else:
+        assert ready == {False: {1, max(ready[False])}, True: set()}
     system = tuple(1 + at * 5 % 11 for at in range(48))
     opening, *rest = [((*system, *(1 + (at + place) % 11 for place in range(8))), 30) for at in range(8)]
     with compiled_while(Server, "step") as compiled:

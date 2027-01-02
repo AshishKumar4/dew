@@ -259,7 +259,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Server.prepare` compiles the widths of the prompt lengths it is given. It also compiled every narrower width a
   cached prefix could leave and the widest a preempted row could replay at: 77 programs for one length of 4,096
   tokens, on a server of 64 slots and 64-token pages whose prompts prefill in a forward of their own, where it
-  now compiles 9. Those prompts run in the steps it does compile, padded to their width or cut to it, and a width
+  now compiles 7. Those prompts run in the steps it does compile, padded to their width or cut to it, and a width
   none of them takes still compiles. Name the length that follows a shared prefix to have its narrower step ready.
   Where prompts prefill in a forward of their own, the counts between one prompt and a full burst are each a
   quarter of the next. A server that takes the waiting prompts of one width together prepares for as many as come
