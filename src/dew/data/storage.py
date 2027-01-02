@@ -181,13 +181,13 @@ def export_place(path: str) -> str:
 
 
 @dataclass(frozen=True, eq=False)
-class ExportManifest(Mapping[str, object]):
+class ExportManifest(Mapping[str, JSON]):
     """An export's committed manifest (`EXPORT_MANIFEST`), the mapping `commit_export` wrote, its `fields`
     read by name by every reader of an export: its files', their records' and their metadata's."""
 
-    fields: Mapping[str, object]
+    fields: Mapping[str, JSON]
 
-    def __getitem__(self, key: str) -> object:
+    def __getitem__(self, key: str) -> JSON:
         return self.fields[key]
 
     def __iter__(self) -> Iterator[str]:
