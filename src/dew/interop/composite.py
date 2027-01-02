@@ -37,6 +37,10 @@ class NativeComponent:
     text_only: bool = False
     prediction_depths: int | None = None
 
+    def kept(self, asked: int | None) -> int | None:
+        """The prediction depths a load of it keeps: its own where it states them, else `asked`."""
+        return asked if self.prediction_depths is None else self.prediction_depths
+
     def own_tensors[T](self, shared: Mapping[str, T]) -> Mapping[str, T]:
         """This component's tensors of the shard set it shares with a readout: those under its tensor
         prefix, named without it."""

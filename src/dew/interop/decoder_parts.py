@@ -925,7 +925,7 @@ def modeling_overrides(source: Mapping[str, object], config: DecoderFields, used
     kinds retain their causal recurrence; a block-bidirectional override needs attention), a loop its
     release runs (`loop`, a `Loop` record, built to be checked), and `head: "none"` for a release whose
     checkpoint keeps no vocabulary head (`CausalTransformer.vocab_head`), which a decision release's readout
-    replaces (`dew.decision.glide_source`)."""
+    replaces (`dew.decision.glide_source`): its embeddings then tie to no head, whatever its source states."""
     if "modeling_overrides" not in source:
         return
     used.add("modeling_overrides")
@@ -943,7 +943,7 @@ def modeling_overrides(source: Mapping[str, object], config: DecoderFields, used
     if "head" in overrides:
         if overrides["head"] != "none":
             refuse(f"head override {overrides['head']!r}", "a release states none, a decoder keeping no head")
-        config["vocab_head"] = False
+        config["vocab_head"], config["tie_embeddings"] = False, False
     attention = _records.record(overrides.get("attention", {}), "modeling_overrides.attention")
     kinds = kinds_of(config)
     declared = config.get("layer_types")

@@ -2117,6 +2117,7 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
     backbone = None
     shared: Mapping[str, unread.Stored] = {}
     if component is not None:
+        options = replace(options, prediction_depths=component.kept(options.prediction_depths))
         pinned = source.component(component.config_folder)
         remote = None if code is None else pinned.directory(code)
         routed = _component_route(component, source.name, remote=remote, pinned=pinned,
@@ -2303,13 +2304,15 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
     if component is None:
         raise ValueError(f"{folder} holds a standalone readout and no native backbone")
     config, tensors = component.config, component.own_tensors(read_weights(folder / component.weights_folder))
+    options = _Options("float32", param_dtype, _as_read, streaming=True,
+                       prediction_depths=component.kept(None))
     route = None
-    if component.text_only:
-        routed = _component_route(component, str(folder), remote=None, pinned=None, overrides=None)
+    if component.text_only or options.prediction_depths is not None:
+        routed = _component_route(component, str(folder), remote=None, pinned=None, overrides=None,
+                                  prediction_depths=options.prediction_depths)
         config, route = routed.config, routed.route
-        tensors = tensors if routed.language is None else _language_model_tensors(tensors, routed.language)
-    translated = _translated(config, lazy_route(config, route), tensors, folder,
-                             _Options("float32", param_dtype, _as_read, streaming=True))
+        tensors = _taken_tensors(tensors, routed, options.prediction_depths)
+    translated = _translated(config, lazy_route(config, route), tensors, folder, options)
     return config, translated.built.variables
 
 
@@ -2318,16 +2321,16 @@ def _component_route(component: NativeComponent, name: str, **routing) -> Routed
     language model alone where taken so (`text_only`; a bundle's text decoder), refused for no wrapper."""
     if component.text_only and not media_wrapper(component.config):
         _no_language_model(name, "decoder with no media wrapper")
-    depths = {} if component.prediction_depths is None else {"prediction_depths": component.prediction_depths}
-    return routed_source(component.config, text_only=component.text_only, **{**routing, **depths})
+    return routed_source(component.config, text_only=component.text_only, **routing)
 
 
-def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, object], route: SourceRoute,
-                  kept: int) -> Mapping[str, unread.Stored]:
-    """`tensors` without those of the prediction depths past the first `kept`, none read: the depth of
-    each as its family places it (`decoders.source_depth`), a decoder's by its route's record, a
-    wrapper's language model's through the wrapper's names."""
-    match route:
+def _taken_tensors(tensors: Mapping[str, unread.Stored], routed: RoutedSource, kept: int | None
+                   ) -> Mapping[str, unread.Stored]:
+    """`tensors` as `routed` takes them: none of a prediction depth past the first `kept` where it keeps a
+    count, none read, each as its family places it (`decoders.source_depth`; a wrapper's by its own names
+    before its language model is taken alone, `_language_model_tensors`), so a discarded one goes unread."""
+    config, language = routed.config, routed.language
+    match None if kept is None else routed.route if language is None else WrapperRoute(language):
         case DecoderRoute(record=record):
             depth = decoders.source_depths(record, _records.text(config.get("model_type"), "model_type"))
         case WrapperRoute(wrapper=wrapper):
@@ -2337,10 +2340,12 @@ def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, obj
             family = verified.entry(config, tensors.keys())
             depth = decoders.source_depths(verified.record(config, family), family)
         case _:
-            return tensors
-    specs = tensor_specs(tensors)
-    kept_specs = {name: spec for name, spec in specs.items() if (held := depth(name)) is None or held < kept}
-    return LazyTensors(kept_specs, tensors.__getitem__)
+            depth = None
+    if depth is not None and kept is not None:
+        specs = tensor_specs(tensors)
+        tensors = LazyTensors({name: spec for name, spec in specs.items()
+                               if (held := depth(name)) is None or held < kept}, tensors.__getitem__)
+    return tensors if language is None else _language_model_tensors(tensors, language)
 
 
 def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, object], routed: RoutedSource,
@@ -2359,12 +2364,7 @@ def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, o
     if language is None and (isinstance(route, WrapperRoute) or decoders.bundles(config)):
         # A bundle's folders' tensors, read whole or, its language model alone, retained by name.
         tensors = _with_folder_tensors(tensors, config, configured, root, weights=weights)
-    if options.prediction_depths is not None:
-        # Before a wrapper's language model is taken out of it, by the wrapper's own names: a discarded
-        # depth's spellings are neither read nor compared (`_language_model_tensors`).
-        held = route if language is None else WrapperRoute(language)
-        tensors = _kept_tensors(tensors, config, held, options.prediction_depths)
-    tensors = tensors if language is None else _language_model_tensors(tensors, language)
+    tensors = _taken_tensors(tensors, routed, options.prediction_depths)
     return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
 
