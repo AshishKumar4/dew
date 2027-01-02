@@ -124,10 +124,10 @@ class Encoding:
         shuffles them: a consistency group's member's drawn with its group's (`twins`, `_TwinOrders`)."""
         orders = None
         if rng is not None and self.shuffle:
-            orders = {}
+            orders, drawing = {}, None if twins is None else (twins[0].drawing(), twins[1])
             for name, question in asked.items():
                 if isinstance(question, Choice):
-                    drawn = None if twins is None else twins[0].order(twins[1], name, question, rng)
+                    drawn = None if drawing is None else drawing[0].order(drawing[1], name, question, rng)
                     orders[name] = (drawn if drawn is not None
                                     else [int(slot) for slot in rng.permutation(len(question.options))])
         return self.layout.rows(self.tokenizer, self.specials, example.state, asked, orders=orders,
@@ -330,12 +330,19 @@ class _TwinOrders:
     (`shown`), or among them all once every one is shown, and its options of one key in a fresh order among
     themselves; a member's shown order the one its row lays out, a draw its row discarded none."""
 
-    def __init__(self):
-        self.seen: dict[int, set[tuple[str, ...]]] = collections.defaultdict(set)
+    def __init__(self, seen: Mapping[int, set[tuple[str, ...]]] | None = None):
+        self.seen: dict[int, set[tuple[str, ...]]] = collections.defaultdict(
+            set, {group: set(held) for group, held in (seen or {}).items()})
+
+    def drawing(self) -> "_TwinOrders":
+        """One layout's draws over what the unit's rows show so far, each member it draws shown to the next it
+        draws (`order`); the unit's own hold only what a row lays out (`shown`)."""
+        return _TwinOrders(self.seen)
 
     def order(self, group_of: GroupOf, name: str, question: Choice, rng: np.random.Generator
               ) -> list[int] | None:
-        """Member `name`'s option slots in a drawn order; None for a question in no group."""
+        """Member `name`'s option slots in a drawn order, which its group's later members are shown; None for
+        a question in no group."""
         found = group_of(name)
         if found is None:
             return None
@@ -344,7 +351,9 @@ class _TwinOrders:
         slots = {key: [int(slot) for slot in rng.permutation([at for at, held in enumerate(keys)
                                                               if held == key])]
                  for key in sorted(set(keys))}
-        return [slots[key].pop() for key in _unshown(keys, self.seen[group], rng)]
+        arranged = _unshown(keys, self.seen[group], rng)
+        self.seen[group].add(arranged)
+        return [slots[key].pop() for key in arranged]
 
     def shown(self, group_of: GroupOf, encoded: Encoded, asked: Mapping[str, Question]) -> None:
         """Record each grouped question's order as `encoded` lays it out."""
