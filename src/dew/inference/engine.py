@@ -919,18 +919,33 @@ class Engine:
                 if self._stopped:
                     return
                 if closed and not busy:
-                    # What a kind compiles behind its steps ends with them, its failure the engine's.
-                    for kind in self.kinds:
-                        if isinstance(kind, Warming):
-                            kind.warmed()
                     return
                 # One that stopped awaiting since woke the engine, so the wait returns at once.
                 if all(kind.awaiting for kind in busy):
                     self._arrived.wait()
         except BaseException as failure:
-            # One device serves every kind: a failed step stops them all, each request told why.
-            self.failure = failure
-            for kind in self.kinds:
-                kind.fail(failure)
+            self._failed(failure)
         finally:
+            if not self._stopped:
+                self._drained()
             self._left()
+
+    def _failed(self, failure: BaseException) -> None:
+        """Stop every kind for `failure`, each request told why: one device serves them all."""
+        self.failure = failure
+        for kind in self.kinds:
+            kind.fail(failure)
+
+    def _drained(self) -> None:
+        """End what every kind compiles behind its steps, after a close's last step or a failed one: a
+        compile's failure is the engine's where none came before it, and a note on the one that did."""
+        for kind in self.kinds:
+            if not isinstance(kind, Warming):
+                continue
+            try:
+                kind.warmed()
+            except BaseException as unmade:
+                if self.failure is None:
+                    self._failed(unmade)
+                elif unmade is not self.failure:
+                    self.failure.add_note(f"{type(kind).__name__} did not compile its programs: {unmade!r}")

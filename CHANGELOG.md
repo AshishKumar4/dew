@@ -14,14 +14,19 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A server an `Engine` steps compiles the programs its budget declares behind its first pass. It did only under
   `run()`.
 - An image server refuses a request of more prompts than a pass holds (`TextToImage.scoring(images=...)`) as it
-  is submitted, and serves keys of two PRNG implementations in passes of their own.
-- `Autoguidance` and `prepare(conditions={})` need no unconditional branch.
+  is submitted, and serves a request whose key is an RBG's in a pass of its own, since its draws mapped over
+  several keys are the first's alone.
+- `Autoguidance` and `prepare(conditions={})` need no unconditional branch. The latter prepares as many samples
+  as its arrays hold, one for one sample's shape.
+- `fallback="torchax"` refuses a config that names a class in another repository before it builds any class.
+- An `Engine` that closes, or whose step fails, waits for every kind's programs still compiling.
 - `VLLMGenerateServer` refuses a policy that records a head of likeliest tokens, which its route does not
   return, and `NativeRolloutServer` a task of `n` above 1. Both lost them silently.
 - `EpisodeCollector` takes a sampling that names no EOS over a task that does, as it always drew. It was
   refused.
 - `PromptSource.close` cancels the rollouts whose reward has not started and withdraws their draws. A draw that
-  landed later raised, and a waiter on its rollout never returned.
+  landed later raised, and a waiter on its rollout never returned. A rollout whose scorer thread does not start
+  raises that, and one its holder cancels is done at once.
 - `FlowRollout` marks the samples of filler rows, as `NFTRollout` does, so the reward a step logs leaves them
   out. Only process 0 copies every sample of a pool home, each process its own rows of the walks.
 - A PPO run's fit plan prices its actor's vocabulary head tiled, as a GRPO run's does. It priced none.

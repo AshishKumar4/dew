@@ -223,6 +223,32 @@ def test_a_running_rollout_goes_stale_by_the_weights_that_began_it():
         scheduler.close()
 
 
+def prompt_source(reward, draw=Future):
+    """A `PromptSource` on one scorer thread over a server whose draws are `draw()`s its test completes, the
+    task it draws, those draws as they are submitted, and a draw to complete one by."""
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import Draw
+    from dew.objectives.rl.sources import PromptSource
+    from dew.sampling.text import Sampling
+
+    draws = []
+
+    class Drawing:
+        sampling = Sampling(eos_token_ids=(4,))
+
+        def submit(self, prompt, budget, **named):
+            del prompt, budget, named
+            draws.append(draw())
+            return draws[-1]
+
+        def cancel(self, futures):
+            del futures
+
+    return (PromptSource(Drawing(), reward, decode=str, max_new_tokens=4, scorers=1),
+            Task("prompt", {"prompt": (1, 3), "record": PromptRecord()}), draws,
+            Draw((1, 3), (4,), (-0.5,), "stop", 0))
+
+
 def test_closing_a_prompt_source_finishes_the_running_reward_and_cancels_the_rest():
     """A source closed with one reward running, one draw landed behind it and one still drawing: the running
     one's rollout completes, the others are cancelled with their waiters told and the draw withdrawn, and a
@@ -230,23 +256,7 @@ def test_closing_a_prompt_source_finishes_the_running_reward_and_cancels_the_res
     import threading
     from concurrent.futures import wait
 
-    from dew.data.prompts import PromptRecord
-    from dew.inference.rollouts import Draw
-    from dew.objectives.rl.sources import PromptSource
-    from dew.sampling.text import Sampling
-
-    draws, scoring, release = [], threading.Event(), threading.Event()
-
-    class Drawing:
-        sampling = Sampling(eos_token_ids=(4,))
-
-        def submit(self, prompt, budget, **named):
-            del prompt, budget, named
-            draws.append(Future())
-            return draws[-1]
-
-        def cancel(self, futures):
-            del futures
+    scoring, release = threading.Event(), threading.Event()
 
     def reward(text, record):
         del text, record
@@ -254,10 +264,8 @@ def test_closing_a_prompt_source_finishes_the_running_reward_and_cancels_the_res
         assert release.wait(30)
         return 1.0
 
-    source = PromptSource(Drawing(), reward, decode=str, max_new_tokens=4, scorers=1)
-    task = Task("prompt", {"prompt": (1, 3), "record": PromptRecord()})
+    source, task, draws, drawn = prompt_source(reward)
     running, queued, drawing = source.submit(task, 3, version=0, key=jax.random.key(0))
-    drawn = Draw((1, 3), (4,), (-0.5,), "stop", 0)
     draws[0].set_result(drawn)
     assert scoring.wait(30)
     draws[1].set_result(drawn)
@@ -270,6 +278,55 @@ def test_closing_a_prompt_source_finishes_the_running_reward_and_cancels_the_res
     assert not closing.is_alive() and running.result(timeout=30).reward == 1.0
     with pytest.raises(RuntimeError):
         source.submit(task, 1, version=0, key=jax.random.key(1))
+
+
+def test_a_rollout_its_holder_cancels_is_done_though_its_draw_runs_on():
+    """A rollout whose own future is cancelled over a draw no server can withdraw is done for what waits on
+    it at once, where it held its waiters until the draw ended."""
+    from concurrent.futures import wait
+
+    class Unstoppable(Future):
+        def cancel(self):
+            return False
+
+    source, task, draws, drawn = prompt_source(lambda text, record: 1.0, Unstoppable)
+    dropped, kept = source.submit(task, 2, version=0, key=jax.random.key(0))
+    assert dropped.cancel() and not wait([dropped], timeout=10).not_done
+    for draw in draws:
+        draw.set_result(drawn)
+    assert kept.result(timeout=30).reward == 1.0
+    source.close()
+
+
+def test_a_rollout_no_thread_starts_for_raises_that(monkeypatch):
+    """A rollout whose reward's thread does not start, its source open, raises what stopped it, where it was
+    cancelled as if the source had closed; the job it left queued scores nothing, and the next rollout is
+    scored."""
+    import threading
+
+    scored, start = [], threading.Thread.start
+
+    def reward(text, record):
+        del record
+        scored.append(text)
+        return 1.0
+
+    def refused(thread):
+        if thread.name.startswith("dew-reward"):
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    source, task, draws, drawn = prompt_source(reward)
+    unstarted, following = source.submit(task, 2, version=0, key=jax.random.key(0))
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", refused)
+        draws[0].set_result(drawn)
+    with pytest.raises(RuntimeError):
+        unstarted.result(timeout=30)
+    draws[1].set_result(drawn)
+    assert following.result(timeout=30).reward == 1.0
+    source.close()
+    assert len(scored) == 1
 
 
 @pytest.mark.parametrize("routed", [(True, False), (False, True), (True, True), (False, False)])

@@ -161,11 +161,12 @@ class PooledScoring[Row](Protocol):
     hold together, so they enter none of them alone (`ScoringServer._agreed`). Of a task that says nothing,
     they agree whether each has a row."""
 
-    def enters(self, rows: Sequence[Row]) -> JSON:
+    def enters(self, rows: Sequence[Row], *, called: bool) -> JSON:
         """What every process beside this one's pass of `rows` (as its plan finalized them, `finalized`)
-        enters alike: its program, and whatever its call takes that is not a process's own rows. Of no rows,
-        what a process with none left enters beside its peers' pass, where the task pads its part of it
-        (`Scoring.forward` and `compile_passes` of none), else None."""
+        enters alike: its program, and, of a pass `called` rather than compiled ahead, whatever the call takes
+        that is not a process's own rows. Of no rows, what a process with none left enters beside its peers'
+        pass, where the task pads its part of it (`Scoring.forward` and `compile_passes` of none), else
+        None."""
         ...
 
 
@@ -333,7 +334,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             return []
 
         try:
-            entered = self._agreed("scoring pass", taken)
+            entered = self._agreed("scoring pass", taken, called=True)
             if not entered:
                 return None
             (served, ran), = entered
@@ -362,19 +363,21 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         return served
 
     def _agreed(self, phase: str, find: Callable[[], list[tuple[_Served, Sequence[Row]]]], *,
-                behind: bool = False) -> list[tuple[_Served, Sequence[Row]]]:
-        """The passes this process runs of those it `find`s, each a served pair's and its rows: over several
-        processes as many as any has, one with fewer entering the rest with no row, over the pair served as
-        it began. What they ask of each (`PooledScoring.enters`), its pair and whether it runs `behind` are
-        held to one another's before any enters it: a pass is one program over the weights they share, and
-        one that ran another beside it would hold the rest in a collective it never came to."""
+                called: bool, behind: bool = False) -> list[tuple[_Served, Sequence[Row]]]:
+        """The passes this process runs, or compiles where none is `called`, of those it `find`s, each a
+        served pair's and its rows: over several processes as many as any has, one with fewer entering the
+        rest with no row, over the pair served as it began. What they ask of each (`PooledScoring.enters`),
+        its pair and whether it runs `behind` are held to one another's before any enters it: a pass is one
+        program over the weights they share, and one that ran another beside it would hold the rest in a
+        collective it never came to."""
         if not self.pooled:
             return find()
         idle: tuple[_Served, Sequence[Row]] = (self._served, ())
 
         def asked(served: _Served, rows: Sequence[Row]) -> JSON:
             task = served.task
-            enters = task.enters(rows) if isinstance(task, PooledScoring) else "rows" if rows else None
+            enters = (task.enters(rows, called=called) if isinstance(task, PooledScoring)
+                      else "rows" if rows else None)
             return [served.version, enters, behind]
 
         # A process's own passes, then what it asks of one it has no row for.
@@ -473,7 +476,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         # pair whose requests a reload's interleaved compiled together. One of no row here is its task's to
         # lay beside its peers' (`Scoring.compile_passes`).
         warmed: dict[int, tuple[_Served, list[Sequence[Row]]]] = {}
-        for served, rows in self._agreed("scoring passes to warm", found, behind=behind):
+        for served, rows in self._agreed("scoring passes to warm", found, called=False, behind=behind):
             own = warmed.setdefault(served.version, (served, []))[1]
             if rows:
                 own.append(rows)

@@ -285,20 +285,21 @@ class _Rollout:
         self.future: Future[Session] = Future()
         self.drawn, self.version = drawn, version
         self._lock = threading.Lock()
-        self._claimed: bool | None = None
+        self._claimed = False
 
     def claim(self) -> bool:
-        """Whether the rollout is its reward's to settle, its waiters told where it was cancelled."""
+        """Whether the rollout is the caller's to settle, as the first claim of one still wanted is alone;
+        the first of a cancelled one tells its waiters."""
         with self._lock:
-            if self._claimed is None:
-                self._claimed = self.future.set_running_or_notify_cancel()
-            return self._claimed
+            if self._claimed:
+                return False
+            self._claimed = True
+            return self.future.set_running_or_notify_cancel()
 
     def withdraw(self) -> None:
-        """Cancel the rollout unless its reward is running: its waiters told, its draw withdrawn where the
-        server can (`RolloutServer.submit`'s future)."""
-        if self.future.cancel():
-            self.claim()
+        """Cancel the rollout unless its reward is running: as where its holder cancels it, its waiters are
+        told and its draw withdrawn where the server can (`RolloutServer.submit`'s future)."""
+        self.future.cancel()
 
 
 class PromptSource:
@@ -402,8 +403,13 @@ class PromptSource:
         def chained(_: Future[Draw]) -> None:
             try:
                 job = self._scorers.submit(score)
-            except RuntimeError:  # Closed: its draw was no longer to be scored.
-                rollout.withdraw()
+            except Exception as failure:
+                # Closed, its draw is no longer to be scored; else no thread started for it, a fault of its
+                # own, and the job it may have left queued finds the rollout claimed.
+                if self._closed:
+                    rollout.withdraw()
+                elif rollout.claim():
+                    settled(scored, failure)
                 return
             job.add_done_callback(lambda job: rollout.withdraw() if job.cancelled() else None)
 
@@ -411,7 +417,8 @@ class PromptSource:
             with self._lock:
                 del self._rollouts[done]
             if done.cancelled():
-                # Cancelled here or by its holder, its draw goes with it.
+                # Cancelled here or by its holder: its waiters told whatever its draw does, withdrawn too.
+                rollout.claim()
                 drawn.cancel()
 
         with self._lock:

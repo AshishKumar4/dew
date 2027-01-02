@@ -2161,9 +2161,11 @@ def load(source: sources.SourceReference, root: Path, *, dtype: str,
     if source.remote_code:
         # The source's own modules, beside the config its classes are built from (`auto_map`).
         remote = source.directory(sources.remote_code(source.name, root))
+    # Whose classes build the model, settled before any is: none outside the source the load pinned.
+    classes = verify.ModelSource.of(str(config.get("model_type")), config, remote)
     # Before transformers, whose reader fails on a malformed file without naming it.
     generation_config = read_generation_config(directory)
-    model, by_name = _built(directory, param_dtype, weights, remote_code=source.remote_code)
+    model, by_name = _built(directory, param_dtype, weights, remote_code=classes.remote is not None)
     model.eval()
     jittable = JittableModule(model)
     head = model.get_output_embeddings()
@@ -2177,7 +2179,7 @@ def load(source: sources.SourceReference, root: Path, *, dtype: str,
     # same class at the probe's sizes (`verify.shrink`), since a forward on the meta device reads no
     # values, which some forwards do.
     if head_name is not None and not (_plain_head(model, head) if weights and by_name is None
-                                      else _shrunk_plain_head(config, remote)):
+                                      else _shrunk_plain_head(classes, config)):
         head_name = None
     # After the head's eager check: the functional parts and Dew's attention run only inside the traced
     # forward. The parts keep their parameters, which the jittable module holds already.
@@ -2257,11 +2259,10 @@ def _shapes(leaves: Mapping[str, np.ndarray | SourceLeaf | jax.ShapeDtypeStruct]
     return {name: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for name, leaf in leaves.items()}
 
 
-def _shrunk_plain_head(config: Mapping[str, object], remote: Path | None) -> bool:
-    """`_plain_head` of the class `config` builds, its source's own at `remote` where the load runs them
-    (`verify.ModelSource`), at the probe's sizes and depth (`verify.shrink`, `verify.shallow`) with its own
-    initialization: the head's structure, which no size changes."""
-    source = verify.ModelSource.of(str(config["model_type"]), config, remote, None)
+def _shrunk_plain_head(source: verify.ModelSource, config: Mapping[str, object]) -> bool:
+    """`_plain_head` of the class of `source`'s that `config` builds, at the probe's sizes and depth
+    (`verify.shrink`, `verify.shallow`) with its own initialization: the head's structure, which no size
+    changes."""
     probed = verify.shallow(source, verify.shrink(config, source))
     fields = {key: value for key, value in probed.items() if key != "model_type"}
     model = source.causal_lm(source.configured({**fields, "experts_implementation": _experts()})).float()

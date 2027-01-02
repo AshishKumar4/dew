@@ -1134,7 +1134,7 @@ class DreamerRollout:
         if not self.checkpointed_replay or isinstance(env, Simulator):
             return taken
         # A start's own shapes, its replay the one the rollout was given or the one its prefill fills.
-        carry, returns, replay = jax.eval_shape(self._begun, jax.random.key(0))
+        carry, returns, replay = jax.eval_shape(self._begun, jax.eval_shape(lambda: jax.random.key(0)))
         if replay is None:
             replay = jax.eval_shape(lambda: self.replay)
         return {**taken, "carry": carry, "replay": replay, "returns": returns}

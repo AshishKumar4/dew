@@ -1,6 +1,5 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
-import contextlib
 import functools
 import gc
 import importlib.util
@@ -8,7 +7,7 @@ import json
 import operator
 import sys
 import weakref
-from dataclasses import replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import jax
@@ -26,7 +25,7 @@ from dew.decision import Choice, ConfidenceExit, Decide, Example
 from dew.decision.head import LabelReadout
 from dew.decision.layout import AnswerCue, Instructions, OptionLines, SegmentLayout, State, Text, Values
 from dew.decision.objective import DecisionObjective
-from dew.decision.task import Budget, one_a_window, whole_blocks_of
+from dew.decision.task import Budget, WireScoring, one_a_window, whole_blocks_of
 from dew.inference import Engine, ScoringServer
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -179,17 +178,27 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     stated = replace(task, budget=replace(task.budget, options=4))
     with stand_in_gpus(jax.devices(), 1, share=1), pytest.raises(MemoryError):
         ScoringServer.from_task(*stated.scoring(), ahead=True)
-    lazy = ScoringServer.from_task(*stated.scoring())
-    initial = lazy.submit(bodies[0])
-    with stand_in_gpus(jax.devices(), small * 2, share=1):
-        # Stepped as an engine steps it: its first pass starts the rest compiling behind, which a wait on
-        # them reports as `run` would.
+
+    @dataclass(frozen=True)
+    class Full(WireScoring):
+        """The task's serving on a device with room for a pass and none for what compiles behind it."""
+
+        def compile(self, variables):
+            raise MemoryError("no room for the programs behind the first pass")
+
+    scored, variables = stated.scoring()
+    short = Full(**{each.name: getattr(scored, each.name) for each in fields(scored) if each.init})
+    for wait_for in (ScoringServer.warmed, ScoringServer.run):
+        lazy = ScoringServer.from_task(short, variables)
+        initial = lazy.submit(bodies[0])
+        if wait_for is ScoringServer.warmed:
+            # Stepped as an engine steps it: its first pass starts the rest compiling behind.
+            lazy.step()
+        with pytest.raises(MemoryError):
+            wait_for(lazy)
+        final = lazy.submit(bodies[0])
         lazy.step()
-        with contextlib.suppress(MemoryError):
-            lazy.warmed()
-    final = lazy.submit(bodies[0])
-    lazy.step()
-    assert initial.result() == final.result() == futures[0].result()
+        assert initial.result() == final.result() == futures[0].result()
 
 
 @attending("xla")
