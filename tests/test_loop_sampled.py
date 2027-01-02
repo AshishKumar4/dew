@@ -243,10 +243,10 @@ def test_a_cooldown_its_resume_runs_first_draws_as_its_run_drew(tmp_path, monkey
     import itertools
     import signal
 
-    import dew.training.trainer as fitting
     from dew.data.dataset import Loader, replayed
     from dew.training import Checkpoints, Cooldowns, Trainer
-    from dew.training.runtime import Preempted, PreemptionNotice
+    from dew.training._fit import FitRun
+    from dew.training.runtime import Preempted
 
     batch = token_batch()
     law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
@@ -262,18 +262,18 @@ def test_a_cooldown_its_resume_runs_first_draws_as_its_run_drew(tmp_path, monkey
         return trainer.fit(data, steps=4, log_every=100, checkpoint_every=1, eval_every=100,
                            cooldowns=Cooldowns(at=(2,), length=2))
 
-    checks = itertools.count(1)
+    checks, between_steps = itertools.count(1), FitRun.boundary
 
-    class Noticed(PreemptionNotice):
-        def reached(self) -> bool:
-            # Steps 1 and 2 check first; the third check is the branch's after its first step.
-            if next(checks) == 3:
-                signal.raise_signal(signal.SIGTERM)
-            return super().reached()
+    def noticed(run: FitRun) -> bool:
+        # The scheduler's notice by the points between steps, none of the start's (`stopping_point`): steps 1
+        # and 2 pass theirs first; the third is the branch's after its first step.
+        if next(checks) == 3:
+            signal.raise_signal(signal.SIGTERM)
+        return between_steps(run)
 
     whole = fit("whole", 0)
     with monkeypatch.context() as patched, pytest.raises(Preempted):
-        patched.setattr(fitting, "PreemptionNotice", Noticed)
+        patched.setattr(FitRun, "boundary", noticed)
         fit("cut", 0)
     assert Checkpoints(str(tmp_path / "cut")).cooldown(2) is not None
     resumed = fit("cut", 7)
