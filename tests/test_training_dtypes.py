@@ -225,6 +225,12 @@ def test_float64_statistics_and_updates_preserve_requested_precision(tmp_path, p
         exercise_updates_and_resume(tmp_path, parameter_kind, loss_kind, k)
 
 
+@pytest.mark.parametrize("parameter_kind", ["bfloat16", "float64"])
+def test_scaled_native_gradients_preserve_update_and_restart(tmp_path, parameter_kind):
+    with jax.enable_x64():
+        exercise_updates_and_resume(tmp_path, parameter_kind, "composite", 2, scaled=True)
+
+
 def test_a_resume_narrowing_a_decoders_masters_is_refused_and_one_storing_them_as_trained_resumes(tmp_path):
     """A decoder trained in float32 masters under bf16-true, as a run config's record keeps them (`Stated`, a
     storage its numerics never state), its layers stacked into a run as it trains and saved layer by layer,
@@ -263,6 +269,13 @@ def test_a_resume_narrowing_a_decoders_masters_is_refused_and_one_storing_them_a
     assert int(resumed.step) == 1
     widened = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), params)
     compare(resumed.variables["params"], widened, exact=True)
+
+
+@pytest.mark.parametrize("parameter_kind", ["bfloat16", "mixed", "float64", "mixed64"])
+def test_ema_storage_dtype_and_precision_survive_real_updates_and_restart(tmp_path, parameter_kind):
+    with jax.enable_x64():
+        exercise_updates_and_resume(tmp_path, parameter_kind, "mean", 2,
+                                    ema_decay=jnp.array(.5, jnp.float32))
 
 
 def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own():

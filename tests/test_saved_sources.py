@@ -354,6 +354,45 @@ def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(saved_chat
             np.testing.assert_array_equal(reloaded(text, team)["team"].probabilities, probabilities)
 
 
+@pytest.mark.mesh(devices=8)
+@pytest.mark.shared_setup("saved_diffusion_run")
+def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_on(tmp_path,
+                                                                                  saved_diffusion_run):
+    """A named run started from a saved Dew run (`--pretrained <run>`) at the step its selection names by
+    default (a diffusion run's, its latest) records that step; when the saved run has trained on, so that
+    its selection names a later one, the same command resuming takes the step it read before it pins
+    (`RunConfig.BUILT`, `source.step`, `resumed`), and its source compares alike with the record's, so
+    it trains on past its checkpoint, sampling by the policy it recorded (row 3864); the command naming
+    the later step keeps it, and its resume is refused."""
+    from dew.config import run_record
+
+    first, source = copied(saved_diffusion_run, tmp_path)
+    read = SavedRun.pinned(str(source)).step
+    command = dataclasses.replace(first, pretrained=str(source), text=None,
+                                  model=ModelConfig(
+                                      functools.partial(Unet,
+                                                        **dict(DEFAULT_MODEL_CONFIG))),
+                                  objective=ObjectiveConfig(functools.partial(DiffusionObjective)))
+    trained(command, tmp_path, "after", trainer={"name": "after", "checkpoint_final": True})
+    trained(first, tmp_path, "first", trainer={"name": "first", "steps": 2,
+                                               "checkpoint_final": True})
+    later = SavedRun.pinned(str(source)).step
+    assert later != read
+    again = dataclasses.replace(command, trainer=dataclasses.replace(
+        first.trainer, name="after", checkpoint_dir=str(tmp_path / "runs")))
+    saved = run_record(json.loads((tmp_path / "runs" / "after" / "run.json").read_text()))
+    recorded = DiffusionRunConfig.read(saved)
+    assert recorded.source.step == read
+    assert again.resumed().pinned().source == recorded.source
+    stated = dataclasses.replace(again, source=SourceOptions(step=later))
+    assert stated.resumed().pinned().source.step == later
+    with pytest.raises(ValueError):
+        dataclasses.replace(recorded, source=SourceOptions(step=later)).check_resume(saved)
+    trained(command, tmp_path, "after", trainer={"name": "after", "steps": 2,
+                                                 "checkpoint_final": True})
+    assert "2" in {path.name for path in (tmp_path / "runs" / "after").iterdir()}
+
+
 def leaves_alike(tree, alike) -> None:
     for leaf, other in zip(jax.tree.leaves(jax.device_get(tree)), jax.tree.leaves(jax.device_get(alike)),
                            strict=True):

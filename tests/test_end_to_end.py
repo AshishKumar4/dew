@@ -12,11 +12,20 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from diffusion_stubs import label_table
 from flax import linen as nn
 from interop_support import extract_fixture
 from model_support import attending
-from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
+from reference_error import (
+    as_given,
+    assert_as_exact,
+    assert_computes_the_oracle,
+    chain_roundings,
+    declared_seeds,
+    indexed_recording,
+    recording,
+)
 from test_lpips import drawn_weights
 from test_mean_flow import CLASSES
 from tool_support import run_from
@@ -208,6 +217,58 @@ def nested(entries) -> dict:
     return tree
 
 
+@pytest.fixture(scope="module")
+def repae_step_f64(tmp_path_factory) -> SimpleNamespace:
+    """One DiffusionObjective step under `EndToEnd` against
+    `train_repae.py`'s loop body run as published on DiffusionObjective's
+    own draws (`tools/repae_reference.py`): its two passes, the VAE's
+    update through the frozen SiT in evaluation mode (the batch norm on its
+    running statistics, no label dropped) and then the SiT's on the
+    detached latent in training mode (the batch norm on the batch, the
+    running statistics moved, a label dropped), on the same posterior
+    sample, times and noise, with the tiny SD VAE and a stand-in SiT.
+
+    The loss is the published l1_lpips_kl_gan.yaml: LPIPS at 1 through
+    REPA-E's own `PerceptualLoss` (on VGG16 and heads both sides draw), and
+    the PatchGAN at 0.1 from step 0, REPA-E's `NLayerDiscriminator` at an
+    eighth of its width, whose own update on the hinge loss runs in the
+    same step, starting from weights the fixture carries (a pretrained
+    discriminator, given to `init` under `discriminator`).
+
+    The step runs in float64 end to end, under `jax.enable_x64`: every
+    weight, the batch and the running statistics the reference's float64
+    run read, and the step's own draws, which are float32 at any precision
+    as the reference replays them. It runs on the CPU, as the lane's float64
+    references do: the reference replays draws made there, and a GPU's
+    float32 normal draws differ from a CPU's in their last bits (one in 21
+    on an H100, by up to 2.4e-7), which the float64 rule would see. Its loss
+    and terms are held to the reference's float64 run; the float32 step's
+    gradients and sample to the reference's float32 run by check 1
+    (`test_a_repae_step_moves_the_model_as_train_repae_does`)."""
+    with jax.enable_x64(new_val=True), jax.default_device(jax.devices("cpu")[0]):
+        return _repae_step(tmp_path_factory.mktemp("repae_f64"), jnp.float64)
+
+
+def _repae_step(tmp_path: Path, dtype) -> SimpleNamespace:
+    """`repae_step_f64`'s step at `dtype` on the fixture's own draw, with the traced gradient's
+    `chain_roundings`."""
+    built = _repae_task(tmp_path, dtype)
+    drawn = {"pixels": STEPPED["pixels"], "classes": STEPPED["classes"],
+             "posterior": STEPPED["draw/posterior"], "times": STEPPED["draw/times"],
+             "noise": STEPPED["draw/noise"], "dropped": STEPPED["dropped"]}
+    value, aux, gradients, tuned = _repae_run(built, drawn)
+    batch, tape = _repae_batch(built, drawn)
+    step = _repae_step_of(tape)
+
+    def loss(tree):
+        return built.task.scalar_loss({**built.variables, "params": tree}, batch, step)[0]
+
+    roundings = chain_roundings(jax.make_jaxpr(jax.grad(loss))(built.params))
+    return SimpleNamespace(task=built.task, variables=built.variables, params=built.params, batch=batch,
+                           step=step, value=value, aux=aux, gradients=gradients, roundings=roundings,
+                           tuned=tuned)
+
+
 def _repae_task(tmp_path: Path, dtype) -> SimpleNamespace:
     """The step's task under `EndToEnd` at `dtype`, its variables and its parameters, the reference's weights
     as the fixture carries them (`weights/`), and the running statistics REPA-E's `init_bn` starts from."""
@@ -339,6 +400,25 @@ def test_a_repae_step_moves_the_model_as_train_repae_does(tmp_path):
                                                 inputs_of=repae_reference().draw, truth_fn=truth)
     assert_as_exact(as_given(lambda index, inputs: repae_judged(built, inputs)), reference, drawn,
                     "one REPA-E step", seeds=seeds, truth_fn=truth)
+
+
+def test_a_repae_step_s_loss_and_terms_are_train_repae_s(repae_step_f64):
+    """The loss is half the SiT's plus the VAE's and the discriminator's, as
+    the reference's float64 run sums them: the reference computes the three
+    apart and never their sum in float32, so no float32 reference measures
+    the sum. Each term is one number, too few for the float32 rule's RMS to
+    settle: the hinges are means of logits of both signs, and the
+    discriminator's ratio, under 2 here, was 3.47 on CI's eastus runner. So
+    the sum and each term are held in float64, Dew's float64 run within the
+    float64 rounding of the step's computation of the reference's."""
+    assert_computes_the_oracle(
+        np.asarray(repae_step_f64.value),
+        0.5 * STEPPED["loss/sit_f64"] + STEPPED["loss/vae_f64"] + STEPPED["loss/discriminator_f64"], "loss",
+        roundings=repae_step_f64.roundings)
+    for term in ("alignment", "autoencoder_alignment", "reconstruction", "kl", "perceptual", "generator",
+                 "discriminator"):
+        assert_computes_the_oracle(np.asarray(repae_step_f64.aux.metrics[term]), STEPPED[f"loss/{term}_f64"],
+                                   term, roundings=repae_step_f64.roundings)
 
 
 @attending("xla")

@@ -19,20 +19,23 @@ import pytest
 import torch
 from flax import linen as nn
 from model_support import attending
+from peft import LoraConfig, inject_adapter_in_model
 from reference_error import (
+    GateFailure,
     as_given,
     assert_as_exact,
     assert_as_exact_over_orders,
     assert_fp32_reduction_bound,
+    with_gradients,
 )
-from safetensors.numpy import load_file
+from safetensors.numpy import load_file, save_file
 from tool_support import run_from
 
 from dew import lora
-from dew.batch import FROZEN, leaves_by_path, merge
+from dew.batch import FROZEN, leaves_by_path, merge, thaw
 from dew.interop.pretrained import Pretrained
 from dew.interop.safetensors_io import read_file
-from dew.lora import LoRA
+from dew.lora import Adapter, LoRA, Target
 from dew.nn.backbones.layer_names import Deferred
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -288,6 +291,109 @@ def test_a_dropout_adapter_trains_as_peft_trains_it_on_the_masks_peft_ran_on():
     assert_trains_as_peft("dropout")
 
 
+class Host(nn.Module):
+    """One DenseGeneral that contracts the input's last two axes, listed out
+    of order, into a (5, 6) output."""
+
+    @nn.compact
+    def __call__(self, x):
+        return nn.DenseGeneral((5, 6), axis=(-1, -2), name="proj")(x)
+
+
+class Flattened(torch.nn.Module):
+    """`Host`'s target as PEFT adapts it: one Linear of its flattened (48, 30) kernel, `proj`."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(48, 30)
+
+    def forward(self, x):
+        return self.proj(x)
+
+
+MULTI_AXIS_SEEDS = 16
+"""Check 1's declared seeds for the multi-axis branch, sized by `seeds_for` (2026-10-21, on armada)."""
+
+
+@attending("reference")
+def test_a_multi_axis_target_steps_as_its_flattened_matrix_does():
+    """The branch of a target contracting (8, 6) input axes into (5, 6)
+    output ones is the matrix LoRA of the flattened kernel: with x as
+    [batch, 48] in the kernel's sorted axis order, A as [48, r] and B as
+    [r, 30], the output is x K + bias + s x A B, and a fixed cotangent G
+    gives A's gradient s x^T G B^T and B's s (x A)^T G. The float64 truth
+    computes that flattened form; PEFT's LoRA of that Linear in torch, float32,
+    is the reference Dew's forward and gradients are on par with (check 1),
+    over drawn inputs, weights, factors and cotangents. The branch at twice
+    its scale fails the site."""
+    model = Host()
+    target = Target(rank=4, alpha=3.0)
+    # One compiled initializer: run op by op, it compiled each primitive apart.
+    init = jax.jit(model.init)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        x = rng.normal(size=(16, 6, 8)).astype(np.float32)
+        drawn = nn.unbox(init(jax.random.key(seed), jnp.asarray(x)))
+        params = jax.tree.map(np.asarray, drawn)["params"]["proj"]
+        return (x, params["kernel"], params["bias"], rng.normal(size=(6, 8, 4)).astype(np.float32),
+                rng.normal(size=(4, 5, 6)).astype(np.float32), rng.normal(size=(16, 5, 6)).astype(np.float32))
+
+    _, kernel, bias, a, b, _ = draw(3)
+    tree = {"params": {"proj": {"kernel": kernel, "bias": bias, "lora_A": a, "lora_B": b}}}
+    adapter = Adapter.bound(model, tree, {("params", "proj"): target}, rslora=False, dropout=0.0, layouts={})
+    assert tree["params"]["proj"]["kernel"].shape == (6, 8, 5, 6)
+    scale = adapter.scale(target)
+
+    def adapted(adapter: Adapter):
+        @jax.jit
+        def dew(x, kernel, bias, a, b, cotangent):
+            def output(factors):
+                node = {"kernel": kernel, "bias": bias, **factors}
+                return adapter.model.apply({"params": {"proj": node}}, x)
+
+            forward, gradient = with_gradients(output)({"lora_A": a, "lora_B": b}, cotangent)
+            return {"the output": forward, "lora_A's gradient": gradient["lora_A"],
+                    "lora_B's gradient": gradient["lora_B"]}
+        return dew
+
+    @as_given
+    def peft(x, kernel, bias, a, b, cotangent):
+        dtype = torch.float64 if x.dtype == np.float64 else torch.float32
+        config = LoraConfig(r=target.rank, lora_alpha=target.alpha, target_modules=["proj"])
+        layer = inject_adapter_in_model(config, Flattened()).to(dtype).get_submodule("proj")
+        weights = dict(layer.named_parameters())
+        with torch.no_grad():
+            weights["base_layer.weight"].copy_(torch.tensor(kernel.reshape(48, 30).T))
+            weights["base_layer.bias"].copy_(torch.tensor(bias.reshape(30)))
+            weights["lora_A.default.weight"].copy_(torch.tensor(a.reshape(48, 4).T))
+            weights["lora_B.default.weight"].copy_(torch.tensor(b.reshape(4, 30).T))
+        out = layer(torch.tensor(x.reshape(16, 48)))
+        out.backward(torch.tensor(cotangent.reshape(16, 30)))
+        return {"the output": out.detach().numpy().reshape(16, 5, 6),
+                "lora_A's gradient": weights["lora_A.default.weight"].grad.numpy().T.reshape(6, 8, 4),
+                "lora_B's gradient": weights["lora_B.default.weight"].grad.numpy().T.reshape(4, 5, 6)}
+
+    @as_given
+    def flattened(x, kernel, bias, a, b, cotangent):
+        dtype = x.dtype.type
+        rows, seed = x.reshape(16, 48), cotangent.reshape(16, 30)
+        down, up = a.reshape(48, 4), b.reshape(4, 30)
+        s = dtype(scale)
+        out = rows @ kernel.reshape(48, 30) + bias.reshape(30) + s * ((rows @ down) @ up)
+        return {"the output": out.reshape(16, 5, 6),
+                "lora_A's gradient": (s * (rows.T @ (seed @ up.T))).reshape(6, 8, 4),
+                "lora_B's gradient": (s * ((rows @ down).T @ seed)).reshape(4, 5, 6)}
+
+    assert_as_exact(adapted(adapter), peft, draw, "multi-axis LoRA", seeds=MULTI_AXIS_SEEDS,
+                    truth_fn=flattened)
+    doubled = Target(rank=4, alpha=6.0)
+    faulted = Adapter.bound(model, tree, {("params", "proj"): doubled}, rslora=False, dropout=0.0, layouts={})
+    with pytest.raises(GateFailure):
+        assert_as_exact(adapted(faulted), peft, draw, "multi-axis LoRA at twice its scale",
+                        seeds=MULTI_AXIS_SEEDS, truth_fn=flattened)
+
+
 MIXTRAL = ROOT / "tests" / "fixtures" / "hf" / "mixtral-tiny"
 
 
@@ -526,6 +632,81 @@ def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_ban
     assert_as_exact(as_given(dew), as_given(reference), draw,
                     "trained experts' logits and gradients over an exchange", seeds=16,
                     truth_fn=as_given(truth))
+
+
+def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):
+    """An adapter over a Mixtral source's experts, which its checkpoint writes an expert apart
+    (`block_sparse_moe.experts.3.w1.weight`, `WeightLayout.expert_index`) and Dew holds as one bank: its
+    factors one pair a bank (`[experts, in, r]` and `[experts, r, out]`), saved under each expert's own
+    names as PEFT adapts each expert's linear layer (`...experts.3.w1.lora_A.weight`, `[r, in]`), beside
+    the head it trains whole (`modules_to_save`); merged, each expert's matrix is its own plus its own update
+    (`W_e + s A_e B_e`, within two float32 reductions of its float64 sum); loaded, it computes what it
+    computed; and a file that adapts some of a bank's experts loads as an adapter of those, which saves the
+    file's tensors again, and whose factors count the work of those experts' tokens alone."""
+    decoder = Pretrained.load(MIXTRAL, dtype="float32")
+    tokens = np.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
+    spec = LoRA(rank=2, modules=("w1", "w2", "w3"), alpha=4.0, trained=("lm_head",))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    assert all(path[-2] == "experts" for path in adapter.targets), adapter.targets
+    assert set(adapter.trained) == {"lm_head.weight"}, adapter.trained
+    # Each B drawn off zero, so every expert's update moves its products.
+    params = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: (np.random.default_rng(len(path)).normal(0.0, 0.2, leaf.shape).astype(leaf.dtype)
+                            if path[-1].key == "lora_B" else leaf), adapter.variables["params"])
+    variables = {**adapter.variables, "params": params}
+    adapted = adapter.model.apply(variables, tokens)
+
+    merged = adapter.merge(variables)
+    whole = thaw(variables)
+    for path, target in adapter.targets.items():
+        node = whole
+        for name in path:
+            node = node[name]
+        kernel, a, b = (np.asarray(node[key], np.float64) for key in ("kernel", "lora_A", "lora_B"))
+        found = np.asarray(merged["params"][path[1]][path[2]][path[3]][path[4]]["kernel"])
+        scale = adapter.scale(target)
+        # Each expert's sum of its rank's products, its kernel and its scale's product rounded beside them.
+        assert_fp32_reduction_bound(found, kernel + scale * np.einsum("eir,ero->eio", a, b),
+                                    np.abs(kernel) + abs(scale) * np.einsum("eir,ero->eio", abs(a), abs(b)),
+                                    terms=a.shape[-1] + 2)
+
+    adapter.save(variables, tmp_path / "whole")
+    written = load_file(tmp_path / "whole" / lora.PEFT_WEIGHTS)
+    config = json.loads((tmp_path / "whole" / lora.PEFT_CONFIG).read_text())
+    assert config["modules_to_save"] == ["lm_head"], config
+    gate = ("params", "layers_0", "mlp", "experts", "gate_proj")
+    held = {key: np.asarray(leaf) for key, leaf in
+            zip(lora.FACTORS, (params[gate[1]][gate[2]][gate[3]][gate[4]][key] for key in lora.FACTORS),
+                strict=True)}
+    prefix = lora.PEFT_PREFIX + "model.layers.0.block_sparse_moe.experts"
+    for expert in range(4):
+        for key in lora.FACTORS:
+            np.testing.assert_array_equal(written[f"{prefix}.{expert}.w1.{key}.weight"], held[key][expert].T)
+    assert lora.PEFT_PREFIX + "lm_head.weight" in written
+    loaded = LoRA.load(decoder.model, decoder.variables, tmp_path / "whole", layouts=decoder.layouts)
+    np.testing.assert_array_equal(loaded.model.apply(loaded.variables, tokens), adapted)
+
+    (tmp_path / "some").mkdir()
+    (tmp_path / "some" / lora.PEFT_CONFIG).write_text((tmp_path / "whole" / lora.PEFT_CONFIG).read_text())
+    save_file({key: value for key, value in written.items() if ".experts.3.w1." not in key},
+              str(tmp_path / "some" / lora.PEFT_WEIGHTS), {"format": "pt"})
+    some = LoRA.load(decoder.model, decoder.variables, tmp_path / "some", layouts=decoder.layouts)
+    node = thaw(some.variables)
+    for name in gate:
+        node = node[name]
+    for key in lora.FACTORS:
+        np.testing.assert_array_equal(np.asarray(node[key]), held[key][:3])
+    some.save(some.variables, tmp_path / "again")
+    again = load_file(tmp_path / "again" / lora.PEFT_WEIGHTS)
+    assert again.keys() == {key for key in written if ".experts.3.w1." not in key}
+    for key, tensor in again.items():
+        np.testing.assert_array_equal(tensor, written[key], key)
+    # One of the bank's four experts, which an even routing's tokens reach a fourth as often as any.
+    base, every, one = (adapted.model_flops(np.asarray([8, 8])) for adapted in (
+        decoder.model, *(LoRA(rank=2, modules=(module,)).apply(
+            decoder.model, decoder.variables, key=0, layouts=decoder.layouts).model
+            for module in ("w2", "experts.3.w2"))))
+    assert 0 < every - base == 4 * (one - base)
 
 
 @pytest.mark.mesh(devices=2)
