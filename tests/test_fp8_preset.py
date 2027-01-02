@@ -244,6 +244,62 @@ def test_a_packed_delta_nets_gates_read_apart_under_nvfp4_step_through_no_copy_o
                                       np.asarray(held[name]["kernel"]).view(np.uint32), err_msg=name)
 
 
+def _packed_columns(peak: float, rows_peaks: tuple[float, float] = (1.0, 1.0)):
+    """Rows `[256, 128]` (bf16, each half at its peak in `rows_peaks`), an fp32 master `[128, 256]` whose
+    largest magnitude is `peak`, and the columns a packed product keeps of it, its first 128."""
+    rng = np.random.default_rng(21891)
+    rows = rng.standard_normal((256, 128)).astype(np.float32)
+    rows[:128] *= rows_peaks[0]
+    rows[128:] *= rows_peaks[1]
+    master = (rng.uniform(-0.5, 0.5, (128, 256))).astype(np.float32)
+    master[7, 3] = peak
+    return jnp.asarray(rows, jnp.bfloat16), jnp.asarray(master), (lambda matrix: matrix[:, :128])
+
+
+DOT = (((1,), (0,)), ((), ()))
+
+
+def test_a_masters_packed_columns_under_nvfp4_multiply_as_its_whole_product():
+    """A packed product of an fp32 master's columns taken in bf16 under NVFP4 (`kept_columns`, the whole
+    tensor scale of the master's largest magnitude rounded alone) multiplies as those columns of the whole
+    master's product (`recipe_general`, which rounds the master before reading its largest): a largest of
+    1 + 2**-10, which bf16 rounds to 1, scales both alike. Compiled with XLA's excess precision allowed,
+    under which XLA:GPU folds a bare cast pair (the peak's once, row 21892) and XLA:CPU keeps it."""
+    rows, master, columns = _packed_columns(1.0 + 2.0 ** -10)
+
+    def both(rows, master):
+        matrix, whole = projections.kept_columns(master, columns, jnp.bfloat16)
+        return (projections.recipe_general(rows, matrix, DOT, jnp.float32, **whole),
+                columns(projections.recipe_general(rows, master, DOT, jnp.float32, rounded_to=jnp.bfloat16)))
+
+    with generation.run_precision(NVFP4), projection_role("mlp"):
+        packed, whole = jax.jit(both, compiler_options={"xla_allow_excess_precision": True})(rows, master)
+    np.testing.assert_array_equal(np.asarray(packed).view(np.uint32), np.asarray(whole).view(np.uint32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_masters_packed_columns_on_rows_split_over_devices_take_the_whole_rows_nvfp4_scale():
+    """A packed product of an fp32 master's columns on rows a map splits over two devices (`_master_columns`
+    given the map's `shards`, as `mapped_shards` gives it on a fully sharded mesh), its rows' halves peaking
+    64 times apart, under NVFP4's current scaling: each device's rows quantized at the whole rows' tensor
+    scale (`split_rows.split_map`), so the product is one device's bit for bit (row 21891: each device's
+    rows took their own share's scale)."""
+    from jax.sharding import AxisType, Mesh, PartitionSpec as P
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Auto,))
+    rows, master, columns = _packed_columns(1.0, rows_peaks=(1.0, 64.0))
+
+    def product(rows, master, shards):
+        return projections._master_columns(rows, master, jnp.bfloat16, columns, DOT, jnp.float32, None, None,
+                                           shards)
+
+    with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
+        # The master split as fully sharded data parallelism places it, gathered whole in the map.
+        split = jax.jit(functools.partial(product, shards=(P("fsdp"), {1: P("fsdp")})))(rows, master)
+        whole = jax.jit(functools.partial(product, shards=None))(rows, master)
+    np.testing.assert_array_equal(np.asarray(split).view(np.uint32), np.asarray(whole).view(np.uint32))
+
+
 def _recipe_regions(graph) -> list:
     """The recipe's products a traced program runs: its surrogate spans that quantize, an 8-bit code among
     their values, and not a master's rounding before a recipe reads it (`precision.rounded_operand`, a

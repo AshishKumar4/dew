@@ -558,7 +558,10 @@ class Beam(Regrouping):
     scores every live beam's continuations and keeps the best `kept` of
     them, `max(2, 1 + stops) * width`, so that `width` live beams always
     remain: `stops` the token ids the request's criteria end a beam on
-    (`dew.sampling.decoding.Finished.ending_ids`, its EOS ids). The kept
+    (`dew.sampling.decoding.Finished.ending_ids`, its EOS ids). Where a criterion
+    ends a beam on what it holds (a stop string, a caller's own), which no count
+    bounds, the live beams are the best continuations none ends, found over the
+    rest of the ranking a `kept` block at a time (`_live_beyond`). The kept
     continuations that a stopping criterion ended move into the completed
     set, with their score divided by their generated length raised to
     `length_penalty`, and the search continues with the rest.
@@ -639,15 +642,63 @@ def _beam_rows(parent, prompts: int, width: int):
     return (parent + jnp.arange(prompts)[:, None] * width).reshape(-1)
 
 
-def _beam_continue(beams: StepState, parent, token, forward, real, prompts: int, width: int):
-    """The `width` beams the step carries on with: each child's parent row, which the child's decode state
-    is gathered from as its token is fed (`regrouped_advance`), its sampling state gathered from its parent's
-    and its token committed, and the tokens."""
-    parents = gather_positions(parent, forward)
-    selected = gather_positions(token, forward).reshape(-1)
+def _beam_continue(beams: StepState, parents, tokens, real, prompts: int, width: int):
+    """The `width` beams the step carries on with, `parents` and `tokens` `[prompts, width]`: each child's
+    parent row, which the child's decode state is gathered from as its token is fed (`regrouped_advance`),
+    its sampling state gathered from its parent's and its token committed, and the tokens."""
+    selected = tokens.reshape(-1)
     rows = _beam_rows(parents, prompts, width)
     beams = jax.tree.map(lambda leaf: jnp.take(leaf, rows, axis=0), beams)
     return rows, beams.commit(selected, real), selected
+
+
+def _live_beyond(scores, raw, beams: StepState, stopping: Finished, asked, done, *, width: int, keep: int,
+                 vocab: int, prompts: int, boundaries: bool):
+    """The `width` best continuations no criterion ends, over every one of the live beams' `scores`
+    `[prompts, width * vocab]` in their order, read a `keep` block at a time while a prompt holds fewer
+    (a slot none fills keeps the best of the first block at `DEAD`), and none past a prompt whose
+    continuations left are dead or that the budget ends (`done`, `[prompts, 1]`): each's flat index, score
+    and raw log probability (`raw`, as `scores`), and where `boundaries` asks, the last live score kept and
+    the next passed over (-inf where none). For criteria without a count of the ids they end a beam on
+    (`Finished.counted`), whose ends no block of fixed size bounds."""
+    pool = scores.shape[1]
+    blocks = -(-pool // keep)
+    order = jnp.argsort(-scores, axis=-1, stable=True)
+    order = jnp.pad(order, ((0, 0), (0, blocks * keep - pool)), constant_values=pool)
+    held = jnp.pad(scores, ((0, 0), (0, 1)), constant_values=DEAD)
+
+    def block(carry):
+        at, index, count, passed, seeking = carry
+        taken = lax.dynamic_slice_in_dim(order, at * keep, keep, axis=1)
+        score = jnp.take_along_axis(held, taken, axis=1)
+        parent, token = taken // vocab, (taken % vocab).astype(jnp.int32)
+        rows = jax.tree.map(lambda leaf: jnp.take(leaf, _beam_rows(jnp.minimum(parent, width - 1), prompts,
+                                                                    width), axis=0), beams)
+        flat = token.reshape(-1)
+        ends = stopping(rows.commit(flat, asked.reshape(-1)), flat).done.reshape(prompts, keep)
+        live = ~(ends & asked) & (score > DEAD / 2) & seeking[:, None]
+        place = count[:, None] + jnp.cumsum(live, axis=1) - 1
+        index = jax.vmap(lambda row, into, put, taken: row.at[jnp.where(put, into, width)].set(
+            taken, mode="drop"))(index, place, live & (place < width), taken)
+        over = live & (place == width)
+        passed = jnp.where(jnp.any(over, axis=1), jnp.max(jnp.where(over, score, -jnp.inf), axis=1), passed)
+        count = jnp.minimum(count + jnp.sum(live, axis=1), width)
+        # Sorted, a block ending dead leaves none live after it.
+        wanted = (count < width) | (boundaries & (passed == -jnp.inf))
+        seeking = seeking & (score[:, -1] > DEAD / 2) & wanted
+        return at + 1, index, count, passed, seeking
+
+    def more(carry):
+        at, *_, seeking = carry
+        return (at < blocks) & jnp.any(seeking)
+
+    _, index, count, passed, _ = lax.while_loop(more, block, (
+        jnp.int32(0), order[:, :width], jnp.zeros((prompts,), jnp.int32),
+        jnp.full((prompts,), -jnp.inf, scores.dtype), ~done[:, 0]))
+    score = jnp.where(jnp.arange(width)[None, :] < count[:, None], jnp.take_along_axis(held, index, axis=1),
+                      DEAD)
+    bound = jnp.stack([score[:, width - 1], passed], axis=-1)[:, None, :] if boundaries else None
+    return index, score, jnp.take_along_axis(raw, index, axis=1), bound
 
 
 def _completed(done: Completed, search: Beam, top, extending, position: int, *,
@@ -710,9 +761,9 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
     top = (jnp.arange(keep) < width)[None, :]
 
     def step(carry: _BeamCarry, position):
-        best, index, chosen, vocab, ranked = _beam_candidates(carry.state, carry.beams, transform, carry.live,
-                                                              real, carry.extending, prompts, width, keep,
-                                                              search.boundaries)
+        best, index, chosen, vocab, ranked, every = _beam_candidates(
+            carry.state, carry.beams, transform, carry.live, real, carry.extending, prompts, width, keep,
+            search.boundaries)
         parent, token = index // vocab, (index % vocab).astype(jnp.int32)
 
         branch = _beam_rows(parent, prompts, width)
@@ -728,15 +779,24 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         traced = jnp.take(carry.scored, branch, axis=0).reshape(prompts, keep, budget)
         traced = traced.at[:, :, position].set(chosen)
 
-        alive = best + hit.astype(jnp.float32) * DEAD
-        _, forward, kept = _ranked(alive, width, search.boundaries)
-        rows, beams, selected = _beam_continue(carry.beams, parent, token, forward, real, prompts, width)
+        if stopping.counted:
+            alive = best + hit.astype(jnp.float32) * DEAD
+            _, forward, kept = _ranked(alive, width, search.boundaries)
+            parents, tokens = gather_positions(parent, forward), gather_positions(token, forward)
+            live, raws = gather_positions(alive, forward), gather_positions(chosen, forward)
+        else:
+            scores, raw = every
+            flat, live, raws, kept = _live_beyond(
+                scores, raw, carry.beams, stopping, jnp.repeat(start.active, keep).reshape(prompts, keep),
+                position + 1 >= limit, width=width, keep=keep, vocab=vocab, prompts=prompts,
+                boundaries=search.boundaries)
+            parents, tokens = flat // vocab, (flat % vocab).astype(jnp.int32)
+        rows, beams, selected = _beam_continue(carry.beams, parents, tokens, real, prompts, width)
 
         searching = carry.extending & (position < limit)
         done, completed = _completed(carry.done, search, top, searching, position,
                                      best=best, hit=hit, ended=ended, tokens=grown, raw=traced)
 
-        live = gather_positions(alive, forward)
         # `never` estimates the best score still reachable from the whole
         # budget where the penalty rewards length; otherwise from here.
         reach = limit.astype(jnp.float32) if never and penalty > 0 else (position + 1.0)
@@ -754,8 +814,8 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         banked = any(row_axis(path) for path, _ in jax.tree_util.tree_leaves_with_path(carry.state.cache))
         with donated_state() if banked else contextlib.nullcontext():
             state = regrouped_advance(ops, carry.state, rows, selected, real)
-        drawn = gather_positions(grown, forward).reshape(prompts * width, budget)
-        scored = gather_positions(traced, forward).reshape(prompts * width, budget)
+        drawn = jnp.take(carry.drawn, rows, axis=0).at[:, position].set(selected)
+        scored = jnp.take(carry.scored, rows, axis=0).at[:, position].set(raws.reshape(-1))
         # The three are None together, where the search asks for no boundaries.
         boundary = None
         if ranked is not None and kept is not None and completed is not None:
@@ -791,10 +851,10 @@ def _beam_candidates(state: DecoderState, beams: StepState, transform, live, rea
                    "the transform chain left a live beam without a distribution to search")
     vocab = scores.shape[-1]
     # The candidates' first `width`, which the completed set admits its arrivals from, a cutoff too.
-    best, index, boundary = _ranked((scores.reshape(prompts, width, vocab) + live[:, :, None]).reshape(
-        prompts, width * vocab), keep, boundaries, width)
-    return (best, index, jnp.take_along_axis(raw.reshape(prompts, width * vocab), index, axis=1), vocab,
-            boundary)
+    every = (scores.reshape(prompts, width, vocab) + live[:, :, None]).reshape(prompts, width * vocab)
+    best, index, boundary = _ranked(every, keep, boundaries, width)
+    raw = raw.reshape(prompts, width * vocab)
+    return best, index, jnp.take_along_axis(raw, index, axis=1), vocab, boundary, (every, raw)
 
 
 def _beam_start(state: DecoderState, start: StepState, ops: DecodeOps, prompts: int,

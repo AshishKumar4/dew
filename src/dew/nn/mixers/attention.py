@@ -15,6 +15,7 @@ from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
+from dew._records import SAVED_DEFAULT
 from dew._rime.composites import attention as rime_attention
 from dew.layout import Coordinates
 from dew.mesh import logical_spec
@@ -2319,12 +2320,13 @@ class AttentionMixer(MixerBase):
     bidirectional_images: bool = False
     bidirectional_blocks: bool = False
     mrope_section: tuple[int, int, int] | None = None
-    nope: bool | None = None
+    nope: bool | None = dataclasses.field(default=None, metadata={SAVED_DEFAULT: False})
     """Whether the layer rotates none of its queries and keys (a NoPE layer's, Llama 4's every fourth);
-    None follows the model's position embedding (`positions`)."""
-    alibi: bool | None = None
+    None follows the model's position embedding (`positions`). A saved record leaving it out was written
+    when the default rotated them (`SAVED_DEFAULT`)."""
+    alibi: bool | None = dataclasses.field(default=None, metadata={SAVED_DEFAULT: False})
     """Whether the layer adds ALiBi's bias to its logits; None follows the model's position embedding
-    (`positions`)."""
+    (`positions`). A saved record leaving it out was written when the default added none."""
     exclusive_self_attention: bool = False
     gate_projection: Literal['query', 'own', 'head'] = 'query'
     qk_norm_weight: bool = True
@@ -2363,6 +2365,13 @@ class AttentionMixer(MixerBase):
         does neither), so a kind naming neither places its tokens as the model does."""
         return (placed != 'rotary' if self.nope is None else self.nope,
                 placed == 'alibi' if self.alibi is None else self.alibi)
+
+    def placed(self, placement: str) -> AttentionMixer:
+        """This kind with its positions stated as it places them under the model's `placement`
+        (`positions`): two kinds that place their tokens alike compare equal however each states it (an
+        export's read-back, `refuse_rebuilt`)."""
+        nope, alibi = self.positions(placement)
+        return dataclasses.replace(self, nope=nope, alibi=alibi)
 
     def fields_of(self, ctx: MixerContext, *, without: frozenset[str] = frozenset()) -> Mapping[str, object]:
         """This kind's fields as `CausalSelfAttention`'s, by name, but those `without`, its positions
@@ -2424,3 +2433,39 @@ class QSAAttentionMixer(AttentionMixer):
         own = frozenset(field.name for field in dataclasses.fields(QSA))
         qsa = QSA(**{name: getattr(self, name) for name in own})
         return functools.partial(QSASelfAttention, ctx=ctx, qsa=qsa, **self.fields_of(ctx, without=own))
+
+
+def placed(mixer: MixerBase | None, placement: str) -> MixerBase | None:
+    """`mixer` stating the placement it computes under a decoder's `placement` where it is an attention kind
+    (`AttentionMixer.placed`), any other as it is: two kinds that place their tokens alike, one stating it
+    and one following the decoder's, compare alike (an export's read-back, a resume's check)."""
+    return mixer.placed(placement) if isinstance(mixer, AttentionMixer) else mixer
+
+
+def placed_fields(member: type, fields: Mapping[str, object]) -> Mapping[str, object]:
+    """`fields`, a record of the fields of a model `member` by name, with each attention kind a decoder's
+    states (its `mixer`, each of its `kinds`') stating the placement it computes (`placed`) under the
+    decoder's `position_embedding`, each read as the reading it runs under reads it (a saved record's at
+    the placement it was saved under, `dew._records.SAVED_DEFAULT`); as they are where `member` places no
+    tokens of its own (no `position_embedding`: no decoder). A resume compares a checkpoint's model and its
+    own by these (`dew.training.startup`)."""
+    from dew._members import declared_type, record_class
+    from dew.registry import read_arguments, to_record
+
+    held = record_class(member)
+    stated = {} if held is None else {field.name: field.default for field in dataclasses.fields(held)}
+    if held is None or "position_embedding" not in stated:
+        return fields
+    placement = str(fields.get("position_embedding", stated["position_embedding"]))
+    # Read as the decoder reads them (`read_arguments`), an alias's record among them.
+    read = read_arguments(held, {name: fields[name] for name in ("mixer", "kinds")
+                                 if fields.get(name) is not None})
+    mixer, kinds = read.get("mixer"), read.get("kinds")
+    placing: dict[str, object] = {}
+    if isinstance(mixer, MixerBase):
+        placing["mixer"] = placed(mixer, placement)
+    if isinstance(kinds, Mapping):
+        placing["kinds"] = {name: dataclasses.replace(kind, mixer=placed(kind.mixer, placement))
+                            for name, kind in kinds.items()}
+    return {**fields, **{name: to_record(value, declared_type(held, name))
+                         for name, value in placing.items()}}

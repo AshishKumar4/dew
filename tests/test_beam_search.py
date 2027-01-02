@@ -217,23 +217,60 @@ def test_a_split_pools_rows_regroup_on_the_device_that_holds_their_pages(model):
     assert not moved, moved
 
 
-def test_a_beam_search_keeps_its_width_of_continuations_past_its_requests_eos_ids(model):
-    """A beam search keeps `max(2, 1 + stops) * width` continuations a step, `stops` the token ids its
-    request's criteria end a beam on (`decoding.Finished.ending_ids`): under three EOS ids that outrank a
-    step's two ordinary continuations, a width of two carries both on, its second beam the second token's,
-    where a search counting one stop kept four, three of them EOS, and carried the first alone (the Pass-1
-    audit's beam expansion). Each later step draws one token surely, so the longer beams outscore an end:
-    the forced scores are log probabilities, as the search reads a transform's (`_beam_candidates`)."""
-    eos, first, second, later = (1, 2, 3), 4, 5, 6
+ENDS, FIRST, SECOND, LATER = (1, 2, 3), 4, 5, 6
+"""The ids three criteria end a beam on, a step's two ordinary continuations after them, and the one token
+each later step draws surely."""
 
-    def forcing(state, log_probs):
-        held = jnp.full(log_probs.shape, -1e9, log_probs.dtype)
-        opening = held.at[:, list(eos)].set(5.0).at[:, first].set(4.9).at[:, second].set(4.8)
-        forced = jnp.where((state.step == 0)[:, None], opening, held.at[:, later].set(100.0))
-        return jax.nn.log_softmax(forced, axis=-1)
 
+def _ending_first(state, log_probs):
+    """Log probabilities (as the search reads a transform's, `_beam_candidates`) ranking `ENDS` first and
+    `FIRST`, `SECOND` after them at a beam's first step, `LATER` alone after: the longer beams outscore an
+    end."""
+    held = jnp.full(log_probs.shape, -1e9, log_probs.dtype)
+    opening = held.at[:, list(ENDS)].set(5.0).at[:, FIRST].set(4.9).at[:, SECOND].set(4.8)
+    forced = jnp.where((state.step == 0)[:, None], opening, held.at[:, LATER].set(100.0))
+    return jax.nn.log_softmax(forced, axis=-1)
+
+
+def _ends_on_what_it_holds(state, tokens):
+    """A caller's own criterion ending a row on `ENDS`, which states no ids a search can count."""
+    return jnp.isin(tokens, jnp.asarray(ENDS))
+
+
+@pytest.mark.parametrize("ends", ["eos ids", "a criterion of its own"])
+def test_a_beam_search_carries_its_width_of_live_continuations_past_what_ends_a_beam(model, ends):
+    """A beam search carries on its `width` best continuations no criterion ends: under three EOS ids that
+    outrank a step's two ordinary continuations, by the ids counted (`max(2, 1 + stops) * width`,
+    `decoding.Finished.ending_ids`), or under a caller's criterion ending the same three, which states no
+    count, by the rest of its ranking read until two live ones are found (`_live_beyond`); its second beam
+    the second token's either way, where a search counting one stop, or none, kept four, three of them
+    ended, and carried the first alone (the Pass-1 audit's beam expansion, then its custom stops)."""
     decoder, params = model
+    held = ({"eos_token_ids": ENDS} if ends == "eos ids" else {"stopping": (_ends_on_what_it_holds,)})
     found = generate(decoder, params, jnp.asarray([[7, 8, 9]], jnp.int32), 4, key=jax.random.key(0),
-                     sampling=Sampling(eos_token_ids=eos, pad_token_id=0, logits=(forcing,),
-                                       strategy=Beam(width=2, early_stopping="never")), n=2)
-    assert [int(token) for token in np.asarray(found.tokens)[:, 3]] == [first, second]
+                     sampling=Sampling(pad_token_id=0, logits=(_ending_first,),
+                                       strategy=Beam(width=2, early_stopping="never"), **held), n=2)
+    assert [int(token) for token in np.asarray(found.tokens)[:, 3]] == [FIRST, SECOND]
+
+
+def test_a_saved_runs_beam_search_stating_its_retired_stop_count_loads():
+    """A saved run's task settings whose beam search states the stop count it lost since (`stop_ids`, which
+    its request's EOS ids state now) read as a saved record is (`saved_settings`), as the run's config is,
+    where a task's load refused the field."""
+    from dew.inference.tasks import TextSettings, saved_settings
+    from dew.registry import to_record
+
+    settings = TextSettings(seq_len=8, max_new_tokens=4, tokenizer=None, processor=None,
+                            sampling=Sampling(eos_token_ids=(1, 2), pad_token_id=0, strategy=Beam(width=2)))
+    record = to_record(settings, TextSettings)
+
+    def with_stop_count(value):
+        if isinstance(value, dict):
+            if str(value.get("class", "")).endswith("Beam"):
+                return {**value, "fields": {**value["fields"], "stop_ids": 2}}
+            return {key: with_stop_count(held) for key, held in value.items()}
+        return value
+
+    saved = with_stop_count(record)
+    assert saved != record
+    assert to_record(saved_settings(saved, TextSettings), TextSettings) == record

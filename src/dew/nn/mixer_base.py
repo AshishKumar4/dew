@@ -84,14 +84,6 @@ class MixerContext:
     """The value heads' width; None is `head_dim`. A narrower value is cached
     at its own width and widened only inside the kernel."""
     causal: bool = True
-    position_embedding: Literal['rotary', 'learned', 'alibi'] = 'rotary'
-    """How the model places its tokens (`CausalTransformer.position_embedding`): rotating each layer's
-    queries and keys, a learned table added to its embeddings, or ALiBi's bias on each layer's logits. A
-    kind follows it where it states no placement of its own (`AttentionMixer.positions`)."""
-    num_layers: int | None = None
-    """The layers of the model's stack (`CausalTransformer.num_layers`), which a kind whose arithmetic
-    follows a layer's place in it reads as its extent (`LightningAttentionMixer.num_hidden_layers`); None
-    outside a stack."""
     rope_theta: float = 10000.0
     """The kind-resolved rotary base; a kind's rope scaling transforms it."""
     rope_scaling: Scaling | None = None
@@ -197,6 +189,16 @@ class MixerContext:
     pass_kv_window: int | None = None
     """How far back a later pass's query reads its own pass's keys beside the first pass's prefix: those at
     places `[i - pass_kv_window, i]`, its own among them at 0; None where `pass_kv` is."""
+
+    # Appended after the fields a caller may give by position, which keep their places.
+    position_embedding: Literal['rotary', 'learned', 'alibi'] = 'rotary'
+    """How the model places its tokens (`CausalTransformer.position_embedding`): rotating each layer's
+    queries and keys, a learned table added to its embeddings, or ALiBi's bias on each layer's logits. A
+    kind follows it where it states no placement of its own (`AttentionMixer.positions`)."""
+    num_layers: int | None = None
+    """The layers of the model's stack (`CausalTransformer.num_layers`), which a kind whose arithmetic
+    follows a layer's place in it reads as its extent (`LightningAttentionMixer.num_hidden_layers`); None
+    outside a stack."""
 
     def policies(self) -> dict[str, bool]:
         """Whether this layer asks each of the attention policies that change

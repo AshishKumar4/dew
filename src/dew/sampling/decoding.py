@@ -1453,6 +1453,13 @@ class Finished:
         return sum(int(jnp.size(stop.eos)) for stop in self.stopping.ending
                    if isinstance(stop, EndOfSequence))
 
+    @property
+    def counted(self) -> bool:
+        """Whether every criterion that ends a row ends it on a token id of its own (`ending_ids` counts
+        them all): a stop string or a caller's own ends one on what it holds, so no count bounds how many of
+        a step's best continuations it ends (`dew.sampling.strategies.Beam`)."""
+        return all(isinstance(stop, EndOfSequence) for stop in self.stopping.ending)
+
 
 def finish(stopping: Finishing) -> Finished:
     """The criteria as one callable: which rows any of them finished, and which one that ends a row

@@ -434,6 +434,7 @@ class KPoolSparseAttentionMixer(MixerBase):
             scale_offset=ctx.scale_offset,
             scale_after_cast=ctx.scale_after_cast,
             attention_bias=ctx.attention_bias,
+            output_bias=ctx.output_bias,
             output_gate=ctx.output_gate,
             dtype=ctx.dtype,
             precision=ctx.precision,

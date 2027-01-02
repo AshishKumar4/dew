@@ -1238,11 +1238,14 @@ def settings_fields(settings: type) -> frozenset[str]:
 
 def saved_settings[SettingsT](record: Mapping[str, object], settings: type[SettingsT]) -> SettingsT:
     """The task `settings` a saved run's record holds, rebuilt through the record machinery
-    (`dew.registry.from_record`), each one it leaves out at its default."""
+    (`dew.registry.from_record`), each one it leaves out at its default, read as a saved record is
+    (`dew._records.reading_saved`): a field its class lost since read without, as a saved run's config is."""
+    from dew import _records
     from dew.registry import from_record
 
-    return from_record(settings, {name: record[name] for name in settings_fields(settings) if name in record},
-                       dtypes=False)
+    held = {name: record[name] for name in settings_fields(settings) if name in record}
+    with _records.reading_saved():
+        return from_record(settings, held, dtypes=False)
 
 
 @dataclass(frozen=True, kw_only=True)
