@@ -267,6 +267,17 @@ def checked(x: typing.Optional[int]) -> int:
 
 def reads():
     return TABLE["b"]
+
+
+LIMIT = 3
+
+
+def defaulted(x=LIMIT):
+    return x
+
+
+def generic[T](x: T) -> T:
+    return x
 """
 WRITTEN = """from collections.abc import Mapping
 
@@ -290,11 +301,13 @@ def test_an_annotation_or_a_table_no_other_run_reads_reruns_only_the_runs_that_r
     constants by `dict.fromkeys` are their names' bindings alone where making them runs nothing: an annotation
     subscripting a builtin's or a `collections.abc` generic, or joining types by `|`, changed, reruns the runs
     that read the function and no other importer's, and a key or a value of the table the runs that read the
-    table; a `vars(x)` read where it is made reads no name of the module's. What may raise as the module is
-    imported (a `typing` generic, which checks its operands, a name not yet bound, a division by zero) or
-    run other code (a union comparing aliases of values as it drops repeats), and a module that may write a
-    `vars` it makes, whose names it may bind by text, keep every importer's run theirs (2027-01-02: a
-    signature edit of `dew._code`'s reran 914 of 989 rows)."""
+    table, as a default or an annotation reading a name bound above it or a generic function's type parameter;
+    a `vars(x)` read where it is made reads no name of the module's. What may raise as the module is
+    imported (a `typing` generic, which checks its operands, a name not yet bound, as an annotation's or a
+    default's bound only below it, a division by zero) or run other code (a union comparing aliases of
+    values as it drops repeats), and a module that may write a `vars` it makes, whose names it may bind by
+    text, keep every importer's run theirs (2027-01-02: a signature edit of `dew._code`'s reran 914 of 989
+    rows)."""
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_keyed.py": ON_SRC + "import m\ndef test_keyed():\n    assert m.keyed(1) == 1\n",
         "test_other.py": ON_SRC + "import m\ndef test_other():\n    assert m.other([2]) == {'x': 2}\n",
@@ -310,6 +323,10 @@ def test_an_annotation_or_a_table_no_other_run_reads_reruns_only_the_runs_that_r
              ("m.py", "x: list[int]", "x: list[Missing]", [False, False, False, True]),
              ("m.py", "-> int | None", "-> list[TABLE] | list[TABLE]", [False, False, False, True]),
              ("m.py", '("b", "c"), 2)', '("b", "c"), 1 // 0)', [False, False, False, True]),
+             ("m.py", "LIMIT = 3", "LIMIT = 4", [True, True, True, True]),
+             ("m.py", "(x: T) -> T:", "(x: T) -> list[T]:", [True, True, True, True]),
+             ("m.py", "LIMIT = 3\n\n\ndef defaulted(x=LIMIT):\n    return x\n",
+              "def defaulted(x=LIMIT):\n    return x\n\n\nLIMIT = 3\n", [False, False, False, True]),
              ("w.py", "Mapping[str, object]", "Mapping[str, int]", [True, True, True, False])]
     # Each edit, and which files' rows are reused after it: test_keyed, test_other, test_reads, test_written.
     for name, old, changed, kept in edits:

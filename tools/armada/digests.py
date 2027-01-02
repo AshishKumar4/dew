@@ -637,8 +637,10 @@ class _Purity:
         return False
 
     def pure(self, node: ast.AST | None) -> bool:
-        """Whether evaluating `node` as the module is imported makes a value and does nothing else."""
-        if node is None or isinstance(node, (ast.Constant, ast.Name, ast.expr_context)):
+        """Whether evaluating `node` as the module is imported makes a value and does nothing else. A name is
+        one bound as its statement runs (`settled`): a default or an annotation reading one bound only below,
+        or nowhere, raises `NameError` as the module is imported (row 21963)."""
+        if node is None or isinstance(node, (ast.Constant, ast.expr_context)):
             return True
         if self.settled(node):
             return True
@@ -773,12 +775,22 @@ class _TopLevel:
     def shape(self, name: str) -> list:
         return [each for each in self.held if each[0].partition(".")[0] == name]
 
-    def evaluated(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> list:
-        """What a function's `def` evaluates as it runs: its defaults, and its annotations where they are."""
-        arguments = node.args
+    def evaluated(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        """Whether what a function's `def` evaluates as it runs is pure (`_Purity.pure`): its defaults, where
+        the `def` is; and its annotations, where they are evaluated, in its type parameters' scope, whose
+        names (`def f[T](x: T)`) are bound there (their bounds are evaluated only when asked)."""
+        arguments, purity = node.args, self.purity
         named = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
-        return [*arguments.defaults, *arguments.kw_defaults, *([] if self.future else [
-            node.returns, *(each.annotation for each in named if each is not None)])]
+        annotations = [] if self.future else [node.returns, *(each.annotation for each in named if each)]
+        if not all(map(purity.pure, [*arguments.defaults, *arguments.kw_defaults])):
+            return False
+        standing = purity.standing
+        purity.standing = standing | {parameter.name for parameter in node.type_params
+                                      if isinstance(parameter, ast.TypeVar | ast.ParamSpec | ast.TypeVarTuple)}
+        try:
+            return all(map(purity.pure, annotations))
+        finally:
+            purity.standing = standing
 
     def imported(self, node: ast.Import | ast.ImportFrom, index: int) -> bool:
         """An import's modules loaded, in order, each first time (`top`), and its names taken (`imports`)."""
@@ -801,7 +813,7 @@ class _TopLevel:
         if _bound(node) & purity.rebound:
             return False
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return all(map(purity.decorator, node.decorator_list)) and all(map(purity.pure, self.evaluated(node)))
+            return all(map(purity.decorator, node.decorator_list)) and self.evaluated(node)
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.TypeAlias)):
             targets = node.targets if isinstance(node, ast.Assign) else [
                 node.name if isinstance(node, ast.TypeAlias) else node.target]
