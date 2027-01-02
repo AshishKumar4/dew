@@ -466,8 +466,9 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes, preset):
     (`recipe_joined` of its gate and up, so the rows' gradient is one product of both cotangents, the
     activation, `recipe_projection` of its down); a group empty, one ragged, and rows past every group zero;
     one bank's grouped call alike (row 17005: grouped by its call, not its count of banks). Its banks' masters
-    taken in bf16 (`rounded_to`), fp32 but the up bank's, chain bitwise as their rounded copies, each
-    gradient its master's dtype."""
+    taken in bf16 (`rounded_to`), fp32 but the up bank's, chain as the copies the recipe's quantization reads
+    (MXFP8's in bf16, its codes decoded in bf16, row 21883; another's rounded in place), value and rows'
+    gradient bitwise, each bank's gradient in its master's dtype, the copy's before its rounding."""
     sizes = jnp.asarray(sizes, jnp.int32)
     (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
 
@@ -487,23 +488,30 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes, preset):
     assert not np.any(np.asarray(ran[0][0][int(np.sum(sizes)):], np.float32))
 
     # fp32 masters taken in bf16 (`rounded_to`, an expert layer's), the up bank bf16 already: the chain of
-    # their rounded copies, value and gradients, no copy of a bank made.
+    # the copies the quantization reads, no copy of a bank made.
     from dew.nn.precision import rounded_operand
 
     gate, down = (each.astype(jnp.float32) * (1 + 2.0 ** -12) for each in (gate, down))
     masters = (gate, up, down)
+    copy = jnp.bfloat16 if preset is MXFP8 else None
 
     def read(rows, gate, up, down):
         return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
                                         group_sizes=sizes, rounded_to=jnp.bfloat16)
 
     def copied(rows, gate, up, down):
-        return chained(rows, *(rounded_operand(each, jnp.bfloat16) for each in (gate, up, down)))
+        return chained(rows, *(rounded_operand(each, jnp.bfloat16) if copy is None else each.astype(copy)
+                               for each in (gate, up, down)))
 
     with generation.run_precision(preset), projection_role("experts"):
-        ran = [jax.jit(with_gradients(form))(rows, *masters, cotangent) for form in (read, copied)]
-    for mine, theirs in zip(*ran, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+        (value, *gradients), (copied_value, *copied_gradients) = [
+            jax.jit(with_gradients(form))(rows, *masters, cotangent) for form in (read, copied)]
+    np.testing.assert_array_equal(np.asarray(value), np.asarray(copied_value))
+    for mine, theirs, given in zip(gradients, copied_gradients, (rows, *masters), strict=True):
+        assert mine.dtype == given.dtype, (mine.dtype, given.dtype)
+        # A bf16 copy's gradient is the master's rounded to the copy, as its product stores it.
+        seen = mine if copy is None else mine.astype(copy).astype(mine.dtype)
+        np.testing.assert_array_equal(np.asarray(seen), np.asarray(theirs))
 
 
 def _wide_concatenations(lowered) -> list:

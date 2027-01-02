@@ -435,12 +435,16 @@ def _summed(inputs: Array, kernel: Array, dimensions, precision, tensor_scale: A
     low-precision recipe's where it takes the projection (`projections.recipe_general`: its fp32 sums and its
     own gradients, its rows at `tensor_scale` under delayed scaling), else XLA's (`_widened`); with `columns`,
     of the columns it keeps of `kernel`, at the recipe's scales of the whole (`projections.kept_columns`);
-    the recipe's of the layer's `master` (its kept columns) in `kernel`'s place (`_promoted_read`)."""
-    kernel, whole = projections.kept_columns(kernel, columns)
-    read = master if master is None or columns is None else columns(master)
-    recipe = projections.recipe_general(inputs, kernel if read is None else read, dimensions, jnp.float32,
-                                        tensor_scale=tensor_scale, **whole,
-                                        rounded_to=None if read is None else kernel.dtype)
+    the recipe's of the layer's `master` in `kernel`'s place (`_promoted_read`), read at `kernel`'s dtype,
+    nothing of `kernel` read where the recipe takes it."""
+    if master is None:
+        kernel, whole = projections.kept_columns(kernel, columns)
+        read = kernel
+    else:
+        read, whole = projections.kept_columns(master, columns, kernel.dtype)
+        kernel = kernel if columns is None else columns(kernel)
+    recipe = projections.recipe_general(inputs, read, dimensions, jnp.float32, tensor_scale=tensor_scale,
+                                        **whole)
     return recipe if recipe is not None else _widened(inputs, kernel, dimensions, precision)
 
 
