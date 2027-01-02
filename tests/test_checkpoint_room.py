@@ -359,3 +359,16 @@ def test_a_save_whose_wait_fails_past_its_commit_has_landed_and_publishes_its_sc
         checkpoints.scored(1, {"val/loss": 1.0}, control={"late": 1})
         outcome = (lost, checkpoints.lost(1), checkpoints.skipped, checkpoints.control(1).get("late"))
     assert outcome == (False, False, [], 1), outcome
+
+
+@pytest.mark.distributed
+def test_a_pools_save_one_process_reads_apart_ends_alike_on_every_process(tmp_path):
+    """Two processes saving a run's steps, process 1 reading what the store holds apart from process 0:
+    step 1 saved under one generation, then again under it through a fresh handle whose listing on process 1
+    misses the step, as a bucket's listing may lag its writes, then under another, then step 2: the second
+    save of step 1 is the one that stands on both, which each reads off the step itself, the third is skipped
+    on both, its place taken, and step 2 lands on both (row 21851: process 1 went on to the save's write as
+    process 0 asked whether the store held its generation, or was refused by its own list)."""
+    reports = run_pool("unlisted_generation", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    outcomes = [(report["taken"], report["committed"]) for report in reports]
+    assert outcomes == [([True, False, True], [1, 2])] * 2, reports
