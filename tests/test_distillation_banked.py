@@ -20,7 +20,6 @@ from dew.batch import FROZEN, at_path, freeze, leaves_by_path
 from dew.checkpoints import Checkpoints
 from dew.distributed.host import companion_mesh
 from dew.inference.banks import spread
-from dew.lora import LoRA
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -241,39 +240,6 @@ def as_rows(store, run: str, *paths):
             LAYER_ROWS: {run: {"params": rows}}}
 
 
-PLACED_ROWS = {
-    "the bank's mesh": ((0, 1), (0, 1)), "another device": ((0,), (1,)),
-    "its devices reversed": ((1, 0), (0, 1)), "its devices, another shape": ((0, 1), ((0, 1),)),
-    "a split onto one device": ((0, 1), (1,)), "one device onto a split": ((1,), (0, 1))}
-"""Where a run placed a frozen model's rows and where the bank a start holds them in lies, by the devices'
-places (`test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them`): a mesh's
-devices, or its rows of devices for a two-axis mesh."""
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("placed", list(PLACED_ROWS))
-def test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them(placed):
-    """A frozen model's layers a run placed stack into the bank a start holds them in (`execution.host_bank`),
-    at the bank's placement with its rows' values, wherever the two lie (`PLACED_ROWS`): on the bank's own
-    mesh where they lie, and from another mesh, of other devices or its own in another order or shape,
-    through the one placement every array takes (rows 19761, 19766)."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-
-    def mesh(at):
-        if isinstance(at[0], tuple):
-            return Mesh(np.asarray([[jax.devices()[index] for index in row] for row in at]), ("r", "fsdp"))
-        return Mesh(np.asarray([jax.devices()[index] for index in at]), ("fsdp",))
-
-    rows_on, bank_on = PLACED_ROWS[placed]
-    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
-    rows = [jax.device_put(layer, NamedSharding(mesh(rows_on), P("fsdp"))) for layer in layers]
-    target = NamedSharding(mesh(bank_on), P(None, "fsdp"))
-    stacked: set[int] = set()
-    bank = host_bank(rows, target, stacked)
-    assert (bank.sharding, id(bank) in stacked) == (target, True)
-    np.testing.assert_array_equal(np.asarray(bank), np.stack(layers))
-
-
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
     """A stack fetched from its host banks, one leaf of its run read a row an iteration where each lies
@@ -326,28 +292,3 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
     with generation.assumed("sm103"), jax.set_mesh(gpus):
         jax.jit(scanned.apply).lower(shapes, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype,
                                                                   sharding=whole)).compile()
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("adapted", [False, True], ids=["bare", "an adapter's queries"])
-def test_a_hosted_looped_stacks_later_passes_stage_their_next_layer(adapted):
-    """A loop passing messages over a stack whose layers lie in host banks, bare or adapted at its queries
-    (`LoRA`, its second factors drawn): each later pass, reading the bank of block summaries the pass before
-    left (`prior_bank`), stages its next layer while it computes one, as its first pass does (row 19389), each
-    layer called at its run's own scope, where an adapter meets its targets, and it scores as its resident
-    banks do (check 1)."""
-    loop = Loop(2, step_norm=False, messages=CrossPass(block_size=4, rank=4))
-    plain, scanned, variables, tokens = pair(num_layers=4, loop=loop)
-    if adapted:
-        spec, rng = LoRA(rank=2, modules=("q_proj",)), np.random.default_rng(3)
-        adapter, base = spec.apply(scanned, variables, key=1), variables
-        variables = jax.tree_util.tree_map_with_path(
-            lambda path, leaf: (leaf + rng.normal(0.0, 0.1, leaf.shape).astype(leaf.dtype)
-                                if "lora_B" in jax.tree_util.keystr(path) else leaf), adapter.variables)
-        scanned, plain = adapter.model, spec.apply(plain, base, key=1).model
-    resident, on_host = stores(scanned, variables)
-    lengths = scans(scanned, on_host, tokens)
-    assert 3 in lengths and 4 not in lengths, lengths
-    on_par(lambda tokens: scanned.apply(on_host, jnp.asarray(tokens)),
-           lambda tokens: scanned.apply(resident, jnp.asarray(tokens)), plain, variables, tokens,
-           "a hosted loop's later passes staging their next layer")

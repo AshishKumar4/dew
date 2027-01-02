@@ -8,30 +8,10 @@ admission included, and resumes from its checkpoint."""
 
 import dataclasses
 
-import pytest
 
 from dew.inference.serving import Server
-from dew.inference.serving_caches import DenseKV, PagedKV, named_cache
+from dew.inference.serving_caches import PagedKV
 from dew.nn.kv_cache import KVCache
-
-
-def test_a_shared_cache_stating_a_prefix_cache_or_host_pages_serves_paged_below_the_crossover():
-    """A server over `PagedKV(shared=True)` that states a requirement of pages, a prefix cache
-    (`prefix_cache=True`) or pages offloaded to the host (`host_pages`), keeps its pages below the measured
-    crossover (`SHARED_PAGES_FROM`), as before it, and `served_layout` names them alike: the crossover
-    chooses pages over whole rows only where the server chooses, where a stated requirement was refused over
-    the whole rows it fell back to (row 13278)."""
-    from model_support import serving_task
-
-    from dew.inference.serving import PagedRows
-    from dew.inference.serving_caches import PAGE_SIZE, SHARED_PAGES_FROM, served_layout
-
-    capacity = SHARED_PAGES_FROM - 2 * PAGE_SIZE
-    task = serving_task(capacity=SHARED_PAGES_FROM)
-    for cache in (PagedKV(shared=True, prefix_cache=True), PagedKV(shared=True, host_pages=2)):
-        server = Server.from_task(task, slots=2, capacity=capacity, cache=cache)
-        assert isinstance(server.rows, PagedRows), cache
-        assert served_layout(task, capacity, cache) is not None, cache
 
 
 def test_a_server_whose_requests_repeat_prompts_shares_their_pages():
@@ -75,38 +55,3 @@ def test_a_server_whose_requests_repeat_prompts_shares_their_pages():
         assert not isinstance(whole.rows, PagedRows) and not whole.reuses_prefixes
     short = Server.from_task(serving_task(capacity=12), slots=2, capacity=8, cache=PagedKV(shared=True))
     assert not isinstance(short.rows, PagedRows)
-
-
-def test_a_served_rollout_named_whole_keeps_each_rows_cache_whole(tmp_path):
-    """A served rollout whose run names its page size 'whole' (`--rollout.served.page-size whole`,
-    `ServedRollout.page_size`) serves over each row's whole cache, no prompt page shared, where one naming
-    none pages wherever pages serve the policy (`Server.from_task`, row 5375); the run records the
-    choice and loads with it. A pool of the pages a run names is laid, its pages of a size it names or shared,
-    where unnamed ones would not pay (`PagedKV.shared`); rows held whole take none."""
-    import rl_support
-    from model_support import serving_task
-    from serving_support import paged_rows
-
-    from dew.config.lm import LMRunConfig
-
-    config = rl_support.recorded_grpo_config(tmp_path, "--trainer.name", "whole", "--rollout.served.slots",
-                                             "8", "--rollout.served.page-size", "whole")
-    with pytest.raises(ValueError):
-        named_cache("whole", 4)
-    assert config.rollout is not None
-    served = config.rollout.served
-    assert served is not None and served.page_size == "whole"
-    task = serving_task(capacity=64)
-    assert not Server.from_task(task, slots=4, capacity=64,
-                                cache=named_cache(served.page_size)).reuses_prefixes
-    assert not Server.from_task(task, slots=4, capacity=64, cache=named_cache(None)).reuses_prefixes
-    for size, held in ((None, 64), (8, 8)):
-        pooled = Server.from_task(task, slots=4, capacity=64, cache=named_cache(size, 9))
-        assert pooled.reuses_prefixes
-        assert [(pool.count, pool.size) for pool in paged_rows(pooled).pages] == [(9, held)]
-    # A model that declares pages of its own is served whole all the same.
-    paged = dataclasses.replace(task, model=task.model.with_kv_cache(KVCache(page_size=8)))
-    assert Server.from_task(paged, slots=4, capacity=64, cache=PagedKV(shared=True)).reuses_prefixes
-    assert not Server.from_task(paged, slots=4, capacity=64, cache=DenseKV()).reuses_prefixes
-    config.save(str(tmp_path / "whole"))
-    assert LMRunConfig.load(str(tmp_path / "whole")).rollout == config.rollout

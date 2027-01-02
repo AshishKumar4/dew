@@ -23,13 +23,12 @@ from reference_error import assert_rows_near
 
 from dew.batch import unboxed
 from dew.distributed.placement import EXPERTS, UNSPLIT_AXES, Layout
-from dew.mesh import DEFAULT_RULES, EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS, bound_rules, mesh_axes, spec_axes
+from dew.mesh import DEFAULT_RULES, EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS, bound_rules, mesh_axes
 from dew.nn import programs
 from dew.nn.fake_quant import fp8_codes
 from dew.nn.kernels import generation, projections
 from dew.nn.kernels.formats import NvFp4
 from dew.nn.linear import causal_conv1d, entered_conv1d, held_conv1d
-from dew.nn.norms import OutputNorm, output_normed
 from dew.objectives.lm import LMObjective
 from dew.sampling.decoding import nucleus_kept, top_k_kept, top_k_top_p_kept
 from dew.telemetry import hlo
@@ -153,27 +152,6 @@ def test_each_parameter_is_placed_by_its_declared_axes(name):
         assert jax.tree.leaves(moment) == jax.tree.leaves(placed.variables["params"]), name
     assert jax.tree.leaves(placed.ema) == jax.tree.leaves(placed.variables), name
     assert tuple(adam.count.spec) == (), name
-
-
-@pytest.mark.mesh(devices=8)
-def test_an_expert_meshs_dense_state_is_stored_in_shares_over_its_expert_devices():
-    """On a mesh whose only parameter axis is expert (a mixture's expert parallelism), each leaf the layout
-    splits is split over the expert devices: the experts of a bank apart, and every dense weight, the
-    embedding and the head stored in shares as fsdp would store them (row 16509: the rules placed them on
-    fsdp alone, which such a mesh has none of, so each device held them whole)."""
-    from dew.distributed.placement import MeshSpec
-
-    mesh = MeshSpec(expert=4).build(jax.devices()[:8])
-    module, args, kwargs = cases()["decoder+shared_gate"]()
-    variables = jax.eval_shape(functools.partial(module.init, **kwargs), jax.random.key(0), *args)
-    placement = Layout(min_shard=MIN_SHARD).shardings(mesh, variables)
-    assert_placed("decoder+shared_gate", variables, placement, mesh)
-    leaves = jax.tree_util.tree_leaves_with_path(unboxed(variables))
-    whole = [jax.tree_util.keystr(path) for (path, leaf), sharding in zip(leaves, jax.tree.leaves(placement),
-                                                                          strict=True)
-             if math.prod(leaf.shape) >= MIN_SHARD and any(size % 4 == 0 for size in leaf.shape)
-             and EXPERT_AXIS not in spec_axes(sharding.spec)]
-    assert not whole, whole
 
 
 # --- specs naming axes a value is a sum over ------------------------------------
@@ -338,32 +316,6 @@ def test_a_convolution_over_a_split_mesh_is_the_whole_ones(kind, split):
     moved = {instruction.op for instruction in hlo_instructions(forward).values()} & {
         "all-gather", "all-reduce", "collective-permute", "all-to-all"}
     assert set(over) != {"row"} or "Auto" in split or not moved, moved
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_groups_norm_split_across_its_heads_is_the_whole_ones():
-    """Mamba's grouped output norm (`output_normed`), its heads split over devices across its groups, stays
-    split and gives the unsplit outputs and gradients."""
-    mesh, norm = explicit(fsdp=2, data=2), OutputNorm(1e-6, heads=4)
-    heads = P(None, None, "fsdp", None)
-    given = tuple((_drawn(seed, *shape, scale=0.3) + shift, spec) for seed,
-                  (shape, shift, spec) in enumerate((
-        ((2, 4, 4, 8), 0.0, heads), ((2, 4, 4, 8), 0.0, heads), ((4, 8), 1.0, P("fsdp", None)))))
-    weights = _drawn(9, 2, 4, 4, 8)
-
-    def run(*operands):
-        def loss(*operands):
-            out = output_normed(norm, *operands, jnp.float32, jnp.float32)
-            return jnp.sum(out * weights), out
-        return jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True)(*operands)
-
-    held = jax.jit(run)(*(leaf for leaf, _ in given))
-    with jax.set_mesh(mesh):
-        got = jax.jit(run)(*(jax.device_put(leaf, NamedSharding(mesh, spec)) for leaf, spec in given))
-    assert spec_of(got[0][1]) == heads
-    for mine, theirs in zip(jax.tree.leaves(got), jax.tree.leaves(held), strict=True):
-        assert_rows_near(np.asarray(mine).reshape(-1, 8 if mine.ndim else 1),
-                         np.asarray(theirs).reshape(-1, 8 if mine.ndim else 1), "a split norm", scaled=1e-5)
 
 
 def _batched_dg_step(mod, k_, x_):

@@ -44,5 +44,3 @@ print(json.dumps({"unstacks": len(digests), "carried": [digest in ahead.starts f
     result = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
                    variables={"CUDA_VISIBLE_DEVICES": ""}, flags=untuned)
     assert result["unstacks"] >= 2 and all(result["carried"]), result
-
-

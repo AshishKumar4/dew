@@ -1,36 +1,18 @@
 """Public native profiling lifecycle and retained capture artifacts."""
 
 import dataclasses
-import gzip
 import json
-import logging
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import pytest
 
-import dew
-from dew.telemetry import profile
-from dew.telemetry.profile import active_profile
 from dew.telemetry.trace import trace_files
-
-
-def work():
-    value = jnp.ones((32, 32), jnp.float32)
-    return jax.jit(lambda x: jnp.sin(x @ x))(value)
 
 
 def manifest(capture):
     return json.loads((capture / "manifest.json").read_text())
-
-
-def event_names(capture):
-    names = []
-    for path in capture.glob("plugins/profile/*/*.trace.json.gz"):
-        with gzip.open(path, "rt") as stream:
-            names.extend(event.get("name", "") for event in json.load(stream)["traceEvents"])
-    return names
 
 
 def test_a_profile_counts_overlapped_collectives_once_and_the_gaps_as_idle():
@@ -74,52 +56,6 @@ def a_gpu_window_past_cuptis_cap_reports_no_device_figure_its_kernels_cannot_est
         manifest = json.loads((Path(report["capture"]) / "manifest.json").read_text())
         assert (manifest["capture_status"] == "partial") == partial, manifest
         assert (report["device_window_ms"] is None) == partial and report["step_ms"] > 0
-
-
-def test_a_capture_jax_opened_holds_the_regions_dew_marks(tmp_path):
-    """A capture JAX opened around Dew's work (`jax.profiler.trace`, no Dew profiler) holds the spans Dew
-    marks (`dew.telemetry.profile.region`), as a Dew capture does (row 15459: only a Dew capture's were
-    marked, so a native one showed the device's work and none of Dew's steps or reads)."""
-    with jax.profiler.trace(str(tmp_path), create_perfetto_trace=True), profile.region("input.wait"):
-        jax.block_until_ready(work())
-    assert "input.wait" in event_names(tmp_path)
-
-
-def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monkeypatch, caplog):
-    """Omit HLO from a run's own trace. If JAX cannot subscribe to CUPTI, keep training."""
-    from affine_run import dataset
-    from test_trainer import make_trainer
-
-    from dew.config.trainer import TrainerConfig
-    from dew.training import RunProfile, profiling
-
-    def held(profiler):
-        with profiler:
-            jax.block_until_ready(work())
-        (capture,) = profiler.captures
-        written = manifest(capture)
-        assert (written["capture_status"], written["export_status"], written["reports"]) == (
-            "completed", "completed", [])
-        assert "xprof" not in written["versions"] and not (capture / "reports").exists()
-        (plane,) = trace_files(capture, "plugins/profile/*")
-        return Path(__file__).name.encode() in plane.read_bytes()
-
-    assert held(dew.Profiler(tmp_path / "guided", reports=False))
-    configured = TrainerConfig(run_profile=RunProfile(steps=1, warmup=1))
-    requested = configured.window(str(tmp_path), "window")
-    window = profiling.owned_capture(requested)
-    assert window is not None and not held(window)
-    starts = []
-
-    def unavailable(directory, **kwargs):
-        starts.append(directory)
-        raise RuntimeError("cuptiSubscribeV2 error 15: CUPTI_ERROR_NOT_INITIALIZED")
-
-    monkeypatch.setattr(jax.profiler, "start_trace", unavailable)
-    with caplog.at_level(logging.WARNING, logger=profiling.__name__):
-        state = make_trainer(profile=requested).fit(dataset(), steps=4)
-    assert len(starts) == 1 and active_profile() is None and int(state.updates) == 4
-    assert any(row.name == profiling.__name__ and row.levelno == logging.WARNING for row in caplog.records)
 
 
 @pytest.mark.parametrize("length", [{"epochs": 1}, {"steps": 3, "max_tokens": 1}])

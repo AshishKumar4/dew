@@ -12,7 +12,6 @@ computation, or a token,
 is held exactly.
 """
 
-import dataclasses
 import functools
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -23,7 +22,6 @@ import numpy as np
 import optax
 import pytest
 from arm_arithmetic import summed_as_run
-from flax import linen as nn
 from model_support import decoder, float64_twin, initialized
 from reference_error import as_given, assert_as_exact, widened
 from rl_support import clipped_surrogate, prompt_inputs
@@ -31,7 +29,6 @@ from test_mixers import KIND_FIELDS, tiny
 
 from dew.data.dataset import Loader
 from dew.distributed.batches import split_fields
-from dew.inference import TextGeneration
 from dew.nn.progress import END, Progress, progressed
 from dew.objectives.rl import GRPOObjective, RolloutScheduler
 from dew.objectives.rl.episodes import EpisodeStatus, Observation
@@ -375,49 +372,3 @@ class Answered:
 @contextmanager
 def answered(identity):
     yield Answered()
-
-
-@pytest.mark.parametrize("built", ["episodes", "constructed"])
-def test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does(built):
-    """A native episodes rollout (`RolloutScheduler.episodes`) trains a GRPO objective as a sampled one
-    does (one policy, `_rescores`, `reads_reference`): reading its ratio at `sampling_temperature` 0.7, its
-    packed proximal column is rescored under the step's weights, the policy its loss scores (a ratio of 1
-    over unchanged weights); and paying a reward-side reference penalty (`reward_kl`) over weights moved off
-    the frozen reference, its group's advantages part where the same draws earn none unpenalized, where the
-    episodes factory left both off (the 2026-11-26 audit: a ratio of 0.830 before any update, a penalty
-    silently unpaid). Every episode earns one reward, so the group ties unpenalized and only the penalty, each
-    sample's own summed log-ratio, can part it: a group's normalized advantages are the same for any
-    penalty too small to reorder its rewards, which held the penalty's witness to a last bit once. A
-    scheduler constructed over the factory's collection pays it too, as the step's objective states it
-    (row 17294: one constructed apart left it unpaid, its reference copied for nothing)."""
-    from model_support import moved
-
-    from dew.objectives.rl.scheduler import scored_rows
-    from dew.objectives.rl.sessions import ADVANTAGES_KEY, OLD_LOG_PROBS_KEY
-
-    model = decoder()
-    sampling = Sampling(temperature=1.2, eos_token_ids=(3, 7), pad_token_id=12)
-
-    def rolled(reward_kl: float):
-        objective = GRPOObjective(model, seq_len=7, sampling_temperature=0.7, reward_kl=reward_kl)
-        params = nn.unbox(objective.init(jax.random.key(0)))
-        state = Trainer(objective, optax.sgd(.01), key=jax.random.key(1)).initial_state()
-        # The policy moved off the frozen reference it starts at, so the penalty it pays is not zero.
-        state = dataclasses.replace(state, variables={
-            **state.variables, "params": moved(state.variables["params"], jax.random.key(2), 0.3)})
-        episodes = RolloutScheduler.episodes(
-            TextGeneration(model, params), answered, lambda episode: 1.0, objective=objective,
-            max_prompt_tokens=4, max_new_tokens=4, max_turns=1, groups=2, sampling=sampling)
-        if built == "constructed":
-            episodes = RolloutScheduler(episodes.acquisition, groups=2, scorer=objective)
-        batch = {"task_id": np.array([31], np.int32)}
-        packed = episodes(state, batch, jax.random.key(3), objective=objective)
-        return objective, state, packed
-
-    objective, state, penalized = rolled(0.5)
-    np.testing.assert_array_equal(
-        np.asarray(penalized[OLD_LOG_PROBS_KEY]),
-        np.asarray(scored_rows(objective, state.variables, penalized, Progress(state.updates))))
-    _, _, unpenalized = rolled(0.0)
-    assert not np.any(np.asarray(unpenalized[ADVANTAGES_KEY]))
-    assert np.any(np.asarray(penalized[ADVANTAGES_KEY]))

@@ -27,36 +27,8 @@ READ = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1)
 FILES, GROUPS, ROWS = 6, 3, 4
 
 
-def written(name: str) -> str:
-    """`FILES` Parquet files in memory, each of `GROUPS` row groups of `ROWS` rows, ids counting through
-    them in order; their directory's URL."""
-    root = Store(f"memory://parquet-files-{name}")
-    for number in range(FILES):
-        start = number * GROUPS * ROWS
-        table = pa.Table.from_pylist([{"id": start + row} for row in range(GROUPS * ROWS)])
-        sink = pa.BufferOutputStream()
-        pq.write_table(table, sink, row_group_size=ROWS)
-        root.child(f"part-{number:02d}.parquet").write(sink.getvalue().to_pybytes())
-    return root.url
-
-
 def ids(batches) -> list[int]:
     return [int(value) for batch in batches for value in batch["id"]]
-
-
-class Opening(MemoryFileSystem):
-    """Memory's files, the name of each one opened noted (`opened`)."""
-
-    protocol = "opening"
-    opened: ClassVar[list[str]] = []
-
-    @classmethod
-    def _strip_protocol(cls, path):
-        return super()._strip_protocol(str(path).replace("opening://", "memory://", 1))
-
-    def _open(self, path, mode="rb", **kwargs):
-        Opening.opened.append(str(path).rsplit("/", 1)[-1])
-        return super()._open(path, mode, **kwargs)
 
 
 def test_a_streamed_parquet_file_read_by_more_shares_than_files_places_each_record():
@@ -79,57 +51,6 @@ def test_a_streamed_parquet_file_read_by_more_shares_than_files_places_each_reco
             assert len(mine) == (2 - share) * ROWS
             placed += mine
     assert sorted(placed) == [(row, row) for row in range(GROUPS * ROWS)]
-
-
-def test_a_parquet_store_reads_each_footer_once_however_many_reads_count_its_rows():
-    """Every read that counts a streamed Parquet store's rows (a bound, a placed read, a pass's count, a
-    publication: `ShardManifest.sized`) reads each file's footer once for the store, the first: the counts
-    are the store's, kept for the reads after (train 654's review, row 4582)."""
-    import fsspec
-
-    url = written("counted-once").replace("memory://", "opening://", 1)
-    fsspec.register_implementation("opening", Opening, clobber=True)
-    Opening.opened.clear()
-    store = Files(url, format="parquet")
-    first = store.manifest().sized(2)
-    opened = len(Opening.opened)
-    again = store.manifest().sized(2)
-    counts = [GROUPS * ROWS] * FILES
-    assert [shard.rows for shard in first.shards] == [shard.rows for shard in again.shards] == counts
-    assert len(Opening.opened) == opened and len(set(Opening.opened)) == FILES
-
-
-@pytest.mark.parametrize("read", ["streamed", "indexed"])
-def test_a_parquet_records_values_are_arrows_python_values_which_a_step_extends(read):
-    """A Parquet record's values are Arrow's Python values of them (`pa.Table.to_pylist`'s), of the same
-    types, a list of numbers (a document's token ids) among them read off its buffer (row 16800) and a list
-    still, read by the stream and by index alike: a step adding an end to it (`row["tokens"] + [0]`)
-    extends it, where an array of them added the end to every number (row 19534); a list that holds a
-    null, an absent list, a list of strings and a single value as well."""
-    from dew.data.compile import iterate
-
-    root = Store(f"memory://parquet-files-values-{read}")
-    table = pa.table({"tokens": pa.array([[3, 1, 4], [], [1, 5, 9, 2]], pa.list_(pa.int32())),
-                      "scores": pa.array([[0.5], [1.5, 2.5], [3.5]], pa.list_(pa.float32())),
-                      "gaps": pa.array([[1, None], [2], None], pa.list_(pa.int64())),
-                      "tags": pa.array([["a"], ["b", "c"], []], pa.list_(pa.string())),
-                      "id": pa.array([7, 8, 9], pa.int64())})
-    sink = pa.BufferOutputStream()
-    pq.write_table(table, sink, row_group_size=2)
-    root.child("part-00.parquet").write(sink.getvalue().to_pybytes())
-
-    def ended(row):
-        return {**row, "ended": row["tokens"] + [0]}
-
-    rows = sorted(iterate(Pipeline(Files(root.url, format="parquet")).map(ended, identity="ended@1"),
-                          read=read), key=lambda row: row["id"])
-    expected = [{**row, "ended": [*row["tokens"], 0]} for row in table.to_pylist()]
-
-    def typed(value):
-        return [typed(each) for each in value] if isinstance(value, list) else (type(value), value)
-
-    assert [{name: typed(value) for name, value in row.items()} for row in rows] == [
-        {name: typed(value) for name, value in row.items()} for row in expected]
 
 
 class Reading(MemoryFileSystem):

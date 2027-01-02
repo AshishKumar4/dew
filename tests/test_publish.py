@@ -7,7 +7,6 @@ that is a bucket URI is referenced, not uploaded, with the run spec beside it.
 """
 
 import shutil
-import types
 from pathlib import Path
 
 import jax
@@ -30,30 +29,6 @@ class Run:
 
     def link_artifact(self, artifact, target_path, aliases):
         self.linked.append((artifact, target_path, tuple(aliases)))
-
-
-class TrackedRun(Run):
-    """The run `wandb.init` opens for a config's run: what it logs, ignored, and its artifacts."""
-
-    def __init__(self):
-        super().__init__()
-        self.summary, self.history = {}, []
-        self.config = types.SimpleNamespace(update=lambda value, **_: self.configuration.update(value))
-        self.configuration = {}
-        self.exit_codes = []
-        self.preempting = False
-
-    def define_metric(self, *_, **__):
-        pass
-
-    def log(self, value, **_):
-        self.history.append(value)
-
-    def mark_preempting(self):
-        self.preempting = True
-
-    def finish(self, exit_code=0, **_):
-        self.exit_codes.append(exit_code)
 
 
 class Run:

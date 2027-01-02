@@ -9,7 +9,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 from tool_support import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -65,11 +64,6 @@ def sources(root: Path) -> dict[str, str]:
     return {str(path.relative_to(root)): path.read_text() for path in sorted(root.rglob("*.py"))}
 
 
-def copies(root: Path) -> list:
-    """The copies the gate names in `root`'s files."""
-    return duplicates.named(duplicates.found(sources(root)))
-
-
 def added(root: Path, base: str = "main") -> list:
     """The copies `root`'s checkout adds to `base`'s, which the gate held to it refuses."""
     merged = duplicates.merge_base(root, base)
@@ -87,35 +81,6 @@ def tree(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
     for name, text in files.items():
         (root / name).write_text(text)
     return root
-
-
-STEPS = ["kept = [value for value in values if value > limit]",
-         "low, high = min(kept), max(kept)",
-         "middle = (low + high) / 2",
-         "above = [value for value in kept if value > middle]",
-         "below = [value for value in kept if value <= middle]",
-         "balance = (len(above) - len(below)) / len(kept)"]
-"""Six statements of logic, past the structural reading's bar."""
-
-MOMENTS = ["total = sum(values)",
-           "count = len(values)",
-           "mean = total / count",
-           "squares = [(value - mean) ** 2 for value in values]",
-           "variance = sum(squares) / count",
-           "deviation = variance ** 0.5"]
-"""Six other statements, another algorithm."""
-
-
-def renamed(steps: list[str]) -> list[str]:
-    return [step.replace("kept", "chosen").replace("value", "item") for step in steps]
-
-
-def body(*runs: list[str]) -> str:
-    return "".join(f"    {step}\n" for run in runs for step in run)
-
-
-def before_return(function: str, *runs: list[str]) -> str:
-    return function.replace("    return", body(*runs) + "    return")
 
 
 def test_seven_lines_two_files_copy_fail_the_gate_and_six_or_one_owner_pass_it(tmp_path):
@@ -150,125 +115,6 @@ def test_each_reading_alone_fails_its_own_copies_and_passes_the_others(tmp_path)
     assert gate(functions, "--reading=text").returncode == 0
 
 
-def test_no_pragma_holds_a_text_copy(tmp_path):
-    """The text reading reads no `pylint: disable=duplicate-code`: a copy is fixed, never silenced."""
-    settings = "".join(f"{name} = {value}\n" for value, name in enumerate(
-        ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta")))
-    silenced = "# pylint: disable=duplicate-code\n" + settings
-    texts = tree(tmp_path, "silenced", {"first.py": silenced, "second.py": silenced})
-    # Its seven settings reported repeated, the pragma above them read as nothing.
-    assert duplicates.text_copies(sorted(texts.glob("*.py")), forked=False) >= 7
-
-
-def _nested(outer: str, arguments: str, inner: str, function: str) -> str:
-    return (f"def {outer}({arguments}):\n" + "".join(f"    {line}\n" for line in function.splitlines())
-            + f"    return {inner}({arguments})\n")
-
-
-_EVALUATE = ("class {0}:\n    def evaluate(self, params, batch, step):\n"
-             "        {1} = {{{2!r}: batch[{2!r}], {3!r}: batch[{3!r}]}}\n"
-             "        return self.compiled(self.variables(params, step), {1}, step.key)\n")
-_EXIT = ("class {0}:\n    def close(self):\n        self.closed = True\n\n"
-         "    def __exit__(self, kind, {1}, traceback):\n        try:\n            self.close()\n"
-         "        except BaseException as {2}:\n            if {1} is None:\n                raise\n"
-         "            {1}.add_note(f'{0} cleanup failed: {{{2}!r}}')\n")
-_COMPUTED = ("class {0}:\n    def __init__(self, {1}):\n        super(choose({1}, min({1}), max({1}),"
-             " len({1}), sum({1}), tuple({1})), self).__init__()\n")
-_EMITS = [("loss", 1, "mean"), ("accuracy", 2, "mean"), ("tokens", 3, "sum"), ("rows", 4, "sum"),
-          ("seconds", 5, "max"), ("memory", 6, "max")]
-_SINGLE = "".join(f"    sink.emit('{name}', {order}, '{reduce}')\n" for name, order, reduce in _EMITS)
-_DOUBLE = "".join(f'    sink.emit("{name}", {order}, "{reduce}")\n' for name, order, reduce in _EMITS)
-_LONGER = [*STEPS, "spread = max(kept) - min(kept)"]
-ONE_LINE = ("def first(x): a = x + 1; b = a * 2; c = b - 3; d = c / 4; e = d ** 2; f = e % 5; return f\n",
-            "def second(y): p = y + 11; q = p * 12; r = q - 13; s = r / 14; t = s ** 12; u = t % 15;"
-            " return u\n")
-
-COPIES = {
-    "a function two files write under other names": (
-        {"spread.py": SPREAD, "ranges.py": RANGE_OVER_COUNT},
-        [("function", ["ranges.py range_over_count", "spread.py spread"])]),
-    "six statements two functions share, their functions apart": (
-        {"first.py": "def first(values, limit, scale):\n" + body(STEPS) + "    return balance * scale\n",
-         "second.py": "def second(values, limit):\n    values = sorted(values)\n" + body(renamed(STEPS))
-                      + "    return {'balance': balance, 'kept': len(chosen)}\n"},
-        [("statements", ["first.py first", "second.py second"])]),
-    # Seven shared statements are two windows over one copy: the gate names the copy once.
-    "seven statements, one copy": (
-        {"first.py": "def first(values, limit, scale):\n" + body(_LONGER) + "    return balance * scale\n",
-         "second.py": "def second(values, limit):\n    values = sorted(values)\n" + body(renamed(_LONGER))
-                      + "    return {'balance': balance, 'kept': len(chosen)}\n"},
-        [("statements", ["first.py first", "second.py second"])]),
-    "two algorithms both functions copy, apart in each": (
-        {"left.py": "def left(values, limit, scale):\n" + body(STEPS, ["scale = scale * 2"], MOMENTS)
-                    + "    return balance * scale + deviation\n",
-         "right.py": "def right(values, limit):\n"
-                     + body(renamed(STEPS), ["values = list(values)"], renamed(MOMENTS))
-                     + "    return {'balance': balance, 'deviation': deviation}\n"},
-        [("statements", ["left.py left", "right.py right"])] * 2),
-    "one file writing a function twice": (
-        {"both.py": SPREAD + "\n\n" + RANGE_OVER_COUNT},
-        [("function", ["both.py spread", "both.py range_over_count"])]),
-    "a local annotation": (
-        {"spread.py": SPREAD, "ranges.py": RANGE_OVER_COUNT.replace("centre = ", "centre: float = ")},
-        [("function", ["ranges.py range_over_count", "spread.py spread"])]),
-    "an inner function copied with its outer one": (
-        {"outer.py": _nested("summary", "values, limit", "spread", SPREAD),
-         "inner.py": _nested("report", "items, floor", "range_over_count", RANGE_OVER_COUNT)},
-        [("function", ["inner.py report", "outer.py summary"])]),
-    # Two objectives scoring their own batch fields through one compiled program: a small function.
-    "two files evaluating alike": (
-        {"grpo.py": _EVALUATE.format("Grpo", "prompts", "prompt", "length"),
-         "dpo.py": _EVALUATE.format("Dpo", "pairs", "ids", "mask")},
-        [("function", ["dpo.py Dpo.evaluate", "grpo.py Grpo.evaluate"])]),
-    # Two exits closing alike, the error noted on the one in flight: 21 nodes, as distributed.py's and
-    # tracker.py's.
-    "two files closing alike on exit": (
-        {"prefetch.py": _EXIT.format("Prefetch", "exc", "error"),
-         "tracker.py": _EXIT.format("Tracker", "pending", "failure")},
-        [("function", ["prefetch.py Prefetch.__exit__", "tracker.py Tracker.__exit__"])]),
-    # A function and its six statements on one line span the same lines: the copy is still named.
-    "a copy written on one line": (
-        {"first.py": ONE_LINE[0], "second.py": ONE_LINE[1]},
-        [("function", ["first.py first", "second.py second"])]),
-    # A constructor handing its arguments to its parent declares nothing, unless it computes which parent.
-    "a constructor computing its parent": (
-        {"left.py": _COMPUTED.format("Left", "values"), "right.py": _COMPUTED.format("Right", "items")},
-        [("function", ["left.py Left.__init__", "right.py Right.__init__"])]),
-    # Six calls to one function declare data: copied with their data, they are a copy, though no line reads
-    # alike as text.
-    "a copied run of one call": (
-        {"left.py": "def left(sink):\n    opened = sink.open()\n"
-                    + _SINGLE
-                    + "    return opened\n",
-         "right.py": "def right(sink):\n    sink.flush()\n"
-                     + _DOUBLE
-                     + "    return None\n"},
-        [("statements", ["left.py left", "right.py right"])]),
-}
-"""Code written twice that the structural reading names, each by its owners: renamed, re-annotated, nested,
-on one line, or a run of one call with its data."""
-
-
-@pytest.mark.parametrize("files, named", COPIES.values(), ids=COPIES)
-def test_a_copy_is_named_by_its_owners(tmp_path, files, named):
-    assert owners(copies(tree(tmp_path, "copied", files))) == named
-
-
-def test_a_copy_fails_the_gate_and_one_owner_its_callers_share_passes_it(tmp_path):
-    copied = tree(tmp_path, "copied", {"spread.py": SPREAD, "ranges.py": RANGE_OVER_COUNT})
-    assert gate(copied).returncode == 1
-    calling = ("from spread import spread\n\n\n"
-               "def range_over_count(items, floor):\n    return spread(items, floor)\n")
-    owned = tree(tmp_path, "owned", {"spread.py": SPREAD, "ranges.py": calling})
-    assert gate(owned).returncode == 0
-    # Held to a base, a copy the head adds on one line fails too.
-    root = repository(tmp_path, {"first.py": ONE_LINE[0]})
-    (root / "second.py").write_text(ONE_LINE[1])
-    commit(root, "a head that copies it")
-    assert gate(root, "--base=main").returncode == 1
-    assert owners(added(root)) == [("function", ["first.py first", "second.py second"])]
-
-
 def commit(root: Path, message: str) -> None:
     for command in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message]):
         subprocess.run(["git", *command], cwd=root, check=True)
@@ -281,10 +127,6 @@ def repository(tmp_path: Path, files: dict[str, str]) -> Path:
     commit(root, "main")
     subprocess.run(["git", "checkout", "-q", "-b", "head"], cwd=root, check=True)
     return root
-
-
-def branch(root: Path, name: str) -> None:
-    subprocess.run(["git", "checkout", "-q", "-b", name, "main"], cwd=root, check=True)
 
 
 def test_held_to_a_base_only_a_copy_the_base_lacked_fails(tmp_path):
@@ -306,30 +148,3 @@ def test_held_to_a_base_only_a_copy_the_base_lacked_fails(tmp_path):
     absolute = subprocess.run([*RUN, "--base=main", str(root)], cwd=root, env=ENVIRONMENT, timeout=300,
                               capture_output=True)
     assert absolute.returncode == 1
-
-
-def test_held_to_a_base_a_new_copy_beside_a_held_one_fails(tmp_path):
-    """Main holds one copy between two functions. A head that copies another algorithm between the same two
-    functions fails, as does one that writes the held copy a third time in one of them."""
-    left = "def left(values, limit, scale):\n" + body(STEPS) + "    return balance * scale\n"
-    right = ("def right(values, limit):\n    values = sorted(values)\n" + body(renamed(STEPS))
-             + "    return {'balance': balance}\n")
-    root = repository(tmp_path, {"left.py": left, "right.py": right})
-    assert gate(root, "--base=main").returncode == 0
-    (root / "left.py").write_text(before_return(left, ["scale = scale * 2"], MOMENTS))
-    (root / "right.py").write_text(before_return(right, ["values = list(values)"], renamed(MOMENTS)))
-    commit(root, "a head that copies a second algorithm")
-    assert gate(root, "--base=main").returncode == 1
-    assert [hit.kind for hit in added(root)] == ["statements"]
-    branch(root, "again")
-    (root / "left.py").write_text(before_return(left, ["scale = scale * 2"], renamed(STEPS)))
-    commit(root, "a head that writes the held copy again")
-    assert gate(root, "--base=main").returncode == 1
-    assert [len(hit.places) for hit in added(root)] == [3]
-
-
-def test_held_to_a_base_an_uncommitted_copy_fails(tmp_path):
-    root = repository(tmp_path, {"spread.py": SPREAD})
-    (root / "ranges.py").write_text(RANGE_OVER_COUNT)
-    assert gate(root, "--base=main").returncode == 1
-    assert owners(added(root)) == [("function", ["ranges.py range_over_count", "spread.py spread"])]

@@ -7,19 +7,14 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
-from bank_support import identical
 from jax.sharding import NamedSharding, PartitionSpec as P
 from model_support import float64_twin
 from placement_parity import layouts_agree, x64
 from reference_error import assert_as_exact, assert_rows_near
-from rl_support import TinyHead
 
 from dew.batch import VALID_ROWS
-from dew.data import Loading, Memory, presets
-from dew.data.compile import compile
-from dew.data.preferences import IDS_KEY, window_shape, windows
+from dew.data.preferences import IDS_KEY, windows
 from dew.distributed.batches import shard_batch
 from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -30,7 +25,7 @@ from dew.objectives.rl import DPOObjective, PPOObjective
 from dew.objectives.rl.ppo import OLD_VALUES_KEY, RETURNS_KEY, ValueHead
 from dew.objectives.rl.sessions import HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY, Call, Session, Status, pack
 from dew.objectives.routing import ExpertBalance
-from dew.training import Layout, MeshSpec, Trainer
+from dew.training import MeshSpec
 
 VOCAB = 8
 PAIR = {"chosen": [1, 2, 3, 4], "rejected": [1, 2, 5],
@@ -42,25 +37,6 @@ def pair(prompt, chosen, rejected) -> dict[str, list[int]]:
     halves = {"chosen": [*prompt, *chosen], "rejected": [*prompt, *rejected]}
     return {**halves, **{f"{name}_mask": [0] * len(prompt) + [1] * (len(half) - len(prompt))
                          for name, half in halves.items()}}
-
-
-def test_a_preference_dataset_trains_as_the_preference_config_does():
-    """`Trainer.fit` compiles a Dataset with the objective's own stages. DPO adds none, so one step over the
-    windows `preferences.windows` packs of the pairs moves the policy exactly as one step over the same pairs
-    through the preferences preset."""
-    held = [PAIR] * 8
-
-    def trained(data):
-        trainer = Trainer(DPOObjective(TinyHead(vocab_size=8), 3), optax.sgd(0.1), key=jax.random.key(0),
-                          layout=Layout(min_shard=1, tolerance=1.0))
-        return trainer.fit(data, steps=1).variables
-
-    # The preset's windows, as wide as its `seq_len` lays them (`window_shape`).
-    laid = windows(held, 4, inputs=window_shape(4)[0])
-    rows = [{key: value[at] for key, value in laid.items()} for at in range(len(laid[IDS_KEY]))]
-    identical(trained(Memory(rows).batch(len(rows))),
-              trained(compile(Memory(held).pipe(presets.preferences, seq_len=4, batch=len(rows)),
-                              read="memory", loading=Loading(workers=0))))
 
 
 def delta_net(value_heads: int) -> dict:

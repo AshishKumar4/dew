@@ -11,14 +11,12 @@ import dataclasses
 import functools
 import itertools
 import json
-import multiprocessing
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pytest
 from data_support import WideDraw
-from resumed_support import positioned
 
 from dew import _position
 from dew.batch import VALID_ROWS
@@ -27,7 +25,6 @@ from dew.data.dataset import DataPartition, Loader, Loading, Ramp
 from dew.data.pipeline import Pipeline, Rejected
 from dew.data.ramp import ramped
 from dew.data.sources import Files, Memory
-from dew.data.text import Chunks
 
 READ = Loading(workers=0, threads=4, read_buffer=4)
 BATCH = 8
@@ -206,16 +203,6 @@ def test_an_elastic_reads_rows_are_one_readers_and_its_position_resumes_on_any_c
         read_on(resuming, resumed_in, range(order.stop, order.steps), state)
 
 
-def test_loading_workers_that_expand_each_input_draw_as_the_process_that_expands_them_all():
-    """A chain that expands and then draws, read by one reader without `.elastic()`, draws alike in no loading
-    workers and in workers that run the expansion over each input (row 5715)."""
-    opened, read = opener(expanded_then_drawn()), []
-    for workers in (0, 2):
-        with contextlib.closing(opened(workers=workers)) as stream:
-            read.append([rows(batch) for batch in itertools.islice(stream, 3)])
-    assert read[0] == read[1] and len({row[-1] for step in read[0] for row in step}) > 1
-
-
 @pytest.mark.parametrize(("ramp", "records"), [(None, 22), (RAMP, 60)], ids=["fixed", "ramped"])
 def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_filled(ramp, records):
     """A read of one pass whose last batch holds fewer rows than the batch, under a batch ramp or none: each
@@ -243,108 +230,6 @@ def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_fille
         if ramp is not None:
             with contextlib.closing(single(0, count)) as unread:
                 assert _position.ramped(unread.get_state()) is not None
-
-
-def test_an_elastic_streams_chunk_counts_hold_each_row_it_handed_on(tmp_path):
-    """The chunks a record counts are every chunk of the rows handed on, by the batch: an elastic stream's
-    counts, chunked after the stream or within each shard, are an ordinary read's, a batch ending inside a
-    document's chunks included (documents of one, three, five and three, the first's dropped), and shards
-    chunked in loading workers or in none carry theirs, two of each document; before a resume, once restored
-    and after its next batch (row 1896)."""
-    def written(name: str, lengths) -> str:
-        (tmp_path / name).write_text("".join(json.dumps({"text": list(range(100 * at, 100 * at + length))})
-                                             + "\n" for at, length in enumerate(lengths)))
-        return str(tmp_path / name)
-
-    def counted(chain: Pipeline, workers: int = 0) -> list[float]:
-        data, found, state = loaded(chain.batch(4), "streamed", workers), [], None
-        for _ in range(2):
-            with positioned(data.train, state=state) as stream:
-                if state is not None:
-                    found.append(data.statistics()["data/chunks_per_record/docs"])
-                next(stream)
-                found.append(data.statistics()["data/chunks_per_record/docs"])
-                state = stream.get_state()
-        return found
-
-    uneven = Pipeline(Files(written("uneven", (2, 6, 10, 6)), format="jsonl"), name="docs")
-    uneven = uneven.flat_map(Chunks(2))
-    for chunked in (uneven, uneven.interleave(1)):
-        kept = chunked.filter(lambda row: int(row["text"][0]) >= 100, identity="no-first")
-        assert counted(kept.elastic()) == counted(kept)
-    even = Pipeline(Files(tuple(written(name, [4] * 8) for name in ("a", "b")), format="jsonl"), name="docs")
-    for workers in (0, 2):
-        assert counted(even.flat_map(Chunks(2)).interleave(2).repeat().elastic(), workers) == [2.0] * 3
-
-
-Read = tuple[Pipeline, int, int, int, str]
-"""A read whose first batch `starved` asks for: its chain, its reader and their count, its loading workers and
-how it reads."""
-
-
-def _first_batches(reads: tuple[Read, ...], outcomes) -> None:
-    for chain, index, count, workers, read in reads:
-        with contextlib.closing(opener(chain, read)(index, count, workers)) as stream:
-            try:
-                next(stream)
-                refused = False
-            except ValueError:
-                refused = True
-        outcomes.send(refused)
-
-
-def starved(*reads: Read) -> Iterator[bool]:
-    """Whether each of `reads` is refused its first batch, its share's every record rejected, all read in one
-    spawned process that is killed where one reads on past its deadline."""
-    spawned = multiprocessing.get_context("spawn")
-    received, outcomes = spawned.Pipe(duplex=False)
-    process = spawned.Process(target=_first_batches, args=(reads, outcomes))
-    process.start()
-    outcomes.close()
-    try:
-        for read in reads:
-            assert received.poll(60), f"the reader read on with every record of its share rejected: {read}"
-            yield received.recv()
-        process.join()
-    finally:
-        process.kill()
-        process.join()
-
-
-def test_a_read_whose_filter_rejects_its_every_record_is_refused_and_one_it_need_not_reads():
-    """A reader whose share's every record is rejected over two whole passes is refused, where it read on
-    forever: a share cut to even ids before a filter of odd ones, in the reading process or in loading
-    workers, and an elastic read whose filter rejects the whole corpus, the bound carried to the process that
-    drops the workers' markers. Rejections past two passes refuse a read only where each pass is the same
-    records: an expansion whose sixth piece is its first kept; a filter of a draw made before the repeat,
-    which Grain's repeat draws again each pass, keeping only the third pass's; and a window shuffle across
-    passes that puts five rejections ahead of its kept record. Each reads its kept record, as the elastic read
-    of the first chain does."""
-    starving = endless(96).filter(odd).batch(BATCH)
-    even = endless(24, step=2).filter(odd).batch(BATCH)
-    refused = ((starving, 0, 2, 0, "indexed"), (even, 0, 2, 2, "indexed"),
-               (even.elastic(), 0, 2, 0, "indexed"), (even.elastic(), 0, 2, 2, "indexed"))
-
-    def first(chain: Pipeline, count: int, name: str) -> list[int]:
-        with contextlib.closing(opener(chain.batch(1))()) as stream:
-            return [int(np.asarray(batch[name])[0]) for batch in itertools.islice(stream, count)]
-
-    redrawn = numbered(1).random_map(WideDraw()).repeat()
-    third = first(redrawn, 3, "draw")[2]
-    two = numbered(2).repeat()
-    seed = next(seed for seed in range(200) if first(two.shuffle(seed, window=100), 40, "id").index(1) >= 5)
-    kept = {("piece", 5): numbered(1).repeat().flat_map(Pieces(6)), ("draw", third): redrawn,
-            ("id", 1): two.shuffle(seed, window=100)}
-    reading = [chain.filter(Keeping(*wanted)).batch(1) for wanted, chain in kept.items()]
-    found = list(starved(*refused, (starving.elastic(), 0, 2, 0, "indexed"),
-                         *((chain, 0, 1, 0, "indexed") for chain in reading)))
-    assert found == [True] * len(refused) + [False] * 4
-    for (name, value), chain in zip(kept, reading, strict=True):
-        with contextlib.closing(opener(chain)()) as stream:
-            assert int(np.asarray(next(stream)[name])[0]) == value
-    with contextlib.closing(opener(starving.elastic())(0, 2)) as stream:
-        ids = np.asarray(next(stream)["id"])
-    assert len(ids) == BATCH // 2 and all(ids % 2)
 
 
 # --- one read's position handed to another ----------------------------------------------

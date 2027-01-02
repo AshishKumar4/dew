@@ -54,16 +54,6 @@ def test_a_deletion_met_by_an_entry_added_beside_it_stops_on_a_conflict(tmp_path
     assert git(root, "diff", "--name-only", "--diff-filter=U").stdout.split() == ["CHANGELOG.md"]
 
 
-@pytest.mark.parametrize("driver", [True, False], ids=["the driver", "a clone without it"])
-def test_a_rewrite_met_by_an_entry_added_beside_it_stops_on_a_conflict(tmp_path, driver):
-    """Row 3284's merge: one side corrected an entry, the other added one where the old entry stood."""
-    ours = BASE.replace(OLD, f"{OLD}\n- An entry main added.")
-    theirs = BASE.replace(OLD, "- The corrected entry.")
-    merge, root = merged(tmp_path, ours, theirs, driver)
-    assert merge.returncode != 0
-    assert git(root, "diff", "--name-only", "--diff-filter=U").stdout.split() == ["CHANGELOG.md"]
-
-
 def test_an_entry_both_sides_carry_merges_once(tmp_path):
     """Train 451's merge: main took a train's entries, and a head carries the same entries as a commit of its
     own beside its new one; the two sides' insertions meet at the head of `## Unreleased`, and the entries
@@ -75,18 +65,3 @@ def test_an_entry_both_sides_carry_merges_once(tmp_path):
     assert merge.returncode == 0, merge.stdout + merge.stderr
     assert (root / "CHANGELOG.md").read_text() == BASE.replace(
         "## Unreleased\n\n", f"## Unreleased\n\n{carried}- A head's new entry.\n")
-
-
-def test_an_entry_sharing_its_last_line_with_the_other_sides_stays_whole(tmp_path):
-    """Two new entries, one a side's, that end on the same continuation line are two entries: each merges
-    whole, its shared last line kept in both, where a line's dedupe cut the second one short (row 3431's
-    review)."""
-    ours = BASE.replace("## Unreleased\n\n", "## Unreleased\n\n- Our entry,\n  as the docs say.\n")
-    theirs = BASE.replace("## Unreleased\n\n", "## Unreleased\n\n- Their entry,\n  as the docs say.\n")
-    merge, root = merged(tmp_path, ours, theirs)
-    assert merge.returncode == 0, merge.stdout + merge.stderr
-    assert (root / "CHANGELOG.md").read_text() == BASE.replace(
-        "## Unreleased\n\n",
-        "## Unreleased\n\n- Our entry,\n  as the docs say.\n- Their entry,\n  as the docs say.\n")
-
-

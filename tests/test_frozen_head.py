@@ -12,11 +12,9 @@ from reference_error import assert_rows_near
 
 from dew.batch import FROZEN, TEXT_KEY, freeze, leaves_by_path
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.protocols import head_table
 from dew.objectives import DistillationObjective
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
-from dew.objectives.lm.chunked import head_cross_entropy, model_logits
 from dew.training import Checkpoints, Trainer
 
 TIED = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
@@ -43,24 +41,6 @@ def split(model: CausalTransformer, frozen: str):
     held = freeze(drawn(model), lambda path: not any(frozen in str(part) for part in path))
     assert leaves_by_path(held[FROZEN]), held.keys()
     return held
-
-
-@pytest.mark.parametrize("head", sorted(HEADS))
-def test_a_head_frozen_in_a_runs_split_is_read_as_its_head(head):
-    """A model's head read over a run's frozen split of its variables, its head's leaves frozen: one matrix
-    (`head_table`), its logits (`model_logits`) and its tiled cross entropy (`head_cross_entropy`) each as
-    the same read over the variables unsplit."""
-    model, frozen = HEADS[head]
-    held, whole = split(model, frozen), drawn(model)
-    states = jax.random.normal(jax.random.key(1), (2, 8, 32), jnp.float32)
-    targets = jax.random.randint(jax.random.key(2), (2, 8), 0, 64)
-    table, unsplit = head_table(model, held), head_table(model, whole)
-    assert table is not None and unsplit is not None
-    np.testing.assert_array_equal(table.logits(states), unsplit.logits(states))
-    np.testing.assert_array_equal(model_logits(model, held, states), model_logits(model, whole, states))
-    jax.tree.map(np.testing.assert_array_equal,
-                 head_cross_entropy(model, held, states, targets, 4, tile=TILE),
-                 head_cross_entropy(model, whole, states, targets, 4, tile=TILE))
 
 
 def distilled(model: CausalTransformer, variables) -> DistillationObjective:

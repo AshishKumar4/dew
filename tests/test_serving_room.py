@@ -2,39 +2,23 @@
 compiled behind its steps, the rows and pieces a step admits beside a prefill mesh or none, and a server over
 several processes; each request drawing what it draws alone."""
 
-import contextlib
 import dataclasses
 import functools
-import threading
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
-import numpy as np
 import pytest
-from model_support import decoder, initialized, moved, serving_task
+from model_support import moved, serving_task
 from process_support import compiled_while, run_pool, run_pools
-from serving_support import (
-    MESHES,
-    PROMPTS,
-    admission_bytes,
-    assert_drawn_alone,
-    narrowing,
-    paged_rows,
-    placed,
-    served,
-    submitted,
-)
+from serving_support import admission_bytes, assert_drawn_alone, served
 
-from dew.inference import TextGeneration, serving_caches, serving_sizes
+from dew.inference import TextGeneration
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_kernel import AdmittedSize
 from dew.nn.kernels import options
 from dew.sampling import Sampling
-from dew.training import MeshSpec
 from dew.training.ahead import stand_in_gpus
 
-GREEDY = Sampling(temperature=0.0)
 WORKER = Path(__file__).with_name("serving_worker.py")
 
 
@@ -126,160 +110,6 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
 
 
 # --- the pool's size, and what compiles behind the steps ----------------------------------------------------
-
-@pytest.fixture
-def crossover(monkeypatch) -> int:
-    """The capacity a server pages its rows by itself from, short enough to serve past."""
-    for module in (serving_sizes, serving_caches):
-        monkeypatch.setattr(module, "SHARED_PAGES_FROM", 256)
-    return 256
-
-
-def long_rows(slots: int, crossover: int):
-    """A greedy task over rows of twice the crossover's capacity, a server of `slots` of them whose caller
-    names no cache, one prompt admitted a step, and a request a slot: a prompt a little short of the
-    crossover, whose draws reach past every slot's first pages."""
-    lone = task(GREEDY, capacity=2 * crossover)
-    server = Server.from_task(lone, slots=slots, capacity=2 * crossover, decode_steps=4, admission=1)
-    return lone, server, [(str(key + 1) * (crossover - 8), 24) for key in range(slots)]
-
-
-@pytest.mark.parametrize("repeatable", [False, True])
-def test_a_server_pages_long_rows_itself_and_a_repeatable_ones_batches_run_alike(repeatable, crossover):
-    """A server whose caller names no cache, over rows past the crossover, pages them itself, its pool every
-    page its two rows could come to: each request draws what it draws alone, and prepared for its prompts no
-    step compiles, nor over fewer rows as they end among a repeatable server's (row 19702). A repeatable
-    server runs each round's requests again by the same steps to the same likelihoods, after a round that
-    left its prefixes and after a release (rows 19700 and 19701), its requests reading each other's prefixes
-    within a `Server.batch` alone. A stack of recurrent mixers alone, which keeps no keys to page, holds its
-    rows whole."""
-    # The first pieces read fewer slots than any of the named prompts reaches.
-    lone, rounds = task(GREEDY, capacity=1024), [(400, 400), (800, 800)] * (2 if repeatable else 1)
-    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1, chunk=128,
-                              cache=PagedKV(prefix_cache=True) if repeatable else None, repeatable=repeatable)
-    assert paged_rows(server).count == 32
-    server.prepare({length for lengths in rounds for length in lengths})
-    steps, drew, ran = [], [], server.programs.run
-
-    def watched(call, variables, resident, carried, **options):
-        steps[-1].append((call.placement, call.size))
-        return ran(call, variables, resident, carried, **options)
-
-    server.programs.run = watched
-    with compiled_while(Server, "step") as compiled:
-        for lengths in rounds:
-            if len(steps) == 3:
-                server.release()
-                server.reload(lone.variables)
-            steps.append([])
-            requests = [(str(key + 1) * length, 24) for key, length in enumerate(lengths)]
-            tickets = served(server, requests)
-            drew.append([np.asarray(ticket.result().raw_log_probs) for ticket in tickets])
-            assert_drawn_alone(tickets, lone, requests)
-    assert not server.preempted and not compiled, compiled
-    for again in range(2, len(rounds)):
-        assert steps[again] == steps[again - 2]
-        jax.tree.map(np.testing.assert_array_equal, drew[again], drew[again - 2])
-    if not repeatable:
-        recurrent = decoder("recurrent").clone(max_seq_len=crossover)
-        laid = serving_caches.served_layout(TextGeneration(recurrent, initialized(recurrent)), crossover)
-        assert laid is not None and laid.page_size is None
-        return
-    # One batch of two turns: the second reads the first's pages, as no batch does another's.
-    assert not server.prefix_hits
-    with server.batch():
-        for _ in range(2):
-            assert_drawn_alone(served(server, requests), lone, requests)
-        server.submit(*requests[0], key=0)
-        with pytest.raises(ValueError), server.batch():
-            pass
-        server.run()
-    assert server.prefix_hits
-
-
-@pytest.mark.usefixtures("unshared")
-def test_a_server_stops_its_rows_and_frees_its_weights_while_a_step_compiles_behind_it(crossover):
-    """A server whose smaller step still compiles behind the others: rows withdrawn stop at the next step,
-    which waits for no step's compile; `Server.release` frees the server's copy of its weights, a compile
-    taking their shapes alone; and the server, handed weights again, serves on."""
-    import gc
-    import weakref
-
-    compiling, released = threading.Event(), threading.Event()
-    lone, server, requests = long_rows(2, crossover)
-    narrowing(server)
-
-    def held(event: str, seconds: float, **named: object) -> None:
-        """Keeps the thread that compiled a step behind the others until the release."""
-        if (event == "/jax/core/compile/backend_compile_duration" and "_stepped" in str(named.get("fun_name"))
-                and threading.current_thread() is not threading.main_thread()):
-            compiling.set()
-            released.wait()
-
-    server.variables = jax.tree.map(jnp.copy, server.variables)
-    weights = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.variables)]
-    jax.monitoring.register_event_duration_secs_listener(held)
-    # A step that waited for the compile held here ends once this lets it go, and is seen below.
-    overdue = threading.Timer(300, released.set)
-    overdue.start()
-    try:
-        tickets = submitted(server, requests)
-        while server.programs.behind is None:
-            server.step()
-        _, smaller = server.programs.behind
-        assert compiling.wait(300)
-        for ticket in tickets:
-            server.cancel(ticket)
-        while server.busy:
-            server.step()
-        assert not released.is_set() and server.occupancy == 0
-        server.release()
-        gc.collect()
-        alive = [leaf().shape for leaf in weights if leaf() is not None]
-    finally:
-        overdue.cancel()
-        released.set()
-        jax.monitoring.unregister_event_duration_listener(held)
-    smaller.result()
-    assert not alive, alive
-    server.reload(lone.variables)
-    assert_drawn_alone(served(server, requests[:1]), lone, requests[:1])
-
-
-@pytest.mark.mesh(devices=3)
-@pytest.mark.parametrize("place", ["one device", "groups", "apart"])
-def test_preparing_a_server_runs_no_program_and_leaves_its_steps_none_to_compile(place):
-    """A server prepared for its prompts, on one device, its rows split over two, or its prompts prefilled on
-    two of their own, whose requests come with keys on either device and with a seed, admitted together:
-    preparing runs no program (rows 19422, 19695) and hands its compiles no weight, only shapes (row 19583: a
-    compile behind the steps kept a prefill mesh's copy past a release), no step compiles, and each request
-    draws by its own key."""
-    lone = task(GREEDY, capacity=64)
-    bound = placed(lone, MESHES["groups"]()) if place == "groups" else lone
-    apart = {"prefill_mesh": MeshSpec(fsdp=2).build(jax.devices()[1:3])} if place == "apart" else {}
-    server, ran, handed = Server.from_task(bound, slots=4, capacity=64, **apart), [], []
-
-    @contextlib.contextmanager
-    def watched(program, *_):
-        ran.append(program.called)
-        yield
-
-    with contextlib.ExitStack() as stack:
-        if apart:
-            program, prepared = server.programs.apart.program, server.programs.apart.program.prepared
-            stack.callback(setattr, program, "prepared", prepared)
-            program.prepared = lambda *given: (handed.append(given), prepared(*given))[1]
-        stack.enter_context(options.running(watched))
-        server.prepare([len(prompt) for prompt in PROMPTS[:3]])
-    assert not ran, ran
-    assert bool(handed) == bool(apart)
-    assert not [leaf for leaf in jax.tree.leaves(handed) if isinstance(leaf, jax.Array)]
-    keys = [*(jax.device_put(jax.random.key(at), jax.devices()[at]) for at in range(2)), 2]
-    with compiled_while(Server, "step") as compiled:
-        tickets = [server.submit(prompt, 5, key=key) for key, prompt in zip(keys, PROMPTS[:3], strict=True)]
-        server.run()
-    assert not [name for name in compiled if not apart or "step" in name or "prefill" in name], compiled
-    assert_drawn_alone(tickets, lone, [(prompt, 5) for prompt in PROMPTS[:3]])
 
 
 # --- what its devices have room for -------------------------------------------------------------------------

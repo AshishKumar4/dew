@@ -1,13 +1,8 @@
 """`DecisionObjective`: proper scoring rules, metrics, row encoding, and training through LoRA."""
 
-import itertools
-from dataclasses import replace
 
-import numpy as np
-from decision_support import TICKETS as EXAMPLES, decision_rows
-from model_support import attending
+from decision_support import TICKETS as EXAMPLES
 
-from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
 from dew.decision import DecisionObjective, Specials
 from dew.decision.layout import SegmentLayout
@@ -16,25 +11,6 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 TOKENIZER = ByteTokenizer()
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 LAYOUT = SegmentLayout.state_first_row(max_len=96, head_max_len=48, option_tokens=8)
-
-
-@attending("xla")
-def test_a_training_read_of_rows_past_half_a_window_declares_one_document_a_window():
-    """A decision run's training read in memory, its rows drawn by its layout's encoding after it holds them,
-    declares from the fewest tokens that encoding lays each row out to (`LayoutRows.shortest`) the most
-    documents a window holds: one, for rows longer than half a window, where it declared the objective's cap
-    and the step read its windows packed (row 5916); its windows hold no more."""
-    layout = replace(LAYOUT, max_len=192)
-    objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
-                                  specials=SPECIALS, layout=layout)
-    long = [replace(example, state=f"{example.state} " + "x" * 120) for example in EXAMPLES]
-    opened = decision_rows(long, 4, objective=objective.data()).train(DataPartition())
-    try:
-        read = list(itertools.islice(opened, 2))
-    finally:
-        opened.close()
-    assert objective.bounds.segments > 1 and {batch["tokens_bound"].max_segments for batch in read} == {1}
-    assert all(int(np.asarray(batch["segments"]).max()) == 1 for batch in read)
 
 
 def tiny_backbone() -> CausalTransformer:

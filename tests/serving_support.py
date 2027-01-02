@@ -322,14 +322,6 @@ class _Free(_Clocked):
         return next(iter(smaller), None)
 
 
-def steps_run(server: Server) -> list:
-    """Each step a clocked server ran (`clocked`, `narrowing`), in turn, as its ledger read their draws
-    (`_Clocked.stepped`)."""
-    ledger = server.programs.padding
-    assert isinstance(ledger, _Clocked), type(ledger)
-    return ledger.stepped
-
-
 def narrowing(server: Server) -> Server:
     """`server`, each smaller step compiling behind the others as its rows first come to it (`_Free`)."""
     server.programs.padding = _Free()

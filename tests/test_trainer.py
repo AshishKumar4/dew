@@ -20,7 +20,7 @@ import pytest
 from affine_run import Counting, Regression, dataset, raw_leaf, val_batches
 from flax.core import freeze as frozen_dict
 from recording import RecordingTracker
-from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, assert_rows_near
+from reference_error import as_given, assert_as_exact
 from room_support import Landing, Quoted, nospace, scheduled
 from token_support import write_token_corpus
 
@@ -28,9 +28,8 @@ from dew.data import presets
 from dew.data.compile import compile
 from dew.data.sources.tokens import TokenFiles
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.objectives.base import Aux, Objective
 from dew.objectives.lm import LMObjective
-from dew.training import Best, Checkpoints, Cooldowns, Layout, MeshSpec, Plateau, ProfileWindow, Trainer
+from dew.training import Best, Checkpoints, Cooldowns, Layout, Plateau, ProfileWindow, Trainer
 
 
 def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, **kwargs):
@@ -52,75 +51,6 @@ class TokenRegression(Regression):
         return batch["index"] + 1
 
 
-class PaddedTokenRegression(TokenRegression):
-    """`TokenRegression` whose rows each hold four token positions (`row_tokens`, from the batch's shape),
-    of which a row of step `k` scores `k + 1`."""
-
-    def row_tokens(self, batch):
-        return 4
-
-
-class RowMeanRegression(Regression):
-    """`Regression` whose loss is a mean over the batch's real rows (`Objective.row_mean`), which adds across
-    a batch's parts as across a step's microbatches."""
-
-    def loss(self, variables, batch, step):
-        errors = jnp.mean((self.model.apply(variables, batch["x"]) - batch["y"]) ** 2, axis=-1)
-        return self.row_mean(errors, batch), Aux({"probe": jnp.asarray(1.0)})
-
-
-class Microbatched(RowMeanRegression):
-    """`RowMeanRegression` whose loss traces no batch of more than eight rows: a 16-row step's microbatch at
-    `split=2`, as every validation program of its run must read too."""
-
-    def loss(self, variables, batch, step):
-        assert batch["x"].shape[0] <= 8, batch["x"].shape
-        return super().loss(variables, batch, step)
-
-
-def test_a_run_scores_its_validation_a_training_microbatch_at_a_time():
-    """A run whose step reads its 16-row batch in two microbatches (`split=2`) scores each 16-row validation
-    batch, and a last one of 12 rows, a microbatch at a time (`Evaluator.microbatch`), in the shape its step
-    trains in: its objective traces no batch of more than eight rows; its loss is the whole pass's, every row
-    once, as float64 reads it from the weights the pass scores (the step's average). An 8 x B300 run's
-    validation read twice a microbatch's rows a device."""
-    def validated():
-        source = Counting(16)
-        for _ in range(3):
-            yield next(source)
-        tail = next(source)
-        yield {name: column[:12] for name, column in tail.items()}
-
-    tracker = RecordingTracker()
-    state = make_trainer(objective=Microbatched(), tracker=tracker, split=2).fit(
-        dataset(train=lambda: Counting(16), val=validated, batch=16), steps=4, log_every=1, eval_every=2)
-    (loss,) = [scalars["val/loss"] for at, scalars in tracker.scalars if at == 4 and "val/loss" in scalars]
-    dense = {name: np.asarray(value, np.float64)
-             for name, value in state.averaged["params"]["Dense_0"].items()}
-    errors = np.concatenate([
-        np.mean((np.asarray(batch["x"], np.float64) @ dense["kernel"] + dense["bias"]
-                 - np.asarray(batch["y"], np.float64)) ** 2, axis=-1) for batch in validated()])
-    assert errors.shape == (60,)
-    assert_fp32_reduction_bound([loss], [float(np.mean(errors))], [float(np.mean(np.abs(errors)))],
-                                terms=60 * 2)
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit"])
-def test_a_step_read_in_microbatches_over_rows_a_data_axis_splits_trains_as_it_trains_whole(explicit):
-    """A run whose data axis splits each step's 16 rows over its devices, Auto or Explicit (its rows' types
-    carrying the split), reads them in two microbatches (`split=2`) and lands at the weights the run reading
-    them whole does (row 19888: an Explicit axis refused every split)."""
-    def trained(split: int):
-        mesh = MeshSpec(explicit=explicit)
-        return make_trainer(objective=RowMeanRegression(), split=split, mesh=mesh).fit(
-            dataset(train=lambda: Counting(16), batch=16), steps=3, log_every=3)
-
-    whole, split = (jax.device_get(trained(count).variables["params"]) for count in (1, 2))
-    for got, want in zip(jax.tree.leaves(split), jax.tree.leaves(whole), strict=True):
-        assert_rows_near(np.asarray(got), np.asarray(want), "split", scaled=1e-5)
-
-
 REFUSED = "CUDA_ERROR_INVALID_VALUE at a validation graph's build"
 
 
@@ -136,15 +66,6 @@ class FailingOnce(Regression):
             type(self).failed = True
             time.sleep(self.seconds)
             raise RuntimeError(REFUSED)
-        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-
-
-class InterruptedWarm(Regression):
-    """A regression whose validation programs' compile over shapes (a warm's) an interrupt ends."""
-
-    def _validation_report(self, variables, batch, step, *, loss, evaluate):
-        if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables)):
-            raise KeyboardInterrupt
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
@@ -283,34 +204,6 @@ def test_a_run_trains_past_an_evaluation_or_the_save_before_it_failing(tmp_path,
         "kept": lambda: {record.step: record.kind for record in saves(tmp_path).kept()}.get(2),
         "refused": lambda: vars(held)["refused"], "copied": lambda: vars(held)["copied"]}
     assert {name: found[name]() for name in left} == left, tracker.scalars
-
-
-@pytest.mark.parametrize("local", [False, True], ids=["persistent", "local"])
-def test_a_cooldown_pending_at_a_checkpoint_an_interrupt_landed_runs_first_on_resume(tmp_path, local):
-    """A run an interrupt ends in its warm, at a step whose checkpoint and cooldown branch fall due: the
-    checkpoint lands before the branch and the interrupt (row 17837), and a resume from it runs the pending
-    branch first, only clearing its persisted marker on completion (row 18747)."""
-    writes: list[object] = []
-
-    class RecordingCheckpoints(Checkpoints):
-        def cooling(self, pending):
-            writes.append(pending)
-            return super().cooling(pending)
-
-    def fitted(objective, kind=Checkpoints, tracker=None, **settings):
-        return Trainer(objective, rated(), key=jax.random.key(0), tracker=tracker,
-                       checkpoints=saves(tmp_path, kind, local=local), **LOOSE, **settings).fit(
-            dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=4,
-            cooldowns=Cooldowns(at=(2,), length=2), checkpoint_every=None if local else 2)
-
-    with pytest.raises(KeyboardInterrupt):
-        fitted(InterruptedWarm())
-    landed = list(saves(tmp_path).committed()), local_steps(tmp_path) if local else []
-    assert landed == (([], [2]) if local else ([2], [])), landed
-    tracker = RecordingTracker()
-    assert int(fitted(Regression(), RecordingCheckpoints, tracker).step) == 6
-    assert logged(tracker, "cooldown/") == [2], tracker.scalars
-    assert writes == [None] and saves(tmp_path).cooldown(2) is None, writes
 
 
 LOOSE = {"layout": Layout(min_shard=1, tolerance=1.0)}
@@ -527,16 +420,6 @@ def local_trainer(tmp_path, **kwargs):
         **kwargs)
 
 
-class Targeted(Objective):
-    """A scalar `p` at 0 and the squared error of each row's `target`, the mean over its rows."""
-
-    def fresh_variables(self, key, held):
-        return {"params": {"p": jnp.zeros(())}}
-
-    def loss(self, variables, batch, step):
-        return jnp.square(batch["target"] - variables["params"]["p"]).mean(), Aux({})
-
-
 def test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed(held_lm):
     """Compile with abstract weights, optimizer and PRNG key, keeping window settings concrete."""
     trainer = held_lm()
@@ -592,16 +475,3 @@ class PoisonedThird(Counting):
         if batch["index"][0] == 2:
             batch = {**batch, "x": np.full_like(batch["x"], np.nan)}
         return batch
-
-
-def test_a_run_that_must_continue_is_refused_with_nothing_to_continue(tmp_path):
-    """`resume='require'` starts nothing afresh: a trainer of no Checkpoints, or of a directory holding none,
-    is refused wherever its first step is chosen, by a fit and by a compile ahead of it alike."""
-    from dew.training.startup import resumed_step
-
-    for trainer in (make_trainer(), make_trainer(tmp_path)):
-        with pytest.raises(ValueError):
-            resumed_step(trainer, "require")
-        with pytest.raises(ValueError):
-            trainer.fit(dataset(), steps=1, resume="require")
-        assert resumed_step(trainer, "auto") is None

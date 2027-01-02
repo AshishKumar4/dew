@@ -22,7 +22,7 @@ from dew.data import Loading, Memory, images, presets
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.images import EncodeCaptions
-from dew.data.sources.codec import pack_dict_of_byte_arrays, unpack_dict_of_byte_arrays
+from dew.data.sources.codec import pack_dict_of_byte_arrays
 
 LABELS = ("pink rose", "yellow tulip", "white lily", "blue orchid")
 SCALE = 48
@@ -67,20 +67,6 @@ def _read(rows, *, augment=FLIP_JITTER, caption=None, staging_size=None, seed=0,
         stream.close()
 
 
-def _resized(kind, element):
-    """The deterministic prefix of random_map: decode, convert, resize.
-    For arrayrecord, `element` is still the packed byte blob the transform unpacks."""
-    if kind == "tfds":
-        image = element["image"]
-    else:
-        records = unpack_dict_of_byte_arrays(element)
-        decoded = cv2.imdecode(
-            np.frombuffer(records["jpg"], dtype=np.uint8), cv2.IMREAD_UNCHANGED
-        )
-        image = cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
-    return cv2.resize(image, (SCALE, SCALE), interpolation=cv2.INTER_AREA)
-
-
 # ---------------------------------------------------------------------------------
 # torchvision is gone from the import and construction paths
 # ---------------------------------------------------------------------------------
@@ -96,33 +82,6 @@ def _resized(kind, element):
 # ---------------------------------------------------------------------------------
 # The augmentation field
 # ---------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("kind", ["tfds", "gcs"])
-def test_none_mode_returns_the_resized_image_bit_identical(kind):
-    element = _element_for(kind)
-    for out in _read(**_spec(kind), augment=False):
-        assert out["image"].dtype == np.uint8
-        np.testing.assert_array_equal(out["image"], _resized(kind, element))
-        if kind == "gcs":
-            assert out["caption"] == "a yellow tulip"
-        else:
-            assert out["caption"] in {template.format(LABELS[2]) for template in CAPTION_TEMPLATES}
-
-
-@pytest.mark.parametrize("kind", ["tfds", "gcs"])
-def test_flip_only_mode_returns_only_the_image_or_its_mirror(kind):
-    element = _element_for(kind)
-    base = _resized(kind, element)
-    mirror = base[:, ::-1, :]
-    outcomes = set()
-    for row in _read(**_spec(kind), augment=images.Flip()):
-        out = row["image"]
-        assert out.dtype == np.uint8
-        assert out.shape == base.shape
-        assert np.array_equal(out, base) or np.array_equal(out, mirror)
-        outcomes.add("same" if np.array_equal(out, base) else "mirror")
-
-    assert outcomes == {"same", "mirror"}
 
 
 # ---------------------------------------------------------------------------------

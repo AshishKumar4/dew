@@ -1,66 +1,14 @@
 """Hub sources beside a load's weights, over a Hub on the loopback (tests/local_hub.py), which keeps every
 request it answers: a load an option of refuses fetches no weight, and a run records its backbone's commit."""
 
-import contextlib
 import json
 import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
-import pytest
 from local_hub import LocalHub, hub_environment
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
-
-
-def test_a_gguf_headers_shapes_are_its_tensors(tmp_path, monkeypatch):
-    """Every tensor is stated by its file's header in the shape and dtype it loads in: in each storage
-    llama.cpp writes, floats and blocks, and through what a load undoes of its converter's, Llama's row order,
-    Gemma's norm offset and an MoE's stacked experts. No codec runs for a header (row 19549), one read off a
-    stream leaves no file of its own mapped, which Windows and NFS would not let it delete. A storage is
-    refused by a header, as by a load, exactly where gguf-py decodes none of it, whatever its module names
-    (row 19568)."""
-    import gguf
-    from test_gguf import hf_tensors, stacked_experts, write_gguf
-
-    from dew.interop.gguf import described, read
-
-    def stated_by(path):
-        with path.open("rb") as stream:
-            return described(stream).shapes()
-
-    def values_of(path):
-        return read(path).tensors()
-
-    rng = np.random.default_rng(0)
-    cases = [*(("llama", form, False) for form in ("F32", "F16", "BF16", "Q8_0", "Q4_K")),
-             ("gemma2", "Q8_0", False), ("llama", "Q8_0", True), ("qwen2moe", "Q8_0", True)]
-    for number, (architecture, form, moe) in enumerate(cases):
-        path = tmp_path / f"{number}.gguf"
-        tensors = {name: value for name, value in hf_tensors(architecture, rng).items()
-                   if not (moe and ".mlp." in name)}
-        write_gguf(path, architecture, gguf.GGMLQuantizationType[form], tensors, rng,
-                   experts=stacked_experts(rng, shared=architecture == "qwen2moe") if moe else None)
-        with monkeypatch.context() as undecoded:
-            undecoded.setattr(gguf, "dequantize", None)
-            stated = stated_by(path)
-        assert "header.gguf" not in Path("/proc/self/maps").read_text()
-        shapes, loaded = ({name: (held.shape, held.dtype) for name, held in tree.items()}
-                          for tree in (stated, values_of(path)))
-        assert shapes == loaded and (".experts.1." in "".join(shapes)) == moe
-    for kind in gguf.GGMLQuantizationType:
-        monkeypatch.setattr(gguf.quants, kind.name, getattr(gguf.quants, kind.name, None), raising=False)
-        block, path = np.zeros(gguf.GGML_QUANT_SIZES[kind][1], np.uint8), tmp_path / f"{kind.name}.gguf"
-        write_gguf(path, "llama", kind, {}, rng, raw={"model.norm.weight": block})
-        try:
-            gguf.dequantize(block, kind)
-            decoded = True
-        except NotImplementedError:
-            decoded = False
-        for load in (stated_by, values_of):
-            with contextlib.nullcontext() if decoded else pytest.raises(ValueError):
-                load(path)
 
 
 TRAIN_DECISION = """

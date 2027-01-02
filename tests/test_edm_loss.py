@@ -77,5 +77,3 @@ def edm2_loss(inputs):
     return {"loss": per_element(process, inputs, weights, head),
             "grad/network_output": jnp.transpose(output, (0, 3, 1, 2)),
             "grad/logvar_weight": gradient["head"]["params"]["linear"][MP_KERNEL].T}
-
-

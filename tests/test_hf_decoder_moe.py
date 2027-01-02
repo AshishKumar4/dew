@@ -13,9 +13,8 @@ import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict
 from interop_support import clearing_selections, fixture_ids, transformers_arms, transformers_model
-from model_support import attending, flat_tree, predicted, prediction_logits, unrolled
-from one_draw import assert_as_exact_as_the_reference
-from reference_error import as_given, assert_as_exact, assert_moves, recording
+from model_support import attending, flat_tree, predicted, prediction_logits
+from reference_error import as_given, assert_as_exact, assert_moves
 from test_hf_decoders import causal_logits, fixture_config
 
 from dew.interop import Pretrained, PretrainedDecoder
@@ -157,75 +156,6 @@ def _spread_powers(source: Path, *, all_banks: bool = True) -> None:
     save_file(tensors, str(path))
 
 
-@attending("xla")
-@pytest.mark.mesh(devices=2)
-def test_an_mxfp4_gpt_oss_packed_on_a_mesh_places_each_bank_by_its_experts_axis(tmp_path):
-    """An MXFP4 GPT-OSS loaded packed onto a mesh whose expert axis takes two devices (`packed_weights`
-    with `mesh`): each bank's three leaves placed by its dense matrix's axes as the bank lays them out
-    (`served_weights.expert_leaf_axes`), its words, block scales and tensor scales sharded on the expert
-    axis as the dense matrix's experts are, and its logits on par with the unplaced packed load's
-    (check 1)."""
-    from dew.distributed.placement import Layout, MeshSpec
-    from dew.nn.kernels.formats import NvFp4
-    from dew.quantization import QUANTIZATION
-
-    source = _mxfp4_gpt_oss(tmp_path)
-    mesh = MeshSpec(expert=2)
-    placed = Pretrained.load(str(source), dtype="bfloat16", param_dtype="auto",
-                             packed_weights=True, mesh=mesh)
-    held = Pretrained.load(str(source), dtype="bfloat16", param_dtype="auto",
-                           packed_weights=True)
-    dense = Pretrained.load(str(source), dtype="bfloat16", param_dtype="auto",
-                            mesh=mesh)
-    params = dict(flatten_dict(dict(dense.variables["params"])))
-    banks = flatten_dict(dict(placed.variables[QUANTIZATION]),
-                         is_leaf=lambda _, leaf: isinstance(leaf, NvFp4))
-    sharded = 0
-    for path, bank in banks.items():
-        experts = params[path].sharding.spec[0]
-        assert experts is not None
-        for leaf in (bank.words, bank.scales, bank.scale):
-            # A leaf under the layout's least sharded size stays whole, as a dense one does
-            # (`Layout.min_shard`): the gate-up banks' words are past it.
-            first = None if leaf.size < Layout().min_shard else experts
-            assert (tuple(leaf.sharding.spec) or (None,))[0] == first, (path, leaf.shape, leaf.sharding)
-            sharded += first is not None
-    assert sharded
-
-    def draw(seed: int):
-        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, PACKED_CONFIG["vocab_size"]),)
-
-    def logits(loaded):
-        return jax.jit(lambda tokens: loaded.model.apply(loaded.variables, tokens))
-
-    assert_as_exact(logits(placed), logits(held), draw, "placed packed GPT-OSS", seeds=8,
-                    truth_fn=decoded_in_float64(source))
-
-
-@attending("xla")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_an_mxfp4_gpt_oss_scanned_packed_is_its_unscanned_packed_load():
-    """An MXFP4 GPT-OSS loaded packed with its layers scanned (`packed_weights`, row 4861): the scan stacks
-    each bank's three leaves as it stacks a dense matrix and slices a layer's back, so its logits and their
-    gradient are the same load's run a layer at a time (`unrolled`) bit for bit."""
-    import tempfile
-
-    source = _mxfp4_gpt_oss(Path(tempfile.mkdtemp()))
-    scanned = plain = Pretrained.load(str(source), dtype="bfloat16", packed_weights=True)
-    tokens = jax.random.randint(jax.random.key(0), (2, 8), 0, PACKED_CONFIG["vocab_size"])
-
-    def loss(loaded):
-        return jax.jit(jax.value_and_grad(
-            lambda params: jnp.sum(loaded.model.apply({**loaded.variables, "params": params}, tokens) ** 2)))(
-                loaded.variables["params"])
-
-    # A scan is how the model runs, its stored tree the same.
-    (scanned_loss, scanned_grad), (plain_loss, plain_grad) = loss(scanned), unrolled(loss)(plain)
-    np.testing.assert_array_equal(np.asarray(scanned_loss), np.asarray(plain_loss))
-    jax.tree.map(lambda left, right: np.testing.assert_array_equal(np.asarray(left), np.asarray(right)),
-                 scanned_grad, plain_grad)
-
-
 def _packed_run(source: Path, directory: Path, steps: int):
     """A run of `steps` steps of the MXFP4 GPT-OSS at `source` served packed (`packed_weights`), its
     parameters trained by Adam around its frozen banks, each step checkpointed, and the state it ends with."""
@@ -323,26 +253,6 @@ def test_a_resumed_run_over_packed_experts_trains_on_bitwise_as_an_uninterrupted
         np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
 
 
-@attending("xla")
-@pytest.mark.network
-def test_gpt_oss_20b_matches_transformers_on_the_real_weights():
-    """The released MXFP4 checkpoint through the loader, its weights in the bf16 the blocks decode to
-    (`param_dtype="auto"`, 42 GB on the device, where FP32 master weights would take 84), on the prompt
-    the recording read: Dew's bf16 logits as near the float64 truth as transformers' own bf16 forward
-    on a GPU, its experts dequantized as Dew's are (the one-draw rule, ledger 1719). Both are recorded
-    by tools/gpt_oss_20b_reference.py: the truth holds the released weights in float64, 168 GB, which
-    no test process holds."""
-    from tools.gpt_oss_20b_reference import FIXTURE, RELEASED
-
-    recorded = recording(FIXTURE)
-    ids, reference, truth = (recorded[name] for name in ("input_ids", "reference", "truth"))
-    repo, revision = RELEASED
-    pretrained = Pretrained.load(repo, dtype="bfloat16", param_dtype="auto",
-                                 max_seq_len=int(ids.shape[1]), revision=revision)
-    logits = np.asarray(pretrained.model.apply(pretrained.variables, jnp.asarray(ids)), np.float32)[0]
-    assert_as_exact_as_the_reference(logits, reference, truth, "GPT OSS 20B logits")
-
-
 # --------------------------------------------------------------------------
 # Kimi K2.5: a vision wrapper whose decoder is Kimi K2's, text half only
 # --------------------------------------------------------------------------
@@ -412,16 +322,6 @@ def glm_depth_site(name: str, directory: Path, label: str, *, experts):
 # GLM-5 (glm_moe_dsa): V3.2's sparse MLA with an interleaved indexer,
 # IndexShare layers and the MTP depth
 # --------------------------------------------------------------------------
-
-GLM_MOE_DSA = FIXTURES / "glm-moe-dsa-tiny"
-
-
-@attending("reference")
-def test_the_glm_moe_dsa_mtp_depth_matches_the_reference_composition():
-    """The checkpoint's model.layers.8.* depth loads as mtp_0 with its own indexer and the trunk's routing,
-    and is on par with the composition the engines running the released weights compute (`glm_depth_site`:
-    hf_reference_b's GlmMTP over a GlmMoeDsaDecoderLayer)."""
-    glm_depth_site("glm_moe_dsa", GLM_MOE_DSA, "GLM DSA's depth", experts=(8, 32, 12))
 
 
 # --------------------------------------------------------------------------

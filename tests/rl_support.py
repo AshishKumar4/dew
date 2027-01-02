@@ -138,12 +138,3 @@ def pooled_rollout() -> tuple:
     rows = len(batch["prompt"]) // processes
     local = {name: value[rank * rows:(rank + 1) * rows] for name, value in batch.items()}
     return model, params, batch, local
-
-
-def assert_filled_batch_invariants(objective, filled, corrupted, repeats) -> None:
-    """Assert through `Trainer.compile` that `filled` and `corrupted` (differing only in `VALID_ROWS=False`
-    rows) produce bit-identical learned state, loss and metrics, and `repeats` (`VALID_ROWS` all False)
-    commits no update (`rl_split_support.assert_sequence_filled_invariants`)."""
-    from rl_split_support import assert_sequence_filled_invariants
-
-    assert_sequence_filled_invariants(objective, filled, corrupted, repeats, splits=(1,))

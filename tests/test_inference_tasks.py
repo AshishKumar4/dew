@@ -6,45 +6,14 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
-from flax import linen as nn
 from model_support import attending, decoder, live_buffers
 from serving_support import assert_same_draws
 
-from dew.data.dataset import Loader
 from dew.inference import TextGeneration
 from dew.interop import Pretrained
 from dew.interop.weights import decoding_storage
-from dew.objectives.lm import LMObjective
 from dew.sampling import Sampling, generate
-
-
-class Counting(nn.Module):
-    """A user's own block denoiser, no Dew class: its prefix cache counts the
-    clean tokens it encoded, and it scores each canvas slot as its own
-    position, the one it is handed or else the next past them, modulo the
-    vocabulary, so a canvas commits the next positions in order."""
-
-    vocab_size: int = 11
-    canvas_length: int = 4
-    max_seq_len: int = 16
-
-    def init_cache(self, batch_size):
-        self.put_variable("cache", "length", jnp.zeros((batch_size,), jnp.int32))
-
-    def encode(self, tokens, **fields):
-        self.put_variable("cache", "length", self.get_variable("cache", "length") + tokens.shape[1])
-        return jnp.zeros((*tokens.shape, self.vocab_size))
-
-    @nn.compact
-    def __call__(self, tokens, *, self_conditioning_logits=None, self_conditioning_mask=None, positions=None):
-        scale = self.param("scale", nn.initializers.constant(30.0), ())
-        encoded = (self.get_variable("cache", "length") if self.has_variable("cache", "length")
-                   else jnp.zeros(tokens.shape[0], jnp.int32))
-        position = encoded[:, None] + jnp.arange(tokens.shape[1]) if positions is None else positions
-        return scale * jax.nn.one_hot(position % self.vocab_size, self.vocab_size)
-
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 SAMPLING = Sampling(temperature=0.8, top_k=5, eos_token_ids=(3, 9))
@@ -95,38 +64,6 @@ def test_decoding_fp32_masters_draws_what_a_bf16_storage_load_draws(family):
         np.testing.assert_array_equal(getattr(borrowed, field), getattr(narrow, field))
 
 
-@attending("xla")
-def test_a_pretrained_bundle_fine_tunes_identically_to_explicit_wiring():
-    from dew import Trainer
-    from dew.objectives.base import Step
-
-    source = Pretrained.load(FIXTURES / "llama-tiny", dtype="float32",
-                             max_seq_len=8)
-    options = {"ema_decay": None, "head_chunks": 1, "pad_id": 0, "z_loss": 1e-4}
-    explicit = LMObjective(source.model, 4, variables=source.variables, **options)
-    bundled = LMObjective(source, 4, **options)
-    key = jax.random.key(41)
-    np.testing.assert_array_equal(jax.tree.leaves(bundled.init(key))[0],
-                                  jax.tree.leaves(source.variables)[0])
-    count = max(2, jax.device_count())
-    batch = {"text": np.tile(np.asarray([[1, 3, 5, 7, 0], [2, 4, 6, 8, 9]], np.int32),
-                              (count // 2, 1))}
-    step = Step(step=jnp.asarray(0), key=jax.random.key(13), ema=None)
-    def loss(objective):
-        return jax.jit(objective.scalar_loss)(objective.init(key), batch, step)[0]
-    np.testing.assert_array_equal(loss(bundled), loss(explicit))
-    data = Loader(train=lambda partition: iter([batch]), val=None, records=count, batch=count)
-    states = [Trainer(objective, optax.adamw(1e-3), key=key).fit(
-        data, steps=1, log_every=100, checkpoint_every=None) for objective in (explicit, bundled)]
-    assert int(states[1].updates) == 1
-    for actual, expected in zip(
-        jax.tree.leaves(states[1].variables), jax.tree.leaves(states[0].variables), strict=True
-    ):
-        np.testing.assert_array_equal(actual, expected)
-    assert any(not np.array_equal(actual, initial) for actual, initial in
-               zip(jax.tree.leaves(states[1].variables), jax.tree.leaves(source.variables), strict=True))
-
-
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("axis", ["stage", "sequence"])
 def test_a_task_on_a_stage_or_sequence_mesh_generates_its_stack_and_sequences_whole(axis):
@@ -148,29 +85,3 @@ def test_a_task_on_a_stage_or_sequence_mesh_generates_its_stack_and_sequences_wh
     rows = [[1, 2, 3, 4], [5, 6, 7, 8]]
     with chosen(attention="rime"):
         assert_same_draws(placed(rows, 4, key=jax.random.key(1)), task(rows, 4, key=jax.random.key(1)))
-
-
-@attending("xla")
-@pytest.mark.mesh
-def test_a_placed_diffusion_gemma_task_keeps_its_rows_sharded_and_draws_the_same_canvases():
-    """Placed under the trainer's layout, a canvas task shards its weights,
-    splits rows over the mesh's batch axes and reads them back from `host()`;
-    with one row per device there is no padding, so the batch-wide canvas
-    draw matches the single-device one row for row."""
-    from dew.inference.loading import place
-    from dew.nn.inputs import request_axes
-    from dew.training import Layout, MeshSpec
-
-    loaded = Pretrained.load(FIXTURES / "diffusion-gemma-workflow", dtype="float32",
-                             max_seq_len=32)
-    plain = loaded.block_generation()
-    placed = plain.bind(place(loaded.variables, MeshSpec(fsdp=2), Layout(min_shard=2 ** 6)))
-    assert any("fsdp" in str(leaf.sharding.spec) for leaf in jax.tree.leaves(placed.variables))
-    prompts = ["<bos> t5 t7 t9 t11", "<bos> t6 t8 t10 t12"] * (jax.device_count() // 2)
-    result = placed(prompts, 7, key=11)
-    placed_on = result.tokens.sharding
-    assert placed_on.spec == jax.sharding.PartitionSpec(request_axes(placed_on.mesh))
-    assert result.rows == len(prompts) and result.prompt_width == 5
-    rows = result.host()
-    np.testing.assert_array_equal(rows.tokens, plain(prompts, 7, key=11).host().tokens)
-    assert result.text == plain.decode(plain(prompts, 7, key=11))

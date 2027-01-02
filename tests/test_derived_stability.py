@@ -82,5 +82,3 @@ def test_the_derived_chunk_holds_every_order_at_the_decays_edges(name):
             with np.errstate(over="ignore"):
                 finite = np.isfinite(np.asarray(theirs).astype(np.float32))
             assert np.isfinite(np.asarray(ours))[finite].all(), f"{name} {edge} {leaf}"
-
-

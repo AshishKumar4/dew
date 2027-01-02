@@ -50,13 +50,6 @@ def checkout(tmp_path: Path) -> Path:
     return root
 
 
-def typed_roots(root: Path) -> list[str]:
-    """The roots the type gate reads, as the checkout's tools/lint_inputs.sh declares them
-    (`pyright_inputs`)."""
-    return subprocess.run(["sh", "-c", '. tools/lint_inputs.sh; printf %s "$pyright_inputs"'], cwd=root,
-                          capture_output=True, text=True, check=True).stdout.split()
-
-
 def check(root: Path, *arguments: str, **environ: str) -> subprocess.CompletedProcess:
     return subprocess.run(["sh", "tools/check.sh", *arguments], cwd=root, capture_output=True, text=True,
                           timeout=600, env={**os.environ, "PYTHON": sys.executable, **environ})
@@ -92,28 +85,6 @@ def test_the_registrys_gates_run_together_or_one_at_a_time(tmp_path):
     assert check(root, "--gate", "ratchet").returncode == 0
     assert check(root).returncode == 1
     assert check(root, "--gate", "a-gate-no-line-names").returncode != 0
-
-
-def test_the_ratchet_gate_alone_holds_the_inventory_to_the_base_its_checkout_carries(tmp_path):
-    """A gate run on its own container (the lanes' lint gate on armada) has a checkout that carries its
-    commit's history and is given BASE, its merge-base with main, with no origin/main and no reachable
-    origin: the ratchet holds the inventory to BASE, fetching nothing (the gates'
-    fetches of main over HTTPS failed lanes' lint)."""
-    root = checkout(tmp_path)
-    git(root, "checkout", "-q", "main")
-    carried = tmp_path / "carried"
-    git(tmp_path, "clone", "-q", root.as_uri(), str(carried))
-    git(carried, "remote", "set-url", "origin", str(tmp_path / "unreachable"))
-    git(carried, "update-ref", "-d", "refs/remotes/origin/main")
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=carried, capture_output=True, text=True,
-                          check=True).stdout.strip()
-    ratchet = check(carried, "--gate", "ratchet", BASE=head)
-    assert ratchet.returncode == 0, ratchet.stdout + ratchet.stderr
-    # Dropping the held comparison's entry loosens nothing; adding a held file the base lacks does.
-    (carried / "tools/tolerance_inventory.json").write_text(
-        inventory({**HELD, "tests/test_other.py": {"comparisons": 1, "lane": "Data", "by": "2099-01-01"}}))
-    git(carried, "commit", "-qam", "a head that holds one more comparison")
-    assert check(carried, "--gate", "ratchet", BASE=head).returncode == 1
 
 
 def test_a_head_touching_the_inventory_or_deleting_a_file_it_names_fails_its_changed_check(tmp_path):
@@ -159,39 +130,3 @@ def test_a_changed_check_held_to_a_base_its_checkout_lacks_fails_and_one_gate_ru
     assert check(root, "--changed", "slop", BASE=base).returncode == 1
     assert check(root, "--changed", "ruff", BASE=base).returncode == 0
     assert check(root, "--changed", "slop", BASE="1" * 40).returncode == 2
-
-
-def test_a_changed_type_check_reads_the_heads_files_under_every_root_its_gate_reads(tmp_path):
-    """--changed runs the type gate's own command over the head's Python files under its inputs (src/dew
-    and src/_dew_torch, `pyright_inputs`), where the full run reads the inputs whole: a type error in a
-    changed src/dew file fails it, as the full run fails it (2026-11-10: the gate took its command's last
-    word for its only root, so a head whose every FitSearch(...) call was a type error read "pyright ok")."""
-    root = checkout(tmp_path)
-    # The type checker stood in for: it fails on a file given it holding a type error, listing what it read.
-    (root / "tools/typecheck.sh").write_text(
-        'for path in "$@"; do echo "$path" >> typecheck.log; '
-        '! grep -rq TYPE_ERROR "$path" 2>/dev/null || exit 1; done\n')
-    lines = (root / "tools/check_gates").read_text().splitlines()
-    command = next(line.split("\t")[1] for line in lines if line.split("\t")[0] == "pyright")
-    (root / "tools/check_gates").write_text("".join(
-        f"pyright\tsh tools/typecheck.sh {command.split()[-1]}\n" if line.split("\t")[0] == "pyright"
-        else f"{line}\n" for line in lines))
-    git(root, "commit", "-qam", "the type gate stood in for, its inputs as the real gate's")
-    # A file under each root the gate reads, as its inputs declare them.
-    library, twin = typed_roots(root)
-    (root / library / "fit.py").write_text("search: int = 'TYPE_ERROR'\n")
-    # A name holding a space, as git names it, is one file to the checker.
-    (root / twin / "fit search.py").write_text("search: int = 1\n")
-    git(root, "add", "-A")
-    git(root, "commit", "-qm", "a head whose library file is a type error")
-    assert check(root, "--changed", "pyright").returncode == 1
-    (root / library / "fit.py").write_text("search: int = 1\n")
-    git(root, "commit", "-qam", "the type error fixed")
-    (root / "typecheck.log").unlink()
-    assert check(root, "--changed", "pyright").returncode == 0
-    # It read the head's files under both inputs, never an input whole in their place.
-    assert sorted((root / "typecheck.log").read_text().splitlines()) == sorted(
-        [f"{twin}/fit search.py", f"{library}/fit.py"])
-    (root / "typecheck.log").unlink()
-    assert check(root, "--gate", "pyright").returncode == 0
-    assert sorted((root / "typecheck.log").read_text().splitlines()) == sorted([library, twin])

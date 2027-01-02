@@ -15,10 +15,6 @@ one.
 import numpy as np
 
 
-def reference(directory):
-    return np.load(directory / "reference.npz")
-
-
 def t5_draw(seed: int, vocabulary: int) -> dict[str, np.ndarray]:
     """A recording's draw at `seed` (tools/t5_reference.py), which its test draws again: two rows of 24
     token ids, each a drawn length of ids ended by the end token and padded after it."""

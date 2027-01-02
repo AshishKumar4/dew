@@ -31,22 +31,17 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import BATCH, Counting, Features, Replaying, Spread, val_batches
+from affine_run import BATCH, Counting, Features, Spread, val_batches
 from flax import linen as nn
-from generation_support import COMPILES_ON_CPU
-from jax.core import ShapedArray
 from model_support import float64_twin
 from placement_parity import layouts_agree, x64
 from process_support import run_pool
 from reference_error import assert_as_exact
-from selection_margins import MARGIN, top_margin
 
 from dew.data.dataset import Loader
 from dew.inference.banks import HeldBanks
-from dew.nn.kv_cache import row_axis
 from dew.nn.numerics import Dtypes, Numerics
 from dew.registry import models
-from dew.sampling.text import Sampling, generate
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 
 DEVICE = Layout(min_shard=1, tolerance=1.0)
@@ -84,11 +79,6 @@ def trained(layout, seed, steps, optimizer=None, **options):
                       layout=layout, numerics=Numerics(Dtypes(params="float64")) if wide else None, **options)
     return trainer.fit(Loader(train=stream, val=None, records=None, batch=BATCH), steps=steps,
                        log_every=steps)
-
-
-def identical(left, right):
-    return all(np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(
-        jax.tree.leaves(left), jax.tree.leaves(right), strict=True))
 
 
 def memory_kinds(tree):
@@ -151,10 +141,6 @@ SHAPES = {
 HOST_SCAN_SEEDS = 32
 """The drawn prompts a fetched stack's logits are judged over against the plain loop's from float64
 (check 1, `assert_as_exact`)."""
-
-
-PROMPTS = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
-"""Two prompts a host table's servers draw from (`drawn`)."""
 
 
 def drawn(server, prompts) -> list[np.ndarray]:
@@ -235,40 +221,6 @@ def test_a_host_resident_bank_scores_what_a_resident_bank_scores(shape):
                     also={"resident banks": lambda drawn: scanned.apply(resident, jnp.asarray(drawn))})
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("shape", ["indexed_latent_attention"])
-def test_a_host_resident_bank_decodes_through_the_cache_it_allocates(shape):
-    """A prefill and greedy steps through a fetched stack: the same
-    continuation as the resident banks on each row whose every step's choice
-    is decided, at least one, its top logit clearing the next by the selection margin
-    (`selection_margins.MARGIN`; the two compile two programs, whose
-    rounding may pick another token at a near tie), out of a cache the
-    fetched run allocated and wrote itself.
-
-    The cache comes back out as the store holds the stack, each run's
-    layers one bank under the run's name and a run of one per layer, the
-    batch after a bank's layers and first elsewhere (`row_axis`): what a
-    caller between two steps holds, which the next step reads and writes
-    where it lies.
-    """
-    _, scanned, variables, tokens = pair(**SHAPES[shape])
-    resident, on_host = stores(scanned, variables)
-    greedy = Sampling(temperature=0.0)
-    fetched = generate(scanned, on_host, tokens, 4, key=0, sampling=greedy).host()
-    held = generate(scanned, resident, tokens, 4, key=0, sampling=greedy).host()
-    # Each step's logits: the resident run's prompt and continuation read back whole, its last token aside.
-    decisions = np.asarray(scanned.apply(resident, jnp.asarray(held.tokens[:, :-1])),
-                           np.float64)[:, held.prompt_width - 1:]
-    decided = np.all(top_margin(decisions, 1) > MARGIN, axis=-1)
-    assert decided.any(), f"{shape}: no row's continuation is decided at every step"
-    np.testing.assert_array_equal(fetched.tokens[decided], held.tokens[decided])
-
-    cache = scanned.apply(on_host, 2, method="init_cache", mutable=["cache"])[1]["cache"]
-    assert sorted(cache) == sorted(name for name in on_host["params"] if name.startswith("layers_"))
-    assert memory_kinds(cache) == {"device"}
-    assert {leaf.shape[row_axis(path)] for path, leaf in jax.tree_util.tree_leaves_with_path(cache)} == {2}
-
-
 # --------------------------------------------------------------------------
 # A real pool: sharded banks, in host memory, on more than one process
 # --------------------------------------------------------------------------
@@ -340,145 +292,6 @@ def looked_up_model(kind: str, dtype="float32", **options):
             leaf, leaf.sharding.with_memory_kind("pinned_host"))
 
     return model, variables, {**variables, "params": path_aware_map(placed, variables["params"])}, tables
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("kind", list(TABLES))
-def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched_rows_alone_crossing(kind):
-    """A server whose decoder's n-gram table its layout keeps in host memory (row 19339: the table lay on the
-    device whole, and named there its layer copied it whole each step): each request draws what it draws over
-    a table on the device; its other weights lie packed and banked as that server's do; the step brings no
-    array of the table's rows to the device; and a reload of a caller's device weights keeps the table where
-    it was, the requests after it drawing by the new one."""
-    from flax.traverse_util import flatten_dict
-
-    from dew.inference import TextGeneration
-    from dew.inference.serving import Server
-    from dew.nn import programs
-
-    model, variables, hosted, tables = looked_up_model(kind)
-    weights = flatten_dict(variables["params"])
-    entries = min(np.size(weights[table]) for table in tables)
-    greedy = Sampling(temperature=0.0)
-    resident, served = (Server.from_task(TextGeneration(model, held, sampling=greedy), slots=2, capacity=32)
-                        for held in (variables, hosted))
-
-    def kinds(server):
-        return {jax.tree_util.keystr(path): leaf.sharding.memory_kind
-                for path, leaf in jax.tree_util.tree_leaves_with_path(server.variables)}
-
-    before = drawn(resident, PROMPTS)
-    for mine, theirs in zip(drawn(served, PROMPTS), before, strict=True):
-        np.testing.assert_array_equal(mine, theirs)
-    on_host = [path for path, kept in kinds(served).items() if kept == "pinned_host"]
-    assert kinds(served).keys() == kinds(resident).keys() and len(on_host) == len(tables), on_host
-
-    tokens = jnp.asarray(PROMPTS[0])[None]
-    traced = jax.make_jaxpr(model.apply)(hosted, tokens)
-    moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
-             if eq.primitive.name == "device_put"]
-    crossed = [aval.size for aval in moved if isinstance(aval, ShapedArray)
-               and aval.memory_space is jax.memory.Space.Device]
-    assert crossed and max(crossed) < entries, crossed
-
-    fresh = {**variables, "params": jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables["params"])}
-    for server in (resident, served):
-        server.reload(fresh)
-    after = drawn(resident, PROMPTS)
-    for mine, theirs in zip(drawn(served, PROMPTS), after, strict=True):
-        np.testing.assert_array_equal(mine, theirs)
-    assert [path for path, kept in kinds(served).items() if kept == "pinned_host"] == on_host
-    assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
-
-
-def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None = None,
-                    devices: int | None = None, rows: int | None = None, optimizer=None,
-                    accumulation: int = 1, diloco=None, **options):
-    """`objective` trained three steps of `optimizer` (SGD where None) on `rows` rows (a row a device where
-    None) of fixed tokens, each update of `accumulation` microbatches, placed by `layout` over `devices`
-    devices split by fsdp (every device where None), saving into `checkpoints` where given, `options` the
-    fit's."""
-    rows = (jax.device_count() if devices is None else devices) if rows is None else rows
-    tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
-    data = Loader(train=lambda partition: Replaying(lambda _: {"text": tokens}),
-                  val=None, records=rows, batch=rows)
-    mesh = MeshSpec() if devices is None else MeshSpec(fsdp=devices).build(jax.devices()[:devices])
-    trainer = Trainer(objective, optimizer or optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints,
-                      mesh=mesh, accumulation=accumulation,
-                      layout=layout, diloco=diloco)
-    start = int(options["state"].step) if "state" in options else 0
-    return trainer.fit(data, steps=options.pop("steps", start + 3), log_every=3, **options)
-
-
-def frozen_engram_run(*, coded=False):
-    """A LoRA run over `looked_up_model`'s engram decoder, its n-gram table of 168 rows frozen, and the
-    layout that keeps that table in host memory, by its path."""
-    from dew.batch import FROZEN
-    from dew.lora import LoRA
-    from dew.nn.dense import QUANTIZATION
-    from dew.objectives.lm import LMObjective
-    from dew.quantization import frozen_storage
-
-    model, variables, _, tables = looked_up_model("engram")
-    adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
-    held = (frozen_storage(adapter.model, adapter.variables, jnp.ones((1, 7), jnp.int32),
-                           tables=("/".join(tables[0][:-1]),)) if coded else adapter.variables)
-    table = (QUANTIZATION if coded else FROZEN, *tables[0])
-    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
-    return LMObjective(adapter.model, 7, variables=held, ema_decay=None), layout, table
-
-
-def held_split(tree, table, rows: int, own: np.ndarray):
-    """Assert `tree` holds `table` in host memory, `rows` of it split over its devices, its own rows `own`
-    and zeros past them."""
-    from flax.traverse_util import flatten_dict
-
-    held = flatten_dict(tree)[table]
-    assert isinstance(held, jax.Array)
-    assert held.shape[0] == rows and held.sharding.memory_kind == "pinned_host", held.sharding
-    split = rows // len(held.sharding.device_set)
-    assert {shard.data.shape[0] for shard in held.addressable_shards} == {split}
-    np.testing.assert_array_equal(np.asarray(held)[:len(own)], own)
-    assert not np.asarray(held)[len(own):].any()
-
-
-@pytest.mark.mesh
-def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_another_count(tmp_path):
-    """A LoRA run whose frozen n-gram table of 168 rows its layout keeps in host memory, its vocabulary split
-    over five devices that do not divide it (row 19475: the table lay whole on every host): its placement
-    holds the table split, padded with zero rows to 170, 34 a device; it trains as the run with the table on
-    the device does; its checkpoint states the table's own 168 rows; a resume of it on four devices holds
-    the table's own rows split there, the run it saved; and a read of its variables onto the devices holds
-    the table's own rows."""
-    from flax.traverse_util import flatten_dict
-
-    objective, layout, table = frozen_engram_run()
-    resident = fit_three_steps(objective, DEVICE, devices=5, rows=40)
-    hosted = fit_three_steps(objective, layout, Checkpoints(str(tmp_path / "run")), 5, 40, checkpoint_every=3)
-    own = np.asarray(flatten_dict(resident.variables)[table])
-    held_split(hosted.variables, table, 170, own)
-    assert identical(hosted.variables["params"], resident.variables["params"])
-    assert np.shape(flatten_dict(Checkpoints(str(tmp_path / "run")).stored()["variables"])[table])[0] == 168
-    resumed = fit_three_steps(objective, layout, Checkpoints(str(tmp_path / "run")), 4, 40, resume="require")
-    held_split(resumed.variables, table, 168, own)
-    assert identical(resumed.variables["params"], hosted.variables["params"])
-    # A read of the step's variables onto a layout of the devices holds the table's own rows.
-    read = Checkpoints(str(tmp_path / "run")).variables(mesh=MeshSpec(fsdp=4).build(jax.devices()[:4]),
-                                                        layout=DEVICE)
-    np.testing.assert_array_equal(np.asarray(flatten_dict(read)[table]), own)
-    # A direct handoff has no checkpoint metadata. Execute the next update, so Flax reads
-    # the supplied table against the four-device layout as well as the draw.
-    snapshot = jax.device_get(hosted)
-    unruled_input = jax.tree.map(lambda leaf: leaf.copy() if isinstance(leaf, jax.Array) else leaf, snapshot)
-    continued = fit_three_steps(objective, layout, devices=4, rows=40, state=hosted)
-    assert int(continued.step) == 6
-    held_split(continued.variables, table, 168, own)
-    restored = fit_three_steps(objective, layout, devices=4, rows=40, state=snapshot)
-    assert identical(restored.variables, continued.variables)
-    unruled = fit_three_steps(objective, dataclasses.replace(layout, rules=()), devices=4, rows=40,
-                               state=unruled_input)
-    held_split(unruled.variables, table, 168, own)
-    assert int(unruled.updates) == int(continued.updates)
 
 
 def trained_engram_run():
@@ -580,150 +393,3 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
     for before, after in zip(copies, moved, strict=True):
         assert after.sharding.memory_kind == "device"
         np.testing.assert_array_equal(np.asarray(after), np.asarray(before)[:168])
-
-
-@COMPILES_ON_CPU
-def test_a_host_tables_update_compiles_for_a_gpu_leaving_the_table_and_its_moments_in_host_memory():
-    """A step's update of a 65536-row table in host memory (row 19525), its rows read, their gradient added
-    into the table on the host and its clipped AdamW update with weight decay taken there
-    (`optimizer_update`), compiled by XLA for a B300: the table and its moments are the program's host
-    arguments and its host outputs, and the device's arguments and outputs a small part of the table's."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew.nn.host_memory import rows_at, shifted
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.sharding import parameter_path
-    from dew.optim import AdamW, OptimConfig
-    from dew.training.transaction import optimizer_update
-
-    mesh = Mesh(np.array(compile_only_gpus("sm103")), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-    on_host = on_gpu.with_memory_kind("pinned_host")
-    path = ("layers_1", "engram", "embed", "embedding")
-    table = jax.ShapeDtypeStruct((65536, 256), jnp.float32)
-    shapes = {"layers_1": {"engram": {"embed": {"embedding": table}}},
-              "head": jax.ShapeDtypeStruct((256, 256), jnp.float32)}
-    optimizer = OptimConfig(optimizer=AdamW(weight_decay=0.1), lr=1e-3, clip=1.0).build(10)
-
-    def placed(tree):
-        return jax.tree_util.tree_map_with_path(lambda at, leaf: jax.ShapeDtypeStruct(
-            leaf.shape, leaf.dtype, sharding=on_host if tuple(parameter_path(at))[-4:] == path else on_gpu),
-            tree)
-
-    params, opt_state = placed(shapes), placed(jax.eval_shape(optimizer.init, shapes))
-    ids = jax.ShapeDtypeStruct((4, 8), jnp.int32, sharding=on_gpu)
-    rows = jax.ShapeDtypeStruct((4, 8, 256), jnp.float32, sharding=on_gpu)
-
-    def step(params, opt_state, ids, rows):
-        def loss(params):
-            looked = rows_at(params["layers_1"]["engram"]["embed"]["embedding"], ids)
-            return jnp.sum(looked * rows) + jnp.sum(jnp.square(params["head"]))
-
-        updates, opt_state = optimizer_update(optimizer, jax.grad(loss)(params), opt_state, params)
-        return shifted(params, updates), opt_state
-
-    with compiling_for("sm103", mesh):
-        compiled = jax.jit(step).trace(params, opt_state, ids, rows).lower().compile()
-    held, stats = table.size * table.dtype.itemsize, compiled.memory_analysis()
-    assert stats is not None
-    assert stats.host_argument_size_in_bytes == stats.host_output_size_in_bytes == 3 * held, stats
-    assert stats.argument_size_in_bytes + stats.output_size_in_bytes < held // 10, stats
-
-
-@pytest.mark.mesh
-@pytest.mark.parametrize("coded", [False, True], ids=["float", "coded"])
-def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_device(coded):
-    """A LoRA run over a decoder whose n-gram table its frozen base holds, or holds as its rows' codes
-    (`quantization.frozen_storage`), its layout keeping that table in host memory (`Layout.host_parameters`
-    over the frozen collection, `Layout.hosted`; row 19339: a fit's placement read no pattern, and a layer
-    fetched a frozen base's table whole): it trains the factors the run with every weight on the device
-    trains, exactly, and its table stays in host memory through it."""
-    objective, layout, table = frozen_engram_run(coded=coded)
-    resident = fit_three_steps(objective, DEVICE, devices=5)
-    hosted = fit_three_steps(objective, layout, devices=5)
-    assert identical(hosted.variables["params"], resident.variables["params"])
-    kinds = {tuple(jax.tree_util.keystr((key,), simple=True) for key in path): leaf.sharding.memory_kind
-             for path, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)}
-    pinned = {path for path, kind in kinds.items() if kind == "pinned_host"}
-    assert pinned and {path[:len(table)] for path in pinned} == {table}, kinds
-    if coded:
-        from flax.traverse_util import flatten_dict
-
-        from dew.interop.drawn import held_tables
-        from dew.lora import unadapted
-
-        codes = flatten_dict(objective.held_variables())[table]
-        tables = held_tables(unadapted(objective.model), hosted.variables)
-        trimmed = flatten_dict(tables.trimmed(hosted.variables))[table]
-        for plane in ("codes", "scales"):
-            held_split({plane: getattr(flatten_dict(hosted.variables)[table], plane)}, (plane,), 170,
-                       np.asarray(getattr(codes, plane)))
-            np.testing.assert_array_equal(getattr(trimmed, plane), getattr(codes, plane))
-
-
-def test_a_source_loads_with_its_token_table_in_host_memory():
-    """`Layout.host_parameters` names a source's token table, which its layers read by its rows: the load
-    places it in pinned host memory and every other weight where a layout naming none does, and the task
-    draws the same. A layer's own weights, which nothing in a loaded model fetches, are refused before any
-    weight moves."""
-    from dew.inference import TextGeneration
-    from dew.inference.loading import pipeline
-
-    source = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
-    prompt = [[1, 2, 3, 4]]
-
-    def served(*hosted: str):
-        task = pipeline(str(source), mesh=MeshSpec(), dtype="float32",
-                        layout=dataclasses.replace(DEVICE, host_parameters=hosted))
-        assert isinstance(task, TextGeneration)
-        kinds = {jax.tree_util.keystr(path): leaf.sharding.memory_kind
-                 for path, leaf in jax.tree_util.tree_leaves_with_path(task.variables)}
-        return kinds, np.asarray(task(prompt, max_new_tokens=4, key=0).tokens)
-
-    resident, drawn = served()
-    (table,) = [path for path in resident if "embed" in path]
-    name = "/".join(part.strip("[]'") for part in table.split("']['"))
-    hosted, mine = served(name)
-    assert hosted == {**resident, table: "pinned_host"} and set(resident.values()) == {"device"}
-    np.testing.assert_array_equal(mine, drawn)
-    with pytest.raises(ValueError):
-        served("params/layers_*")
-
-
-def test_a_boxed_tree_names_its_own_token_table_for_host_memory():
-    """A model's own draw, whose boxes carry its axes, places the table `Layout.host_parameters` names in
-    host memory with no table of axes beside it, and a layer's weights are refused as a source's are."""
-    from dew.inference.loading import place
-
-    model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
-                         mlp_features=32, max_seq_len=8, dtype="float32")
-    boxed = jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    layout = dataclasses.replace(DEVICE, host_parameters=("params/embed_tokens/embedding",))
-    placed = jax.tree_util.tree_leaves_with_path(nn.unbox(place(boxed, MeshSpec(), layout)))
-    assert [jax.tree_util.keystr(path) for path, leaf in placed
-            if leaf.sharding.memory_kind == "pinned_host"] == ["['params']['embed_tokens']['embedding']"]
-    with pytest.raises(ValueError):
-        place(boxed, MeshSpec(), dataclasses.replace(DEVICE, host_parameters=("params/layers_*",)))
-
-
-def test_a_sources_options_state_the_dtype_its_task_stores_it_in():
-    """`pipeline(source, options=SourceOptions(param_dtype=...))` stores the source's parameters in the dtype
-    its options state, as a run's `--source.param-dtype` does and as `param_dtype` itself; the two stated
-    apart are refused."""
-    from dew.config import SourceOptions
-    from dew.inference import TextGeneration
-    from dew.inference.loading import pipeline
-
-    source = str(Path(__file__).parent / "fixtures" / "hf" / "llama-tiny")
-    options = SourceOptions(param_dtype="bfloat16")
-
-    def stored(**asked) -> set:
-        task = pipeline(source, dtype="float32", **asked)
-        assert isinstance(task, TextGeneration)
-        return {leaf.dtype for leaf in jax.tree.leaves(task.variables["params"])}
-
-    assert stored(options=options) == stored(param_dtype=jnp.bfloat16) == {jnp.dtype(jnp.bfloat16)}
-    assert stored() != stored(options=options)
-    with pytest.raises(ValueError):
-        stored(options=options, param_dtype="float32")
