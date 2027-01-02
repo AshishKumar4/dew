@@ -5,11 +5,8 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
-import io
 import itertools
 import math
-import pickle
-import sys
 import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -434,6 +431,16 @@ def members_held(row: Batch, member: str | None) -> dict[str, int]:
     return {} if member is None else joined({member: consumed - refused})
 
 
+def run_step[**Given, Made](step: Callable[Given, Made], *args: Given.args, **kwargs: Given.kwargs) -> Made:
+    """What `step`, a caller's code, makes: a `StopIteration` it raises is its failure, as a generator's is
+    (PEP 479), never the end of the data the read that runs it gives."""
+    try:
+        return step(*args, **kwargs)
+    except StopIteration as ended:
+        raise RuntimeError("a data step raised StopIteration, which ends no read: a step that drops a record "
+                           "returns Rejected") from ended
+
+
 @dataclasses.dataclass(frozen=True)
 class BatchedGroups:
     """A `map_batches` step over one group: its records, as Grain's flat map takes them, the run's counts of
@@ -451,7 +458,7 @@ class BatchedGroups:
     def flat_map(self, group: list[Record]) -> Sequence[Record]:
         rows = [record(value, "batched input") for value in group]
         columns = {name: [row[name] for row in rows] for name in rows[0] if name not in COUNTING}
-        made = self.stage.step(columns)
+        made = run_step(self.stage.step, columns)
         counts = {len(values) for values in made.values()}
         if len(counts) > 1:
             raise ValueError(f"a batched step returned columns of different lengths, {sorted(counts)}")
@@ -800,11 +807,10 @@ class Map:
 
 
 def _pooled(steps: Sequence[_Step], pool: PoolKind | None) -> None:
-    """Refuse, as the stage is declared, a pool its steps cannot run on: a process pool for a step no process
-    it starts could be handed (a configuration that cannot run): one that does not pickle, or one that
-    pickles by a name in `__main__` where that is no module a process started afresh can import (a
-    notebook's cell, `python -c`: `_main_named`); or any pool for a cut into chunks, whose counts the
-    reading process keeps (`Chunked`), or a configured step."""
+    """Refuse, as the stage is declared, a pool its steps cannot run on: any for a cut into chunks, whose
+    counts the reading process keeps (`Chunked`), or a configured step; and a process pool for a fetch whose
+    own threads run it (`Fetch.threads`), two pools for one step."""
+    from dew.data.sources.urls import Fetch
     from dew.data.text import Chunks
 
     if pool is None:
@@ -812,53 +818,9 @@ def _pooled(steps: Sequence[_Step], pool: PoolKind | None) -> None:
     for step in steps:
         if isinstance(step, (Configured, Chunks)):
             raise ValueError(f"{_named_step(step)} runs where its read runs; it takes no pool")
-        if pool == "processes":
-            try:
-                named = _main_named(step)
-            except (pickle.PicklingError, TypeError, AttributeError) as error:
-                raise ValueError(f"{_named_step(step)} runs on processes (pool='processes'), and it does not "
-                                 f"pickle ({error}); run it on threads (pool='threads'), or define it at a "
-                                 "module's top level") from error
-            if named and not _main_importable():
-                raise ValueError(f"{_named_step(step)} runs on processes (pool='processes'), and it reaches "
-                                 f"{named} of __main__, which no process it starts can import (a notebook's "
-                                 "cell, python -c); define them in a module, or run it on threads "
-                                 "(pool='threads')")
-
-
-class _MainNames(pickle.Pickler):
-    """A pickler noting each class and function it pickles by its name in `__main__` (`named`), which a
-    process unpickling it imports `__main__` to find."""
-
-    def __init__(self, file: io.BytesIO):
-        super().__init__(file)
-        self.named: list[str] = []
-
-    def persistent_id(self, pickled) -> None:
-        # Every object pickled passes here first; None pickles it as pickle would.
-        if isinstance(pickled, type | types.FunctionType) and pickled.__module__ == "__main__":
-            self.named.append(pickled.__qualname__)
-
-
-def _main_named(step: _Step) -> list[str]:
-    """The classes and functions of `__main__` that `step` pickles by name (`_MainNames`)."""
-    pickler = _MainNames(io.BytesIO())
-    pickler.dump(step)
-    return pickler.named
-
-
-def _main_importable() -> bool:
-    """Whether a process started afresh imports this one's `__main__`, as `multiprocessing.spawn` prepares a
-    child: by its module's name where it has one, but a package's `__main__` (run with `-m`), which spawn
-    does not import again, else by its file, which a notebook and `python -c` have none of. Read without
-    asking spawn, which would fix the process's start method. A name defined only
-    under `if __name__ == "__main__":` passes here and fails the read as its process dies
-    (`dew.data.concurrent._Processes`)."""
-    main = vars(sys.modules["__main__"])
-    spec = main.get("__spec__")
-    if spec is not None:
-        return not (spec.name == "__main__" or spec.name.endswith(".__main__"))
-    return main.get("__file__") is not None
+        if pool == "processes" and isinstance(step, Fetch) and step.threads is not None:
+            raise ValueError(f"{_named_step(step)} runs on {step.threads} threads of its own (threads=) and "
+                             "is asked to run on processes too (pool='processes'); ask for one of them")
 
 
 UNCOUNTED = 1 << 62

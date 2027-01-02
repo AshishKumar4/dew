@@ -12,6 +12,7 @@ import multiprocessing
 from collections.abc import Callable, Mapping
 from typing import Literal, Protocol
 
+import cloudpickle
 import grain.experimental as gx
 import grain.python as grain
 
@@ -84,7 +85,8 @@ class _Processes[Element, Result]:
 
     def __init__(self, size: int, step: Callable[[Element], Result]):
         self._pool = concurrent.futures.ProcessPoolExecutor(
-            size, mp_context=multiprocessing.get_context("spawn"), initializer=_installed, initargs=(step,))
+            size, mp_context=multiprocessing.get_context("spawn"), initializer=_installed,
+            initargs=(cloudpickle.dumps(step),))
 
     def submit(self, element: Element) -> concurrent.futures.Future[Result]:
         return self._pool.submit(_installed_step, element)
@@ -115,11 +117,12 @@ _INSTALLED: dict[str, Callable] = {}
 """The step a stage's process runs (`_installed`), the one it was handed as it started."""
 
 
-def _installed(step: Callable) -> None:
+def _installed(step: bytes) -> None:
     """Start a stage's process (`_Processes`): ending once its reading process has (`dies_with_parent`), and
-    holding `step`, unpickled once, which each record it is handed runs (`_installed_step`)."""
+    holding `step`, unpickled once, which each record it is handed runs (`_installed_step`). It comes as Grain
+    hands a loading worker its read, by cloudpickle, so a step defined in a notebook or a function runs."""
     dies_with_parent()
-    _INSTALLED["step"] = step
+    _INSTALLED["step"] = cloudpickle.loads(step)
 
 
 def _installed_step[Element](element: Element):

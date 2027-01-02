@@ -21,7 +21,7 @@ import numpy as np
 import optax
 import pytest
 from float64_terms import float64_terms
-from interop_support import assert_restores
+from interop_support import assert_restores, torch_arms
 from model_support import attending, moved_apart
 from multimodal_families import (
     DRAWN,
@@ -204,10 +204,13 @@ step's (`TRAINER_STEP_SEEDS`) by `seeds_for` on armada."""
 @pytest.mark.parametrize('grouped', [False, True], ids=['causal_without_mmtypes', 'vision_groups'])
 def test_gemma4_mixed_video_forward_matches_unmodified_reference(gemma4_video_batch, grouped):
     """Dew's logits over a batch of images and videos on par with Transformers' unmodified Gemma 4 at every
-    valid slot by check 1, over pixels drawn near the processor's, the reference in float64 the truth: with
-    its vision groups (`mm_token_type_ids`), and without them, its vision tokens read causally."""
+    valid slot by check 1, over pixels drawn near the processor's, the reference's float64 twin the truth
+    (`torch_arms`): with its vision groups (`mm_token_type_ids`), and without them, its vision tokens read
+    causally."""
     import torch
     from transformers import Gemma4ForConditionalGeneration
+
+    from _dew_torch.precision import float64_twin
 
     loaded, original = gemma4_video_batch
     values = dict(original)
@@ -220,18 +223,20 @@ def test_gemma4_mixed_video_forward_matches_unmodified_reference(gemma4_video_ba
     valid = np.asarray(values['attention_mask'], dtype=bool)[..., None]
     logits = _logits(loaded.model)
 
-    def transformers(dtype, attention):
-        model = Gemma4ForConditionalGeneration.from_pretrained(
-            FIXTURE.parent / 'gemma4-native-tiny', dtype=dtype).eval()
-        model.set_attn_implementation(attention)
+    reference = Gemma4ForConditionalGeneration.from_pretrained(
+        FIXTURE.parent / 'gemma4-native-tiny', dtype=torch.float32).eval()
+    reference.set_attn_implementation('eager')
+    # The truth attends by SDPA: eager attention in float64 turns a padded row's masked query into NaN,
+    # which reaches every position of the row.
+    twin = float64_twin(reference)
+    twin.set_attn_implementation('sdpa')
 
-        @as_given
+    def transformers(model):
         def run(conditioning, drawn):
             given = {**values, **drawn}
-            with torch.no_grad():
-                out = model(**{name: torch.from_numpy(np.asarray(value)) for name, value in given.items()},
-                            use_cache=False).logits.numpy()
-            return np.where(valid, out, 0)
+            out = model(**{name: torch.from_numpy(np.asarray(value)) for name, value in given.items()},
+                        use_cache=False).logits
+            return torch.where(torch.from_numpy(valid), out, 0)
         return run
 
     def dew(conditioning, drawn):
@@ -244,11 +249,10 @@ def test_gemma4_mixed_video_forward_matches_unmodified_reference(gemma4_video_ba
                  for name, value in pixels.items()}
         return dict(loaded.processor.from_hf({**values, **drawn}, on_host=True).conditioning), drawn
 
-    # The float64 truth attends by SDPA: eager attention in float64 turns a padded row's masked query into
-    # NaN, which reaches every position of the row.
-    assert_as_exact(dew, transformers(torch.float32, 'eager'), draw,
+    reference_arm, truth = torch_arms(transformers(reference), transformers(twin))
+    assert_as_exact(dew, reference_arm, draw,
                     f"gemma4 mixed video logits, {'its vision groups' if grouped else 'causal'}",
-                    seeds=MIXED_VIDEO_SEEDS, truth_fn=transformers(torch.float64, 'sdpa'))
+                    seeds=MIXED_VIDEO_SEEDS, truth_fn=truth)
 
 
 @attending("reference")

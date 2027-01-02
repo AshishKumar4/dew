@@ -19,7 +19,7 @@ import hashlib
 import json
 import math
 from collections.abc import Coroutine, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -71,64 +71,67 @@ def eligible_plane_array(value, codec: PlaneCodec | None) -> bool:
             and int(value.size) * int(value.dtype.itemsize) >= codec.min_bytes)
 
 
+class Plane(NamedTuple):
+    """One stored plane of a rotated float word (`split_planes`): its name, its storage dtype and the byte its
+    bytes start at in the word's little-endian bytes."""
+
+    name: str
+    dtype: np.dtype
+    at: int
+
+
+_LAYOUTS: Mapping[int, tuple[Plane, ...]] = {
+    2: (Plane("exp", np.dtype(np.uint8), 1), Plane("mant", np.dtype(np.uint8), 0)),
+    4: (Plane("exp", np.dtype(np.uint8), 3), Plane("hi", np.dtype(np.uint8), 2),
+        Plane("lo", np.dtype("<u2"), 0)),
+}
+"""`zipnn_v1`'s planes of a float word of each byte width, in the order they are stored and named."""
+
+
+def plane_layout(dtype: np.dtype) -> tuple[Plane, ...]:
+    """The planes a float of `dtype` is stored as (`_LAYOUTS`)."""
+    layout = _LAYOUTS.get(np.dtype(dtype).itemsize)
+    if layout is None:
+        raise ValueError(f"PlaneCodec only supports 16-bit and 32-bit floats, got {np.dtype(dtype)}")
+    return layout
+
+
+def _word(dtype: np.dtype) -> np.dtype:
+    """The little-endian unsigned word a float of `dtype` rotates in."""
+    return np.dtype(f"<u{np.dtype(dtype).itemsize}")
+
+
 def split_planes(array: np.ndarray) -> tuple[tuple[str, np.ndarray], ...]:
-    """Rotate `array`'s IEEE-754 bits left by 1 (little-endian canonical) and split into byte/word planes."""
-    dtype = np.dtype(array.dtype)
-    if dtype.itemsize == 2:
-        rot = np.ascontiguousarray(array).view(np.uint16).astype(np.dtype("<u2"), copy=True)
-        hi = rot >> np.uint16(15)
-        rot <<= np.uint16(1)
-        rot |= hi
-        bv = rot.view(np.uint8).reshape(*rot.shape, 2)
-        return (("exp", np.ascontiguousarray(bv[..., 1])), ("mant", np.ascontiguousarray(bv[..., 0])))
-    if dtype.itemsize == 4:
-        rot = np.ascontiguousarray(array).view(np.uint32).astype(np.dtype("<u4"), copy=True)
-        hi = rot >> np.uint32(31)
-        rot <<= np.uint32(1)
-        rot |= hi
-        bv = rot.view(np.uint8).reshape(*rot.shape, 4)
-        lo = rot.view(np.dtype("<u2")).reshape(*rot.shape, 2)[..., 0]
-        return (("exp", np.ascontiguousarray(bv[..., 3])),
-                ("hi", np.ascontiguousarray(bv[..., 2])),
-                ("lo", np.ascontiguousarray(lo)))
-    raise ValueError(f"PlaneCodec only supports 16-bit and 32-bit floats, got {dtype}")
+    """Rotate `array`'s IEEE-754 bits left by 1 (little-endian canonical) and split them into its planes."""
+    layout, word = plane_layout(array.dtype), _word(array.dtype)
+    rot = np.ascontiguousarray(array).view(word.newbyteorder("=")).astype(word, copy=True)
+    top = rot >> word.type(8 * word.itemsize - 1)
+    rot <<= word.type(1)
+    rot |= top
+    octets = rot.view(np.uint8).reshape(*rot.shape, word.itemsize)
+    return tuple((plane.name, np.ascontiguousarray(octets[..., plane.at:plane.at + plane.dtype.itemsize])
+                  .view(plane.dtype).reshape(rot.shape)) for plane in layout)
 
 
 def join_planes(planes: Mapping[str, np.ndarray], dtype: np.dtype) -> np.ndarray:
     """Exact inverse of `split_planes` using one single output buffer and in-place right rotation."""
     dtype = np.dtype(dtype)
-    if dtype.itemsize == 2:
-        exp, mant = planes["exp"], planes["mant"]
-        out = np.empty(exp.shape, dtype=np.dtype("<u2"))
-        bv = out.view(np.uint8).reshape(*exp.shape, 2)
-        bv[..., 1] = exp
-        bv[..., 0] = mant
-        low = out << np.uint16(15)
-        out >>= np.uint16(1)
-        out |= low
-        return out.astype(np.uint16, copy=False).view(dtype)
-    if dtype.itemsize == 4:
-        exp, hi, lo = planes["exp"], planes["hi"], planes["lo"]
-        out = np.empty(exp.shape, dtype=np.dtype("<u4"))
-        bv = out.view(np.uint8).reshape(*exp.shape, 4)
-        bv[..., 3] = exp
-        bv[..., 2] = hi
-        out.view(np.dtype("<u2")).reshape(*exp.shape, 2)[..., 0] = lo
-        low = out << np.uint32(31)
-        out >>= np.uint32(1)
-        out |= low
-        return out.astype(np.uint32, copy=False).view(dtype)
-    raise ValueError(f"PlaneCodec only supports 16-bit and 32-bit floats, got {dtype}")
+    layout, word = plane_layout(dtype), _word(dtype)
+    shape = np.shape(planes[layout[0].name])
+    out = np.empty(shape, dtype=word)
+    octets = out.view(np.uint8).reshape(*shape, word.itemsize)
+    for plane in layout:
+        octets[..., plane.at:plane.at + plane.dtype.itemsize] = np.ascontiguousarray(
+            planes[plane.name], dtype=plane.dtype).reshape(*shape, 1).view(np.uint8)
+    low = out << word.type(8 * word.itemsize - 1)
+    out >>= word.type(1)
+    out |= low
+    return out.astype(word.newbyteorder("="), copy=False).view(dtype)
 
 
 def plane_names_for(dtype: np.dtype) -> tuple[str, ...]:
     """Ordered plane names stored for `dtype`."""
-    return ("exp", "mant") if np.dtype(dtype).itemsize == 2 else ("exp", "hi", "lo")
-
-
-def plane_dtype_for(name: str) -> np.dtype:
-    """Storage dtype of plane `name`."""
-    return np.dtype("<u2") if name == "lo" else np.dtype("uint8")
+    return tuple(plane.name for plane in plane_layout(dtype))
 
 
 def sample_compressible(plane: np.ndarray, codec: PlaneCodec) -> bool:
@@ -300,7 +303,8 @@ async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str, 
         raise
 
 
-async def write_planes_manifest(entries: Sequence[tuple[ocp.type_handlers.ParamInfo, dict]]) -> None:
+async def write_planes_manifest(entries: Sequence[tuple[ocp.type_handlers.ParamInfo, Mapping[str, object]]]
+                                ) -> None:
     """Write every plane-encoded array's descriptor into the step's `_planes` manifest atomically."""
     if not entries:
         return
@@ -420,6 +424,13 @@ class PlaneWriteEntry:
     compress_map: Mapping[str, bool]
     write_meta: bool
 
+    def descriptor(self) -> Mapping[str, object]:
+        """What the step's `_planes` manifest records of it, as `_parse_plane_desc` reads it back."""
+        return {"format": "zipnn_v1", "prefix": plane_store_prefix(self.param.name), "dtype": self.dtype.name,
+                "shape": list(self.shape), "chunks": list(self.shard_shape),
+                "planes": list(plane_names_for(self.dtype)),
+                "compressed": {name: bool(value) for name, value in self.compress_map.items()}}
+
 
 async def _commit_transaction(transaction: ts.Transaction) -> None:
     await transaction.commit_async()
@@ -429,15 +440,14 @@ async def _open_plane_stores(
     entry: PlaneWriteEntry, codec: PlaneCodec, *, ocdbt: bool, proc: int | None,
     transaction: ts.Transaction | None,
 ) -> dict[str, ts.TensorStore]:
-    pnames = plane_names_for(entry.dtype)
+    layout = plane_layout(entry.dtype)
 
-    async def open_plane(pname: str):
-        pdt = plane_dtype_for(pname)
+    async def open_plane(plane: Plane):
         spec = ocp.type_handlers.get_json_tspec_write(
-            entry.param.replace(name=plane_storage_name(entry.param.name, pname)), use_ocdbt=ocdbt,
+            entry.param.replace(name=plane_storage_name(entry.param.name, plane.name)), use_ocdbt=ocdbt,
             global_shape=entry.shape, local_shape=entry.shard_shape,
-            dtype=pdt, process_index=proc, arg=entry.arg)
-        _set_plane_compressor(spec, bool(entry.compress_map[pname]), codec.level)
+            dtype=plane.dtype, process_index=proc, arg=entry.arg)
+        _set_plane_compressor(spec, bool(entry.compress_map[plane.name]), codec.level)
         # The metadata's writer creates it; every other process writes its chunks under the same spec, reading
         # none, as Orbax's own write does: the writer may not have committed it yet, and an OCDBT process's
         # store holds its own writes alone until the step's stores merge. Stated as `ts.open`'s arguments,
@@ -448,7 +458,32 @@ async def _open_plane_stores(
         return await ts.open(spec, open=True, assume_metadata=True, context=entry.param.ts_context,
                              transaction=transaction)
 
-    return dict(zip(pnames, await asyncio.gather(*(open_plane(p) for p in pnames)), strict=True))
+    return {plane.name: store for plane, store in zip(
+        layout, await asyncio.gather(*(open_plane(plane) for plane in layout)), strict=True)}
+
+
+async def _write_tiles(
+    entry: PlaneWriteEntry, shards: Sequence[tuple[tuple[slice, ...], jax.Array | np.ndarray]],
+    codec: PlaneCodec, *, ocdbt: bool, proc: int | None, transaction: ts.Transaction | None,
+    limiter, cap: int, fallback_bytes: int | None, held: int,
+) -> None:
+    """`entry`'s `shards` (each by its global index), split into its planes and written a tile at a time, each
+    tile's encoding reserved on `limiter` (`_reserved_bytes`) as `held` times its raw bytes: its planes and
+    rotated word beside the tile read where it lies (`host_values`), so tiles cut to fit `cap`."""
+    if not entry.write_meta and not shards:
+        return
+    stores = await _open_plane_stores(entry, codec, ocdbt=ocdbt, proc=proc, transaction=transaction)
+    largest = max(1, (cap - 1) // held) if cap > 1 else 0
+
+    async def write_tile(values: jax.Array | np.ndarray, placed: tuple[slice, ...], local: tuple[slice, ...],
+                         raw: int) -> None:
+        async with _reserved_bytes(limiter, held * raw, fallback_bytes):
+            planes = await asyncio.to_thread(lambda: split_planes(host_values(values, local)))
+            await asyncio.gather(*(stores[name][placed].write(plane) for name, plane in planes))
+
+    await asyncio.gather(*(write_tile(values, placed, local, raw) for index, values in shards
+                           for placed, local, raw in _slice_chunks(index, entry.shape, entry.dtype.itemsize,
+                                                                   largest)))
 
 
 async def write_plane_arrays(
@@ -486,72 +521,27 @@ async def write_plane_arrays(
         async def background_write_and_commit() -> None:
             transaction = ts.Transaction(atomic=True) if ocdbt else None
             scratch_cap = max(1, available - total_raw) if cap > 0 else 0
-            bg_limiter = _LocalByteLimiter(scratch_cap) if scratch_cap > 0 else None
-            # Host slice already resides in memory; `split_planes` needs 3x additional working bytes.
-            max_raw = max(1, (scratch_cap - 1) // 3) if scratch_cap > 1 else 0
-
-            async def write_hosted(entry: PlaneWriteEntry,
-                                   slices: list[tuple[tuple[slice, ...], np.ndarray]]) -> None:
-                if not entry.write_meta and not slices:
-                    return
-                stores = await _open_plane_stores(
-                    entry, codec, ocdbt=ocdbt, proc=proc, transaction=transaction)
-                pnames = plane_names_for(entry.dtype)
-                itemsize = int(entry.dtype.itemsize)
-
-                async def write_chunk(raw_arr: np.ndarray, g_idx: tuple[slice, ...],
-                                      l_idx: tuple[slice, ...], chunk_bytes: int) -> None:
-                    async with _reserved_bytes(bg_limiter, 3 * chunk_bytes, scratch_cap):
-                        planes = dict(await asyncio.to_thread(split_planes, raw_arr[l_idx]))
-                        await asyncio.gather(*(stores[p][g_idx].write(planes[p]) for p in pnames))
-                        planes.clear()
-
-                tasks = [
-                    write_chunk(raw_arr, g_idx, l_idx, chunk_bytes)
-                    for global_index, raw_arr in slices
-                    for g_idx, l_idx, chunk_bytes in _slice_chunks(
-                        global_index, entry.shape, itemsize, max_raw)
-                ]
-                if tasks:
-                    await asyncio.gather(*tasks)
-                slices.clear()
-
-            await asyncio.gather(*(write_hosted(e, s) for e, s in hosted_entries))
+            # The hosted copies are held already: a tile's encoding takes its planes and word beside them.
+            scratch = _LocalByteLimiter(scratch_cap) if scratch_cap > 0 else None
+            await asyncio.gather(*(_write_tiles(
+                entry, slices, codec, ocdbt=ocdbt, proc=proc, transaction=transaction, limiter=scratch,
+                cap=scratch_cap, fallback_bytes=scratch_cap, held=3) for entry, slices in hosted_entries))
+            hosted_entries.clear()
             if transaction is not None:
                 await transaction.commit_async()
 
         return background_write_and_commit()
 
-    # Tight concurrency budget: stream chunks directly on the `serialize` loop under `ParamInfo.byte_limiter`.
+    # Tight concurrency budget: stream chunks directly on the `serialize` loop under `ParamInfo.byte_limiter`,
+    # each tile's copy off its device reserved beside its encoding.
     transaction = ts.Transaction(atomic=True) if ocdbt else None
 
     async def write_one(entry: PlaneWriteEntry) -> None:
         param = entry.param
         await param.await_path_creation()
-        if not entry.write_meta and not entry.shards:
-            return
-        stores = await _open_plane_stores(entry, codec, ocdbt=ocdbt, proc=proc, transaction=transaction)
-        pnames = plane_names_for(entry.dtype)
-        entry_cap = _limiter_cap(param.byte_limiter, concurrent_bytes)
-        max_raw = max(1, (entry_cap - 1) // 4) if entry_cap > 1 else 0
-        itemsize = int(entry.dtype.itemsize)
-
-        async def write_chunk(shard_arr: jax.Array | np.ndarray, g_idx: tuple[slice, ...],
-                              l_idx: tuple[slice, ...], chunk_bytes: int) -> None:
-            async with _reserved_bytes(param.byte_limiter, 4 * chunk_bytes, concurrent_bytes):
-                raw_chunk = await asyncio.to_thread(host_values, shard_arr, l_idx)
-                planes = dict(await asyncio.to_thread(split_planes, raw_chunk))
-                del raw_chunk
-                await asyncio.gather(*(stores[pname][g_idx].write(planes[pname]) for pname in pnames))
-                planes.clear()
-
-        chunk_tasks = [
-            write_chunk(shard_arr, g_idx, l_idx, chunk_bytes)
-            for global_index, shard_arr in entry.shards
-            for g_idx, l_idx, chunk_bytes in _slice_chunks(global_index, entry.shape, itemsize, max_raw)
-        ]
-        if chunk_tasks:
-            await asyncio.gather(*chunk_tasks)
+        await _write_tiles(entry, entry.shards, codec, ocdbt=ocdbt, proc=proc, transaction=transaction,
+                           limiter=param.byte_limiter, cap=_limiter_cap(param.byte_limiter, concurrent_bytes),
+                           fallback_bytes=concurrent_bytes, held=4)
 
     await asyncio.gather(*(write_one(entry) for entry in entries))
     return None if transaction is None else _commit_transaction(transaction)
@@ -595,13 +585,12 @@ async def open_validated_plane_stores(
 
     stores = dict(zip(pnames, await asyncio.gather(*(open_plane(p) for p in pnames)), strict=True))
     domain_shape: tuple[int, ...] | None = None
-    for pname, store in stores.items():
+    for (pname, store), plane in zip(stores.items(), plane_layout(dtype), strict=True):
         actual_shape = tuple(int(dim) for dim in store.shape)
         actual_dtype = np.dtype(store.dtype.numpy_dtype)
-        expected_dtype = plane_dtype_for(pname)
-        if actual_dtype != expected_dtype:
+        if actual_dtype != plane.dtype:
             raise CorruptPlanesManifest(
-                f"plane {pname!r} for {param.name!r} has dtype {actual_dtype}, expected {expected_dtype}")
+                f"plane {pname!r} for {param.name!r} has dtype {actual_dtype}, expected {plane.dtype}")
         if domain_shape is None:
             domain_shape = actual_shape
         elif actual_shape != domain_shape:
