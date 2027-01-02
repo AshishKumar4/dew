@@ -608,12 +608,18 @@ def token_server(route, pushes=None, kind=None):
 def test_a_token_route_is_refused_a_policy_that_records_a_head(token_route):
     """vLLM's token route returns no head of likeliest tokens, so a policy that records one is refused, where
     its draws came back without one."""
+    import dataclasses
+
     from dew.inference.rollouts import VLLMGenerateServer
     from dew.sampling.text import Sampling
 
+    def over(sampling):
+        return VLLMGenerateServer(token_route.url, sampling, lambda variables, version: None, version=1)
+
+    plain = Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,))
+    over(plain).close()
     with pytest.raises(ValueError):
-        VLLMGenerateServer(token_route.url, Sampling(temperature=1.0, eos_token_ids=(2,), head=4),
-                           lambda variables, version: None, version=1)
+        over(dataclasses.replace(plain, head=4))
 
 
 def begun(run):

@@ -107,6 +107,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.options import Fetched, OuterProgram, compiled_together, compiler_options, shapes_of
 from dew.nn.kv_cache import pooled_in
 from dew.nn.numerics import Numerics
+from dew.nn.precision import at_least_fp32
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered, Looped
 from dew.nn.sharding import FORWARD, placing, whole
@@ -425,6 +426,8 @@ class Programs:
         """Make the programs over the server's cache, whose state is of `shapes`, each weight read as a
         checkpoint stores it: laid with its depth contiguous for Rime's decode GEMV, a dense decoder's 16-row
         step took 3.71 ms on an H100 against 2.40 to 2.55 so stored."""
+        self.scored = np.dtype(at_least_fp32(shapes.decoder.logits.dtype))
+        """The dtype a draw's raw likelihood is computed at (`sampling.strategies.draw`)."""
         self.reads_history = decoding.reads_history(
             self.transforms, self.stopping, rows=[run * self.groups for run in self.sizes.runs],
             width=shapes.tokens.shape[-1], vocab=shapes.decoder.logits.shape[-1])
