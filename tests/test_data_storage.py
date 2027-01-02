@@ -245,9 +245,10 @@ def test_an_exports_records_are_read_in_the_codec_its_manifest_names(tmp_path, r
     from dew.data.storage import EXPORT_MANIFEST
 
     root = tmp_path / "records"
-    export(Memory([{"id": np.int64(index), "text": np.arange(2)} for index in range(4)]), str(root),
-           format="array_record", length_field="text")
+    committed = export(Memory([{"id": np.int64(index), "text": np.arange(2)} for index in range(4)]),
+                       str(root), format="array_record", length_field="text")
     assert len(TokenFiles(str(root)).tokens) == 8
+    assert Files(str(root)).committed == TokenFiles(str(root)).committed == committed
 
     def rows():
         loader = compile(Files(str(root)).repeat().batch(4), read=read, loading=Loading(workers=0))

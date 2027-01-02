@@ -388,6 +388,7 @@ GLM4_MOE = DecoderFamily(
     'Glm4MoeForCausalLM',
     routes=DEEPSEEK_ROUTES, prediction_depth=layer_depth,
     preserve_source_layout=True,
+    aliases={'num_mtp_layers': 'num_nextn_predict_layers'},
     # Glm4MoeConfig's defaults for the fields its decoder reads.
     defaults={'rms_norm_eps': 1e-5, 'num_key_value_heads': 8, 'max_position_embeddings': 131072,
               'n_shared_experts': 1, 'first_k_dense_replace': 1, 'num_nextn_predict_layers': 1},

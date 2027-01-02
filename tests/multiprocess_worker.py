@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -477,6 +478,9 @@ def mode_pool_refusals(args) -> dict:
     from dew.data import Memory
     from dew.data.compile import compile
     from dew.data.pipeline import Pipeline
+    from dew.training import ProfileWindow
+    from dew.training._written import _window_exchanges
+    from dew.training.profiling import reported_window
 
     rank = jax.process_index()
 
@@ -551,6 +555,23 @@ def mode_pool_refusals(args) -> dict:
         steps = [step for step, scalars in heard.scalars if "train/loss" in scalars]
         return {"refused": refused, "steps": steps}
 
+    def profiled_unread():
+        """A profile window's end whose first process cannot read what its step exchanges, and what the
+        window reported."""
+        window_step = SimpleNamespace(exchanges=unreadable)
+        run = SimpleNamespace(profiled=(1, 2, "capture", "step"), launched={"key": window_step},
+                              signatures={"key": "step"})
+        trainer = SimpleNamespace(profile=ProfileWindow("capture", 1, 1),
+                                  device_mesh=jax.make_mesh((jax.device_count(),), ("data",)))
+        reported = []
+        error = reported_window(
+            lambda value, step: _coordination.agreed(type(value).__name__, lambda: reported.append(step)),
+            lambda note: None, run.profiled, None, exchanges=lambda: _window_exchanges(trainer, run))
+        return {"refused": None if error is None else refusal(error), "reported": reported}
+
+    def unreadable(mesh):
+        raise OSError("the step's module is unreadable")
+
     other = rank == 1
     outcomes = {
         "same": trained(stream(64, 0)),
@@ -566,6 +587,7 @@ def mode_pool_refusals(args) -> dict:
         "handed_on": handed(fail=other, steps=4),
         "inferred": inferred(),
         "cooled": cooled_refusal(fail=other),
+        "profiled": profiled_unread(),
     }
     outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
     _coordination.agreed("the saved run's listing", lambda: True)

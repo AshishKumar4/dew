@@ -234,12 +234,20 @@ def written[L, E](trainer: Trainer[L, E], run: FitRun, taken: Taken,
 def _window_exchanges[L, E](trainer: Trainer[L, E], run: FitRun) -> JSON:
     """What the step the profile window last ran exchanges (`LaunchedStep.exchanges`), for a window that
     exports its reports over several devices: a large step's module takes seconds to read, which no other
-    run's end waits for."""
+    run's end waits for. Process zero reads it, whose tracker records it, and every process agrees on that
+    read before any reports the window."""
     if trainer.profile is None or not trainer.profile.reports or trainer.device_mesh.size == 1:
         return None
     assert run.profiled is not None, "a window reported is one that stopped"
-    return next((launched.exchanges(trainer.device_mesh) for key, launched in run.launched.items()
-                 if run.signatures.get(key) == run.profiled[3]), None)
+    program = run.profiled[3]
+
+    def read() -> JSON:
+        if jax.process_index() != 0:
+            return None
+        return next((launched.exchanges(trainer.device_mesh) for key, launched in run.launched.items()
+                     if run.signatures.get(key) == program), None)
+
+    return agreed("profile exchanges", read)
 
 
 def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, run: FitRun,

@@ -51,6 +51,11 @@ def _scaled(value: Configured, key: str) -> float | None:
     return None if value is None or _records.boolean(value, key) else 1.0
 
 
+GPT2_ALIASES = {'hidden_size': 'n_embd', 'max_position_embeddings': 'n_positions',
+                'num_attention_heads': 'n_head', 'num_hidden_layers': 'n_layer'}
+"""GPT2Config's `attribute_map`, which GPT-1's, GPT-J's and GPTBigCode's repeat."""
+
+
 def gpt2_layout(activation: ConfigPart[CausalTransformer]) -> ConfigLayout[CausalTransformer]:
     """GPT-2's decoder, both ways, its MLP's activation `activation` (GPT-1 spells it its own way)."""
     return ConfigLayout(
@@ -243,6 +248,7 @@ GPT_NEO = DecoderFamily(
     'gpt_neo', 'GPTNeoForCausalLM',
     routes=spelled(_GPT_NEO_NAMES), preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    aliases={'num_attention_heads': 'num_heads', 'num_hidden_layers': 'num_layers'},
     defaults={'num_layers': 24, 'hidden_size': 2048, 'num_heads': 16, 'max_position_embeddings': 2048,
               'resid_dropout': 0.0, 'embed_dropout': 0.0, 'attention_dropout': 0.0},
 )
@@ -253,6 +259,7 @@ GPTJ = DecoderFamily(
     'gptj', 'GPTJForCausalLM',
     routes=_GPTJ_ROUTES, head_rows=_GPTJ_ROWS, prepare=_gptj_prepare, preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    aliases=GPT2_ALIASES,
     # GPTJConfig's sizes and rates, its keys GPT-2's.
     defaults={'vocab_size': 50400, 'n_positions': 2048, 'n_embd': 4096, 'n_layer': 28, 'n_head': 16,
               'resid_pdrop': 0.0, 'embd_pdrop': 0.0, 'attn_pdrop': 0.0},
@@ -311,7 +318,7 @@ OPENAI_GPT = DecoderFamily(
     packed=_GPT2_PACKED,
     preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.tokens_embed.weight'),
-    defaults={'vocab_size': 40478, 'n_positions': 512},
+    aliases=GPT2_ALIASES, defaults={'vocab_size': 40478, 'n_positions': 512},
 )
 
 GPT2 = DecoderFamily(
@@ -326,4 +333,5 @@ GPT2 = DecoderFamily(
     packed=_GPT2_PACKED,
     preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    aliases=GPT2_ALIASES,
 )

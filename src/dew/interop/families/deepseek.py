@@ -1256,7 +1256,7 @@ DEEPSEEK_V2 = DecoderFamily(
     preserve_source_layout=True,
     # A query without its LoRA states its rank null, which the config class's default would fill.
     export_nulls=('q_lora_rank',),
-    aliases={'num_experts': 'n_routed_experts'},
+    aliases={'num_experts': 'n_routed_experts', 'num_local_experts': 'n_routed_experts'},
     # DeepseekV2Config's defaults for the fields its decoder and routing read.
     defaults={'n_shared_experts': 2, 'n_routed_experts': 64, 'routed_scaling_factor': 1.0,
               'topk_method': 'greedy', 'norm_topk_prob': False, 'first_k_dense_replace': 0,

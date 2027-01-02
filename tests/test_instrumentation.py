@@ -327,6 +327,56 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     assert weight_gathers(GATHERED, weights) == {"forward": 896, "backward": 0, "unknown": 128}
 
 
+EXCHANGED = """
+HloModule exchanges, is_scheduled=true
+
+most {
+  a = s32[] parameter(0)
+  b = s32[] parameter(1)
+  ROOT m = s32[] maximum(a, b)
+}
+
+body {
+  p = (s32[], f32[2,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  w = f32[2,8] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  ROOT t = (s32[], f32[2,8]) tuple(next, w)
+}
+
+cond {
+  p = (s32[], f32[2,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  seen = s32[] all-reduce(i), replica_groups={{0,1}}, to_apply=most
+  n = s32[] constant(3)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY e {
+  w0 = f32[2,8] parameter(0)
+  w1 = f32[2,8] parameter(1)
+  pair = (f32[4,8], f32[4,8]) all-gather(w0, w1), replica_groups={{0,1}}, dimensions={0}
+  zero = s32[] constant(0)
+  state = (s32[], f32[2,8]) tuple(zero, w0)
+  ROOT loop = (s32[], f32[2,8]) while(state), condition=cond, body=body
+}
+"""
+"""One gather of two weights, 128 bytes each, and a loop of three trips whose condition reduces its counter."""
+
+
+def test_an_exchange_is_recorded_once_an_op_with_a_loops_conditions_beside_it():
+    """A program's recorded exchanges (`Exchanged.record`) count each collective op once however many operands
+    it carries, and a loop's condition's once a trip and once more to end it, which no price reads."""
+    from dew.telemetry.instrumentation import exchanged
+
+    read = exchanged(EXCHANGED, lambda number, element: True)
+    assert read is not None
+    assert read.record() == [{"kind": "all-gather", "runs": 1, "bytes": 256, "overlappable": 0},
+                             {"kind": "all-reduce", "runs": 4, "bytes": 16, "overlappable": 0}]
+    assert [each.bytes for each in read.gathers] == [128, 128] and not read.others
+
+
 def a_fused_attention_counts_the_pairs_its_mask_computes(window):
     """A causal kernel computes about half the scores, a sliding window fewer: the forward's two
     products and the backward's four count one multiply-add per pair it reaches, head and width, the

@@ -91,6 +91,7 @@ MIXTRAL = DecoderFamily(
     'MixtralForCausalLM',
     routes=spelled(MOE_NAMES),
     preserve_source_layout=True,
+    aliases={'num_experts': 'num_local_experts'},
     # MixtralConfig's defaults (its rope base is its spelling's).
     defaults={'num_experts_per_tok': 2, 'num_local_experts': 8, 'rms_norm_eps': 1e-5,
               'num_key_value_heads': 8, 'max_position_embeddings': 131072},

@@ -180,12 +180,21 @@ def export_place(path: str) -> str:
     return path
 
 
-@dataclass(frozen=True)
-class ExportManifest:
-    """An export's committed manifest (`EXPORT_MANIFEST`), its `fields` as `commit_export` wrote them, read
-    by name by every reader of an export: its files', their records' and their metadata's."""
+@dataclass(frozen=True, eq=False)
+class ExportManifest(Mapping[str, object]):
+    """An export's committed manifest (`EXPORT_MANIFEST`), the mapping `commit_export` wrote, its `fields`
+    read by name by every reader of an export: its files', their records' and their metadata's."""
 
     fields: Mapping[str, object]
+
+    def __getitem__(self, key: str) -> object:
+        return self.fields[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.fields)
+
+    def __len__(self) -> int:
+        return len(self.fields)
 
     @classmethod
     def of(cls, root: Store) -> Self | None:

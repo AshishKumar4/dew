@@ -42,7 +42,7 @@ def test_a_tensor_parallel_step_at_its_rooms_edge_gathers_what_it_gathers_with_r
     def transfers(step):
         read = exchanged(step, lambda number, element: None)
         assert read is not None
-        moving = read.every
+        moving = read.ops
         for kind in ("all-gather", "reduce-scatter"):
             assert any(op.kind == kind and op.hidden for op in moving), kind
         return sorted(op.bytes for op in moving if op.kind == "all-gather")

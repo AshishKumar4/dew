@@ -182,7 +182,7 @@ def program_exchanges(executable: jax.stages.Compiled, mesh: Mesh) -> Exchanged 
     from dew.training._candidates import step_weights
 
     if mesh.size == 1:
-        return Exchanged([], [], [])
+        return Exchanged([], [], [], [])
     return exchanged(executable, step_weights(executable))
 
 
