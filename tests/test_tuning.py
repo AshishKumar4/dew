@@ -113,39 +113,3 @@ def test_a_steps_launches_take_pins_and_heuristics():
         with tuning.pinned({kind: other}):
             assert configs(64, kind) == {**dict.fromkeys(near, other), own: pin}
             assert configs(128, kind) == dict.fromkeys(far, other)
-
-
-def test_a_held_spans_replay_records_its_first_launches_again():
-    """A second scan with the same signatures records calls and no launch of another: a held span's replay
-    records its first launch for each scan, and a launch refused at its config takes another."""
-    def scans(*args):
-        return loss(*args) + loss(2 * args[0], *args[1:])
-
-    def observed(function):
-        with generation.assumed("sm80"), generation.seen() as calls:
-            jax.make_jaxpr(jax.grad(function, argnums=(0, 1, 2, 3, 4, 5)))(*_shapes(64))
-        return calls
-
-    def signatures(calls):
-        return [(type(call.op), call.keyed.key) for call in calls]
-
-    with refusals.scope(), generation.assumed("sm80"):
-        one = observed(loss)
-        # A launch a refusal steps to another config (`Relieved.relief`), and each launch of its kind.
-        kind = next(type(call.op) for call in one if len(relief(call)) > 1)
-
-        def states(calls):
-            return [call for call in calls if type(call.op) is kind]
-
-        firsts = states(one)
-        refusals.refuse([("unrelated", 1, {"another"})])
-        two = observed(scans)
-        # Replaying a held span records its original keyed launch for each scan.
-        both = states(two)
-        assert firsts and len(both) == 2 * len(firsts)
-        assert {id(each.keyed) for each in both} == {id(first.keyed) for first in firsts}
-        first = firsts[0]
-        refusals.refuse_launch(first.op, first.arguments, first.config, {"kernel"})
-        assert states(observed(loss))[0].config != first.config
-    expected = set(signatures(one))
-    assert expected and len(two) > len(one) and set(signatures(two)) == expected

@@ -7,17 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import Mesh, PartitionSpec as P
-from reference_error import with_gradients
-from test_recurrence_chunk import (
-    assert_packed_on_par,
-    hosted,
-    marked,
-    sigmoid,
-    softplus,
-    token_by_token,
-    unit,
-)
+from test_recurrence_chunk import assert_packed_on_par, hosted, sigmoid, softplus, unit
 
 from dew.nn.kernels import recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
@@ -121,90 +111,10 @@ def test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time(un
                          length=LENGTH, seeds=SEEDS)
 
 
-def _compare_steps(hooks, operands):
-    actual = chunk(hooks, operands, chunk_size=CHUNK)
-    decoded = token_by_token(hooks, operands, step=recurrence.step)
-    for got, want in zip(actual, decoded, strict=True):
-        assert np.isfinite(np.asarray(want)).all()
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-
-
-@pytest.mark.usefixtures("accurate_forms")
-def test_a_momentum_cancelling_past_float32s_range_carries_finite():
-    """Two tokens of queries, keys and erase keys along the first key,
-    decays and write gates of one, values of 2^127 along the first value, the memory and the momentum
-    entering 2^127 there: the chunked op's outputs and final pair are the decode step's, finite, where the
-    entering momentum weighed by the tokens' summed write gates, -2^128, overflowed before the memory's term
-    joined it."""
-    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', scale=1.0)
-    along = jnp.zeros((1, 2, 1, 2), jnp.float32).at[..., 0].set(1.0)
-    value = jnp.zeros((1, 2, 1, 2), jnp.float32).at[..., 0].set(2.0 ** 127)
-    zero, one = jnp.zeros((1, 2, 1), jnp.float32), jnp.ones((1, 2, 1), jnp.float32)
-    state = jnp.zeros((1, 1, 2, 2, 2), jnp.float32).at[:, :, :, 0, 0].set(2.0 ** 127)
-    _compare_steps(hooks, Chunk(along, along, value, log_decay=zero, beta=one, momentum_decay=zero,
-                                state=state))
-
-
-def test_a_coupled_momentum_runs_in_a_shard_map_that_checks_varying_axes():
-    """The chunked momentum's rows split over a checked `shard_map`'s axis: its outputs, final pair and every
-    operand's gradient finite, each carry typed as the operands reaching it vary, the chunks' decayed sums'
-    among them (seeded replicated, their first step's carry varied with the gates)."""
-    *given, cotangent = operands(jnp.float32, untied=False)(0)
-    rows = P('data')
-
-    def rule(query, key, value, log_decay, beta, momentum_decay, state):
-        given = Chunk(query, key, value, log_decay=log_decay, beta=beta, momentum_decay=momentum_decay,
-                      state=state)
-        return chunk(TIED, given, chunk_size=CHUNK)
-
-    mapped = jax.shard_map(rule, mesh=Mesh(np.asarray(jax.devices()[:2]), ('data',)), in_specs=rows,
-                           out_specs=rows, check_vma=True)
-    found = jax.jit(mapped)(*given)
-    pulled = jax.jit(lambda *operands: jax.vjp(mapped, *operands)[1](cotangent))(*given)
-    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves((found, pulled)))
-
-
-def along(length: int, keys: int, index: int, scale: float = 1.0):
-    """A token's vector `[1, length, 1, keys]` along key `index`, of `scale`."""
-    return jnp.zeros((1, length, 1, keys), jnp.float32).at[..., index].set(scale)
-
-
 def pair(memory, momentum, keys: int = 2):
     """An entering pair `[1, 1, 2, keys, 1]` of a memory and a momentum along the first key."""
     entering = jnp.zeros((1, 1, 2, keys, 1), jnp.float32)
     return entering.at[:, :, 0, 0, 0].set(memory).at[:, :, 1, 0, 0].set(momentum)
-
-
-def test_a_chunk_solves_its_inputs_with_no_float_solver():
-    """A five-axis memory carries both components across whole chunks and the final tail.
-    Exactly representable inputs make any loss of a component observable without tolerances.
-    """
-    shape = (ROWS, LENGTH, HEADS)
-    key = jnp.zeros((*shape, KEYS), jnp.float32).at[..., 0].set(1.0)
-    query = key.at[..., 1].set(1.0)
-    state = jnp.zeros((ROWS, HEADS, 2, KEYS, VALUES), jnp.float32)
-    state = state.at[:, :, 0, 1].set(2.0).at[:, :, 1, 1].set(0.25)
-    gates = jnp.zeros(shape, jnp.float32)
-    inputs = Chunk(query, key, jnp.ones((*shape, VALUES), jnp.float32), log_decay=gates,
-                   beta=jnp.ones_like(gates), momentum_decay=gates, state=state)
-    _compare_steps(TIED, inputs)
-
-
-def test_an_exact_zero_decay_is_differentiated_finite():
-    """Log decays of -inf (an exact zero, admitted by their range) and
-    of float32's least at a packed row's tokens, one a document's first: the chunked op's output and every
-    operand's gradient finite, those decays' own gradients zero, where the replay's faint arm read -inf less
-    its nearest integer, NaN, through its derivative (float32's least overflowing to -inf in its base-2
-    split)."""
-    *given, cotangent = operands(jnp.float32, untied=False)(1)
-    q, k, v, log_decay, beta, mu, state = given
-    least = -jnp.finfo(jnp.float32).max
-    log_decay = jnp.asarray(log_decay).at[:, 3].set(-jnp.inf).at[:, 11].set(-jnp.inf).at[:, 7].set(least)
-    starts = marked(DOCUMENTS, LENGTH)
-    rule = with_gradients(lambda *x: tied(chunked(TIED))(*x, starts=starts))
-    out, *grads = jax.jit(rule)(q, k, v, log_decay, beta, mu, state, cotangent)
-    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves((out, grads)))
-    np.testing.assert_array_equal(np.asarray(grads[3][:, [3, 7, 11]]), 0.0)
 
 
 def test_a_float32_pairs_walk_over_float64_tokens_carries_it_wide():

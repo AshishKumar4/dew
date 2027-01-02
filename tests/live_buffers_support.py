@@ -18,44 +18,17 @@
 (tests/test_live_buffers.py, tests/test_gpu_live_buffers.py)."""
 
 import collections
-from typing import Any
 
 import jax
 import jax.numpy as jnp
 from google.protobuf.message import Message
 from jax import ad_checkpoint
 
-from dew.telemetry import hlo
-from dew.training.live_buffers import Assignment, provenance
-
-
-def module_bytes(text: str) -> bytes:
-    """HLO module `text`, parsed by XLA's own parser, serialized."""
-    return hlo.module_from_text(text).as_serialized_hlo_module_proto()
-
-
-def instruction_ids(module: bytes, computation: str | None = None) -> dict[str, Any]:
-    """Each instruction of serialized `module` (of its `computation` alone where named), by name."""
-    proto: Any = hlo.message_class("xla.HloModuleProto").FromString(module)
-    return {instruction.name: instruction for each in proto.computations
-            if computation is None or each.name == computation for instruction in each.instructions}
-
-
-def empty_assignment() -> Message:
-    """An empty `xla.BufferAssignmentProto` a test fills."""
-    return hlo.message_class("xla.BufferAssignmentProto")()
+from dew.training.live_buffers import Assignment
 
 
 def read(assignment: Message, module: bytes) -> Assignment:
     return Assignment(assignment.SerializeToString(), module)
-
-
-def descended(text: str) -> dict[str, Any]:
-    """The provenance of each instruction of HLO module `text`, by name."""
-    module = hlo.walk(module_bytes(text))
-    found = provenance(module)
-    return {instruction.name: found[instruction.id] for computation in module.computations
-            for instruction in computation.instructions if instruction.id in found}
 
 
 def counted(intervals, at: int) -> int:

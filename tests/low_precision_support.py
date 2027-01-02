@@ -59,49 +59,8 @@ def spread(rng: np.random.Generator | int, shape: tuple[int, ...], block: int) -
     return jnp.asarray(values.reshape(shape), jnp.float32)
 
 
-def edge_values(dtype) -> np.ndarray:
-    """A float format's values of both signs from their bits, every edge of reading or scaling them:
-    binades, subnormal leads, extremes, and ties to even at every shift (1.5, 3 + an ulp, 0b11, 0b101)."""
-    limits = jnp.finfo(dtype)
-    word = np.dtype(f"uint{limits.bits}")
-    width = limits.nmant
-    infinite = int(np.asarray(np.inf, dtype).view(word)[()])
-    one, three = (int(np.asarray(value, dtype).view(word)[()]) for value in (1.5, 3.0))
-    bits = np.concatenate([
-        np.arange(0, 1 << width, ((1 << width) // 2047) | 1, dtype=word),
-        np.arange(1 << width, infinite, ((infinite - (1 << width)) // 2047) | 1, dtype=word),
-        # A subnormal led by each bit's place, its lower bits mixed: every leading-bit position.
-        np.asarray([(1 << place) | ((1 << place) - 1) // 3 for place in range(width)], word),
-        np.asarray([0, 1, 2, 3, (1 << width) - 1, 1 << width, infinite - 1, 3 << (width - 1),
-                    *([5 << (width - 3)] if width >= 3 else []), one, three + 1], word)])
-    values = bits.view(dtype)
-    return np.concatenate([values, -values])
-
-
 def decoded_weight_dot(x, weights, *, dtype=jnp.float32):
     """Plain reference dot against a decoded packed weight bank (`TernaryWeights`)."""
     w_dec = (weights.decoded(jnp.float64) if dtype == jnp.float64
              else weights.decoded(jnp.bfloat16).astype(dtype))
     return jax.lax.dot(x.astype(dtype), w_dec, preferred_element_type=dtype)
-
-
-def split_and_alone(pulled, rows, matrices, cotangent, sizes, *, devices: int = 8) -> tuple[list, list]:
-    """`pulled(rows, matrices, cotangent, sizes)` (a recipe's grouped call and its pullback) with `rows` and
-    `cotangent` split by their rows over an Explicit data axis of `devices`, the `sizes` counting every
-    device's rows, and each device's share run alone, its sizes its share of each group: the split run's
-    leaves and each device's, as arrays."""
-    from dew.distributed.placement import MeshSpec
-
-    ends, starts = np.cumsum(sizes), np.cumsum(sizes) - sizes
-    share, alone = rows.shape[0] // devices, []
-    for device in range(devices):
-        lo, hi = device * share, (device + 1) * share
-        local = np.clip(ends, lo, hi) - np.clip(starts, lo, hi)
-        alone.append([np.asarray(leaf) for leaf in jax.jit(pulled)(
-            rows[lo:hi], matrices, cotangent[lo:hi], jnp.asarray(local, jnp.int32))])
-    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:devices])
-    with jax.set_mesh(mesh):
-        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
-        leaves = jax.jit(pulled)(jax.device_put(rows, split), matrices, jax.device_put(cotangent, split),
-                                 jnp.asarray(sizes, jnp.int32))
-    return [np.asarray(leaf) for leaf in leaves], alone

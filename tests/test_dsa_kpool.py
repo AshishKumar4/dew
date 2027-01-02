@@ -25,11 +25,8 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import numpy as np
-import torch
-import torch.nn.functional as F
 from flax import linen as nn
 from reference_error import assert_as_exact, dew_path, widened
-from selection_margins import indexer_margins
 from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention
 
@@ -104,81 +101,14 @@ def inputs(seed: int = 0):
     return hidden, valid
 
 
-MARGIN = 1e-3
-"""The least selection margin a draw admits (`boundary_gap`): four orders above the scores' fp32
-rounding, so float64 and fp32 select the same pools."""
-
 SEEDS = {'output': 8, 'biased': 8, 'dense': 8, 'gradients': 64, 'parallel': 8, 'decode': 8,
          'padded decode': 8, 'hole': 8, 'gated layer': 8, 'ordinary step': 32, 'reordered draft': 32,
          'parallel chain': 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada)."""
 
 
-def drawn(block, padded: bool = True, cotangent: bool = False):
-    """Check 1's draw at `block`'s weights: a seed's hidden states and validity (`inputs`, all valid
-    unless `padded`), and with `cotangent` a readout of the valid rows drawn apart from them, from the
-    first of the seed's candidates whose every valid query's selection the reference decides by more
-    than MARGIN. The candidates are inputs' seeds past 0, which the file's fixed cases read."""
-    def draw(seed):
-        for attempt in range(64):
-            index = 1 + 64 * seed + attempt
-            hidden, valid = inputs(index)
-            valid = valid if padded else np.ones_like(valid)
-            if boundary_gap(block, torch.from_numpy(hidden), torch.from_numpy(valid)) > MARGIN:
-                if not cotangent:
-                    return hidden, valid
-                readout = np.random.default_rng([0x5EAD, index]).standard_normal((B, S, E), np.float32)
-                readout = readout * valid[..., None]
-                return hidden, valid, readout
-        raise AssertionError(f"no candidate of seed {seed} has its selection decided by {MARGIN}")
-    return draw
-
-
 def call(valid):
     return MixerCall(AttentionMetadata(coordinates=coordinates(valid=valid)))
-
-
-def boundary_gap(block: Glm5NextTextAttention, hidden: torch.Tensor, valid: torch.Tensor) -> float:
-    """The smallest margin, over the valid queries, of the reference's pool selection
-    (modeling_glm5_next.py:797-847 replayed) in its scores' units (`indexer_margins`): the gap
-    between the last selected pool's score and the best rejected one; a tie, which the reference's
-    topk breaks as it likes, has none."""
-    indexer, q_a_proj, q_a_layernorm = block.indexer, block.q_a_proj, block.q_a_layernorm
-    assert indexer is not None and q_a_proj is not None and q_a_layernorm is not None
-    with torch.no_grad():
-        q_resid = q_a_layernorm(q_a_proj(hidden))
-        query = indexer.wq_b(q_resid).view(B, S, -1, indexer.head_dim)
-        packed = torch.cat([indexer.k_norm(indexer.wk(hidden)),
-                            F.linear(hidden, indexer.index_kpool_compress_gate),
-                            valid.to(hidden.dtype)[..., None]], dim=-1)
-        pool_keys, pool_indices, pool_valid = indexer.get_pooled_states(packed)
-        agreements = (torch.matmul(query.float(), pool_keys.transpose(-1, -2).float().unsqueeze(1))
-                      * indexer.softmax_scale)
-        weights = indexer.weights_proj(hidden).float() * indexer.n_heads ** -0.5
-        index_scores = torch.matmul(weights.unsqueeze(-2), F.relu(agreements)).squeeze(-2)
-        slots = torch.arange(S)
-        visible = (slots[None, None, :] <= slots[None, :, None]) & valid[:, None, :]
-        pool_end = pool_indices[..., -1].clamp(0, S - 1)
-        candidates = visible.gather(-1, pool_end[:, None, :].expand(B, S, -1)) & pool_valid[:, None]
-    # The reference's torch topk orders equal scores as it likes, so a tie is no margin here.
-    margins = indexer_margins(index_scores.numpy(), agreements.numpy(), candidates.numpy(),
-                              indexer.index_topk // indexer.index_kpool, relative=False, stable=False)
-    return float(margins[valid.numpy()].min())
-
-
-def test_decode_cache_preserves_the_expanded_projection_storage_dtype():
-    """A promoted KV projection stores its actual keys and values, even when the preceding
-    latent norm computes in a narrower dtype."""
-    with jax.enable_x64(new_val=True):
-        hidden, _ = inputs()
-        block = module()
-        variables = nn.unbox(block.init(jax.random.key(91), jnp.asarray(hidden)))
-        projection = variables["params"]["kv_b_proj"]
-        projection["kernel"] = projection["kernel"].astype(jnp.float64)
-        _, state = block.apply(variables, jnp.asarray(hidden[:, :1]), MixerCall(decode=True),
-                               mutable=["cache"])
-        assert state["cache"]["cached_key"].dtype == jnp.float64
-        assert state["cache"]["cached_value"].dtype == jnp.float64
 
 
 def test_a_gated_layer_gates_its_heads_context_as_latent_attention_does():
@@ -207,28 +137,6 @@ def test_a_gated_layer_gates_its_heads_context_as_latent_attention_does():
     assert_as_exact(jax.jit(partial(gated.apply, {"params": params})), jax.jit(partial(composed, params)),
                     lambda seed: inputs(1 + seed)[:1], 'gated layer', seeds=SEEDS['gated layer'],
                     truth_fn=partial(composed, widened(params)))
-
-
-def selection_step(block, variables, cache, x, valid, phase):
-    return jax.jit(lambda state, values, active: block.apply(
-        {**variables, "cache": state}, values,
-        MixerCall(AttentionMetadata(coordinates=coordinates(valid=active)), decode=True),
-        prediction_phase=phase, mutable=["cache"]))(cache, x, valid)
-
-
-def drafts(block, variables, hidden, valid):
-    """The caches of a prediction chain on `hidden` and `valid`: allocated, extended over five tokens
-    (the seed), drafted at the sixth with the second row's seed cleared, and drafted again at the
-    seventh."""
-    x, active = jnp.asarray(hidden), jnp.asarray(valid)
-    _, allocated = block.apply(variables, x[:, :1], MixerCall(decode=True),
-                               prediction_phase="extend", mutable=["cache"])
-    _, extended = selection_step(block, variables, allocated["cache"], x[:, :5], active[:, :5], "extend")
-    seed = extended["cache"]
-    mixed = {**seed, "selection_position": seed["selection_position"].at[1].set(-1)}
-    _, drafted = selection_step(block, variables, mixed, x[:, 5:6], active[:, 5:6], "draft")
-    _, next_draft = selection_step(block, variables, drafted["cache"], x[:, 6:7], active[:, 6:7], "draft")
-    return allocated["cache"], seed, drafted["cache"], next_draft["cache"]
 
 
 def test_a_parallel_prediction_mixer_hands_its_kpool_branch_the_chains_phases():

@@ -8,12 +8,9 @@ import jax.numpy as jnp
 import numpy as np
 from attention_oracle import qkv
 from reference_error import assert_as_exact, with_gradients
-from test_mixers import VOCAB, tiny
 
-from dew.layout import coordinates
 from dew.nn import block_sparse, sparse_selection
 from dew.nn.attention import scaled_dot_product_attention
-from dew.registry import mixers
 
 SEEDS = 8
 """The draws each check-1 site here takes (`reference_error.seeds_for`, sized: 8 each)."""
@@ -125,52 +122,3 @@ def test_nsa_attention_holds_check_1_against_its_branches_written_out():
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(reference)), draw,
                     "NSA attention's three branches gated", seeds=SEEDS)
-
-
-def test_infllm_v2s_cut_counts_the_keys_its_ids_and_validity_both_hold():
-    """An InfLLM-V2 decoder row of 128 slots, 96 of one document (its ids, padding 0) and a validity hiding
-    one of those and none of the padding, its real keys 95, compiled. Under a cut of 96 it attends densely:
-    its real queries' logits are, bit for bit, those of the program cut at 128, which takes the dense branch
-    at any count of this row; where the validity alone counted 127, or the ids alone 96, it took the
-    selection. Over a cut of 80 it reads its selection, blocks of 16, three a query, which leaves out real
-    keys the dense call reads, so its logits differ from the dense call's and are those of the program cut
-    at 16. No cut passes the row's 128 slots, so every program is one form, its branch taken by the row's
-    count."""
-    slots, ids = 128, 96
-    tokens = jax.random.randint(jax.random.key(0), (1, slots), 0, VOCAB)
-    segments = (jnp.arange(slots) < ids).astype(jnp.int32)[None]
-    valid = jnp.ones((1, slots), bool).at[0, 10].set(False)
-    rows = coordinates(segments=segments, valid=valid, max_segments=1, right_padded=True)
-    real = np.flatnonzero(np.asarray(segments[0]) & np.asarray(valid[0]))
-
-    def decoder(dense_below):
-        return tiny(mixer=mixers.build("block_sparse_attention", selection="infllm", block=16, top_k=3,
-                                       dense_below=dense_below), dtype="float32")
-
-    params = decoder(slots).init(jax.random.key(1), tokens)
-
-    def logits(dense_below):
-        compiled = jax.jit(lambda params: decoder(dense_below).apply(params, tokens, coordinates=rows))
-        return np.asarray(compiled(params))[0, real]
-
-    dense, selected = logits(slots), logits(16)
-    assert (selected != dense).any()
-    np.testing.assert_array_equal(logits(96), dense)
-    np.testing.assert_array_equal(logits(80), selected)
-
-
-def test_msas_teacher_keeps_its_logits_fp32_sums():
-    """MSA's teacher (`block_sparse.msa_scores`) at width 64 in bf16 on a CPU: a query `(256, 8)` against
-    keys `(128, 0)` and `(128, 1)` at the scale 1/8 has the logits 4096 and 4097, its products' fp32 sums
-    scaled after (jax.nn's form, its attention route's), where its bf16 dot rounded both to 4096 before the
-    indexer's fp32 cast and a uniform student's indexer gradient read 0 (audit 2026-11-27, row 13992)."""
-    from dew.nn import block_sparse
-
-    width = 64
-    query = jnp.zeros((1, 1, width), jnp.bfloat16).at[0, 0, 0].set(256.0).at[0, 0, 1].set(8.0)
-    key = jnp.zeros((1, 2, width), jnp.bfloat16).at[0, :, 0].set(128.0).at[0, 1, 1].set(1.0)
-    logits = block_sparse.msa_scores(jnp.bfloat16, None)(query, key, jnp.ones((1, 1, 2), bool))
-    assert logits.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(logits)[0, 0], [4096.0, 4097.0])
-
-

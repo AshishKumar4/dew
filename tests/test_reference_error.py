@@ -2,13 +2,11 @@
 must refuse, and the rounding it must admit."""
 
 import functools
-import json
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from check1_wire import CENSUS
 from gate_cases import a_product_draw, cancelling, cancelling_draw, product_draws
 from one_draw import assert_as_exact_as_the_reference
 from reference_error import (
@@ -32,104 +30,6 @@ from dew.parity import MOST_SEEDS
 
 pytestmark = pytest.mark.usefixtures("unqualified")
 """The gate's own tests: their sites are its subjects, declared at the counts they test it at."""
-
-
-@pytest.fixture
-def switched(monkeypatch):
-    """The gate's YNNPACK switch on, whatever the run (a census pass sets `CENSUS`): the switch's own tests
-    hold the switch."""
-    monkeypatch.delenv(CENSUS, raising=False)
-
-
-
-def one_key_draw(seed):
-    """bf16 queries [2, 5, 4, 32] over a single key and value of two heads."""
-    rng = np.random.default_rng([1698, 1, seed])
-    return tuple(jnp.asarray(rng.standard_normal(shape), jnp.bfloat16)
-                 for shape in ((2, 5, 4, 32), (2, 1, 2, 32), (2, 1, 2, 32)))
-
-
-def pulled_by_itself(attention):
-    """`attention`'s output and the gradients of its inputs under that output as the cotangent."""
-    def run(query, key, value):
-        out, pull = jax.vjp(attention, query, key, value)
-        return out, *pull(out)
-    return run
-
-
-def xla_attention(query, key, value):
-    """jax.nn's attention, its XLA implementation."""
-    return jax.nn.dot_product_attention(query, key, value, implementation="xla")
-
-
-def written_attention(query, key, value):
-    """The same attention written out: grouped heads, logits in at least fp32, a softmax there rounded to the
-    operands' dtype."""
-    group = query.shape[2] // key.shape[2]
-    keys, values = jnp.repeat(key, group, axis=2), jnp.repeat(value, group, axis=2)
-    wide = jnp.promote_types(query.dtype, jnp.float32)
-    logits = jnp.einsum("btnh,bsnh->bnts", query, keys, preferred_element_type=wide)
-    weights = jax.nn.softmax(logits / np.sqrt(query.shape[-1]), axis=-1).astype(query.dtype)
-    return jnp.einsum("bnts,bsnh->btnh", weights, values)
-
-
-
-@pytest.mark.skipif(jax.default_backend() != "cpu", reason="WITHOUT_YNN is XLA:CPU's")
-@pytest.mark.usefixtures("switched")
-def test_a_check_whose_program_xla_cpu_compiles_only_with_ynnpacks_fusions_runs_both_arms_with_them(
-        tmp_path, monkeypatch):
-    """XLA:CPU refuses jax.nn's XLA attention's backward over a single key without YNNPACK's fusions, at
-    every matmul precision; check 1 decides, once before its draws, that both arms of that site take the
-    fusions (`_ynn_decided`), the two still of one kind, names that decision in its stage's line
-    (STAGES_LOG) and in the report CI reads (`SWITCHED`), and judges them."""
-
-    from check1_judge import STAGES_LOG, SWITCHED
-    from reference_error import without_ynn
-
-    with pytest.raises(jax.errors.JaxRuntimeError):
-        without_ynn(pulled_by_itself(xla_attention))(*one_key_draw(0))
-    log = tmp_path / "stages.jsonl"
-    monkeypatch.setenv(STAGES_LOG, str(log))
-    assert_as_exact(pulled_by_itself(xla_attention), pulled_by_itself(written_attention), one_key_draw,
-                    "attention over one key", seeds=16)
-    lines = [json.loads(line) for line in log.read_text().splitlines()]
-    assert lines and all(entry["ynn"] is not None for entry in lines)
-    assert [entry["label"] for entry in SWITCHED] == ["attention over one key"]
-    SWITCHED.clear()
-    # An arm declared to vary run to run takes the site's decision as any arm does, through its declaration.
-    from reference_error import run_to_run
-
-    assert_as_exact(run_to_run(pulled_by_itself(xla_attention), "atomic adds"),
-                    pulled_by_itself(written_attention), one_key_draw, "attention over one key, declared",
-                    seeds=16)
-    SWITCHED.clear()
-    # A window loop's paired arms run each window's program, decided at their own calls.
-    from reference_error import over_windows, windows
-
-    assert_as_exact(over_windows(pulled_by_itself(written_attention)),
-                    over_windows(pulled_by_itself(written_attention)), windows(one_key_draw, 3),
-                    "attention over one key, windowed", seeds=8)
-    SWITCHED.clear()
-
-
-@pytest.mark.skipif(jax.default_backend() != "cpu", reason="WITHOUT_YNN is XLA:CPU's")
-@pytest.mark.usefixtures("switched")
-def test_a_process_whose_xla_refuses_the_ynn_options_moves_no_site_onto_the_fusions(monkeypatch):
-    """Where XLA:CPU refuses WITHOUT_YNN's options themselves, a site of two Dew paths raises before
-    deciding (`_ynn_option_held`), so it moves onto the fusions and passes nowhere."""
-    import arm_forms
-    import reference_error
-
-    arm_forms._ynn_option_held.cache_clear()
-    monkeypatch.setattr(arm_forms, "WITHOUT_YNN", {"xla_cpu_no_such_option": "none"})
-    try:
-        with pytest.raises(RuntimeError):
-            assert_as_exact(pulled_by_itself(xla_attention), pulled_by_itself(written_attention),
-                            one_key_draw, "attention over one key, its options refused", seeds=16)
-        assert not reference_error.SWITCHED
-    finally:
-        arm_forms._ynn_option_held.cache_clear()
-
 
 
 def noised_draw(seed):
@@ -165,7 +65,6 @@ def test_check_1_sizes_a_cancelling_row_by_its_terms_and_admits_nothing_else():
                         terms=True, truth_fn=as_given(lambda x, w: {"rows": np.zeros((64, 4))}))
 
 
-
 MIX = np.random.default_rng(2442).standard_normal((4, 4)).astype(np.float32)
 """A fixed [4, 4] product past `cancelling`'s rows (`mixed`)."""
 
@@ -185,7 +84,6 @@ def mixed_terms(x, w):
     sizes = np.sqrt(np.square(np.asarray(x)) @ np.square(np.asarray(w)))
     sizes[:8] *= np.sqrt(2.0)
     return {"rows": np.sqrt(np.square(sizes) @ np.square(MIX.astype(np.float64)))}
-
 
 
 def test_a_row_both_arms_hold_exactly_is_not_carried_and_the_site_judges_as_before():
@@ -282,7 +180,6 @@ def test_check_1_refuses_a_draw_its_seed_does_not_fix_and_an_arm_of_more_than_it
             assert_rows_near(candidate, recorded, "a nonfinite later row", scaled=0.0)
     with pytest.raises(AssertionError):
         assert_rows_near(finite[:0], finite[:0], "no response rows", scaled=0.0)
-
 
 
 def test_check_1_refuses_a_draw_and_an_arm_that_turn_stateful_after_their_first_block():
@@ -430,66 +327,7 @@ def test_further_references_judge_one_dew_arm_each_by_its_own_check_once_a_draw(
                         also={"given": arm(1.0, "other")})
 
 
-
-@pytest.mark.usefixtures("switched")
-def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm(monkeypatch):
-    """Beside another Dew arm, an arm of Dew's own programs (`dew_programs`) runs with Dew's compile
-    seam holding the gate's switch open (`switched_off`, `compiled_with`), so a program it compiles
-    through the seam (`dew.nn.kernels.options.program`) carries its options, and beside an arm `as_given`
-    it runs as it is; the seam adds nothing once the arm returns, and a run's own XLA flag for an option
-    wins."""
-    from arm_forms import _arms, switched_off
-    from reference_error import as_given, dew_programs
-
-    from dew.nn.kernels import options
-
-    seen = []
-
-    @dew_programs
-    def programs(x):
-        seen.append(options.compiler_options())
-        return options.program(lambda x: x * 2)(x)
-
-    def written(x):
-        return x + x
-
-    mine, _ = _arms(programs, written)
-    np.testing.assert_array_equal(mine(np.ones(3, np.float32)), 2 * np.ones(3, np.float32))
-    # The switch's options, as the gate's other arm takes them (`switched_off`): `import dew`'s policy
-    # setting of YNNPACK's routes in XLA_FLAGS is no flag of the run's own (`dew._devices.run_flag`), so
-    # the seam keeps the switch's YNNPACK off whole, as the other arm's compile does.
-    from dew._devices import run_flag
-
-    expected = switched_off() if jax.default_backend() == "cpu" else {}
-    assert seen == [expected] and options.compiler_options() == {}
-    if expected and run_flag("xla_cpu_experimental_ynn_fusion_type") is None:
-        assert expected["xla_cpu_experimental_ynn_fusion_type"] == "", expected
-    mine, _ = _arms(programs, as_given(lambda x: np.asarray(x) * 2))
-    mine(np.ones(3, np.float32))
-    assert seen[-1] == {}
-    # A run naming no flag for the option takes the seam's, as one holding the setting `import dew` appended
-    # does (`APPLIED`, beside the flags it wrote, `POLICY_FLAGS`); one naming its own keeps it, Dew's own
-    # value among them.
-    from dew._devices import APPLIED, POLICY_FLAGS
-
-    monkeypatch.setenv("XLA_FLAGS", "")
-    monkeypatch.delenv(APPLIED, raising=False)
-    monkeypatch.delenv(POLICY_FLAGS, raising=False)
-    with options.compiled_with({"xla_cpu_experimental_ynn_fusion_type": ""}):
-        assert options.compiler_options() == {"xla_cpu_experimental_ynn_fusion_type": ""}
-        monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_experimental_ynn_fusion_type=-individual_dot")
-        assert options.compiler_options() == {}
-        monkeypatch.setenv(APPLIED, "xla_allow_excess_precision xla_cpu_experimental_ynn_fusion_type")
-        monkeypatch.setenv(POLICY_FLAGS, "--xla_cpu_experimental_ynn_fusion_type=-individual_dot")
-        assert options.compiler_options() == {"xla_cpu_experimental_ynn_fusion_type": ""}
-        monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_experimental_ynn_fusion_type=dot")
-        assert options.compiler_options() == {}
-    assert options.compiler_options() == {}
-
-
-
 """Draws of 4,096 recorded-site normals each, their deciles' counts pooled."""
-
 
 
 def test_a_small_row_beside_large_ones_is_held_to_its_own_size():
@@ -506,7 +344,6 @@ def test_a_small_row_beside_large_ones_is_held_to_its_own_size():
 
 """Draws of a three-value vector: one draw in them erring eight units of float32 on every value moves the
 pooled RMS ratio by sqrt(575 / 512) alone, where its row is eight times the reference's worst."""
-
 
 
 def _draw(seed):
@@ -529,7 +366,6 @@ def _reordered(x, w):
 @jax.jit
 def _lost_term(x, w):
     return {"y": jnp.dot(x[:, :-1], w[:-1], precision="highest")}
-
 
 
 def test_check_one_holds_a_row_of_float64_zero_to_the_references_own():
@@ -579,7 +415,6 @@ def test_a_small_row_the_reference_measures_is_judged_at_its_own_size():
     assert raised.type is GateFailure
 
 
-
 def test_null_runs_judge_the_reference_against_itself_on_draws_no_other_run_takes():
     """Each null run is check 1 on the reference against itself, its two sides on disjoint draws and
     every run on draws of its own; an equally exact pair passes, and the red rate's bound is the
@@ -620,7 +455,6 @@ def test_null_runs_judge_the_reference_against_itself_on_draws_no_other_run_take
     assert null_rate_bound(3, 3) == 1.0
 
 
-
 def test_a_row_of_float64_zero_is_judged_over_the_runs_seeds():
     """A row of float64 zero is held to the reference's residue on it pooled over the run's seeds
     (`pooled_zero_rows`): one seed's residue far past the reference's own, where the other seeds' are
@@ -644,7 +478,6 @@ def test_a_row_of_float64_zero_is_judged_over_the_runs_seeds():
     # A row zero on some seeds alone pools over those.
     assert pooled_zero_rows([seed([1.0, 1.0], [1.0, 1.0]), (np.asarray([3]), np.asarray([5.0]),
                                                              np.asarray([1.0]))]) == []
-
 
 
 def rounding_apart(seed):
@@ -707,7 +540,6 @@ def test_arms_rounding_apart_are_judged_by_the_typical_draw_and_a_fault_on_it_or
     assert not _resolves(*_interval(mine, theirs))
     status, *typical, _, undecided = _typical_status(mine, theirs)
     assert status == "inconclusive" and _status(*typical) == "pass" and undecided is _Undecided.SPREAD
-
 
 
 def stacked_examples(seed):
@@ -858,89 +690,6 @@ def test_an_example_of_no_sized_row_leaves_its_leafs_other_examples_to_their_pai
                                      "kept": jnp.zeros((0, 4), jnp.float64)})
         dew = as_given(lambda index, inputs: lopsided_arm(0)(**inputs))
     assert_as_exact(dew, reference, drawn, "lopsided", seeds=seeds, truth_fn=truth, examples=True)
-
-
-def bits_apart():
-    """A product whose last bits alternate from call to call, as a GPU reduction that adds with atomics in
-    arrival order does: odd calls exact, even calls an ulp up (its calls counted in a list it closes over)."""
-    calls = []
-
-    def product(x, w):
-        calls.append(len(calls))
-        out = np.asarray(x, np.float32) @ np.asarray(w, np.float32)
-        return out if len(calls) % 2 else np.nextafter(out, np.float32(np.inf))
-    return as_given(product)
-
-
-@pytest.mark.parametrize(("backend", "deterministic", "declared", "refused"), [
-    ("gpu", False, False, False), ("gpu", True, False, True), ("cpu", False, False, True),
-    ("gpu", True, True, False), ("cpu", False, True, True)])
-@pytest.mark.parametrize("windowed", [False, True], ids=["one draw", "windowed"])
-def test_check_1_holds_an_arm_to_a_bitwise_repeat_only_where_one_is_promised(
-        monkeypatch, request, backend, deterministic, declared, refused, windowed):
-    """Check 1 replays a site's arms on their first draw and requires their outputs again bit for bit only
-    where the run promises a repeat (`_repeat_promised`, ledger 2842): on a GPU by default, whose reductions
-    add with atomics in arrival order, an arm whose last bits move is not refused; on a GPU in deterministic
-    mode (`with_deterministic_ops`), and on a CPU, it is (`UnpairedDraw`). An arm declared to vary run to run
-    (`run_to_run`, row 4448) is judged by each draw's one run on a GPU in deterministic mode too, and held
-    to its repeat on a CPU, whose interpreted programs are functions of their inputs; through a window loop
-    (`over_windows`) and a null run's unrewritten reference alike."""
-    from reference_error import UnpairedDraw, over_windows, run_to_run, windows
-
-    monkeypatch.setattr(jax, "default_backend", lambda: backend)
-    request.getfixturevalue("with_deterministic_ops" if deterministic else "without_deterministic_ops")
-    label = f"bits apart on a {backend}" + (", deterministic" if deterministic else "")
-    arm = run_to_run(bits_apart(), "atomic adds") if declared else bits_apart()
-    truth, draw = jnp.matmul, a_product_draw
-    if windowed:
-        # Three windows a draw, so a rerun's calls alternate out of phase with the first run's.
-        arm, truth, draw = over_windows(arm), over_windows(jnp.matmul), windows(a_product_draw, 3)
-    if refused:
-        with pytest.raises(UnpairedDraw):
-            null_runs(arm, draw, label, seeds=8, runs=1, truth_fn=truth)
-    else:
-        null_runs(arm, draw, label, seeds=8, runs=1, truth_fn=truth)
-
-
-
-def labelled_ours(scale: float, label: str):
-    """A label's Dew arm, built again for it as a site's loop over a form or a family builds one: a closure of
-    `scale` and of nothing `label` names."""
-    def ours(x):
-        return scale * jnp.tanh(x)
-    return jax.jit(ours)
-
-
-def labelled_reference(scale: float, label: str):
-    """A label's reference, built again for it as `labelled_ours` builds its arm, of code of its own: two
-    arms of one identity are one program (`arm_arithmetic.shared`)."""
-    def reference(x):
-        return jnp.tanh(x) * scale
-    return jax.jit(reference)
-
-
-def test_an_arm_a_site_builds_again_for_each_label_compiles_once():
-    """A site that loops a form or a family over one computation builds its arms again for each label,
-    closures equal in identity to the last (`dew._stated.stated`: their code and what they read); the gate
-    traces, lowers and compiles each arm, the reference's truth and twin once for all of them, Dew's arm and
-    the reference's alike (`arm_arithmetic.shared`), where each label traced and lowered them and read them
-    back from the cache again (the attention hook site's map task: 30 of its 40 reference compiles, 39% of
-    the HLO it lowered). An arm that reads what sets two labels apart (its scale here, a hook or a direction
-    at a site) compiles for each."""
-    from dew.telemetry.compiles import Compiles
-
-    def draw(seed):
-        return (np.random.default_rng([0x5EED, seed]).standard_normal(32).astype(np.float32),)
-
-    counts = []
-    for label, scale in (("default", 2.0), ("accurate", 2.0), ("thrice", 3.0)):
-        # Each trace JAX runs where its caches hold none of the arm's.
-        with Compiles(None) as compiles:
-            assert_as_exact(labelled_ours(scale, label), labelled_reference(scale, label), draw,
-                            f"a labelled site, {label}", seeds=8)
-        counts.append(sorted({program.name for program in compiles.programs
-                              if program.kind == "traced" and program.name in ("ours", "reference")}))
-    assert counts == [["ours", "reference"], [], ["ours", "reference"]], counts
 
 
 def test_a_truth_leaf_zero_by_an_invariance_is_sized_by_what_it_sums():

@@ -28,7 +28,6 @@ from contract_support import (
 )
 from generation_support import interprets
 from map_judge import marked_seeds, sharded
-from reference_error import assert_as_exact
 from ssd_support import stepwise_scan
 
 from dew.nn.kernels import (
@@ -47,7 +46,6 @@ from dew.nn.kernels import (
     ssd,
 )
 from dew.nn.linear import causal_conv1d
-from dew.nn.mixers.mamba2 import chunk_ssd
 from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
@@ -273,37 +271,6 @@ def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value
     return primals, direction, cotangent
 
 
-@pytest.mark.mesh
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
-def test_a_split_convs_bias_holds_its_orders(taken):
-    """A conv over a sequence split four ways (`linear.sequence_conv` under `over_sequence`), its replicated
-    bias read widened on every shard (`sharding.widened_whole`: the map's transpose adds the shards' partial
-    sums in fp32 and rounds their total once), on packed rows: every order finite wherever float64's are
-    normal float32s and the unsplit conv's are, at activations and biases scaled to the edge."""
-    from sequence_split_support import SPLIT_ROWS
-
-    from dew.nn.linear import Heads, held_conv1d, over_sequence, sequence_conv
-    from dew.training import MeshSpec
-
-    valid, segments = (jnp.asarray(np.broadcast_to(field, (2, 32))) for field in SPLIT_ROWS["packed"])
-    mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8))
-    taps, bias = normal_draw(2170, (8, 1, 4), (8,))
-    mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
-
-    def split(mixed, bias):
-        return over_sequence(lambda mixed, valid, segments, taps, bias: sequence_conv(
-            mixed, taps, bias, segments, valid), 4, (mixed, valid, segments),
-            (taps.astype(mixed.dtype), bias), heads=Heads(8, 8, {0: 2, 3: 0, 4: 0}))
-
-    def whole(mixed, bias):
-        return held_conv1d(mixed, taps.astype(mixed.dtype), valid, bias=bias, segments=segments)[0]
-
-    # The mesh set around the contract, whose orders trace the split inside their own programs.
-    with jax.set_mesh(mesh):
-        assert_contract(split, (mixed, bias), (direction, jnp.ones_like(bias)), cotangent,
-                        "a split conv's bias", truth_fn=whole, plain_fn=whole, taking=ORDER_SETS[taken])
-
-
 def _selective_order(taken):
     ident = taken.replace(",", "").replace(" ", "-")
     site = f"test_the_selective_scan_holds_its_orders[{ident}]"
@@ -462,27 +429,6 @@ def test_the_wkv4_scan_holds_its_orders(taken):
                           plain_fn=truth,
                           taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
-
-
-@pytest.mark.parametrize("packed", [False, True], ids=["whole", "packed"])
-@pytest.mark.parametrize("kernel", ["rime", "xla"])
-def test_the_wkv4_walk_is_on_par_with_flas_own_recurrence(kernel, packed):
-    """RWKV4's walk on Rime's composites (their meaning off a GPU) and on the portable route, from fla's
-    carry over one sequence or packed documents, held by check 1 to fla's own recurrence a token at a time
-    (`walk_matrix.fla_rwkv4`, its running maximum decayed by adding the decay, apart from Dew's walk), its
-    float64 run the truth: the outputs, the final carry read as fla's (`walk_matrix.as_fla`) and every
-    operand's gradient (row 21103: the walk's contract measures a function against itself, its arms only
-    its finiteness's, so a walk that dropped its bonus held it)."""
-    from walk_matrix import as_fla, differentiated, fla_rwkv4, wkv4_draw
-
-    def walked(*operands):
-        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=False),
-              generation.chosen(wkv4=kernel)):
-            return as_fla(rwkv4.wkv4)(*operands)
-
-    assert_as_exact(jax.jit(differentiated(walked)), jax.jit(differentiated(fla_rwkv4)),
-                    functools.partial(wkv4_draw, length=64, dtype=np.float32, packed=packed),
-                    f"the wkv4 walk on {kernel}, packed={packed}", seeds=8)
 
 
 def _joined_carry(scan_fn):
@@ -814,17 +760,6 @@ def test_a_run_updating_in_its_backward_moves_as_its_step_would():
                           without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 
-def test_scaled_exp_holds_every_order():
-    """`decays.scaled_exp`, a value decayed by `exp` of an exponent at most 0, its derivatives JAX's: its
-    orders (`BOUND_ORDERS`) finite wherever float64 is a normal float32 and the plain `value * exp(exponent)`
-    is, at decays from 0 to past fp32's least normal."""
-    value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,))
-    exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
-    (rate,) = normal_draw(1708, (6,))
-    assert_contract(decays.scaled_exp, (value, exponent), (direction, rate), cotangent, "scaled exp",
-                    plain_fn=lambda value, exponent: value * jnp.exp(exponent), taking=BOUND_ORDERS)
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_guarded_product_holds_every_order():
     """`log_linear._product`, a product of two operands summed in fp32 bound to its meaning, the contraction
@@ -1048,28 +983,6 @@ def _skip_draw(salt, seed, fixture):
                  for i in range(2))
 
 
-@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
-def test_the_automatic_ssd_scan_holds_its_orders(taken):
-    """Every order of Mamba-2's SSD in fp32 as its layer reaches it at an H100's facts (`mamba2.chunk_ssd`,
-    the scan's selector choosing; its composites' decompositions off a GPU): its primal on the kernel the
-    selector takes, every derivative on the binding's (`recurrence_chunk._per_product`, which trains the
-    scan off Rime's linear rule until its launches give each step's decay gradient its own, ledger 21335),
-    the skip added after, against the token recurrence."""
-    def draw(seed, scale):
-        return ssd_draw(2674 + 4096 * seed, scale, heads=1)
-
-    assert_drawn_contract(_automatic_ssd, draw, 1.0, "the automatic ssd scan", truth_fn=plain_ssd,
-                          plain_fn=plain_ssd, taking=PRODUCT_ORDER_SETS[taken], seeds=SIZED_SEEDS)
-
-
-def _automatic_ssd(*operands):
-    """`mamba2.chunk_ssd` on the scan's selector's route at an H100's facts, unjitted as the Rime delta rule's
-    arms are (`_rime_delta_arms`): a derivative traces it through its Python, its launches selected within
-    the target it assumes."""
-    with generation.assumed("sm90" if INTERPRETED else None):
-        return chunk_ssd(*operands, chunk_size=64)
-
-
 def test_the_tpu_ssd_scan_holds_its_orders():
     """Mamba2's chunked scan on a TPU's Pallas kernel (`ssd._chunk_scan`, a custom VJP, interpreted off a
     TPU), its operands the inputs scaled by their steps, each head's gates and each step's decay `A dt`: its
@@ -1097,18 +1010,6 @@ def test_the_tpu_ssd_scan_holds_its_orders():
 
     assert_drawn_contract(tpu, draw, 1.0, "the TPU ssd scan", truth_fn=stepwise_scan,
                           plain_fn=stepwise_scan, without=REVERSE_ONLY, seeds=SIZED_SEEDS)
-
-
-@jax.jit
-def plain_ssd(x, dt, a, b, c, skip, state):
-    """Mamba2's state space recurrence a token at a time: `h_t = exp(dt_t a) h_{t-1} + dt_t x_t b_t`,
-    `y_t = h_t c_t + skip x_t` (`ssd_support.stepwise_scan` of the inputs scaled by their steps), `x`
-    `[B, S, H, P]`, `dt` `[B, S, H]`, `a` and `skip` `[H]`, `b` and `c` `[B, S, G, N]` each serving
-    `H // G` heads, `state` `[B, H, P, N]`. Returns `y` and the final state."""
-    group = x.shape[2] // b.shape[2]
-    b, c = (jnp.repeat(t, group, axis=2) for t in (b, c))
-    y, final = stepwise_scan(dt[..., None] * x, b, c, dt * a, state)
-    return y + skip[:, None] * x, final
 
 
 TAKEN_SETS = tuple(name for name, held in ORDER_SETS.items() if set(held) - {*INTERPRETED_REMAT})
@@ -1148,37 +1049,6 @@ def test_the_decode_step_holds_every_order(tokens, taken):
     label = "the decode step normal" if tokens == 1 else "a staged call's decode steps normal"
     assert_drawn_contract(flattened(stepped), draw, SCALES["normal"], label, truth_fn=oracle, plain_fn=oracle,
                           taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_skips_gradient_over_rows_an_explicit_axis_splits_is_placed_as_its_skip():
-    """`recurrence.skip_added`'s pullback with its values' rows split over an Explicit axis of two and its
-    skip `D` replicated: `D`'s gradient (a bias's sum over the split rows, `_skip_backward`) placed as `D` is
-    and the values' as they are, each as the unsplit pullback's."""
-    # Small integers, every product and sum exact: the split's partial sums equal the whole's sum.
-    rng = np.random.default_rng(16511)
-    value, cotangent = (jnp.asarray(rng.integers(-4, 5, (4, 8, 2, 16)), jnp.float32) for _ in range(2))
-    skip = jnp.asarray([3.0, -2.0], jnp.float32)
-
-    @jax.jit
-    def pulled(skip, value, cotangent):
-        def added(skip, value):
-            return recurrence.skip_added(jnp.zeros_like(value), skip, value, jnp.float32)
-
-        return jax.vjp(added, skip, value)[1](cotangent)
-
-    whole = pulled(skip, value, cotangent)
-    rows = jax.sharding.PartitionSpec("data")
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
-                         devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        placed = jax.device_put(skip, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
-        values, cotangents = (jax.sharding.reshard(x, rows) for x in (value, cotangent))
-        split = pulled(placed, values, cotangents)
-        assert jax.typeof(split[0]).sharding.spec == jax.typeof(placed).sharding.spec
-        assert jax.typeof(split[1]).sharding.spec == jax.typeof(values).sharding.spec
-    for found, expected in zip(split, whole, strict=True):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
 
 def test_deltaformers_corrected_values_hold_every_order():

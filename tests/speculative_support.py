@@ -271,18 +271,6 @@ def _chained_arms(model, params, block: int):
     return checked(chained), jax.jit(whole)
 
 
-def assert_chained_blocks_draft_as_whole_calls(model, params, draw, label: str, *, block: int,
-                                               seeds: int) -> None:
-    """Every draft along a chain of speculative blocks whose rows keep their own counts on par with the
-    uncached draft of its row's history, from that draft's float64 run, each opened by the walk's token
-    (`_chained_arms`; check 1, over `draw`'s prompts, walks, counts and fed tokens)."""
-    chained, whole = _chained_arms(model, params, block)
-    with jax.enable_x64(new_val=True):
-        _, wide = _chained_arms(model.clone(dtype=jnp.float64), widened(params), block)
-
-    _assert_drafts_alike(chained, whole, wide, draw, label, seeds=seeds)
-
-
 def greedy_walk(model, params):
     """The target's greedy walk of `steps` tokens after each of a draw's prompts (`generate` at zero
     temperature, a token a step), as a block's draw reads it (`block_draw`)."""

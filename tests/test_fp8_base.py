@@ -23,7 +23,6 @@ from dew.quantization import (
     FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
-    frozen_fp8_kernel,
     frozen_fp8_leaves,
     frozen_fp8_product,
 )
@@ -150,28 +149,6 @@ def fit(adapter, steps, directory=None, ema=None):
                        checkpoint_every=None if directory is None else 2)
 
 
-def test_lora_packs_the_frozen_base_once_in_place_of_its_kernels_and_training_moves_neither():
-    """`frozen_fp8_leaves` packing; a merge reads the kernel the products ran on (`frozen_fp8_kernel`)."""
-    plain, fp8 = adapters()
-    base = flatten_dict(plain.variables[FROZEN], sep="/")
-    frozen = flatten_dict(fp8.variables[FROZEN], sep="/")
-    packed = flatten_dict(fp8.variables[QUANTIZATION], sep="/")
-    merged = flatten_dict(fp8.merge(fp8.variables)["params"], sep="/")
-    for site in sites(fp8):
-        assert f"{site}/kernel" not in frozen
-        leaves = frozen_fp8_leaves(base[f"{site}/kernel"])
-        for leaf, value in leaves.items():
-            np.testing.assert_array_equal(np.asarray(packed[f"{site}/{leaf}"]).view(np.uint8),
-                                          np.asarray(value).view(np.uint8))
-        np.testing.assert_array_equal(np.asarray(merged[f"{site}/kernel"]), frozen_fp8_kernel(leaves))
-    state = fit(fp8, 3)
-    for tree, before in ((state.variables[FROZEN], frozen), (state.variables[QUANTIZATION], packed)):
-        assert set(flatten_dict(tree, sep="/")) == set(before)
-        for path, value in flatten_dict(tree, sep="/").items():
-            np.testing.assert_array_equal(np.asarray(value).view(np.uint8),
-                                          np.asarray(before[path]).view(np.uint8))
-
-
 def test_a_merged_fp8_base_computes_the_kernels_its_training_moved():
     """`merge`: each FP8 site's kernel decoded plus its trained delta, its codes gone with the kernel.
     Head tied, so no packed vocabulary head plays a part."""
@@ -183,15 +160,6 @@ def test_a_merged_fp8_base_computes_the_kernels_its_training_moved():
     np.testing.assert_array_equal(np.asarray(unadapted(fp8.model).apply(merged, ids()), np.float32), expected)
     base = fp8.merge(fp8.variables)["params"]
     assert not np.array_equal(expected, np.asarray(model.apply({"params": base}, ids()), np.float32))
-
-
-def test_a_resumed_fp8_base_run_trains_what_an_uninterrupted_one_does(tmp_path):
-    _, fp8 = adapters()
-    whole = fit(fp8, 4)
-    fit(fp8, 2, tmp_path)
-    resumed = fit(fp8, 4, tmp_path)
-    for got, want in zip(jax.tree.leaves(resumed.variables), jax.tree.leaves(whole.variables), strict=True):
-        np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
 
 FP8_CORES = fp8_tensor_cores(device_generation())

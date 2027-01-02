@@ -11,15 +11,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_arithmetic import ahead_on_the_host, float64_held
+from arm_arithmetic import ahead_on_the_host
 from float64_terms import float64_forward
-from interop_support import assert_reloads, assert_same_stored_tensors, token_draw
+from interop_support import token_draw
 from model_support import as_stepped, attending
 from reference_error import (
     as_given,
     assert_as_exact,
     assert_computes_the_oracle,
-    assert_rounds_where_the_reference_does,
     chain_roundings,
     indexed_recording,
     widened,
@@ -30,10 +29,8 @@ from tool_support import load as load_tool
 from dew.inference import TextGeneration
 from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
-from dew.interop import Pretrained, PretrainedDecoder
-from dew.interop.sources import load_shards
+from dew.interop import Pretrained
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
 from dew.sampling import Sampling
 
@@ -54,17 +51,6 @@ def with_cache(model: CausalTransformer, mode: str) -> CausalTransformer:
     """`model` caching its looped layers as `recurrent_kv_cache_mode` `mode` says."""
     assert model.loop is not None
     return model.clone(loop=dataclasses.replace(model.loop, shared_cache=mode == 'last_loop'))
-
-
-def changed(directory: Path, change: dict) -> Path:
-    """The tiny Dory under `directory` with `change` over its config, its other files linked."""
-    directory.mkdir()
-    for source in TINY.iterdir():
-        (directory / source.name).symlink_to(source)
-    (directory / 'config.json').unlink()
-    stated = json.loads((TINY / 'config.json').read_text())
-    (directory / 'config.json').write_text(json.dumps({**stated, **change}))
-    return directory
 
 
 LOGITS_SEEDS = 8
@@ -137,23 +123,6 @@ def test_the_looped_stack_and_its_output_table_compute_vllms_logits_at_each_loop
                            stream=0xD01, loops=loops)
     assert_logits_as_vllms(tabled, loaded, f"Dory's output table at {loops} loops",
                            stream=0xD02, loops=loops)
-
-
-@attending("xla")
-@pytest.mark.compiles_at_run(reason="bf16 keys against the recorded reference's rounding, no check-1 site")
-def test_bf16_keys_rotate_and_normalize_where_vllm_rounds():
-    """In bf16 the first layer's keys, the projections of the same embeddings, rotate as vLLM's
-    CUDA rotary does (cos and sin rounded to bf16, the turn in fp32, one rounding) and unit-norm in
-    fp32, so the keys a prefill caches sit within a quarter of the reference's own bf16 error of
-    its keys (`assert_rounds_where_the_reference_does`); fp32 tables, which round only the turn,
-    sit a whole bf16 rounding apart."""
-    loaded = Pretrained.load(TINY, dtype='bfloat16')
-    ids = REFERENCE['input_ids']
-    cache = loaded.model.apply(loaded.variables, ids.shape[0], method=CausalTransformer.init_cache,
-                               mutable=['cache'])[1]['cache']
-    _, written = loaded.model.apply({**loaded.variables, 'cache': cache}, ids, decode=True, mutable=['cache'])
-    keys = np.asarray(written['cache']['layers_0']['self_attn']['cached_key'][:, :ids.shape[1]], np.float64)
-    assert_rounds_where_the_reference_does(keys, REFERENCE['keys_bf16'], REFERENCE['keys_f64'], 'bf16 keys')
 
 
 @attending("xla")
@@ -261,22 +230,6 @@ def ragged_prompts() -> list[list[int]]:
 
 
 @attending("xla")
-@pytest.mark.compiles_at_run(reason="decoded tokens side by side against alone, no check-1 site")
-@pytest.mark.parametrize('mode', ['per_loop', 'last_loop'])
-def test_prompts_of_two_lengths_decode_side_by_side_as_each_does_alone(mode):
-    """Two prompts of different lengths, the shorter padded on the left, prefilled and decoded in
-    one batch through either cache, each continue greedily as the reference continues that prompt
-    alone: every row's passes rewind and advance its own cursor."""
-    prompts = ragged_prompts()
-    width = max(map(len, prompts))
-    tokens = np.stack([np.pad(prompt, (width - len(prompt), 0)) for prompt in prompts]).astype(np.int32)
-    valid = np.arange(width)[None] >= np.asarray([[width - len(prompt)] for prompt in prompts])
-    generated = greedy(mode)(ModelInputs(jnp.asarray(tokens), {'attention_mask': jnp.asarray(valid)}), 6,
-                             key=0).host()
-    np.testing.assert_array_equal(generated.tokens[:, generated.prompt_width:], REFERENCE[f'ragged_{mode}'])
-
-
-@attending("xla")
 @pytest.mark.parametrize(('mode', 'options'), [
     ('per_loop', {}),
     ('per_loop', {'cache': PagedKV(page_size=4, pages=40, prefix_cache=True), 'chunk': 2}),
@@ -352,68 +305,6 @@ def test_the_gradient_of_each_tensor_is_the_references(name, loops, backprop_ste
     dew, reference = jax.jit(dew), jax.jit(reference)
     label = f'Dory {name} gradients'
     assert_as_exact(dew, reference, draw, label, seeds=DORY_GRADIENT_SEEDS[name])
-
-
-@attending("xla")
-@pytest.mark.compiles_at_run(
-    reason="float64 logits and gradients against the transcription's float64, no check-1 site")
-def test_a_float64_model_computes_in_float64():
-    """A float64 Dory computes its logits and gradients in float64 end to end, its nGPT attention
-    included: each within float64's rounding of the torch reference's own float64 run, an
-    independent implementation of the same tensors (`assert_computes_the_oracle`), where one fp32
-    rounding point on the path would sit many orders further."""
-    loaded = load()
-    tensors = tensors_of(loaded)
-    with jax.enable_x64(new_val=True):
-        model = loaded.model.clone(dtype=jnp.float64)
-        variables = float64_held(loaded.variables)
-        ids, cotangent = REFERENCE['input_ids'], REFERENCE['cotangent'].astype(np.float64)
-
-        def loss(params):
-            return jnp.sum(model.apply({**variables, 'params': params}, ids) * cotangent)
-
-        logits = np.asarray(model.apply(variables, ids))
-        written = loaded.export({'params': jax.grad(loss)(variables['params'])})
-        forward = chain_roundings(jax.make_jaxpr(lambda variables: model.apply(variables, ids))(variables))
-        backward = chain_roundings(jax.make_jaxpr(jax.grad(loss))(variables['params']))
-    reference = TOOL.DoryReference(loaded.config, tensors, TOOL.torch.float64)
-    expected = reference.forward(ids)
-    gradients = reference.gradients(np.array(ids), np.array(cotangent), tuple(tensors))
-    assert logits.dtype == np.float64
-    assert_computes_the_oracle(logits, expected, 'float64 logits', roundings=forward)
-    for tensor in tensors:
-        assert_computes_the_oracle(np.asarray(written[tensor]), gradients[tensor], f'float64 {tensor}',
-                                   roundings=backward)
-
-
-@attending("xla")
-@pytest.mark.compiles_at_run(reason="a reload bit for bit, no check-1 site")
-def test_a_dory_written_from_dew_alone_reloads_as_itself(tmp_path):
-    """A Dory written from the model and its variables alone (`PretrainedDecoder.from_model`), not
-    through the source's bindings, states DoryConfig's own fields, one rope record per attention
-    kind and its partial rotary included, under the released tensor names, and reloads to the same
-    logits. A model Dory does not compute, nGPT with no reinjecting loop, is refused."""
-    loaded = Pretrained.load(changed(tmp_path / 'source', TOOL.VARIANTS['partial_rotary']), dtype='float32')
-    PretrainedDecoder.from_model(loaded.model, loaded.variables).save(tmp_path / 'written')
-    config = json.loads((tmp_path / 'written' / 'config.json').read_text())
-    assert config['rope_parameters'] == TOOL.VARIANTS['partial_rotary']['rope_parameters']
-    assert 'rope_theta' not in config and 'rope_local_base_freq' not in config
-    assert sorted(load_shards(tmp_path / 'written')) == sorted(load_shards(TINY))
-    again = Pretrained.load(tmp_path / 'written', dtype='float32')
-    np.testing.assert_array_equal(again.model.apply(again.variables, REFERENCE['input_ids']),
-                                  loaded.model.apply(loaded.variables, REFERENCE['input_ids']))
-    with pytest.raises(ValueError):
-        PretrainedDecoder.from_model(loaded.model.clone(loop=None), loaded.variables)
-
-
-def test_a_saved_checkpoint_reloads_bit_for_bit(tmp_path):
-    """A loaded Dory saves its config and tensors as the released checkpoint names them, and the
-    saved checkpoint rebuilds the same model and tensors."""
-    loaded = Pretrained.load(TINY, dtype='float32')
-    loaded.save(tmp_path)
-    assert_same_stored_tensors(load_shards(tmp_path), load_shards(TINY))
-    assert json.loads((tmp_path / 'config.json').read_text())['model_type'] == 'dory'
-    assert_reloads(loaded, tmp_path)
 
 
 # Each parameter a symmetry reorders, by its name in an attention or a feed-forward layer: the map

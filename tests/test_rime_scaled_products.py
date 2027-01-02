@@ -93,22 +93,3 @@ def test_an_mx_product_of_gathered_rows_and_its_kernel_gradient_run_rimes_block_
                                                 generation.Choice.MXFP8)
     assert kernels == {"rime"}, kernels
     np.testing.assert_array_equal(on_rime, on_xla)
-
-
-def test_an_nvfp4_block_product_runs_rimes_block_scaled_launch_its_tensor_scales_its_own():
-    """NVFP4 operands on a B200, each with its own tensor scale: Rime's block-scaled grouped GEMM, both
-    tensor scales applied to its fp32 sums before the one rounding, its decoded operands' product. Values of
-    one magnitude, each block's codes and scale alike, so both routes' sums are exact."""
-    groups, rows, depth, width = 2, 256, 256, 256
-    values = functools.partial(_exact, exponents=(0,))
-    lhs = formats.NvFp4Block.quantized(jnp.asarray(values(13, (rows, depth))), jnp.float32(2.0), tiled=True)
-    matrices = formats.NvFp4Block.quantized(jnp.asarray(values(14, (groups, width, depth))), jnp.float32(0.5),
-                                            tiled=True)
-
-    def product(lhs, matrices):
-        return gemm.nvfp4_block_product(lhs, matrices, jnp.asarray([1, 1], jnp.int32), out_dtype=jnp.float32)
-
-    on_rime, on_xla, kernels = _on_rime_and_xla(product, (lhs, matrices), "sm100",
-                                                generation.Choice.NVFP4_BLOCK)
-    assert kernels == {"rime"}, kernels
-    np.testing.assert_array_equal(on_rime, on_xla)

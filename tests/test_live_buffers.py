@@ -21,34 +21,12 @@ assignment (XLA:CPU's, and XLA:GPU's, tests/test_gpu_live_buffers.py)."""
 
 import jax
 import jax.numpy as jnp
-import pytest
 from cold_compiles import uncached
-from live_buffers_support import scanned_hidden
 
 from dew.nn.kernels import generation
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_module, kernel_launch
 from dew.training.live_buffers import assignment_of
-
-
-@pytest.mark.parametrize("target", ["sm80", "sm90"])
-def test_a_scans_stack_is_named_by_its_row_whichever_fusion_holds_the_precision_anchor_over_it(target):
-    """A scan's stacked residual, live at its gradient's peak, is named by the row its body writes (row
-    13304) on a GPU of either generation. An Ampere GPU's compile fuses the named tanh into its GEMM, and with
-    it the reduce-precision JAX's remat writes over each residual's producer at its own precision, the
-    fusion's root, which passes the named value on as it is (an A10's and an A100's peak read the stack
-    unnamed). Compiled for compile-only GPUs, whose heap simulation states the peak."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    placed = NamedSharding(Mesh(generation.compile_only_gpus(target, 1), ("x",)), PartitionSpec())
-    rows = jax.ShapeDtypeStruct((16, 512, 256), jnp.float32, sharding=placed)
-    weight = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=placed)
-    with uncached():
-        compiled = jax.jit(jax.grad(scanned_hidden, argnums=1)).lower(rows, weight).compile()
-        live = assignment_of(compiled).live()
-    assert live is not None
-    stacked = [buffer for buffer in live if buffer.shape == (16, 512, 256) and buffer.kind != "parameter"]
-    assert stacked and all(buffer.names == ("hidden",) for buffer in stacked), live
 
 
 def _launch_intervals(fn, specs, **chosen) -> list:

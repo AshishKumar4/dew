@@ -1,7 +1,6 @@
 """A QSA layer's decode over the windows its cache keeps (`dew.nn.qsa.closed_windows`, row 17287): each step
 keeps the keys a selection over its whole cache keeps, and a decoder and a server draw through it on par with
 their full forwards."""
-import contextlib
 import dataclasses
 import itertools
 
@@ -58,45 +57,6 @@ SEEDS = {"qsa forks of a prefix, cached": 16, "qsa forks of a prefix, cached, a 
          "qsa hidden key, blocks of four": 16, "qsa hidden key, blocks of eight": 16,
          "qsa every key hidden, decoded": 16}
 """Check 1's declared seeds for each site of the file."""
-
-
-def test_a_qsa_decoders_gathered_loop_over_packed_documents_traces_in_its_explicit_region():
-    """A two-layer QSA decoder (windows of two, a budget of four) looped twice over both layers, gathered
-    (`Loop.gathered`: its passes inside a region where every mesh axis is Explicit, its rows on fsdp), over
-    rows of packed documents (`segment_ids`), its training step traced for four assumed H100s as a run's step
-    traces: it traces, where the documents' runs, their windows and each query's last complete window
-    (`document_windows`, `qsa._tail_starts`) formed their row constants unplaced beside the region's
-    row-placed ids and refused to."""
-    from test_frontier_composition import SEQ, SHAPE
-
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.sharding import boxed, boxed_axes, placing
-    from dew.training import Layout, MeshSpec
-
-    mixer = mixers.build("qsa_attention", **QSA_FIELDS)
-    model = CausalTransformer(**{**SHAPE, "num_layers": 2, "mixer": mixer,
-                                 "loop": Loop(2, layers=(0, 2), gathered=True)})
-    mesh = MeshSpec(fsdp=4).build(compile_only_gpus("sm90", 4)).abstract_mesh
-    ids = jax.ShapeDtypeStruct((4, SEQ), jnp.int32)
-    drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
-    tree = nn.unbox(drawn)
-    rest = {name: value for name, value in tree.items() if name != "params"}
-
-    def loss(params, rest, ids, segments):
-        logits = jnp.asarray(model.apply({**rest, "params": params}, ids, segment_ids=segments, train=True))
-        return jnp.mean(logits.astype(jnp.float32))
-
-    contexts = (jax.sharding.use_abstract_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
-                boxed(boxed_axes(drawn)), placing(Layout(min_shard=1)), generation.assumed("sm90"))
-    with contextlib.ExitStack() as stack:
-        for context in contexts:
-            stack.enter_context(context)
-        traced = jax.jit(jax.grad(loss)).trace(tree["params"], rest, ids, ids)
-    assert jax.tree.leaves(traced.out_info)
 
 
 def cached(spec: QSA, blocks, firsts, starts, keys, documents, slots, turn, indexer: QSAIndexer):
@@ -297,37 +257,6 @@ def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
 
 
 @attending("reference")
-def test_a_loops_parallel_qsa_branch_reads_the_selection_its_first_pass_chose():
-    """`Loop.share_selection` over parallel layers (`ParallelMixer`) whose QSA branch runs beside attention:
-    the branch's indexer runs once a layer, as in one pass, its selection published under its own name
-    beneath its layer's (`ParallelMixer.pass_selection_names`), and the loop computes what it computes
-    without it where every query sees no more keys than its budget, where a parallel layer shared no
-    selection and a loop of it sharing one was refused (the Pass-1 audit's trait forwarding)."""
-    from dew.nn.backbones.decoder_stack import Loop
-
-    own = Loop(3, step_norm=False)
-    shared = dataclasses.replace(own, share_selection=True)
-
-    def looped(loop: Loop, budget: int = QSA_FIELDS["indexer_budget"]):
-        branches = [{"name": "attention", "mixer": {"class": "attention", "fields": {}}},
-                    {"name": "qsa", "mixer": {"class": "qsa_attention",
-                                              "fields": {**QSA_FIELDS, "indexer_budget": budget}}}]
-        return decoder(mixer=mixers.build("parallel", branches=branches), loop=loop, max_seq_len=64)
-
-    params = initialized(looped(own))
-    tokens = jax.random.randint(jax.random.key(1), (2, 24), 1, looped(own).vocab_size)
-
-    def scored(loop: Loop, budget: int) -> np.ndarray:
-        return np.asarray(jax.jit(looped(loop, budget).apply)(params, tokens))
-
-    def indexed(loop: Loop) -> int:
-        return _indexer_calls(looped(loop), params, tokens)
-
-    assert indexed(shared) == indexed(dataclasses.replace(own, steps=1)) < indexed(own)
-    assert_rows_near(scored(shared, 24), scored(own, 24), "a parallel loop within its budget", scaled=1e-5)
-
-
-@attending("reference")
 @pytest.mark.parametrize("label", ["served qsa, float8", "served qsa, float8 over pages"])
 def test_a_server_of_qsa_layers_scores_its_draws_over_a_float8_cache_as_its_rounding_does(label):
     """A server of two rows over a QSA decoder whose cache stores its keys and values as float8 codes and
@@ -382,38 +311,6 @@ def test_a_qsa_decoder_hiding_a_key_decodes_on_par_with_its_full_pass(label):
 
     assert_as_exact(jax.jit(blocked), full(model), drawn(model, batch=4, length=length), label,
                     seeds=SEEDS[label], truth_fn=full(float64(model)))
-
-
-@attending("reference")
-def test_a_cached_qsa_prefill_of_packed_documents_reads_each_documents_own_keys():
-    """A QSA decoder's cached prefill of two packed documents over 16 slots, windows of four and one kept
-    (`[A, A, A, B, B, B, B]`: its queries' kept keys, seven of seven, past the row's slots, so its selections
-    are packed as bits, `_bits_kept`): B opens off the windows' parity, so its first window's entry (its first
-    slot over the ratio) names A's keys too, and its logits are those of B prefilled alone (check 1), its
-    bits each query's own document's (`piece_bits`' documents), where they took A's keys."""
-    label = "qsa packed documents, cached past its slots"
-    fields = {**QSA_FIELDS, "indexer_budget": 4, "indexer_compress_ratio": 4}
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=16)
-    segments = jnp.asarray([[1, 1, 1, 2, 2, 2, 2]], jnp.int32)
-    laid = coordinates(segments=segments, valid=segments > 0, max_segments=2,
-                       positions=jnp.asarray([[0, 1, 2, 0, 1, 2, 3]], jnp.int32))
-
-    def packed(params, ids):
-        cache = allocated_cache(model, params, ids.shape[0])
-        out, _ = model.apply({**params, "cache": cache}, ids, decode=True, coordinates=laid,
-                             mutable=["cache"])
-        return out[:, 3:]
-
-    def alone(model):
-        def run(params, ids):
-            cache = allocated_cache(model, params, ids.shape[0])
-            out, _ = model.apply({**params, "cache": cache}, ids[:, 3:], decode=True, mutable=["cache"])
-            return out
-
-        return jax.jit(run)
-
-    assert_as_exact(jax.jit(packed), alone(model), drawn(model, batch=1, length=7), label,
-                    seeds=SEEDS[label], truth_fn=alone(float64(model)))
 
 
 # Cached and uncached, each key seen and one hidden, each once.

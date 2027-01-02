@@ -6,12 +6,10 @@ import numpy as np
 from flax import linen as nn
 
 from dew.batch import merge
-from dew.inference.banks import LayerBanks, at_namespace, entry_tree, in_namespace, narrowed
+from dew.inference.banks import at_namespace, entry_tree, in_namespace, narrowed
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_stack import DecoderBank
 from dew.nn.multimodal import MultimodalTransformer
 from dew.nn.vision import GemmaProjector, SiglipVision
-from dew.training import Layout
 
 
 def fixture(kind):
@@ -53,42 +51,7 @@ def unpack(store, sites, shapes):
     return logical
 
 
-def host_layout(site):
-    return Layout(min_shard=1, tolerance=1.0,
-                  host_parameters=("/".join(("params", *site.namespace, "layers_*")),))
-
-
-class SelectedReads(LayerBanks):
-    """A storage boundary that forbids transferring decoder layers as entries."""
-
-    def __init__(self, source: LayerBanks, sites: tuple[DecoderBank, ...]):
-        self.source = source
-        self.sites = sites
-        self.reads: list[tuple[tuple[str, ...], tuple[int, ...]]] = []
-
-    def shapes(self):
-        return self.source.shapes()
-
-    def entry(self, placement):
-        for path, _ in jax.tree_util.tree_flatten_with_path(placement)[0]:
-            keys = tuple(entry.key for entry in path)
-            for site in self.sites:
-                start = 1 + len(site.namespace)
-                if keys[1:start] != site.namespace or len(keys) <= start:
-                    continue
-                layers = {f"layers_{index}" for first, count in site.view.groups
-                          for index in range(first, first + count)}
-                if keys[start] in layers:
-                    raise AssertionError("a decoder layer was requested as a whole-device entry")
-        return self.source.entry(placement)
-
-    def bank(self, layers, placement, *, namespace=()):
-        self.reads.append((namespace, tuple(layers)))
-        return self.source.bank(layers, placement, namespace=namespace)
-
-
 def scores(model, variables, tokens, indices, media):
     if isinstance(model, MultimodalTransformer):
         return model.apply(variables, tokens, image_indices=indices, conditioning=media)
     return model.apply(variables, tokens)
-

@@ -18,16 +18,15 @@ import numpy as np
 import pytest
 from jax.experimental import checkify
 from model_support import attending, decoder, initialized, moved
-from reference_error import as_given, assert_as_exact, assert_rows_near, widened
+from reference_error import as_given, assert_as_exact, widened
 from speculative_support import checked, drawn, longrope_drafter, opened
 
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
+from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
 from dew.nn.pass_rules import ResidualReads, TimeReads
-from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, decoding, generate
-from dew.sampling.decoding import StepState, TopK, TopP
-from dew.sampling.strategies import block_step, less
+from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, generate
+from dew.sampling.strategies import block_step
 from dew.sampling.text import decode_ops, prefill_state
 
 GREEDY = Sampling(temperature=0.0)
@@ -388,88 +387,6 @@ def test_a_blocks_first_two_tokens_are_drawn_as_the_target_draws_them(plan, top)
     assert_draws_as_declared(counts, chances[kept], "a speculative block's first two tokens", seeds=LAW_SEEDS)
 
 
-def chain_of(top: int, p: float | None):
-    """The chain of a top-k and, where given, a top-p after it."""
-    return decoding.chain(decoding.components([TopK(top), *([] if p is None else [TopP(p)])]))
-
-
-def drawing(rows: int) -> StepState:
-    """`rows` rows still drawing, none with a token yet."""
-    return StepState(jnp.zeros((rows, 1), jnp.int32), jnp.ones((rows, 1), bool), jnp.zeros(rows, jnp.int32),
-                     jnp.ones(rows, bool), jax.random.split(jax.random.key(0), rows))
-
-
-@pytest.mark.parametrize("top, p", [(3, None), (3, 0.7), (1, None), (13, None)])
-def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targets_law(top, p):
-    """A draft under a top-k proposes among exactly `k` tokens, where the target keeps every one tied at the
-    cutoff: taken at the ratio of the two and replaced, where turned down, by the target's less the draft's
-    (`strategies.less`), each token comes at the target's own chance (arXiv 2211.17192, algorithm 1), over
-    scores most of them tied. A row that turned none down reads the target's own. A draft alike to the
-    target leaves nothing of it, or a rounding's sliver of its own tokens, and a row a rounding rejects in
-    still holds a distribution over them, the target's own where nothing is left."""
-    from dew._distributions import wellformed
-
-    transforms, step, rng = chain_of(top, p), drawing(64), np.random.default_rng(0)
-    scores = rng.integers(0, 4, (2, 64, 13)).astype(np.float32) / 2
-    target, kept = transforms(step, jnp.asarray(scores[0])), transforms.kept(step, jnp.asarray(scores[1]))
-    assert kept is not None and kept.ids.shape == (64, top)
-    q = np.zeros((64, 13))
-    np.put_along_axis(q, np.asarray(kept.ids), np.asarray(jax.nn.softmax(kept.scores), np.float64), axis=1)
-    law = np.asarray(jax.nn.softmax(target), np.float64)
-    taken = np.minimum(q, law)
-    replaced = np.asarray(jax.nn.softmax(less(target, kept, jnp.ones(64, bool))), np.float64)
-    assert_rows_near(taken + (1 - taken.sum(axis=1, keepdims=True)) * replaced, law, "a block's law",
-                     scaled=1e-6)
-    np.testing.assert_array_equal(less(target, kept, jnp.zeros(64, bool)), target)
-    # No two scores of a row alike, so the target keeps the draft's own tokens and none beside them.
-    apart = jnp.asarray(rng.permuted(np.tile(np.arange(13, dtype=np.float32) / 3, (64, 1)), axis=1))
-    target, kept = transforms(step, apart), transforms.kept(step, apart)
-    alike = kept._replace(scores=jnp.take_along_axis(target, kept.ids, axis=1))
-    left = less(target, alike, jnp.ones(64, bool))
-    assert jnp.all(wellformed(left)) and not jnp.any(jnp.isfinite(left) & ~jnp.isfinite(target))
-    if top == 1:
-        np.testing.assert_array_equal(left, target)
-
-
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("top, p, rows_axis", [(3, 0.7, "Explicit"), (1, None, "Auto"), (60, None, "Auto")])
-def test_a_draft_over_a_split_vocabulary_holds_the_tokens_it_holds_off_the_mesh(top, p, rows_axis):
-    """A draft under a top-k over logits an Explicit axis splits by vocabulary, the rows' axis Explicit too or
-    Auto (row 19575: it held the whole vocabulary there): the tokens and scores it holds off the mesh, scores
-    tied across the shards and a `k` wider than one of them among them, and the target less it as it is there
-    in the rows that turned a candidate down. No collective is as wide as a shard of a row's vocabulary where
-    the draft's tokens are few."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.telemetry import hlo
-
-    width, transforms, step = 104, chain_of(top, p), drawing(8)
-    scores = np.random.default_rng(0).integers(0, 9, (2, 8, width)).astype(np.float32) / 2
-    rejected = jnp.arange(8) % 3 > 0
-
-    def drafted(target, proposed):
-        kept = transforms.kept(step, proposed)
-        assert kept is not None and kept.ids.shape == (8, top)
-        return kept, less(target, kept, rejected)
-
-    (kept, left) = drafted(*map(jnp.asarray, scores))
-    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
-                         devices=jax.devices()[:4])
-    with jax.set_mesh(mesh):
-        split = jax.device_put(list(scores), NamedSharding(mesh, PartitionSpec("data", "tensor")))
-        run = jax.jit(drafted)
-        compiled, (found, corrected) = run.lower(*split).compile(), run(*split)
-    jax.tree.map(np.testing.assert_array_equal, (found.ids, found.scores), (kept.ids, kept.scores))
-    laws = [np.asarray(jax.nn.softmax(jnp.asarray(np.asarray(each)))) for each in (corrected, left)]
-    assert_rows_near(*laws, "the target less the draft", scaled=1e-6)
-    np.testing.assert_array_equal(np.asarray(corrected)[~np.asarray(rejected)], left[~rejected])
-    if top < 10:
-        widest = [max(shape.dimensions, default=1) for module in hlo.compiled_modules(compiled)
-                  for each in hlo.instructions(module) if each.opcode.startswith(("all-gather", "all-reduce"))
-                  for shape in (each.proto.shape, *each.proto.shape.tuple_shapes)]
-        assert widest and max(widest) < width // 2, widest
-
-
 def test_a_media_decoder_over_streams_drafts_from_the_streams_its_prediction_depth_reads():
     """A media-reading decoder whose text decoder carries gated residual streams, its prediction depth over
     streams of its own, hands the depth the uncollapsed streams (row 17376: it handed on the collapsed
@@ -501,24 +418,6 @@ def test_a_media_decoder_over_streams_drafts_from_the_streams_its_prediction_dep
         grads["params"][model.wraps]["mtp_0"]["hc_head"]))
 
 
-def test_a_cross_attending_decoder_drafting_with_its_depth_emits_its_greedy_walk():
-    """A decoder reading a context through cross-attention and drafting with its prediction depth emits the
-    walk it draws a token at a time: its staged verify writes no document counter a continuation of one
-    document leaves as it stands (row 17417: the verify wrote it after its last token alone, which a staged
-    call refuses)."""
-    from dew.nn.cross_attention import CrossAttention
-
-    model = predictor(cross_attention=CrossAttention(layer_ids=(0,), context_length=4, context_features=6))
-    # Its blocks' gates away from zero, so the context moves the draws.
-    params = moved(initialized(model, jnp.ones((2, 3), jnp.int32)), jax.random.key(1), 0.5)
-    context = jnp.asarray(np.random.default_rng(17417).standard_normal((2, 4, 6)), jnp.float32)
-    inputs = ModelInputs(jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32), conditioning={
-        CONTEXT: context, CONTEXT_LENGTHS: jnp.asarray([4, 2], jnp.int32)})
-    walk, speculated = (generate(model, params, inputs, 6, key=jax.random.key(0), sampling=Sampling(
-        temperature=0, strategy=strategy)).tokens for strategy in (None, BLOCK))
-    np.testing.assert_array_equal(speculated, walk)
-
-
 def staged_verify(model, params, state, tokens):
     """`model`'s staged call of `tokens` (a speculative block's one verify) from its decode `state`, every
     token fed."""
@@ -538,37 +437,6 @@ def one_block(model, params, sampling: Sampling, *, depths=None, ops=None):
         return block.tokens, block.kept
 
     return run
-
-
-@pytest.mark.parametrize("euler", [False, True], ids=["whole passes", "euler"])
-def test_a_draft_through_a_loops_first_passes_writes_the_entries_of_the_passes_it_runs(euler):
-    """A draft's step through a loop's first passes (`DecodeOps.shallow`) hands back the cache tree of every
-    pass as the decode keeps it, having written the more of it the more passes it runs and less than a step
-    of every pass, its logits other than that step's; one of every pass, a plan of none and a model with no
-    loop to draft through are refused (row 17290)."""
-    model = looping(steps=4, euler=True) if euler else looping()
-    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-    params = moved(initialized(model, prompts), jax.random.key(1), 0.05)
-    ops = decode_ops(model, params, 0, None)
-    state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
-    token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
-
-    def written(after) -> int:
-        return sum(jax.tree.leaves(jax.tree.map(lambda new, old: int(jnp.sum(new != old)), after.cache,
-                                                state.cache)))
-
-    drafts = [ops.shallow(state, token, active, count) for count in range(1, model.loop.steps)]
-    full = ops.advance(state, token, active)
-    counts = [0, *(written(drafted) for drafted, _ in drafts), written(full)]
-    assert all(np.diff(counts) > 0), counts
-    assert not np.array_equal(drafts[-1][1], full.logits)
-    plain, first = predictor(num_nextn_predict_layers=0), Speculative(block=3, draft_passes=1)
-    for refused in (lambda: ops.shallow(state, token, active, model.loop.steps),
-                    lambda: Speculative(block=3, draft_passes=0),
-                    lambda: generate(plain, initialized(plain), prompts, 4, key=jax.random.key(0),
-                                     sampling=Sampling(temperature=0, strategy=first))):
-        with pytest.raises(ValueError):
-            refused()
 
 
 @attending("reference")

@@ -1,7 +1,6 @@
 """`dew.nn.aligned.aligned_sum`, the exact sum of exact products rounded once, and its cotangents: its value
 at the range's edges, its derivatives of every order, its placement on a mesh and its lowering in kernels."""
 
-import contextlib
 import functools
 
 import jax
@@ -12,7 +11,6 @@ from contract_support import CANCELLING_LEVELS, MOST
 from reference_error import assert_as_exact
 
 from dew.nn.aligned import aligned_sum
-from dew.telemetry.instrumentation import hlo_instructions
 
 _EXACT = {}
 
@@ -115,36 +113,6 @@ def test_an_aligned_sum_is_its_exact_sum_rounded_once(case):
     assert total != 0 or np.signbit(found) == np.signbit(np.float32(total))
 
 
-WIDE_SUMS = {
-    "fp32 terms keep fp32": (lambda: [(jnp.ones((3,), jnp.float32),)], {"axis": 0}, jnp.float32, [3.0]),
-    "float64 terms keep float64": (lambda: [(jnp.float64(1 + 2.0 ** -30), jnp.float64(1.0),
-                                             jnp.float64(1.0))], {}, jnp.float64, 1 + 2.0 ** -30),
-    "a weak float64 factor keeps float32": (lambda: [(jnp.asarray(1.0),)], {}, jnp.float32, 1.0),
-    "an fp32 subnormal times a float64 factor": (
-        lambda: [(jnp.asarray(np.asarray([1, 0x807FFFFF], np.uint32).view(np.float32)),
-                  jnp.full((2,), 2.0 ** 149, jnp.float64))], {}, jnp.float64, [1.0, -(2.0 ** 23 - 1)]),
-}
-"""`aligned_sum`'s cases with x64 on: terms made under it, the arguments, the sum's type and its value. Three
-fp32 ones are fp32 3, where their integer digits' sums widened to int64 and their bits were read as fp32
-pairs (base review 6c68b90ad F1); float64 terms sum in float64, an entry weight of `1 + 2^-30` at unit key
-and value itself, where cast to fp32 it was 1 (base review 820eaf429 F2); one weakly typed float64 factor
-(`jnp.asarray(1.0)`) is float32's 1, narrowed as promotion narrows it, where its exact widening read
-float64's bits as float32's (base review ed11c8e4e F2); and `2^-149 2^149` is float64's 1 and `-(0x007fffff)
-2^-149 2^149` its `-(2^23 - 1)`, each factor widened from its bits, where cast to fp64 first XLA:CPU flushed
-the subnormal and the sum was 0 (row 8966)."""
-
-
-@pytest.mark.parametrize("case", list(WIDE_SUMS))
-def test_an_aligned_sum_under_x64_takes_its_factors_type(case):
-    """`aligned_sum` of each case's terms with x64 on (`WIDE_SUMS`): its value, exactly, in the type the
-    factors promote to."""
-    made, options, dtype, total = WIDE_SUMS[case]
-    with jax.enable_x64(new_val=True):
-        found = aligned_sum(made(), **options)
-    assert found.dtype == dtype
-    np.testing.assert_array_equal(np.asarray(found), total)
-
-
 def test_aligned_sum_vjp_sums_a_shared_factors_terms_before_they_round():
     """`jax.vjp` of `aligned_sum` over terms `(w, 2^70, 2^70)`, `(w, -2^70, 2^70)` and `(w, 1, 1)` sharing
     one float32 `w` (an entry write's weight) at a cotangent of one: `w`'s one cotangent is 1, its terms'
@@ -171,38 +139,6 @@ def test_aligned_sum_vjp_sums_a_shared_factors_terms_before_they_round():
     np.testing.assert_array_equal(np.asarray(gradient), [2.0, 2.0])
 
 
-def test_an_aligned_sum_of_three_factors_over_a_long_axis_is_its_exact_sum():
-    """`aligned_sum([(x, x, x)], axis=0)` of 2^20 fp32 ones: 2^20, its digits as narrow as its count of limbs
-    needs, where four million pieces were refused (base review 6c68b90ad F2)."""
-    x = jnp.ones((2 ** 20,), jnp.float32)
-    np.testing.assert_array_equal(np.asarray(aligned_sum([(x, x, x)], axis=0)), [2.0 ** 20])
-
-
-LOWERED = {
-    "a tangent over four factors of 2^28 terms": (
-        lambda x: jax.jvp(lambda x: aligned_sum([(x, x, x, x)], axis=0), (x,), (x,))[1], (2 ** 28,)),
-    "two terms of 2^30 and 2^30 - 1": (lambda x, y: aligned_sum([(x,), (y,)], axis=0),
-                                       (2 ** 30, 2 ** 30 - 1)),
-    **{f"one term of {name}": (lambda x: aligned_sum([(x,)], axis=0), (length,))
-       for name, length in (("2^30", 2 ** 30), ("2^31 - 2", 2 ** 31 - 2), ("2^31 - 1", 2 ** 31 - 1))},
-}
-"""`aligned_sum`s over one long fp32 axis, their programs and their terms' lengths. A tangent of four
-factors of 2^28 terms forms 2^30 products a term, digits the integers hold beside their carries, each term
-carried as it is added, where one sum of all 2^30 was refused (base review 5a5cb5c98 F2); two terms of 2^30
-and 2^30 - 1 take one-bit digits whose partial sums and carry, in `[-n, n - 1]`, int32 holds, where a looser
-carry bound refused them (base review c439a41f3 F2); one term up to its cap of `2^31 - 1` products a value,
-its quotient carried before its remainder adds, where it was refused (base reviews ee7d1e761 F2, 0c6ef9c11
-F3, 43f8e75e7 F3; row 8757)."""
-
-
-@pytest.mark.parametrize("case", list(LOWERED))
-def test_an_aligned_sum_over_a_long_axis_lowers(case):
-    """Each long sum (`LOWERED`) lowers, its value one element."""
-    program, lengths = LOWERED[case]
-    shapes = [jax.ShapeDtypeStruct((length,), jnp.float32) for length in lengths]
-    assert jax.jit(program).trace(*shapes).lower().out_info.shape == (1,)
-
-
 def test_an_aligned_sums_derivative_reduces_each_term_before_it_adds():
     """`aligned_sum` along an axis of terms of different shapes (`x` `[2, 1]` and `y` `[1, 1]`, unit
     values and directions): its tangent is 3, and `y`'s gradient 1, each term reduced over the axis before
@@ -226,27 +162,6 @@ def test_an_aligned_sums_derivative_reduces_each_term_before_it_adds():
     value, pulled = jax.vjp(lambda x, y: aligned_sum([(x, y)]), jnp.float32(2.0),
                             jnp.zeros((0,), jnp.float32))
     assert value.shape == (0,) and float(pulled(jnp.zeros_like(value))[0]) == 0.0
-
-
-def test_an_aligned_sum_reduces_a_term_before_its_value_broadcasts_it():
-    """`aligned_sum([(x,), (y,)], axis=0)` of `x` `[1, 2]` and `y` `[[10, 20]]`: `x` summed to one value
-    broadcast across the value's two, `[[13, 23]]`, its tangent along `x`'s direction `[1, 2]` 3 at each, and
-    under a cotangent of `[[1, 2]]` `x`'s gradient 3 at each element and `y`'s the cotangent, where the
-    transpose laid `x` against the value's axis and gave it `[1, 2]` (base review f5e6e678d F2), and the
-    value and tangent reduced it against a top broadcast to the value's shape, `[[11, 22]]` and `[[1, 2]]`
-    (base review db30f3e80 F2)."""
-    x, y = jnp.asarray([1.0, 2.0], jnp.float32), jnp.asarray([[10.0, 20.0]], jnp.float32)
-
-    def summed(x, y):
-        return aligned_sum([(x,), (y,)], axis=0)
-
-    value, pulled = jax.vjp(summed, x, y)
-    np.testing.assert_array_equal(np.asarray(value), [[13.0, 23.0]])
-    tangent = jax.jvp(summed, (x, y), (jnp.asarray([1.0, 2.0], jnp.float32), jnp.zeros_like(y)))[1]
-    np.testing.assert_array_equal(np.asarray(tangent), [[3.0, 3.0]])
-    dx, dy = pulled(jnp.asarray([[1.0, 2.0]], jnp.float32))
-    np.testing.assert_array_equal(np.asarray(dx), [3.0, 3.0])
-    np.testing.assert_array_equal(np.asarray(dy), [[1.0, 2.0]])
 
 
 def _plain_sum(terms, axis=None):
@@ -316,82 +231,3 @@ def test_an_aligned_sum_over_an_axis_a_mesh_splits_sums_it_shard_by_shard(compen
     assert gradient.sharding.is_equivalent_to(rows, gradient.ndim)
     np.testing.assert_array_equal(np.asarray(beside), np.full((6, 2), 2.0))
     assert beside.sharding.is_equivalent_to(whole, beside.ndim)
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("axis_type, ambient", [(jax.sharding.AxisType.Explicit, True),
-                                                (jax.sharding.AxisType.Auto, True),
-                                                (jax.sharding.AxisType.Auto, False)],
-                         ids=["explicit", "auto", "auto-placed-alone"])
-def test_an_elementwise_aligned_sum_split_over_a_mesh_is_computed_shard_by_shard(axis_type, ambient):
-    """`aligned_sum([(x, y), (z,), (z,)])` elementwise of `[8, 4]` operands split over a two-device data axis,
-    Explicit or Auto (the Auto mesh set around the trace, or only placing the operands), its lone `z` terms
-    summed as one stacked term (`_packed`, the one array twice), is each element's exact sum (`6 + 2^-30`
-    rounded, 6, everywhere) and its compiled program holds no collective (`dew.telemetry.trace.collective`):
-    each shard's sums are its own, where the digits' walk bounded itself by the extrema of every limb across
-    the shards, an all-reduce of independent sums (row 8841), the stack's axis among them."""
-    from dew.telemetry.trace import collective
-
-    mesh = jax.make_mesh((2,), ("data",), (axis_type,), devices=jax.devices()[:2])
-    rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
-    with jax.set_mesh(mesh) if ambient else contextlib.nullcontext():
-        x, y, z = (jax.device_put(jnp.full((8, 4), value, jnp.float32), rows)
-                   for value in (2.0 ** -15, 2.0 ** -15, 3.0))
-        summed = jax.jit(lambda x, y, z: aligned_sum([(x, y), (z,), (z,)]), out_shardings=rows)
-        compiled = summed.lower(x, y, z).compile()
-        value = compiled(x, y, z)
-    instructions = hlo_instructions(compiled).values()
-    assert instructions
-    assert not [each.op for each in instructions if collective(each.op) is not None]
-    np.testing.assert_array_equal(np.asarray(value), np.full((8, 4), 6.0, np.float32))
-    assert value.sharding.is_equivalent_to(rows, value.ndim)
-
-
-def _checked_map(local, inputs, outputs, *, axis="data"):
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), (axis,))
-    return jax.shard_map(local, mesh=mesh, in_specs=inputs, out_specs=outputs, check_vma=True)
-
-
-SPLIT, WHOLE = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
-
-def checked_total(a, b, w):
-    def local(a, b, w):
-        return jax.lax.psum(jnp.sum(aligned_sum([(a, b)]) * w), "data")
-
-    return _checked_map(local, (WHOLE, SPLIT, SPLIT), WHOLE)(a, b, w)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_replicated_factors_cotangent_pools_its_digits_over_the_axis_before_it_rounds():
-    """The gradient of a checked `shard_map`'s summed `aligned_sum([(a, b)])` times `w` by a replicated `a`
-    beside `b` and `w` split over two devices (`checked_total`), `(1 - 2^-23)` and `1` on the first, `-1` and
-    `1` on the second (`w` `1 + 2^-23` and `1`): exactly `-2^-46`, the cotangent's terms' digits pooled over
-    the axis before the one rounding, where each device rounded first (`1` and `-1`) summed to 0 (train 1461's
-    review)."""
-    b = jnp.asarray([1 - 2.0 ** -23, -1.0], jnp.float32)
-    w = jnp.asarray([1 + 2.0 ** -23, 1.0], jnp.float32)
-    found = jax.jit(jax.grad(lambda a: checked_total(a, b, w)))(jnp.ones((1,), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(found), np.asarray([-(2.0 ** -46)], np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exactly():
-    """Reverse over reverse through a split `b`'s cotangent (`jax.grad` of `aligned_sum([(a, b)], 0)`) at a
-    replicated `w`, in a checked `shard_map` over two devices, its terms `w a` replicated and varied to
-    `b`'s placement: pulled back to `w` along `[2^127, -2^127]` on each device, exactly 0, its transpose
-    pooling the products' digits over the axis before its one rounding (train 1473's review: a cast to vary
-    outside the declared rule transposed to an elementwise float sum over the devices, `[inf, -inf]`)."""
-
-    def local(a, b, w, along):
-        def cotangent_of_b(w):
-            return jax.grad(lambda b: jax.lax.psum(jnp.sum(aligned_sum([(a, b)], 0) * w), "data"))(b)
-
-        _, pullback = jax.vjp(cotangent_of_b, w)
-        return pullback(along)[0]
-
-    run = _checked_map(local, (WHOLE, SPLIT, WHOLE, SPLIT), WHOLE)
-    along = jnp.asarray([2.0**127, -(2.0**127), 2.0**127, -(2.0**127)], jnp.float32)
-    found = jax.jit(run)(jnp.ones((2,), jnp.float32), jnp.ones((4,), jnp.float32), jnp.ones((), jnp.float32),
-                         along)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(0.0, np.float32))

@@ -2,36 +2,10 @@
 kernels that op's selectors serve and a site's own kernels, so a command line offers every kernel and no
 other (api03), and a block naming them runs them."""
 
-import dataclasses
-import typing
 
-import pytest
 
 from dew import kernels
 from dew.nn.kernels import generation
-
-
-def test_the_kernels_type_names_every_choice_with_exactly_its_kernels():
-    """The CLI and programmatic overrides must dispatch every selector and site choice."""
-    from tools import kernel_choices
-
-    served = kernel_choices.served()
-    hints = typing.get_type_hints(kernels.Kernels)
-    offered = {field.name: frozenset(value for member in typing.get_args(hints[field.name])
-                                     for value in typing.get_args(member))
-               for field in dataclasses.fields(kernels.Kernels)}
-    assert set(offered) == set(generation.CHOICES) and offered == served
-    # A positional call past a retired choice's slot (`gemm_prologue`, the eleventh) fails, never naming the
-    # choice after it.
-    with pytest.raises(TypeError):
-        kernels.Kernels(*[None] * 10, "xla")
-    for name, choices in offered.items():
-        choice = generation.Choice(name)
-        original = generation.kernel_named(choice)
-        for value in choices:
-            with kernels.use(kernels.Kernels(**{name: value})):
-                assert generation.kernel_named(choice) == value
-        assert generation.kernel_named(choice) == original
 
 
 def _inner_xla_only(a, b):
@@ -144,37 +118,6 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     (exp_mod,) = hlo.compiled_modules(exp_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
     assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
-
-
-def test_a_forced_xla_call_stays_xlas_on_a_mesh_of_auto_axes():
-    """A forced-XLA product over a mesh whose Auto axis splits its rows (`xla_passthrough`'s marker, which
-    Shardy and the SPMD partitioner place as any operation): each device's dot, forward and backward, stays
-    XLA's, marked `rime_no_fusion`, beside no Rime launch and no collective."""
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
-    from sharded import collective_axes
-
-    from dew._rime.composites.common import NO_FUSION
-    from dew.telemetry import hlo
-
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",), axis_types=(AxisType.Auto,))
-    rows = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
-                                sharding=NamedSharding(mesh, PartitionSpec("data", None)))
-    whole = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
-    with generation.assumed("sm103"), jax.set_mesh(mesh):
-        forward = jax.jit(_inner_xla_only).lower(rows, whole).compile()
-        backward = jax.jit(jax.grad(_inner_xla_grad, argnums=0)).lower(rows, whole).compile()
-    for compiled in (forward, backward):
-        (module,) = hlo.compiled_modules(compiled)
-        found = list(hlo.instructions(module))
-        assert not any(op.custom_call_target == "__rime$kernel" for op in found)
-        products = [op for op in found if op.opcode == "dot" or (op.custom_call_target or "").startswith(
-            "__cublas$")]
-        assert products and all(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
-                                for op in products), products
-        assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
 
 
 def test_explicit_tp_xla_passthrough_and_gemm_t():

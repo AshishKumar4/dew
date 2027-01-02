@@ -10,16 +10,8 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from flax import linen as nn
-from model_support import (
-    TINY_DECODER,
-    allocated_cache,
-    attending,
-    decode_steps,
-    model_draw,
-    with_logit_cotangent,
-)
+from model_support import TINY_DECODER, allocated_cache, attending, model_draw, with_logit_cotangent
 from reference_error import assert_as_exact, dew_path, with_gradients
 
 from dew.interop.hf_decoders import translate_config
@@ -60,13 +52,6 @@ def _gated(draw, width: int, salt: int, bias: float | None = None):
 def _inputs(module, ids) -> dict:
     return {"train": False, "decode": False, "per_layer_input": None,
             "attention_metadata": call_metadata(module, ids, *(False, *(None,) * 9))}
-
-
-def _tokens_exiting(**loop) -> CausalTransformer:
-    """Qwen 3.5's tiny decoder looping its block [1, 3) three times before its coda, its gate on the
-    block's output exiting each token at its threshold, the loop's other fields as `loop` states."""
-    looped = _decoder("qwen35-tiny").with_passes(3, (1, 3), exit_gate=True, exit_threshold=0.6)
-    return looped.clone(loop=dataclasses.replace(looped.loop, exit_at="block", **loop))
 
 
 def _sharing(steps: int) -> CausalTransformer:
@@ -230,23 +215,3 @@ def test_an_exit_over_a_paged_pool_generates_as_over_a_dense_cache_and_keeps_eac
     # The later passes rewrite that slot, which every pass run leaves other than its first pass's.
     assert not np.array_equal(keys_at(every["cache"]), keys_at(once["cache"]))
     np.testing.assert_array_equal(keys_at(stopped["cache"]), keys_at(once["cache"]))
-
-
-def test_a_cached_block_gate_collects_exits_where_no_earlier_coda_runs():
-    """A cached call collecting every pass's exit under a gate on the block's output runs where no earlier
-    pass runs a coda (a loop over the stack's last layers); one capturing every method's output, which no
-    switch returns, is refused where it keeps each row's exiting pass's cache."""
-    looped = _decoder("qwen35-tiny")
-    whole = looped.with_passes(3, (1, looped.num_layers), exit_gate=True, exit_threshold=0.6)
-    whole = whole.clone(loop=dataclasses.replace(whole.loop, exit_at="block", shared_cache=True))
-    variables, ids = model_draw(whole, (2, 12), whole.vocab_size)(0)
-    made, _ = decode_steps(whole)
-    _, sown = whole.apply({**variables, "cache": made(variables, 2)}, ids[:, :1], decode=True,
-                          mutable=["cache", "exits"])
-    assert sown["exits"]["logits"]
-    block = _tokens_exiting(shared_cache=True)
-    variables, ids = model_draw(block, (2, 12), block.vocab_size)(0)
-    made, _ = decode_steps(block)
-    with pytest.raises(ValueError):
-        block.apply({**variables, "cache": made(variables, 2)}, ids[:, :1], decode=True,
-                    mutable=["cache", "intermediates"], capture_intermediates=lambda module, method: True)

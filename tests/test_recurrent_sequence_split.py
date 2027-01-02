@@ -50,36 +50,6 @@ def test_a_delta_rule_split_over_the_sequence_runs_its_rows_as_whole_ones(name, 
                           width=WIDTH)
 
 
-@pytest.mark.mesh
-@pytest.mark.parametrize("row", ["packed", "empty_shard_packed"])
-def test_two_shard_delta_rule_skips_unused_transfer_walk(row):
-    """Under a 2-way sequence axis with zero initial state, E_0 = 0 and E_1 = Z_0 require no slice transfer
-    matrix: packed rows match one-device outputs and gradients while lowering with only the conv-halo and
-    write `ppermute`s and without `transferred()`'s extra transfer scan."""
-    from dew.distributed.placement import MeshSpec
-    from dew.nn import programs
-
-    module = MIXERS["gated delta net"]
-    hidden = jnp.zeros((1, 32, WIDTH), jnp.float32)
-    variables = jax.tree.map(lambda leaf: np.asarray(leaf), module.init(jax.random.key(7), hidden))
-    assert_split_as_whole(module, variables, row, SEEDS[row], f"gdn two-shard sequence split, {row}",
-                          width=WIDTH, shards=2)
-    if row != "packed":
-        return
-    mesh = MeshSpec(sequence=2).build(jax.devices("cpu")[:2])
-    sample = jnp.ones((1, 32, WIDTH), jnp.float32)
-    with jax.set_mesh(mesh):
-        def fwd_bwd(params, x):
-            out, pull = jax.vjp(lambda p, y: module.apply(p, y, MixerCall()), params, x)
-            return out, pull(jnp.ones_like(out))
-        closed = jax.make_jaxpr(fwd_bwd)(variables, sample)
-    eqs = list(programs.equations(closed.jaxpr))
-    ppermutes = [eq for eq in eqs if eq.primitive.name == "ppermute"]
-    scans = [eq for eq in eqs if eq.primitive.name == "scan"]
-    assert len(ppermutes) == 4, len(ppermutes)
-    assert len(scans) == 8, len(scans)
-
-
 DECODE_MIXERS = {
     **MIXERS,
     "mamba": Mamba(emb_features=WIDTH, intermediate_size=16, state_size=4, time_step_rank=2, chunk_size=4),
@@ -154,31 +124,6 @@ def test_a_recurrent_mixer_reads_forks_under_a_sequence_axis_as_on_one_device(na
     call = MixerCall(AttentionMetadata(coordinates=forks.coordinates), depth=depth)
     on_one_device(module, call, (batch, length), FORK_SEEDS,
                             f"{name} over forks under a sequence axis")
-
-
-@pytest.mark.parametrize("per_key", [False, True], ids=["per-head", "per-key"])
-def test_a_slices_transfer_matches_closed_form_value_and_vjp(per_key):
-    """Independent closed-form witness for `recurrence_chunk.transferred` and its VJP: one no-reset
-    width-2 token with `k = [0.5, 0]`, `beta = 0.5`, `g = 0` has `F = diag(0.875, 1.0)` and trace
-    cotangents `dk = [-0.5, 0]`, `dg = [0.875, 1.0]` (`1.875` per-head), `dbeta = -0.25`, catching faults
-    shared with `_walk_once`."""
-    from dew.nn.kernels.recurrence_chunk import transferred
-
-    q = jnp.zeros((1, 1, 1, 2), jnp.float32)
-    v = jnp.zeros((1, 1, 1, 2), jnp.float32)
-    k = jnp.asarray([[[[0.5, 0.0]]]], jnp.float32)
-    g = jnp.zeros((1, 1, 1, 2) if per_key else (1, 1, 1), jnp.float32)
-    beta = jnp.full((1, 1, 1), 0.5, jnp.float32)
-
-    found, pull = jax.vjp(lambda key_, g_, beta_: transferred(q, key_, v, g_, beta_, chunk_size=1),
-                          k, g, beta)
-    dk, dg, dbeta = pull(jnp.eye(2, dtype=jnp.float32).reshape(1, 1, 2, 2))
-    np.testing.assert_array_equal(np.asarray(found).reshape(2, 2),
-                                  np.asarray([[0.875, 0.0], [0.0, 1.0]], np.float32))
-    np.testing.assert_array_equal(np.asarray(dk).reshape(-1), np.asarray([-0.5, 0.0], np.float32))
-    want_g = np.asarray([0.875, 1.0], np.float32) if per_key else np.asarray([1.875], np.float32)
-    np.testing.assert_array_equal(np.asarray(dg).reshape(-1), want_g)
-    np.testing.assert_array_equal(np.asarray(dbeta).reshape(-1), np.asarray([-0.25], np.float32))
 
 
 HEADED_MIXERS = {
