@@ -43,6 +43,7 @@ from .decoder_stack import (
 )
 from .layer_names import banked_layers, group_layers, holds_banks, stacks_run, stage_count
 from .layer_plan import scan_plan
+from .stack_view import RunRows
 
 if TYPE_CHECKING:
     from dew.batch import Variables
@@ -75,15 +76,18 @@ def walking_a_loop() -> Iterator[None]:
     with _facts.answering(looped), _records.scoped(LOOPED, value=True):
         yield
 
-STORED_STACKED: contextvars.ContextVar[bool] = _cache.untraced(
-    contextvars.ContextVar("stored_stacked", default=False))
-"""Whether a one-stage store here holds its runs stacked as their scan reads them (`stored_scanned`): a
-trainer's state (`trained`) or a decode's copy laid out with its layers stacked (`decoding`). The storage
-view alone, never how a call runs its stack: every stack follows the store it is bound to (`scanned`), and a
-call's own choice (`layer_scan`) is the run's, so no trace reads it to make its program, whose arguments'
-tree states the store; untraced, a step its trainer compiled and its caller calls outside the trainer's scope
-keys its traces alike (the scope's own first review: a host step's startup pass traced its read again where it
-was held to its loaded programs)."""
+TRAINED: contextvars.ContextVar[bool] = _cache.untraced(contextvars.ContextVar("trained", default=False))
+"""Whether a trainer's one-stage state stores its runs stacked by default (`trained`), which a run naming its
+layers' scan (`layer_scan`) decides instead (`stored_scanned`). Untraced, as `STORED_STACKED`."""
+
+STORED_STACKED: contextvars.ContextVar[bool | None] = _cache.untraced(
+    contextvars.ContextVar("stored_stacked", default=None))
+"""Whether a decode's copy of a store here holds its runs stacked as their scan reads them, as its layout
+states it (`decoding`), None where no decode lays one out. The storage view alone, never how a call runs its
+stack: every stack follows the store it is bound to (`scanned`), and a call's own choice (`layer_scan`) is
+the run's, so no trace reads it to make its program, whose arguments' tree states the store; untraced, a step
+its trainer compiled and its caller calls outside the trainer's scope keys its traces alike (the scope's own
+first review: a host step's startup pass traced its read again where it was held to its loaded programs)."""
 
 DECODED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("decoded", default=False))
@@ -102,22 +106,28 @@ def trained() -> Iterator[None]:
     runs them apart, stacking none in its steps. A run's config names no other form
     (`dew.config.Diagnostics`); the unrolled loop a caller names (`generation.chosen(layer_scan="plain")`)
     is a check's reference arm alone."""
-    with _records.scoped(STORED_STACKED, value=True):
+    with _records.scoped(TRAINED, value=True):
         yield
 
 
 def stored_scanned() -> bool:
     """Whether a one-stage state holds `decoder`'s runs stacked as their scan reads them
-    (`CausalTransformer.stage_sites`): where the run names the scan (`layer_scan="scanned"`), and under a
-    trainer's default scan (`trained`), which would otherwise run them apart (a 4-layer 2048-wide step's
-    temporaries 575 MB stacked inside the step against 284 MB stored stacked, on an H100 and a B300 alike),
-    subject to the trainer's mesh and optimizer (`dew.training.stages.StageLocal`)."""
+    (`CausalTransformer.stage_sites`): as a decode's layout states it (`decoding`), whatever the run names
+    of how a call runs its stack (row 21944: two decoders compared over a load stacked by default under a
+    named plain scan stated no runs either, and the load's run read as the other's); else where the run
+    names the scan (`layer_scan="scanned"`), and under a trainer's default scan (`trained`), which would
+    otherwise run them apart (a 4-layer 2048-wide step's temporaries 575 MB stacked inside the step against
+    284 MB stored stacked, on an H100 and a B300 alike), subject to the trainer's mesh and optimizer
+    (`dew.training.stages.StageLocal`)."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
+    stated = STORED_STACKED.get()
+    if stated is not None:
+        return stated
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    return STORED_STACKED.get()
+    return TRAINED.get()
 
 
 def scanned(decoder: CausalTransformer | None = None) -> bool:
@@ -254,6 +264,25 @@ def span_stackable(decoder: CausalTransformer, span: tuple[int, int], period: in
     """Whether `span` with sub-block `period` can stack cleanly under the active Explicit mesh."""
     first, end = span
     return _explicit_stackable(decoder, StackView(((first, end - first),), periods=(period,)))
+
+
+def row_owners(variables: Mapping[str, Mapping]) -> dict[tuple[str, ...], RunRows]:
+    """Each scanned run a one-stage state holds stacked in `params`, by its path there (`(*stack, 'stages',
+    run)`), in the scan's order, and who holds it (`StackView.run_rows`, over `variables`: `params` beside
+    `FROZEN`, before `thaw`): the one discovery of them, each named by a stage site in context
+    (`stage_sites`) that scans its stack on one stage, none of an unrolled site's or a nested model's."""
+    found = {}
+    for site in stage_sites():
+        if not site.scanned or site.root or site.view.stages != 1:
+            continue
+        trees = {}
+        for collection, tree in variables.items():
+            for key in site.namespace:
+                tree = tree.get(key, {}) if isinstance(tree, Mapping) else {}
+            trees[collection] = tree
+        found |= {(*site.namespace, 'stages', name): rows for name, rows in site.view.run_rows(trees).items()
+                  if 'bank' in rows.held.get('params', ())}
+    return found
 
 
 def _frozen_staged(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]:
@@ -643,7 +672,8 @@ def _read_runs(decoder: CausalTransformer, loop: Loop, keys: tuple, reads: Resid
 
     runs, previous, grouped = [], 0, groups_sub_blocks(decoder)
     for start, end in loop.schedule(decoder.num_layers):
-        runs += scan_plan(keys, previous, start, limit=decoder.bank_layers, periodic=True)
+        for low, high in loop.parted((previous, start)):
+            runs += scan_plan(keys, low, high, limit=decoder.bank_layers, periodic=True)
         for first, stop in sub_block_runs(decoder, reads, (start, end), grouped=grouped, keys=keys):
             runs += ([((first, stop - first), reads.block_size)] if stop - first > reads.block_size
                      else [((layer, 1), 1) for layer in range(first, stop)])

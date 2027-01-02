@@ -48,15 +48,16 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
     layers = of(cache_of)
     loop = model.loop
     later = layers if loop is None or loop.pass_kv_window is None else of(later_cache_of)
-    end = model.num_layers if loop is None else loop.span(model.num_layers)[1]
+    start, end = (0, model.num_layers) if loop is None else loop.span(model.num_layers)
     runs = layout.groups
     entries = [(first, first, count) for first, count in runs]
     entries += [] if loop is None else pass_entries(loop, model.num_layers, runs)
     periods = dict(zip(runs, layout.periods, strict=True)) if layout.periods else {}
     view = StackView(tuple((stored, count) for stored, _, count in entries),
                      periods=tuple(periods.get((first, count)) for _, first, count in entries))
-    # A later pass's block entries (stored past the stack's own, of the block's layers): its layers' there.
-    held_by = {(stored, first): later if stored != first and first < end else layers
+    # A later pass's block entries (stored past the stack's own, of the block's layers): its layers' there; a
+    # prelude lap's (`Loop.prelude`, of layers before the block) a first pass's, as the lap runs them.
+    held_by = {(stored, first): later if stored != first and start <= first < end else layers
                for stored, first, _ in entries}
     spec = view.scan_form({f'layers_{stored + offset}': held for stored, first, count in entries
                            for offset in range(count) if (held := held_by[stored, first][first + offset])},

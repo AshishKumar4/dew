@@ -19,7 +19,7 @@ from dew.nn.conv import Conv
 from dew.nn.dense import Dense
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.norms import GroupNorm
-from dew.nn.pass_rules import answers_refined, read_modules
+from dew.nn.pass_rules import answers_refined, read_modules, refuse_unexiting_reads
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
 from .decoder_counts import first_read_flops, read_flops
@@ -33,7 +33,7 @@ from .decoder_stack import (
     pipelines,
 )
 from .joint import embedding, embedding_flops
-from .looping import refined, refuse_unexiting_reads, run_loop
+from .looping import refined, run_loop
 from .spatial import SpatialCount, SpatialForward, SpatialShape
 
 if TYPE_CHECKING:
