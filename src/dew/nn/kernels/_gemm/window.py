@@ -27,7 +27,7 @@ WINDOW_PACKING = packing(LAYOUT.group, LAYOUT.words, (8, LAYOUT.block_words, 0),
                          (4, LAYOUT.block_words, LAYOUT.byte_words))
 """How a window's words lie as Rime's GEMM reads them: a group's bytes (sign and mantissa, or an escape's
 index) in `byte_blocks` blocks of `block_words` words, then its 4-bit offsets in one block of them
-(`WindowLayout.byte_depth`, `nibble_depth`)."""
+(`WindowLayout.byte_plane`, `nibble_plane`)."""
 
 
 def _window_sides(meta: jax.Array) -> tuple[jax.Array, ...]:

@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import TINY_DECODER, decode_logits
-from reference_error import assert_as_exact, dew_path, logits_operands, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, dew_path, logits_operands, with_gradients
 from residual_orders import orders, permuted, residual_width
 from selection_margins import MARGIN, capturing, clearing, margin
 
@@ -127,7 +127,8 @@ SEEDS = {"attention": 64, "deepseek_v4": 256, "deepseek_v4 csa": 256, "deepseek_
          "kpool_sparse_attention": 16, "kpool_sparse_attention notail": 16, "lightning_attention": 16,
          "llama4": 128, "mamba": 32, "mamba2": 256, "mamba3": 512, "memory": 256,
          "mla": 16,
-         "block_sparse_attention": 256, "mlp": 16, "parallel": 64, "qsa_attention": 128, "short_conv": 16}
+         "block_sparse_attention": 256, "block_sparse_attention nsa": 256, "mlp": 16, "parallel": 64,
+         "qsa_attention": 128, "short_conv": 16}
 """Each kind's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` per kind (on armada): the
 fewest for which documents run alone compared with themselves resolve PARITY in every logit and parameter
 gradient, or for a kind so stated, paired with the packed row (ledger 2889). Mamba2's 8 heads of 32 over a
@@ -247,6 +248,54 @@ def test_a_packed_row_pools_each_documents_compressed_windows_as_it_alone_does(c
     model = tiny(mixer=mixers.build("deepseek_v4", **fields, **COMPRESSED[compressor]),
                  max_seq_len=max(128, total + PADDING), **overrides)
     assert_packed_as_alone(model, f"packed deepseek_v4 {compressor}", SEEDS[f"deepseek_v4 {compressor}"])
+
+
+def test_a_packed_row_of_nsa_attention_computes_what_its_documents_compute_alone():
+    """NSA's block-selected attention (`selection="nsa"`): each document's compressed keys (two every
+    stride of two, through φ), the blocks of four their weights select and its window of four, each from its
+    own first token, so a row packing documents gives each document's logits and the parameters' gradients
+    its documents give run one at a time (check 1), as `assert_packs_as_alone` holds every mixer."""
+    total = sum(DOCUMENTS)
+    model = tiny(mixer=mixers.build("block_sparse_attention", selection="nsa", block=4, top_k=2, nsa_stride=2,
+                                    nsa_length=4, nsa_window=4), max_seq_len=max(128, total + PADDING))
+    assert_packed_as_alone(model, "packed block_sparse_attention nsa", SEEDS["block_sparse_attention nsa"])
+
+
+@pytest.mark.mesh(devices=2)
+def test_nsa_attention_split_over_its_heads_computes_as_on_one_device():
+    """NSA's block-selected attention on a mesh whose tensor axis splits its heads (`MeshSpec(tensor=2)`):
+    each group's two key and value heads, its selected branch's and its window's, lie side by side
+    (`BlockSparseSelfAttention._nsa`), so a split by whole groups holds each pair on one shard and the
+    loss and every parameter's gradient are the call's on one device."""
+    from flax import linen as nn
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
+
+    model = tiny(mixer=mixers.build("block_sparse_attention", selection="nsa", block=4, top_k=2, nsa_stride=2,
+                                    nsa_length=4, nsa_window=4), dtype="float32", max_seq_len=32)
+    rng = np.random.default_rng(0x17b)
+    ids = jnp.asarray(rng.integers(0, VOCAB, (2, 32)), jnp.int32)
+    cotangent = jnp.asarray(rng.normal(size=(2, 32, VOCAB)), jnp.float32)
+    abstract = jax.eval_shape(model.init, jax.random.key(0), ids)
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+    def step(variables):
+        def loss(params):
+            return jnp.sum(model.apply({**variables, "params": params}, ids) * cotangent)
+        return jax.value_and_grad(loss)(variables["params"])
+
+    whole = jax.jit(step)(variables)
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    axes, layout = boxed_axes(abstract), Layout(min_shard=1)
+    with boxed(axes):
+        placed = layout.shardings(mesh, nn.unbox(abstract))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes):
+        split = jax.jit(step)(jax.device_put(variables, placed))
+    for ours, theirs in zip(jax.tree.leaves(split), jax.tree.leaves(whole), strict=True):
+        ours, theirs = np.asarray(ours).reshape(1, -1), np.asarray(theirs).reshape(1, -1)
+        assert_rows_near(ours, theirs, "nsa attention split over its heads", scaled=2e-5)
 
 
 @pytest.mark.check1_shards(seeds=16, per_task=8)

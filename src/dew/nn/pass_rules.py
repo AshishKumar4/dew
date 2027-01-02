@@ -1622,12 +1622,12 @@ def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
     mix and blend apart otherwise, of its operands' sums where they hold partial ones (`sharding.sums_first`:
     the mixing multiplies the lanes); `axes`, the total's logical axes (`residual_axes`), place the launch on
     a mesh of automatic axes, each token's lanes and features whole."""
-    from .kernels import norm_swiglu
+    from .kernels import norm_swiglu, selection
 
     chosen, plan = norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes)
     if chosen == 'rime':
         return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, plan=plan)
-    return mixed_lanes(lanes, mixing, rate, total)
+    return selection.portable(norm_swiglu.MEMORY_BLEND, mixed_lanes, lanes, mixing, rate, total)
 
 
 def knot_weights(tau, knots: int) -> jax.Array:

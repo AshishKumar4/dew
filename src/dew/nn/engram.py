@@ -47,7 +47,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
-from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
+from dew.layout import Coordinates, Forks, document_ranks, real_places
 from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, host_rows, table_rows
@@ -61,7 +61,15 @@ from .host_memory import on_host, rows_at
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .kept_slices import Kept
 from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
-from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv, held_conv1d
+from .linear import (
+    DepthwiseConv1d,
+    _stream,
+    _stream_order,
+    fork_histories,
+    forked_conv,
+    held_conv1d,
+    stream_histories,
+)
 from .norms import RMSNorm
 from .precision import at_least_fp32, float32_dot_general, rms_statistics
 from .scatter import gather_positions, token_placed
@@ -281,32 +289,25 @@ def _lookback(compressed, valid, positions, size: int, history=None, stop=None, 
     `every` the history after each token, `[S, B, size - 1]` (a staged call's,
     `kv_cache.staged`).
     """
-    batch = compressed.shape[0]
     laid = jnp.asarray(compressed)
-    # The valid tokens packed to the front, after the history they follow: the row read whole where an
-    # Explicit axis splits it, every gather of it along the whole row, a shared `[S]` vector of positions
-    # along its one axis, and each token's ids laid back as its row lies (`token_placed`, row 17787).
-    compressed, valid = whole_along(laid, 1), whole_along(jnp.asarray(valid), 1)
-    positions = whole_along(positions, positions.ndim - 1)
-    order, _ = valid_order(valid)
-    gathered = gather_positions(jnp.where(valid, compressed, _DEAD), order)
-    if history is None:
-        history = jnp.full((batch, size - 1), _DEAD, jnp.int32)
-    packed = jnp.concatenate([rows_like(history, gathered), gathered], axis=1)
-    rank = prefix_sum(valid, dtype=jnp.int32) - 1 + (size - 1)
+    # The valid tokens packed to the front after the history they follow, as a held convolution's stream
+    # (`linear._stream`: the row read whole where an Explicit axis splits it), each token's ids laid back as
+    # its row lies (`token_placed`, row 17787).
+    valid = jnp.asarray(valid, bool)
+    history = rows_like(jnp.full((laid.shape[0], size - 1), _DEAD, jnp.int32) if history is None else history,
+                        laid)
+    read = _stream(laid[..., None], size - 1, valid, history[..., None], None, right_padded=False)
+    packed, positions = read.stream[..., 0], whole_along(positions, positions.ndim - 1)
+    assert read.rank is not None, "a row's real tokens are gathered behind its history"
     shifts = jnp.arange(size)
-    at = rank[..., None] - shifts
+    at = read.rank[..., None] + (size - 1) - shifts
     ids = jnp.take_along_axis(packed[:, None, :], jnp.maximum(at, 0), axis=2)
     dead = (at < 0) | (ids == _DEAD) | (positions[..., None] < shifts)
     if stop is not None:
         dead = dead | ((ids == stop) & (shifts > 0))
     blocked = jnp.cumsum(dead, axis=-1) > 0
     placed = token_placed(ids, laid), token_placed(blocked, laid)
-    if every:
-        tails = prefix_sum(valid, dtype=jnp.int32)[..., None] + jnp.arange(size - 1)
-        return *placed, jnp.moveaxis(jnp.take_along_axis(packed[:, None, :], tails, axis=2), 1, 0)
-    count = jnp.sum(valid, axis=1)
-    return *placed, gather_positions(packed, jnp.arange(size - 1) + count[:, None])
+    return *placed, stream_histories(read, size - 1, valid)[..., 0] if every else read.history[..., 0]
 
 
 def _forked_lookback(compressed, laid: Coordinates, forks: Forks, size: int, history=None, stop=None):

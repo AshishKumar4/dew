@@ -237,7 +237,7 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
 
         # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
         chosen = DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts, spec=plan))
-        return _per_product(chosen, run, x, g, state, starts, parameters=())
+        return _per_product(DIAGONAL_SCAN, chosen, run, x, g, state, starts, parameters=())
 
     return on_operands_mesh(chosen_walk, *(operand for operand, _ in named))
 

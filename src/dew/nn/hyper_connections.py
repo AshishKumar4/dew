@@ -83,7 +83,7 @@ from dew.nn.joined import (
 from dew.nn.protocols import ProjectionGroup
 
 from .flops import projection_flops
-from .kernels import norm_swiglu
+from .kernels import norm_swiglu, selection
 from .kernels.gemm import gemm
 from .kernels.hooks import Hook, Side
 from .norms import Injected, RMSNorm
@@ -309,7 +309,7 @@ def softmax_sinkhorn(logits, iters: int, eps: float, *, axes=None):
 
     if norm_swiglu.sinkhorn_kernel('auto', logits, iters, eps, axes=axes) == 'rime':
         return norm_swiglu.softmax_sinkhorn(logits, iters, eps, portable, axes=axes)
-    return portable(logits)
+    return selection.portable(norm_swiglu.SINKHORN, portable, logits)
 
 
 @sums_first
@@ -330,7 +330,7 @@ def mix_streams(post, comb, output, streams, *, axes=None):
     chosen, plan = norm_swiglu.stream_mix_kernel('auto', streams, comb, post, output, axes=read_axes)
     if chosen == 'rime':
         return norm_swiglu.mhc_stream_mix(streams, comb, post, output, portable, plan=plan)
-    return portable(streams, comb, post, output)
+    return selection.portable(norm_swiglu.STREAM_MIX, portable, streams, comb, post, output)
 
 
 class HyperConnection(nn.Module):
@@ -670,6 +670,8 @@ class GatedResidual(nn.Module):
                 from dew.nn.derivatives import bound_span
 
                 gated = bound_span(Protected(), gated)
+            # The read's portable arm (`selection.portable`).
+            gated = functools.partial(selection.portable, gated_read.GATED_READ, gated)
             read = mapped_with(up_proj, down, gates, gated, normed)
             if read is None:
                 read = gated(up_proj(gates(down)), normed)

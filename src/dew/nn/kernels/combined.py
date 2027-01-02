@@ -23,7 +23,8 @@ from jax.typing import DTypeLike
 
 from dew.nn.kernels._gemm.hooks import Parted
 from dew.nn.kernels.grouped_rows import Gather, rows_permuted, rows_taken_oob
-from dew.nn.kernels.routed import gather_sum, routed_kernel
+from dew.nn.kernels.routed import ROUTED, gather_sum, routed_kernel
+from dew.nn.kernels.selection import portable
 from dew.nn.precision import at_least_fp32, widened_reduction
 
 
@@ -115,7 +116,8 @@ def summed_routes(out: jax.Array, table: jax.Array, weights: jax.Array,
     out_dtype = combined_dtype(out.dtype, weights.dtype, first) if wide else None
     if routed_kernel(out, table, weights, initial=initial, output=out_dtype) == 'rime':
         return gather_sum(out, table, weights, initial=initial, dtype=out_dtype)
-    return weighted(out, table, weights, initial, out_dtype=out_dtype, oob_fill=oob_fill)
+    return portable(ROUTED, functools.partial(weighted, out_dtype=out_dtype, oob_fill=oob_fill),
+                    out, table, weights, initial)
 
 
 def summed(out, combined: Combined | None):

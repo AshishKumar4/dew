@@ -1144,12 +1144,12 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int, *, seeds: in
         assert {el for k, _, el, _ in g_ran if k == "all-gather"} == {"bf16"}, g_ran
 
 
-def test_a_loop_recomputing_its_first_passes_draws_each_pass_as_wherever_its_scans_part():
-    """A loop of five passes over a block dropping masks (`dropout_rate`) that recomputes its first two or
-    its first three (`Loop.remat` a count): its scans part where the count falls, each pass's masks drawn by
-    its place among the passes, so both train on the same loss and, recomputation moving where the backward
-    finds a pass's values and not what they are, the same gradients on par (check 1) with the float64
-    step's."""
+def test_a_loop_recomputing_any_count_of_its_passes_draws_each_pass_as_every_other_count_does():
+    """A loop of five passes over a block dropping masks (`dropout_rate`) recomputing none of its passes, its
+    first, its first two or three (its scans parted where the count falls) or every one (`Loop.remat`):
+    each pass's masks drawn by its place among the passes, so every count trains on the same loss (row
+    21945: the parted ones drew apart from the others) and, recomputation moving where the backward finds a
+    pass's values and not what they are, the same gradients on par (check 1) with the float64 step's."""
     model = tiny(num_layers=3, dropout_rate=0.25, loop=Loop(5, layers=(1, 2)))
 
     def trained(remat, dtype=jnp.float32):
@@ -1166,11 +1166,71 @@ def test_a_loop_recomputing_its_first_passes_draws_each_pass_as_wherever_its_sca
 
     draw = model_draw(model, (2, 12), VOCAB)
     variables, ids = draw(0)
-    assert float(trained(2)(variables, ids)[0]) == float(trained(3)(variables, ids)[0])
-    assert_as_exact(lambda variables, ids: trained(2)(variables, ids)[1],
-                    dew_path(lambda variables, ids: trained(3)(variables, ids)[1]), draw,
+    losses = {str(remat): float(trained(remat)(variables, ids)[0]) for remat in (False, 1, 2, 3, True)}
+    assert len(set(losses.values())) == 1, losses
+    two, none = trained(2), trained(remat=False)
+    assert_as_exact(lambda variables, ids: two(variables, ids)[1],
+                    dew_path(lambda variables, ids: none(variables, ids)[1]), draw,
                     "a loop recomputing a count of its passes", seeds=EXITING_SEEDS["decode"],
                     truth_fn=lambda variables, ids: trained(2, jnp.float64)(variables, ids)[1])
+
+
+def _recomputed_scan_passes(step) -> int:
+    """The recomputations a training step's scans run: each scan's length times the checkpoints its body
+    holds."""
+    from dew.nn.programs import equations
+
+    recomputed = ("checkpoint", "remat", "remat2")
+    return sum(equation.params["length"] * sum(inner.primitive.name in recomputed
+                                               for inner in equations(equation.params["jaxpr"].jaxpr))
+               for equation in equations(step) if equation.primitive.name == "scan")
+
+
+def test_a_count_of_passes_given_per_call_recomputes_the_passes_its_remat_names():
+    """A loop of five passes drawing nothing, its count given per call (`loop_passes`, one scan of every
+    later pass a count may run, each switched on below the count), recomputing its first two
+    (`Loop.remat=2`): its scans recompute one later pass for every four a loop recomputing every pass
+    recomputes, beside what a loop recomputing none runs (row 21946: every later pass was, the scan read its
+    first pass's place alone)."""
+    model = tiny(num_layers=3, loop=Loop(5, layers=(1, 2)))
+    ids = tokens(jax.random.key(0))
+    params = nn.unbox(model.init(jax.random.key(1), ids))["params"]
+
+    def recomputed(remat: bool | int) -> int:
+        looped = model.clone(loop=dataclasses.replace(model.loop, remat=remat))
+
+        def loss(params, count):
+            logits = looped.apply({"params": params}, ids, train=True, loop_passes=count)
+            assert isinstance(logits, jax.Array)
+            return jnp.mean(logits.astype(jnp.float32) ** 2)
+
+        return _recomputed_scan_passes(jax.make_jaxpr(jax.grad(loss))(params, jnp.asarray(4)).jaxpr)
+
+    # A recomputed pass's checkpoints beside those every pass's layers hold: one of four later passes'.
+    none, two, every = recomputed(remat=False), recomputed(2), recomputed(remat=True)
+    assert every > none and (two - none) * 4 == every - none, (none, two, every)
+
+
+def test_a_rollouts_routing_record_at_a_prelude_loops_capacity_reads_as_its_served_passes():
+    """A rollout's routing record held at its engine's capacity of three passes of a loop whose prelude
+    visits its first layer twice (`Loop.prelude`, nine slots: the stack's four, the lap's one, two later
+    passes' two each), drawn at two passes: the seven slots two passes serve laid where the policy's nine
+    read them, each layer's visits in order, the third pass's slots its layers' own (`per_entry_routing`;
+    row 21947: the capacity's slots were counted past the stack's alone, and the record refused)."""
+    from dew.inference.rollouts import Draw
+    from dew.nn.backbones.decoder_stack import Visit
+    from dew.objectives.rl.sessions import Call, Session, Status, per_entry_routing
+
+    decoder = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), prelude=(Visit((0, 1), 2),)))
+    capacity = decoder.routing_entries()
+    assert len(capacity) == 9 and len(decoder.routing_entries(2)) == 7
+    # A row each forwarded id: the prompt's three and the first drawn token.
+    routes = np.broadcast_to(np.arange(9, dtype=np.int32)[None, :, None], (4, 9, 2))
+    drawn = Draw((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, routed_experts=routes, loop_passes=2)
+    session = Session("t0", "g0", 0, 0, (Call.of(drawn),), Status.COMPLETED, 1.0)
+    (call,) = per_entry_routing(session, decoder, 2).calls
+    assert call.routed_experts is not None
+    assert np.asarray(call.routed_experts)[0, :, 0].tolist() == [0, 1, 2, 3, 4, 5, 6, 1, 2]
 
 
 def test_a_loop_recomputes_the_count_of_passes_its_remat_names_and_no_other():
@@ -1229,3 +1289,22 @@ def test_a_loops_prelude_visit_decodes_as_its_prefill_each_lap_in_its_own_entrie
     once = plain.clone(loop=dataclasses.replace(plain.loop, prelude=(Visit((0, 1), 1),)))
     np.testing.assert_array_equal(np.asarray(jax.jit(once.apply)(variables, ids)),
                                   np.asarray(jax.jit(plain.apply)(variables, ids)))
+
+
+def test_a_loop_whose_prelude_visits_nothing_records_and_resumes_as_before_it_had_one():
+    """A loop visiting no prelude span (`Loop.prelude`, empty) records the configuration a loop before the
+    field did (`dew._records.ADDED`, row 21948), so a run saved then resumes as one model; a loop visiting
+    one computes another, which a resume from that record refuses."""
+    from dew._computing import computing_differences
+    from dew.nn.backbones.decoder_stack import Visit
+    from dew.registry import from_record, to_record
+
+    loop = Loop(2, layers=(1, 3))
+    # A record written before the field: the loop's own without it.
+    record = to_record(loop, Loop)
+    assert isinstance(record, dict)
+    saved = {name: value for name, value in record.items() if name != "prelude"}
+    assert from_record(Loop, saved) == loop
+    assert not computing_differences(Loop, to_record(loop, Loop), saved, saved=(False, True))
+    visited = to_record(dataclasses.replace(loop, prelude=(Visit((0, 1), 2),)), Loop)
+    assert computing_differences(Loop, visited, saved, saved=(False, True))

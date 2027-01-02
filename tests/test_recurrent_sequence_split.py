@@ -28,9 +28,11 @@ MIXERS = {
                                      head_v_dim=8, chunk_size=4, dtype=jnp.float32),
     "kimi delta attention": KimiDeltaAttention(emb_features=WIDTH, num_heads=2, head_dim=8, conv_kernel=4,
                                                lower_bound=-5.0, chunk_size=4),
+    "gated deltaproduct": GatedDeltaNet(emb_features=WIDTH, num_k_heads=2, num_v_heads=4, head_k_dim=8,
+                                        head_v_dim=8, chunk_size=4, householders=2, dtype=jnp.float32),
 }
 """Each mixer at a small geometry: the gated delta net's queries and keys on half its value heads, chunks of
-four tokens so a shard's slice of eight holds two."""
+four tokens so a shard's slice of eight holds two; a gated DeltaProduct of two updates a token."""
 
 SEEDS = {"all_valid": 64, "packed": 64, "right_padded": 64, "empty_shard_packed": 64}
 """Each row's declared draws."""

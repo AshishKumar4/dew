@@ -993,7 +993,8 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
         pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
         return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
     if gradients is None:
-        gradients = pull(d_activated)
+        # XLA's pullback, the prologue pullback's portable arm (`selection.portable`).
+        gradients = selection.portable(pulled.PULLED, pull, d_activated)
     pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks, *pair), masked(d_product))
                    for w_in, pair, d_product in zip(w_ins, firsts, gradients, strict=True)]
     d_x = functools.reduce(jnp.add, [d_rows for d_rows, *_ in pulled_back])

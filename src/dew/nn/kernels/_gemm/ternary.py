@@ -27,7 +27,7 @@ TERNARY_WEIGHT_ROW = "ledger 1464"
 
 TERNARY_PACKING = packing(TERNARY_GROUP, TERNARY_GROUP // 16, (2, TERNARY_GROUP // 16, 0))
 """How a ternary matrix's words lie as Rime's GEMM reads them: a group's 2-bit codes in one block of 16 words,
-word `w`'s code `c` the depth `16c + w` (`formats.ternary_staged_depth`)."""
+word `w`'s code `c` the depth `16c + w` (`formats.TERNARY_PLANE`)."""
 
 
 @functools.cache

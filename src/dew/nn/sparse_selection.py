@@ -30,7 +30,7 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels.generation import INHERENT, Choice, backend
-from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
+from dew.nn.kernels.selection import Kernel, Op, Requirement, portable, select, selected
 from dew.nn.paged_entries import PagedEntries, shards_are_groups, whole_pool_table, window_slice
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum, widened
 from dew.nn.scatter import DROPPED
@@ -417,15 +417,16 @@ def compressed_agreement(query: jax.Array, windows: jax.Array, *, stride: int, l
     """Each query head's softmax over the compressed windows `windows` `[B, W, G, D]` it reaches, window w the
     keys `[w * stride, w * stride + length)` (NSA's compressed keys, InfLLM-V2's pooled ones), reached by a
     query at or past its last key, or as `reach` says (`[Q, W]`, or `[B, Q, W]` where a row hides keys):
-    fp32 logits of `query` `[B, Q, G * h, D]` grouped as the windows, scaled by the width's root, `[B, G, h,
-    Q, W]`, zero where unreached; and the reach. The one agreement NSA's and InfLLM-V2's selections rank
-    blocks by (`dew.nn.block_sparse`)."""
+    logits of `query` `[B, Q, G * h, D]` grouped as the windows, at least fp32 (a float64 call's float64),
+    scaled by the width's root, `[B, G, h, Q, W]`, zero where unreached; and the reach. The one agreement
+    NSA's and InfLLM-V2's selections rank blocks by (`dew.nn.block_sparse`)."""
     rows, queries, heads, width = query.shape
     groups = windows.shape[2]
     if reach is None:
         reach = jnp.arange(windows.shape[1])[None, :] * stride + length <= jnp.arange(queries)[:, None] + 1
-    grouped = query.reshape(rows, queries, groups, heads // groups, width).astype(jnp.float32)
-    logits = jnp.einsum("bqghd,bwgd->bghqw", grouped, windows.astype(jnp.float32)) * width ** -0.5
+    wide = at_least_fp32(query.dtype, windows.dtype)
+    grouped = query.reshape(rows, queries, groups, heads // groups, width).astype(wide)
+    logits = jnp.einsum("bqghd,bwgd->bghqw", grouped, windows.astype(wide)) * width ** -0.5
     held = reach if reach.ndim == 2 else reach[:, None, None]
     return jnp.where(held, jax.nn.softmax(jnp.where(held, logits, -jnp.inf), axis=-1), 0.0), reach
 
@@ -496,7 +497,7 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
     flat = (math.prod(scores.shape[:-1]), entries)
     launch = rime_common.launch(_top_k_rime, jax.ShapeDtypeStruct(flat, scores.dtype),
                                 jax.ShapeDtypeStruct(flat, keep.dtype), top_k=count)
-    found = _top_k_xla if select(TOP_K, TopKCase(wide, count, launch)).kernel == 'xla' else _top_k_rime
+    found = _top_k_portable if select(TOP_K, TopKCase(wide, count, launch)).kernel == 'xla' else _top_k_rime
     held = functools.partial(_top_k_held, found=found, top_k=count)
     # Each leading entry a row of its own (every leading dimension named, the rows and queries first, a query
     # head's too); the entries each chooses among whole wherever an axis splits them (`mesh.whole_along`).
@@ -524,6 +525,11 @@ def _order_keys(scores, keep) -> jax.Array:
     flipped = bits ^ (jax.lax.shift_right_arithmetic(bits, jnp.asarray(8 * signed.itemsize - 1, signed))
                       & jnp.iinfo(signed).max)
     return jnp.where(keep, flipped, jnp.iinfo(signed).min)
+
+
+def _top_k_portable(scores, keep, *, top_k: int) -> jax.Array:
+    """`_top_k_xla`, the top k's portable arm (`portable`)."""
+    return portable(TOP_K, functools.partial(_top_k_xla, top_k=top_k), scores, keep)
 
 
 def _top_k_xla(scores, keep, *, top_k: int) -> jax.Array:
@@ -608,8 +614,9 @@ def _packed(chosen, entry, own=None, documents=None):
 
     case = LaunchCase(entries=bool(chosen.shape[-1]),
                       launch=rime_common.launch(rime_rows.packed_bits, chosen, entry, own, documents))
-    pack = rime_rows.packed_bits if select(SELECTED_BITS, case).kernel == 'rime' else _packed_xla
-    return pack(chosen, entry, own, documents)
+    if select(SELECTED_BITS, case).kernel == 'rime':
+        return rime_rows.packed_bits(chosen, entry, own, documents)
+    return portable(SELECTED_BITS, _packed_xla, chosen, entry, own, documents)
 
 
 def _packed_slots_xla(slots, count, documents: tuple[jax.Array, jax.Array]) -> jax.Array:
@@ -671,8 +678,9 @@ def selected_slot_bits(slots, count, documents: tuple[jax.Array, jax.Array]) -> 
     def local(s_l, c_l, q_l, k_l):
         case = LaunchCase(entries=bool(s_l.shape[-1]),
                           launch=rime_common.launch(rime_rows.packed_slot_bits, s_l, c_l, (q_l, k_l)))
-        rime = select(SELECTED_BITS, case).kernel == 'rime'
-        return (rime_rows.packed_slot_bits if rime else _packed_slots_xla)(s_l, c_l, (q_l, k_l))
+        if select(SELECTED_BITS, case).kernel == 'rime':
+            return rime_rows.packed_slot_bits(s_l, c_l, (q_l, k_l))
+        return portable(SELECTED_BITS, _packed_slots_xla, s_l, c_l, (q_l, k_l))
 
     words = _shard_pack(
         local, slots, (count, q_ids, _laid_keys(k_ids, slots.shape[0], 0)),
@@ -798,8 +806,8 @@ def sparse_latent_attention(query_nope, query_rot, latent, rot, key_weight, valu
     if select(SPARSE, case).kernel == 'rime':
         context = rime_context(scale, precision, block)(absorbed, query_rot, latent, rot, indices)
     else:
-        context = blocked_context(absorbed, query_rot, latent, rot, indices, scale=scale, precision=precision,
-                                  block=block)
+        context = portable(SPARSE, functools.partial(blocked_context, scale=scale, precision=precision,
+                                                     block=block), absorbed, query_rot, latent, rot, indices)
     return float32_einsum('bshr,rhv->bshv', context, value_weight.astype(context.dtype),
                           precision=precision)
 

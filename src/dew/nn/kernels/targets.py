@@ -367,31 +367,6 @@ class GpuTarget(_facts.TargetView):
         return self.clocks.mma
 
     @property
-    def store_latency(self) -> tuple[float, float] | None:
-        """A waited TMA store's fixed seconds and seconds a byte on this die at its clock (`Clocked.store`);
-        None where unmeasured."""
-        return self.clocks.store
-
-    @property
-    def store_reduce_latency(self) -> tuple[float, float] | None:
-        """A waited TMA reduction's fixed seconds and seconds a byte on this die at its clock
-        (`Clocked.store_reduce`); None where unmeasured."""
-        return self.clocks.store_reduce
-
-    @property
-    def gather_latency(self) -> tuple[float, float] | None:
-        """A TMA gather4's fixed seconds and seconds an instruction on one multiprocessor of this die at
-        its clock (`Clocked.gather`); None where unmeasured."""
-        return self.clocks.gather
-
-    @property
-    def tmem_load_latency(self) -> tuple[float, float] | None:
-        """A waited tcgen05.ld's fixed seconds and seconds per byte moved from tensor memory into one
-        warpgroup's registers (32x32b loads of a chunk's columns) on one multiprocessor at its clock
-        (`Clocked.tmem_load`); None where unmeasured."""
-        return self.clocks.tmem_load
-
-    @property
     def fence_latency(self) -> tuple[float, float] | None:
         return self.clocks.fence
 

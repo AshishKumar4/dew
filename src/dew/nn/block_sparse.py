@@ -7,11 +7,11 @@ query head's), from a scoring pass the model runs in XLA, selecting through
 compressed branch's weights (`nsa_selection`), MiniMax's learned indexer max-pooled to blocks
 (MSA's index branch `MsaIndexer`, its selection `msa_selected`, MiniMax M3's at its forced first and local
 blocks, and its loss `msa_query_kls`), InfLLM-V2's two-window pooling
-(`infllm_selection`; its attention, dense below 8192 keys, `infllm_attention`) or a caller's block mask
-(`masked_selection`). `dew.nn.sparse_selection.selected_attention` runs it, each selected block one of the
-key runs `scaled_dot_product_attention` takes (`key_runs`), which Rime's launch walks as the selected
-blocks alone (`rime.attention`'s spans): work a query block's selected blocks, not its keys. A selection
-takes no gradient."""
+(`infllm_selection`; its attention, dense below 8192 keys, `infllm_attention`); a caller's block mask is a
+call's key runs (`block_mask_runs`). `dew.nn.sparse_selection.selected_attention` runs it, each selected
+block one of the key runs `scaled_dot_product_attention` takes (`key_runs`), which Rime's launch walks as the
+selected blocks alone (`rime.attention`'s spans): work a query block's selected blocks, not its keys. A
+selection takes no gradient."""
 
 import dataclasses
 import functools
@@ -26,6 +26,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew.nn.activations import logistic, silu
 from dew.nn.attention import AttentionImpl, reference_scores, scaled_dot_product_attention, score_precision
 from dew.nn.dense import Dense
 from dew.nn.documents import CrossDocuments, DocumentWindows, document_windows
@@ -130,59 +131,139 @@ def moba_selection(gate: jax.Array, keep: jax.Array, top_k: int) -> jax.Array:
     return top_k_selection(gate, keep[:, None], top_k - 1)
 
 
-def nsa_selection(compressed_weights: jax.Array, *, stride: int, length: int, block: int, top_k: int,
-                  queries: int, initial: int = 1, local: int = 2) -> jax.Array:
+class NsaGeometry(NamedTuple):
+    """NSA's branches' keys over a call's documents (`nsa_geometry`), each document's from its own first real
+    key, as the document alone lays them: its compressed keys `length` keys every `stride` (`pieces` its
+    windows of `stride`, a compressed key `length // stride` of them in turn), its blocks of `block`
+    (`chunks`, MoBA's, each query's own among them), and each query's window."""
+
+    pieces: DocumentWindows
+    chunks: MobaChunks
+    reach: jax.Array
+    """`[B, Q, C]`: the compressed keys each query reads, its own document's whose last key it reaches."""
+    spread: jax.Array
+    """`[B, C, T]`: how many of eq. 9's pairs take compressed key c to block t, its own document's."""
+    keep: jax.Array
+    """`[B, Q, T]`: the blocks each query ranks, its own document's complete ones before its own."""
+    forced: jax.Array
+    """`[B, Q, initial + local - 1]`: the blocks each query takes whatever their scores, its document's first
+    `initial` and the `local - 1` before its own (its own its `chunks.own` run), -1 for none."""
+    window: jax.Array
+    """`[B, Q, 2]`: each query's window's run, the `window` keys of its document up to its own."""
+
+
+def nsa_geometry(keys: int, *, stride: int, length: int, block: int, window: int, initial: int = 1,
+                 local: int = 2, segments: jax.Array | None = None, valid: jax.Array | None = None,
+                 slots: jax.Array | None = None, rows: int = 1) -> NsaGeometry:
+    """`NsaGeometry` of a call's `keys` keys of documents `segments` `[B, K]` (one a row where None), their
+    real ones where `valid` marks them, `slots` `[B, Q]` each query's own key (its index where None), as
+    `moba_chunks` reads them: compressed keys of `length` keys every `stride` (arXiv 2502.11089 eq. 7), blocks
+    of `block` ranked by eq. 9's spread of their weights (`stride` dividing both), the first `initial` and the
+    `local` ending at a query's own forced (the paper's n counts them), and its window of `window` keys."""
+    chunks = moba_chunks(keys, block, segments=segments, valid=valid, slots=slots, rows=rows)
+    segments = jnp.zeros((chunks.rank.shape[0], keys), jnp.int32) if segments is None else segments
+    pieces = document_windows(segments, valid, stride)
+    blocks, steps, count = chunks.windows, length // stride, pieces.live.shape[1]
+    # A compressed key `steps` pieces in turn, all of one document's complete windows.
+    last = jnp.minimum(jnp.arange(count) + steps - 1, count - 1)
+    whole = (pieces.live & pieces.live[:, last] & (pieces.document[:, last] == pieces.document)
+             & (jnp.arange(count) + steps - 1 < count))
+    own = chunks.rank // block
+    document = chunks.document[..., None]
+    reach = (whole[:, None] & (pieces.document[:, None] == document)
+             & (pieces.window[:, None] * stride + length <= chunks.rank[..., None] + 1))
+    # Eq. 9: compressed key c of window w reaches block t of index b `ways[w - (block / stride) b]` times.
+    ways = np.convolve(np.ones(block // stride), np.ones(steps))
+    offset = pieces.window[:, :, None] - (block // stride) * blocks.window[:, None, :]
+    spread = jnp.where(whole[:, :, None] & blocks.live[:, None, :]
+                       & (pieces.document[:, :, None] == blocks.document[:, None, :])
+                       & (offset >= 0) & (offset < len(ways)),
+                       jnp.asarray(ways, jnp.float32)[jnp.clip(offset, 0, len(ways) - 1)], 0.0)
+    same = blocks.live[:, None] & (blocks.document[:, None] == document)
+    keep = same & (blocks.window[:, None] < own[..., None])
+    # Each query's document's first block's entry, its blocks after it in turn.
+    first = jnp.argmax(same & (blocks.window[:, None] == 0), axis=-1)
+    taken = jnp.concatenate([jnp.broadcast_to(jnp.arange(initial), (*own.shape, initial)),
+                             own[..., None] - jnp.arange(local - 1, 0, -1)], axis=-1)
+    forced = jnp.where((taken >= 0) & (taken < own[..., None]), first[..., None] + taken, -1)
+    slot = jnp.broadcast_to(jnp.arange(keys), own.shape) if slots is None else slots
+    runs = jnp.stack([jnp.maximum(slot + 1 - window, slot - chunks.rank), slot + 1], axis=-1)
+    return NsaGeometry(pieces, chunks, reach, spread, keep, forced,
+                       jnp.where((slot >= 0)[..., None], runs, 0))
+
+
+def nsa_selection(compressed_weights: jax.Array, geometry: NsaGeometry, *, top_k: int) -> jax.Array:
     """NSA's selection (arXiv 2502.11089 §3.3.2): a GQA group's compressed branch's attention weights
-    `[B, G, h, Q, C]` (its `h` heads' softmax over `C` compressed keys, each of `length` keys every `stride`,
-    eq. 8) summed over the group's heads (eq. 10), spread onto key blocks of `block` by eq. 9 (block j's
-    score the weights of compressed keys `(block / stride) j + m + n`, `m < block / stride`, `n < length /
-    stride`; `stride` divides both), the `top_k` highest of the earlier blocks beside the first `initial`
-    and the `local` ending at the query's own, forced (the paper's n counts them): a selection `[B, G, Q,
-    top_k + initial + local]`."""
-    assert block % stride == 0 and length % stride == 0, "NSA's eq. 9 takes a stride dividing both blocks"
+    `[B, G, h, Q, C]` (its `h` heads' softmax over its compressed keys, eq. 8) summed over the group's heads
+    (eq. 10), spread onto its document's blocks by eq. 9 (`NsaGeometry.spread`), the `top_k` highest of the
+    earlier ones beside those it forces (`NsaGeometry.forced`): block entries `[B, G, Q, top_k + F]`."""
     weights = jax.lax.stop_gradient(compressed_weights).sum(axis=2)
-    compressed = weights.shape[-1]
-    blocks = -(-queries // block)
-    # Eq. 9's spread: how many (m, n) pairs take compressed key c to block j.
-    offsets = (np.arange(block // stride)[:, None] + np.arange(length // stride)[None, :]).ravel()
-    spread = np.zeros((compressed, blocks), np.float32)
-    for j in range(blocks):
-        for c in (block // stride) * j + offsets:
-            if c < compressed:
-                spread[c, j] += 1
-    scores = jnp.einsum("bgqc,ck->bgqk", weights, jnp.asarray(spread, weights.dtype))
-    forced = forced_blocks(queries, block, initial, local)
-    return top_k_selection(scores, _earlier_blocks(queries, blocks, block), top_k,
-                           forced=jnp.broadcast_to(forced, (*scores.shape[:2], *forced.shape)))
+    scores = jnp.einsum("bgqc,bct->bgqt", weights, geometry.spread)
+    return top_k_selection(scores, geometry.keep[:, None], top_k,
+                           forced=jnp.broadcast_to(geometry.forced[:, None], (*scores.shape[:2],
+                                                                              *geometry.forced.shape[1:])))
 
 
 def nsa_attention(query: jax.Array, key: jax.Array, value: jax.Array, compressed_key: jax.Array,
-                  compressed_value: jax.Array, gates: jax.Array, *, stride: int, length: int, block: int,
-                  top_k: int, window: int, window_key: jax.Array | None = None,
-                  window_value: jax.Array | None = None, initial: int = 1, local: int = 2,
-                  implementation: AttentionImpl = "auto") -> jax.Array:
-    """NSA's attention (arXiv 2502.11089 §3), three branches a GQA group, gated: the compressed branch over
-    the model's compressed keys and values `[B, C, G, D]` (compressed key c the keys `[c * stride, c * stride
-    + length)`, eq. 7, read by a query that reaches its last), the selected branch over `key` and `value`'s
-    blocks its weights select (`nsa_selection`, `selected_attention`) and the sliding branch over a `window`
-    of `window_key` and `window_value` (each branch its own keys and values, §3.3.3; the selected branch's
-    where not given), combined by `gates` `[B, Q, H, 3]` in XLA (the gate combine a pointwise op,
-    kernel-templates.md §A row 36). `query` `[B, Q, G * h, D]`, `key` and `value` `[B, K, G, D]`."""
+                  compressed_value: jax.Array, gates: jax.Array, geometry: NsaGeometry, *, stride: int,
+                  length: int, top_k: int, window_key: jax.Array | None = None,
+                  window_value: jax.Array | None = None, slots: jax.Array | None = None,
+                  key_valid: jax.Array | None = None, **options) -> jax.Array:
+    """NSA's attention (arXiv 2502.11089 §3), three branches a GQA group over its call's documents
+    (`NsaGeometry`), gated: the compressed branch over the compressed keys and values `[B, C, G, D]` each
+    query reaches (eq. 7, 8), the selected branch over `key` and `value`'s blocks its weights select
+    (`nsa_selection`) and its own, and the window branch over its window of `window_key` and `window_value`
+    (each branch its own keys and values, §3.3.3; the selected branch's where not given), each of the last
+    two through the template's indexed form (`selected_attention`, `options` its call's), combined by
+    `gates` `[B, Q, H, 3]` in XLA (the gate combine a pointwise op, kernel-templates.md §A row 36). `query`
+    `[B, Q, G * h, D]`, `key` and `value` `[B, K, G, D]`; `slots` `[B, Q]` each query's own key where the
+    call's queries are not its keys (a cache's), `key_valid` `[B, K]` the call's real keys."""
     rows, queries, heads, _ = query.shape
-    # The compressed branch's weights (eq. 8), which the selection reads, over the compressed keys whose
-    # last key a query reaches.
-    weights, _ = compressed_agreement(query, compressed_key, stride=stride, length=length)
-    compressed_out = jnp.einsum("bghqc,bcgd->bqghd", weights, compressed_value.astype(jnp.float32))
-    selected = nsa_selection(weights, stride=stride, length=length, block=block, top_k=top_k, queries=queries,
-                             initial=initial, local=local)
-    selected_out = selected_attention(query, key, value, selected, block_runs(key.shape[1], block),
-                                      implementation=implementation)
-    sliding_out = scaled_dot_product_attention(
-        query, key if window_key is None else window_key, value if window_value is None else window_value,
-        causal=True, sliding_window=window, implementation=implementation)
+    weights, _ = compressed_agreement(query, compressed_key, stride=stride, length=length,
+                                      reach=geometry.reach)
+    compressed_out = jnp.einsum("bghqc,bcgd->bqghd", weights, compressed_value.astype(weights.dtype))
+    selected = nsa_selection(weights, geometry, top_k=top_k)
+    attend = functools.partial(selected_attention, slots=slots, key_valid=key_valid, **options)
+    bounds = window_runs(geometry.chunks.windows)
+    selected_out = attend(query, key, value, selected, bounds, own=geometry.chunks.own)
+    # The window's keys alone: no block a selection names, its run its own.
+    sliding_out = attend(query, key if window_key is None else window_key,
+                         value if window_value is None else window_value,
+                         jnp.full((*selected.shape[:3], 1), -1, jnp.int32), bounds, own=geometry.window)
     branches = jnp.stack([compressed_out.reshape(rows, queries, heads, -1).astype(selected_out.dtype),
                           selected_out, sliding_out], axis=-1)
     return jnp.sum(branches * gates[..., None, :].astype(branches.dtype), axis=-1)
+
+
+class NsaCompression(nn.Module):
+    """NSA's compression φ (arXiv 2502.11089 §3.3.1): a learnable MLP over each window's `length` keys (or
+    values) `[..., length, G, D]`, each position's learned embedding added within the window, flattened to one
+    key a group, `[..., G, D]`: `silu(flatten(x + position) W_1) W_2`, every group's alike."""
+
+    length: int
+    dtype: Dtype | None = None
+    precision: PrecisionLike = None
+
+    @nn.compact
+    def __call__(self, windows: jax.Array) -> jax.Array:
+        width = windows.shape[-1]
+        position = self.param("position", nn.initializers.zeros, (self.length, width), jnp.float32)
+        dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision)
+        placed = windows + position.astype(windows.dtype)[:, None]
+        flat = jnp.moveaxis(placed, -3, -2).reshape(*placed.shape[:-3], placed.shape[-2], self.length * width)
+        hidden = silu(dense(width, name="w1", kernel_axes=(None, None))(flat))
+        return dense(width, name="w2", kernel_axes=(None, None))(hidden)
+
+
+def nsa_compressed(windows: DocumentWindows, values: jax.Array, steps: int) -> jax.Array:
+    """Each compressed window's keys (or values) `[B, C, steps * stride, G, D]`: `steps` of `windows`' pieces
+    of `values` `[B, K, G, D]` in turn from each piece, past the row's last piece its last (a window no query
+    reads, `NsaGeometry.reach`)."""
+    rows, keys, groups, width = values.shape
+    pieces = windows.gathered(values.reshape(rows, keys, groups * width))
+    count = pieces.shape[1]
+    turns = [pieces[:, jnp.minimum(jnp.arange(count) + turn, count - 1)] for turn in range(steps)]
+    return jnp.concatenate(turns, axis=2).reshape(rows, count, -1, groups, width)
 
 
 class MsaIndexer(nn.Module):
@@ -474,22 +555,35 @@ def infllm_attention(query: jax.Array, key: jax.Array, value: jax.Array, *, bloc
     return jax.lax.cond(jnp.all(short), dense, lambda: jax.lax.cond(jnp.any(short), mixed, sparse))
 
 
-def masked_selection(mask: jax.Array, block_q: int, *, queries: int, most: int) -> jax.Array:
+def block_mask_runs(mask: jax.Array, block_q: int, block_k: int, *, queries: int, keys: int) -> jax.Array:
     """A caller's block mask `[B, Qb, Kb]` (FlagAttention's Hy3 block-mask prefill, kernel-templates.md §A
-    row 64) as a selection `[B, Q, most]`: each query its query block's selected key blocks in order, at
-    most `most` (static: the mask's density bound, the scheduler's bucket), -1 after."""
+    row 64) as the visibility a call reads (`AttentionMetadata.key_runs`, `[B, Q, R, 2]`): each query its
+    query block's selected key blocks, each run of them one key run, its first key to the key past its last
+    (clipped at `keys`), in order, `(0, 0)` past them. A row of `Kb` blocks holds at most `ceil(Kb / 2)`
+    runs, so `R` is that and every stated block is read."""
     blocks = mask.shape[-1]
-    order = jnp.where(mask, jnp.arange(blocks)[None, None], blocks)
-    chosen = jnp.sort(order, axis=-1)[..., :most]
-    chosen = jnp.where(chosen < blocks, chosen, -1).astype(jnp.int32)
-    return jnp.repeat(chosen, block_q, axis=1)[:, :queries]
+    held = jnp.asarray(mask, bool)
+    before = jnp.pad(held[..., :-1], ((0, 0), (0, 0), (1, 0)))
+    after = jnp.pad(held[..., 1:], ((0, 0), (0, 0), (0, 1)))
+    index = jnp.arange(blocks)
+    count = -(-blocks // 2)
+
+    def edges(marks):
+        # Each row's marked blocks in order, `count` of them, `blocks` past the last.
+        return jnp.sort(jnp.where(marks, index, blocks), axis=-1)[..., :count]
+
+    first, last = edges(held & ~before), edges(held & ~after)
+    runs = jnp.stack([first * block_k, jnp.minimum((last + 1) * block_k, keys)], axis=-1)
+    runs = jnp.where((first < blocks)[..., None], runs, 0).astype(jnp.int32)
+    return jnp.repeat(runs, block_q, axis=1)[:, :queries]
 
 
-BLOCK_SELECTIONS = ("moba", "infllm", "msa")
-"""The block selections a block-sparse layer runs (`BlockSparseSelfAttention.selection`): MoBA's, InfLLM-V2's
-and MSA's."""
+BLOCK_SELECTIONS = ("moba", "infllm", "msa", "nsa")
+"""The block selections a block-sparse layer runs (`BlockSparseSelfAttention.selection`): MoBA's, InfLLM-V2's,
+MSA's and NSA's."""
 
-_VARIANT_FIELDS = {"index_width": ("msa", 64), "dense_below": ("infllm", INFLLM_DENSE_BELOW)}
+_VARIANT_FIELDS = {"index_width": ("msa", 64), "dense_below": ("infllm", INFLLM_DENSE_BELOW),
+                   "nsa_stride": ("nsa", 16), "nsa_length": ("nsa", 32), "nsa_window": ("nsa", 512)}
 """The fields one selection alone reads, by name: the selection and the field's default, which any other
 leaves it at."""
 
@@ -515,6 +609,11 @@ def refuse_selection(held, ctx: MixerContext | None = None) -> None:
     if held.selection == "infllm" and held.block % INFLLM_STRIDE:
         raise ValueError(f"InfLLM-V2's selection pools keys every {INFLLM_STRIDE} places into whole "
                          f"blocks, so takes a block of them, got {held.block}")
+    if held.selection == "nsa" and (min(held.nsa_stride, held.nsa_length, held.nsa_window) < 1
+                                    or held.block % held.nsa_stride or held.nsa_length % held.nsa_stride):
+        raise ValueError(f"NSA's eq. 9 spreads compressed keys of {held.nsa_length} every {held.nsa_stride} "
+                         f"onto blocks of {held.block} by whole strides: a positive stride dividing both, a "
+                         "positive window")
     if held.selection == "infllm" and held.top_k < INFLLM_INITIAL + INFLLM_LOCAL:
         raise ValueError(f"InfLLM-V2's selection forces each query's first and own blocks, and top_k "
                          f"counts them: a top_k of {INFLLM_INITIAL + INFLLM_LOCAL} or more, not {held.top_k}")
@@ -533,13 +632,19 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     template's indexed form (`selected_attention`): a selection a query head's, over its group's keys. A
     cached call selects over its cache's keys, a document a row."""
 
-    selection: Literal["moba", "infllm", "msa"] = "moba"
+    selection: Literal["moba", "infllm", "msa", "nsa"] = "moba"
     block: int = 512
     top_k: int = 3
     index_width: int = 64
     """MSA's index heads' width (`MsaIndexer.width`, the paper's d_idx)."""
     dense_below: int = INFLLM_DENSE_BELOW
     """InfLLM-V2's dense cut (`infllm_attention`): fewer keys attend densely."""
+    nsa_stride: int = 16
+    """NSA's compressed keys' stride (the paper's d)."""
+    nsa_length: int = 32
+    """NSA's compressed keys' length (the paper's l)."""
+    nsa_window: int = 512
+    """NSA's window branch's keys (the paper's w)."""
 
     reads: ClassVar[frozenset[str]] = frozenset()
     prologued: ClassVar[bool] = False
@@ -561,7 +666,7 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     def _selection_attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
                             prologues=None):
         """The attention over each query's selected blocks, by its `selection` (`BLOCK_SELECTIONS`:
-        `_moba`, `_infllm`, `_msa`). `sinks` (a head's, or a query's own projected) join each query's
+        `_moba`, `_infllm`, `_msa`, `_nsa`). `sinks` (a head's, or a query's own projected) join each query's
         softmax over its selection. Its heads come normed and rotated (`prologued`), so it is given no
         `prologues`."""
         del positions, train
@@ -580,16 +685,15 @@ class BlockSparseSelfAttention(CausalSelfAttention):
                              "attention forms none of")
         attended = {"moba": lambda: self._moba(query, key, value, masking, append, sinks),
                     "infllm": lambda: self._infllm(query, key, value, masking, append, sinks),
-                    "msa": lambda: self._msa(query, key, value, masking, append, hidden)}
+                    "msa": lambda: self._msa(query, key, value, masking, append, hidden),
+                    "nsa": lambda: self._nsa(query, key, value, masking, append, sinks, hidden)}
         return checkpoint_name(attended[self.selection](), Residual.CONTEXT)
 
-    def _moba(self, query, key, value, masking, append, sinks):
-        """MoBA's attention over each query's selected chunks (`selected_attention`), its selection over the
-        call's keys in each document's chunks (`moba_chunks`): an uncached call's its own tokens, by their
-        documents and validity; a cached call's its cache's filled slots (`cached_validity`), its queries at
-        the slots they were written to. The kernel reads the call's real keys alone, so a chunk whose run
-        spans a key the call hides reads none of it. The gate's selection is sown (`SELECTIONS`) for a
-        caller that opens the collection: its scores, the windows each query may take, its budget."""
+    def _documents(self, query, key, masking, append):
+        """The documents, real keys `[B, K]` and query slots a selection over the call's keys reads, as MoBA's
+        and NSA's do: an uncached call's its own tokens, by their documents and validity (its queries its
+        keys, no slots); a cached call's its cache's filled slots (`cached_validity`), one document a row, its
+        queries at the slots they were written to."""
         rows, keys = key.shape[:2]
         if append is None:
             documents = masking.documents
@@ -602,6 +706,17 @@ class BlockSparseSelfAttention(CausalSelfAttention):
             slots = jnp.asarray(append.positions).reshape(query.shape[:2])
             valid, documents = cached_validity(self, keys), None
         valid = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (rows, keys))
+        return documents, valid, slots
+
+    def _moba(self, query, key, value, masking, append, sinks):
+        """MoBA's attention over each query's selected chunks (`selected_attention`), its selection over the
+        call's keys in each document's chunks (`moba_chunks`): an uncached call's its own tokens, by their
+        documents and validity; a cached call's its cache's filled slots (`cached_validity`), its queries at
+        the slots they were written to. The kernel reads the call's real keys alone, so a chunk whose run
+        spans a key the call hides reads none of it. The gate's selection is sown (`SELECTIONS`) for a
+        caller that opens the collection: its scores, the windows each query may take, its budget."""
+        rows, keys = key.shape[:2]
+        documents, valid, slots = self._documents(query, key, masking, append)
         chunks = moba_chunks(keys, self.block, segments=documents, valid=valid, slots=slots, rows=rows)
         gate, keep = moba_gate(query, key, chunks, self.block)
         sow_selection(self, gate, None, keep[:, None], self.top_k - 1)
@@ -678,6 +793,41 @@ class BlockSparseSelfAttention(CausalSelfAttention):
             wide_logits=self.ctx.wide_logits, softcap=self.ctx.attn_logit_softcap, scale_logits=True)
 
 
+    def _nsa(self, query, key, value, masking, append, sinks, hidden):
+        """NSA's attention (`nsa_attention`, arXiv 2502.11089 §3) over each document's keys as MoBA's
+        (`_documents`, `nsa_geometry`), each branch its own keys and values (§3.3.3): the layer's heads, twice
+        its groups (`BlockSparseAttentionMixer.build`), the first half the selected branch's and, compressed
+        by φ (`NsaCompression`, eq. 7), the compressed branch's, the second the window's, a group's two heads
+        side by side so a split of the heads by whole groups keeps each group's pair on one shard; its three
+        gates a sigmoid of a map of the layer's input (`nsa_gate`, eq. 5). A cached call compresses its
+        cache's keys afresh at each step."""
+        rows, queries, heads, _ = query.shape
+        keys, groups = key.shape[1], key.shape[2] // 2
+        (key, window_key), (value, window_value) = (
+            (paired[..., 0, :], paired[..., 1, :])
+            for paired in (each.reshape(rows, keys, groups, 2, each.shape[-1]) for each in (key, value)))
+        documents, valid, slots = self._documents(query, key, masking, append)
+        geometry = nsa_geometry(keys, stride=self.nsa_stride, length=self.nsa_length, block=self.block,
+                                window=self.nsa_window, segments=documents, valid=valid, slots=slots,
+                                rows=rows)
+        steps = self.nsa_length // self.nsa_stride
+        compress = functools.partial(NsaCompression, self.nsa_length, dtype=self.ctx.dtype,
+                                     precision=self.ctx.precision)
+        compressed_key, compressed_value = (
+            compress(name=f"nsa_compress_{name}")(nsa_compressed(geometry.pieces, each, steps))
+            for name, each in (("key", key), ("value", value)))
+        gate = Dense(3 * heads, dtype=self.ctx.dtype, precision=self.ctx.precision, name="nsa_gate",
+                     kernel_axes=("embed", None))(hidden)
+        gates = logistic(gate.astype(at_least_fp32(gate.dtype))).reshape(rows, queries, heads, 3)
+        return nsa_attention(
+            query, key, value, compressed_key, compressed_value, gates, geometry, stride=self.nsa_stride,
+            length=self.nsa_length, top_k=self.top_k, window_key=window_key, window_value=window_value,
+            slots=slots, key_valid=valid,
+            sinks=sinks, dtype=self.ctx.dtype, precision=self.ctx.precision,
+            force_fp32_for_softmax=self.ctx.force_fp32_for_softmax, wide_logits=self.ctx.wide_logits,
+            softcap=self.ctx.attn_logit_softcap)
+
+
 @dataclasses.dataclass(frozen=True)
 class BlockSparseAttentionMixer(AttentionMixer):
     """Block-selected attention (`BlockSparseSelfAttention`): each query reads its own block and the earlier
@@ -687,13 +837,19 @@ class BlockSparseAttentionMixer(AttentionMixer):
     over each document's blocks and a cached call's cache. InfLLM-V2's (`"infllm"`, blocks of 16s, dense
     below `dense_below` keys) and MSA's (`"msa"`, an index branch of parameters over the layer's input,
     `index_width` wide, trained by its own loss) read a row of one document, uncached: a packed row, a hidden
-    token within it or a cache they refuse."""
+    token within it or a cache they refuse. NSA's (`"nsa"`) reads each document's compressed keys of
+    `nsa_length` every `nsa_stride`, the blocks their weights select and a window of `nsa_window` keys, each
+    branch its own keys and values, gated, over each document's keys and a cached call's cache, as MoBA's
+    does."""
 
-    selection: Literal["moba", "infllm", "msa"] = "moba"
+    selection: Literal["moba", "infllm", "msa", "nsa"] = "moba"
     block: int = 512
     top_k: int = 3
     index_width: int = 64
     dense_below: int = INFLLM_DENSE_BELOW
+    nsa_stride: int = 16
+    nsa_length: int = 32
+    nsa_window: int = 512
 
     # It selects over each row's cache whole, one document a row.
     packed_cache = False
@@ -726,7 +882,7 @@ class BlockSparseAttentionMixer(AttentionMixer):
     def generation_refusal(self) -> str | None:
         # InfLLM-V2's and MSA's selections read a row of one document's own tokens, uncached (`_infllm`,
         # `_msa`): a generation step's cache they refuse.
-        if self.selection != "moba":
+        if self.selection in ("infllm", "msa"):
             return (f"block_sparse_attention's {self.selection} selection reads a row's own tokens, "
                     "uncached, where generation reads a cache")
         return None
@@ -745,4 +901,7 @@ class BlockSparseAttentionMixer(AttentionMixer):
             "kv_shared": ctx.kv_shared,
         }, "each query head's selection is a row of its call, whose dropout draws a head's across rows, "
            "and it reads its document's blocks from their start, no window, chunk or other layer's keys")
-        return functools.partial(BlockSparseSelfAttention, ctx=ctx, **self.fields_of(ctx))
+        # NSA's window branch its own keys and values (`BlockSparseSelfAttention._nsa`): the layer's key and
+        # value heads twice its groups, projected, normed, rotated and cached as every head is.
+        held = dataclasses.replace(ctx, num_kv_heads=2 * ctx.num_kv_heads) if self.selection == "nsa" else ctx
+        return functools.partial(BlockSparseSelfAttention, ctx=held, **self.fields_of(ctx))

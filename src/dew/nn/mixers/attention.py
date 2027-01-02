@@ -1027,7 +1027,7 @@ class CausalSelfAttention(nn.Module):
         apart = self.exclusive_self_attention and own_value is not None
         taken = (gate if (gate is not None and self.ctx.dex is None and self.ctx.ngpt is None
                           and reference is None and not apart) else None)
-        attention = self._attended(masking, positions, append, sinks, train, bias=bias,
+        attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x,
                                    prologues=prologues, gate=taken)
         return project(self._referenced(attention, reference), None if taken is not None else gate, B, S,
                        own_value, progress)
@@ -1844,10 +1844,13 @@ class CausalSelfAttention(nn.Module):
     def _reads_places(self) -> bool:
         return self.ctx.attention_chunk is not None or self.alibi
 
-    def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
+    def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
                   prologues: tuple[Hook, Hook] | None = None, gate=None):
         """Run paged/decode-step or general attention (`scaled_dot_product_attention`) and optional QK sow; a
-        call `masking` has `listed` as one work list over its rows' keys."""
+        call `masking` has `listed` as one work list over its rows' keys. `hidden`, the layer's input, is a
+        block selection's alone (`block_sparse.BlockSparseSelfAttention._attended`: MSA's index branch, NSA's
+        gates)."""
+        del hidden
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,

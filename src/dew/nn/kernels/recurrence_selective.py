@@ -224,7 +224,7 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
             return select(SELECTIVE, case).kernel
 
         # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters, the starts an operand.
-        return _per_product(SELECTIVE.bound(kernel_of), run, x, dt, A, *rated, D,
+        return _per_product(SELECTIVE, SELECTIVE.bound(kernel_of), run, x, dt, A, *rated, D,
                             *((dt_bias,) if biased else ()), state, starts, *table,
                             parameters=(2, 5, 6) if biased else (2, 5))
 

@@ -182,15 +182,11 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
 
 
 def _forced_xla_product[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
-    """A forced-XLA grouped/dense product, its operations marked as Rime's fusion leaves them
-    (`composites.common.xla_passthrough`)."""
+    """A grouped/dense product, the grouped product's portable arm (`selection.portable`)."""
     from . import selection
+    from .grouped_matmul import GROUPED
 
-    if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
-        from dew._rime.composites.common import xla_passthrough
-
-        return xla_passthrough(fn, *args)
-    return fn(*args)
+    return selection.portable(GROUPED, fn, *args)
 
 
 def xla_contracted_dot(

@@ -852,11 +852,12 @@ def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | N
             return per_entry(np.asarray(record), physical)
         slots = served
         if width != len(served):
-            two = engine.routing_entries(2)
-            added = 0 if two is None else len(two) - layers
-            if not added or width < len(served) or (width - layers) % added:
+            # The slots of one pass (the stack's, a prelude's laps) and each later pass's (row 21947).
+            one, two = engine.routing_entries(1), engine.routing_entries(2)
+            added = 0 if one is None or two is None else len(two) - len(one)
+            if one is None or not added or width < len(served) or (width - len(one)) % added:
                 raise ValueError(f"the routing record's {width} slots do not hold the served visits")
-            slots = engine.routing_entries(1 + (width - layers) // added)
+            slots = engine.routing_entries(1 + (width - len(one)) // added)
             if slots is None or len(slots) != width:
                 raise ValueError(f"the routing record's {width} slots disagree with the loop schedule")
         if slots == served == physical:

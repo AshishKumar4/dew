@@ -104,7 +104,9 @@ def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, ja
     if named in ('blockwise', 'xla'):
         generation.route(generation.Choice.ATTENTION, kernel=named)
         if named == 'xla':
-            return _dense(query, key, value, seen, scale=options['scale'])
+            # The named XLA call as XLA writes it (`composites.common.xla_passthrough`).
+            return rime_common.xla_passthrough(functools.partial(_dense, scale=options['scale']), query, key,
+                                               value, seen)
         with rime_common.meaning():
             return launch(query, key, value, seen)
     if named not in (None, 'auto', 'rime'):

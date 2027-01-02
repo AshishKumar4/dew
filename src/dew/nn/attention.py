@@ -89,7 +89,7 @@ from .documents import (
     with_documents,
 )
 from .inputs import cu_seqlens
-from .kernels import generation
+from .kernels import generation, selection
 from .kernels.generation import Route, bf16_dot_runs
 from .kernels.selection import Unlowerable, decided, forced, select, selected
 from .kernels.xla_products import committed_context
@@ -1758,15 +1758,14 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         call, resolved, (query, key, value, bias, sinks), (*operands, *sides, *kept, *alive), counts,
         operands_of, hook_of, prologues_of, live_of, hooked, causal, parameters))
 
-    with (rime_common.meaning() if route.kernel == BLOCKWISE.name else contextlib.nullcontext()):
-        if mask_fill is None:
-            out = ran()
-        elif resolved == 'reference':
-            out = ran(fill=mask_fill)
-        else:
-            weighed = _fill_weighed(ran, mask_fill, query, key, facts)
-            out = _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
-                          softcap=softcap, precision=precision, dropping=dropout_seed is not None)
+    def attended():  # as XLA writes it where a call or run names XLA's kernel (`selection.portable`)
+        with (rime_common.meaning() if route.kernel == BLOCKWISE.name else contextlib.nullcontext()):
+            if mask_fill is None or resolved == 'reference':
+                return ran() if mask_fill is None else ran(fill=mask_fill)
+            return _filled(ran, _fill_weighed(ran, mask_fill, query, key, facts), mask_fill, live, query, key,
+                           value, bias=bias, sinks=sinks, softcap=softcap, precision=precision,
+                           dropping=dropout_seed is not None)
+    out = selection.portable(route, attended)
     out = _read_nothing(out, gate)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
     return _named_context(out, route, output_hook, dropout_seed, mask_fill,
