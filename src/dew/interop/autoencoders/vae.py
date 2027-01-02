@@ -53,7 +53,7 @@ TORCH_WEIGHTS = "diffusion_pytorch_model.safetensors"
 
 
 Candidate = tuple[str, str | None, str | None]
-"""A place a VAE may live on the Hub: its weight file, revision and subfolder."""
+"""A place a VAE may live on the Hub: its weight layout's file, revision and subfolder."""
 
 
 def _candidates(revision: str) -> list[Candidate]:
@@ -75,83 +75,49 @@ def _candidates(revision: str) -> list[Candidate]:
     ] + [(TORCH_WEIGHTS, *place) for place in [(None, "vae"), (None, None)]]
 
 
-def _check_weights(modelname: str, candidates: list[Candidate], index: int) -> None:
-    """Raise EntryNotFoundError when `candidates[index]` ships no weights, reading no weight bytes.
-
-    Supplied params make the file's presence the only question, which a
-    dry run answers online. With the Hub offline (HF_HUB_OFFLINE) the cache
-    answers it: a cached file, or the Hub's cached record that the file is
-    missing, settles it. When the cache knows neither, the candidate is
-    taken only if no later candidate, in either layout, has a different
-    cached config that could be the one an online load chose; otherwise
-    which config applies cannot be told offline, and a FileNotFoundError
-    says so rather than guessing.
-    """
-    from huggingface_hub import constants, hf_hub_download, try_to_load_from_cache
-    from huggingface_hub.errors import EntryNotFoundError
-
-    weights, revision, subfolder = candidates[index]
-    if not constants.HF_HUB_OFFLINE:
-        hf_hub_download(modelname, weights, revision=revision, subfolder=subfolder, dry_run=True)
-        return
-
-    def cached(name: str, place: Candidate):
-        """The cached path (str), the Hub's cached miss (another object) or unknown (None)."""
-        _, place_revision, place_subfolder = place
-        return try_to_load_from_cache(
-            modelname,
-            name if place_subfolder is None else f"{place_subfolder}/{name}",
-            revision=place_revision,
-        )
-
-    def recorded_missing(place: Candidate) -> bool:
-        found = cached(place[0], place)
-        return found is not None and not isinstance(found, str)
-
-    candidate = candidates[index]
-    if isinstance(cached(weights, candidate), str):
-        return
-    if recorded_missing(candidate):
-        raise EntryNotFoundError(f"{modelname} has no {weights} at {candidate[1:]}, as the cache records")
-    # A later candidate naming the same cached config (None is the default branch) is no rival.
-    here = cached("config.json", candidate)
-    rivals = [place[1:] for place in candidates[index + 1:]
-              if isinstance(cached("config.json", place), str)
-              and cached("config.json", place) != here and not recorded_missing(place)]
-    if rivals:
-        raise FileNotFoundError(
-            f"offline, the cache cannot tell which VAE config of {modelname} applies: {weights} at "
-            f"{candidate[1:]} is neither cached nor recorded missing, and {rivals} have cached configs too; "
-            "load once with the Hub online, or put the weight file in the cache")
-
-
 def _located(modelname: str, revision: str, params) -> tuple[Path, dict, str] | None:
-    """The first candidate with a config and weights, as `located_vae` finds it: its directory in the
-    Hub's cache, its config and its weight file's name (fetched where `params` are not supplied); None
-    where no candidate has both. A candidate's miss is logged."""
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import EntryNotFoundError, RevisionNotFoundError
+    """The first candidate with a config and weights, as `located_vae` finds it: its directory in the Hub's
+    cache, its config and its weight layout's file name; None where no candidate has both. Each is read at the
+    commit its revision resolves to now, its weights by that commit's listing (`sources.repo_files`), shards
+    by their index, and fetched where `params` are not supplied. A candidate's miss is logged."""
+    from huggingface_hub.errors import EntryNotFoundError, OfflineModeIsEnabled, RevisionNotFoundError
 
-    candidates = _candidates(revision)
-    for index, (weights, candidate_revision, subfolder) in enumerate(candidates):
-        try:
-            config_path = hf_hub_download(modelname, "config.json",
-                                          revision=candidate_revision, subfolder=subfolder)
-            # A foreign autoencoder's config is refused before any of its weights is fetched.
-            with open(config_path) as handle:
-                config = json.load(handle)
-            check_class(config, PUBLISHED, modelname, nameless=True)
-            # Candidate eligibility must match a source load even when a
-            # config exists in a revision that carries no matching weights.
-            if params is not None:
-                _check_weights(modelname, candidates, index)
-            else:
-                hf_hub_download(modelname, weights, revision=candidate_revision, subfolder=subfolder)
-        except (EntryNotFoundError, RevisionNotFoundError) as missing:
-            _log.debug("%s has no VAE at %s (%s)", modelname, (weights, candidate_revision, subfolder),
-                       str(missing))
+    from dew.interop import sources
+    from dew.interop.safetensors_io import weight_files
+
+    roots: dict[str | None, Path | None] = {}
+    for weights, candidate_revision, subfolder in _candidates(revision):
+        place = (weights, candidate_revision, subfolder)
+        if candidate_revision not in roots:
+            try:
+                roots[candidate_revision] = sources.snapshot(modelname, candidate_revision, weights=False)
+            except (EntryNotFoundError, RevisionNotFoundError, OfflineModeIsEnabled) as missing:
+                _log.debug("%s has no revision %s (%s)", modelname, candidate_revision, str(missing))
+                roots[candidate_revision] = None
+        root = roots[candidate_revision]
+        if root is None:
             continue
-        return Path(config_path).parent, config, weights
+        source = sources.SourceReference(modelname, root.name, subfolder)
+        directory = source.directory(root)
+        if not (directory / "config.json").is_file():
+            _log.debug("%s has no VAE config at %s", modelname, place)
+            continue
+        config = json.loads((directory / "config.json").read_text())
+        # A foreign autoencoder's config is refused before any of its weights is fetched.
+        check_class(config, PUBLISHED, modelname, nameless=True)
+        files = sources.repo_files(modelname, root)
+        if weights == FLAX_WEIGHTS:
+            held = f"{subfolder}/{weights}" if subfolder else weights
+            if held in files:
+                if params is None:
+                    source.file(root, weights)
+                return directory, config, weights
+        elif weight_files(files, subfolder or "", lambda name, root=root: json.loads(
+                (root / name).read_text())):
+            if params is None:
+                source.weights(root)
+            return directory, config, weights
+        _log.debug("%s has no VAE weights at %s", modelname, place)
     return None
 
 
@@ -167,8 +133,9 @@ def located_vae(modelname: str, revision: str = "bf16", *, params=None) -> tuple
     Two weight layouts reach the same tree. The SD1-era repos ship flax
     `diffusion_flax_model.msgpack`, sometimes under a `vae` subfolder on a
     `flax`/`bf16` revision. Every 16-channel VAE (SD3.5, Flux) ships torch
-    `diffusion_pytorch_model.safetensors` only. A local directory holding
-    both reads the flax layout. Supplied `params` are authoritative: only the
+    `diffusion_pytorch_model.safetensors` only, whole or in the shards its
+    index names. A local directory holding both reads the flax layout.
+    Supplied `params` are authoritative: only the
     configuration and the repository's file metadata are read then, never
     weight bytes. A config naming another autoencoder's class is refused by
     that name before any weight is read (`check_class`).
@@ -192,7 +159,7 @@ def located_vae(modelname: str, revision: str = "bf16", *, params=None) -> tuple
         f"no VAE weights in {modelname}"
         + (f" at revision {revision!r}" if pinned else "")
         + ": neither flax diffusion_flax_model.msgpack nor torch "
-        "diffusion_pytorch_model.safetensors"
+        "diffusion_pytorch_model.safetensors (or its .index.json)"
     )
 
 

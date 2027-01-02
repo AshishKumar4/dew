@@ -16,6 +16,7 @@ from .common import (
     activation_name,
     attention_maps,
     axial_rope_part,
+    tower_size,
 )
 
 _TENSORS = {
@@ -78,17 +79,17 @@ def translate_lfm3_vl_vision_config(hf_config: Mapping[str, object]) -> Record:
     return record
 
 
-def translate_lfm3_vl_projector_config(hf_config: Mapping[str, object], text_width: int) -> Record:
+def translate_lfm3_vl_projector_config(hf_config: Mapping[str, object], tower: Record,
+                                       text_width: int) -> Record:
     """An Lfm3VlConfig's projector fields: each `downsample_factor` square of trunk tokens, which the
     config holds to the trunk's merge blocks, mapped to `projector_hidden_size` and to the decoder's
     `text_width`."""
-    vision = _vision_section(hf_config)
     merge = _records.integer(hf_config.get("downsample_factor", 2), "downsample_factor")
-    if merge != vision.get("spatial_merge_size", 2):
+    if merge != (trunk := tower_size(tower, "spatial_merge_size")):
         raise ValueError(f"downsample_factor ({merge}) is not the trunk's spatial_merge_size "
-                         f"({vision.get('spatial_merge_size', 2)}), as Lfm3VlConfig requires")
+                         f"({trunk}), as Lfm3VlConfig requires")
     return {"class": "lfm3_vl", "fields": {
-        "hidden_size": _records.integer(vision.get("hidden_size", 1024), "hidden_size"),
+        "hidden_size": tower_size(tower, "hidden_size"),
         "spatial_merge_size": merge,
         "width": _records.integer(hf_config.get("projector_hidden_size", 4096), "projector_hidden_size"),
         "out_width": int(text_width),

@@ -17,7 +17,7 @@ from dew.interop.config_records import HF_METADATA
 from dew.interop.unread import Stored
 from dew.interop.weights import Tree, check_shapes, native_shape, placed
 from dew.nn.audio import Gemma3nAudio, Gemma4Audio
-from dew.nn.sharding import abstract
+from dew.nn.sharding import abstract_draw
 from dew.registry import from_record
 
 if TYPE_CHECKING:
@@ -48,9 +48,9 @@ def _audio_template(config: Gemma3nAudio | Gemma4Audio):
     features = (
         config.input_feat_size if isinstance(config, Gemma3nAudio) else config.subsampling_conv_channels[0]
     )
-    template = unboxed(abstract(config.build().init, jax.random.key(0),
-                                       jax.ShapeDtypeStruct((1, 16, features), jnp.float32),
-                                       jax.ShapeDtypeStruct((1, 16), jnp.bool_)))
+    template = unboxed(abstract_draw(config.build().init,
+                                     jax.ShapeDtypeStruct((1, 16, features), jnp.float32),
+                                     jax.ShapeDtypeStruct((1, 16), jnp.bool_)))
     return {tuple(str(k.key) for k in path): value.shape
             for path, value in jax.tree_util.tree_leaves_with_path(template)}
 

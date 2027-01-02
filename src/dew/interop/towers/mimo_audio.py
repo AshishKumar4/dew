@@ -103,11 +103,13 @@ _ROUTES = Table(
 def _read_mimo_audio(tensors: Mapping[str, Stored], path_of, param_dtype: str
                      ) -> tuple[Tree[Stored], tuple]:
     """The tower's variables and the layouts that write its tensors back (`placed`), each of the
-    tokenizer's key maps, which carry no bias, beside a zero one."""
+    tokenizer's key maps, which carry no bias, beside a zero one. The code encoder's hold theirs, and one a
+    source lacks stays a missing weight."""
     variables, layouts = placed(tensors, path_of, param_dtype)
     for name, tensor in tensors.items():
         bias = name.removesuffix("weight") + "bias"
-        path = path_of(name) if name.endswith("k_proj.weight") and bias not in tensors else None
+        path = (path_of(name) if name.startswith(_TOKENIZER_ENCODER) and name.endswith("k_proj.weight")
+                and bias not in tensors else None)
         if path is not None:
             insert(variables, (*path[:-1], "bias"),
                    held(np.zeros(tensor.shape[0], checkpoint_dtype(held(tensor).dtype, param_dtype))), bias)

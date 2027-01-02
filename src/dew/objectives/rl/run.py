@@ -161,8 +161,8 @@ def flights(objective: Agent, env: Environment, steps: int, *, reached: tuple[st
         return score
     if not isinstance(env, Rewindable):
         raise ValueError(f"the run's {type(env).__name__} holds its rollout's environments mid episode, "
-                         "which a flight would move and it has no rewinder() to put back; name a simulator of the "
-                         "split's own (env)")
+                         "which a flight would move and it has no rewinder() to put back; name a simulator "
+                         "of the split's own (env)")
 
     def between(variables: Variables, key: jax.Array) -> dict[str, float]:
         with branched(env):

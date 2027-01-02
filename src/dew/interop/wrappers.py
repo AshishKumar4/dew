@@ -13,7 +13,7 @@ writer apart from its reader.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -48,6 +48,15 @@ class TextCorrection:
     """The mixer fields it sets, which `read` gives and `write` reads."""
     read: Callable[[TextConfig], Mapping[str, object] | None]
     write: Callable[[Mapping[str, object], TextConfig], TextConfig]
+
+    def named(self, layer_types: Sequence[str]) -> tuple[str, ...]:
+        """The kinds of a decoder of `layer_types` it is set on: the ones it names and each geometry of theirs
+        (`decoder_parts.kind_role`), or every kind."""
+        from dew.interop.decoder_parts import kind_role
+
+        found = tuple(dict.fromkeys(layer_types))
+        return found if self.kinds is None else tuple(dict.fromkeys(
+            (*self.kinds, *(name for name in found if kind_role(name) in self.kinds))))
 
 
 @dataclass(frozen=True)
@@ -93,9 +102,7 @@ def corrected(layout: WrapperLayout, text_config: TextConfig, record: DecoderFie
         if fields is None:
             continue
         kinds = decoder_parts.kinds_of(record).copy()
-        names = correction.kinds or tuple(dict.fromkeys(_records.strings(record["layer_types"],
-                                                                         "layer_types")))
-        for name in names:
+        for name in correction.named(_records.strings(record["layer_types"], "layer_types")):
             kind = kinds.get(name, {})
             mixer = _records.record(kind.get("mixer") or record.get("mixer")
                                     or {"class": "attention", "fields": {}}, "mixer")
@@ -119,7 +126,7 @@ def uncorrected(layout: WrapperLayout, language_model: CausalTransformer
     held: list[tuple[TextCorrection, Mapping[str, object]]] = []
     for correction in layout.corrections:
         fields: dict[str, object] = {}
-        for name in correction.kinds or tuple(dict.fromkeys(language_model.per_layer_types)):
+        for name in correction.named(language_model.per_layer_types):
             kind = kinds.get(name, LayerKind())
             mixer = kind.mixer or base
             assert dataclasses.is_dataclass(mixer) and not isinstance(mixer, type), "a mixer is a dataclass"

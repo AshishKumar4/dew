@@ -336,8 +336,9 @@ def _kimi_k3_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
     placeholder each of an item's projected merge blocks fills (`media_placeholder_token_id`,
     modeling_kimi_k3.py:958-1090)."""
     text = _kimi_k3_config(hf_config, used)
-    return wrapper_record('kimi_k3', text, translate_moonvit_config(hf_config),
-                          translate_moonvit_projector_config(hf_config, record_int(text, 'emb_features')),
+    tower = translate_moonvit_config(hf_config)
+    width = record_int(text, 'emb_features')
+    return wrapper_record('kimi_k3', text, tower, translate_moonvit_projector_config(hf_config, tower, width),
                           record_int(hf_config, 'media_placeholder_token_id'))
 
 

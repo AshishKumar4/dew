@@ -21,6 +21,7 @@ from .common import (
     activation_name,
     attention_maps,
     rope_part,
+    tower_size,
 )
 
 _TENSORS = {
@@ -73,13 +74,11 @@ _MUSE_CONFIG = ConfigLayout(
 """A MuseGlimmerVisionConfig's fields, both ways."""
 
 
-def translate_muse_glimmer_projector_config(hf_config: Mapping[str, object]) -> Record:
+def translate_muse_glimmer_projector_config(hf_config: Mapping[str, object], tower: Record) -> Record:
     """A MuseGlimmerConfig's projector fields: the adapter reads the trunk's merge blocks, which its
     `out_hidden_size` must be, and the projection writes the text width."""
-    vision = _vision_section(hf_config)
     text = _records.record(hf_config.get("text_config", {}), "text_config")
-    width = _records.integer(vision["hidden_size"], "hidden_size")
-    merge = _records.integer(vision.get("merge_size", 2), "merge_size")
+    width, merge = tower_size(tower, "hidden_size"), tower_size(tower, "merge_size")
     merged = _records.integer(hf_config.get("out_hidden_size", width * merge ** 2), "out_hidden_size")
     if merged != width * merge ** 2:
         raise ValueError(f"out_hidden_size ({merged}) is not the trunk's merge blocks ({width} x {merge}^2)")

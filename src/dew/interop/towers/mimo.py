@@ -81,9 +81,10 @@ def translate_mimo_vision_config(hf_config: Mapping[str, object]) -> Record:
     return {"class": "mimo", "fields": _MIMO_CONFIG.fields(MiMoVision, _vision_section(hf_config))}
 
 
-def translate_mimo_projector_config(hf_config: Mapping[str, object], text_width: int) -> Record:
+def translate_mimo_projector_config(hf_config: Mapping[str, object], tower: Record,
+                                    text_width: int) -> Record:
     """A MiMo-V2 wrapper's merger fields (`merger_projector`)."""
-    return merger_projector(hf_config, text_width, "mimo", bias=False)
+    return merger_projector(hf_config, tower, text_width, "mimo", bias=False)
 
 
 MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, shapes=PATCH_SHAPES, config=_MIMO_CONFIG)

@@ -19,7 +19,15 @@ from dew.interop.layouts import (
 from dew.nn.vision.moonvit import MoonViT
 from dew.registry import Record
 
-from .common import ProjectorLayout, TowerBase, TowerLayout, _vision_section, rope_base, square_side
+from .common import (
+    ProjectorLayout,
+    TowerBase,
+    TowerLayout,
+    _vision_section,
+    rope_base,
+    square_side,
+    tower_size,
+)
 from .vit import PATCH_CONVOLUTION
 
 _POSITIONS = "patch_embed.pos_emb.weight"
@@ -109,7 +117,8 @@ def translate_moonvit_config(hf_config: Mapping[str, object]) -> Record:
     return {"class": "moonvit", "fields": _CONFIG.fields(MoonViT, _vision_section(hf_config))}
 
 
-def translate_moonvit_projector_config(hf_config: Mapping[str, object], text_width: int) -> Record:
+def translate_moonvit_projector_config(hf_config: Mapping[str, object], tower: Record,
+                                       text_width: int) -> Record:
     """A Kimi K2.5 or K3 wrapper's projector fields (`mm_projector_type` 'patchmerger', K2.5's
     `PatchMergerMLP`, or 'patchmergerv2', K3's `PatchMergerMLPV2`): the merge block's width in and out of
     its first map, the decoder's out of its second, as the release's vision_config states them
@@ -121,7 +130,7 @@ def translate_moonvit_projector_config(hf_config: Mapping[str, object], text_wid
         raise ValueError(f"mm_projector_type {kind!r} is neither patch merger read here")
     width = _records.integer(vision.get("mm_hidden_size", hf_config.get("projection_hidden_size")),
                              "mm_hidden_size")
-    merge = _records.integers(vision.get("merge_kernel_size", [2, 2]), "merge_kernel_size")[0]
+    merge = tower_size(tower, "merge_kernel_size")
     if _records.integer(vision.get("text_hidden_size", text_width), "text_hidden_size") != text_width:
         raise ValueError(f"vision_config text_hidden_size is not the decoder's width {text_width}")
     eps = vision.get("projector_ln_eps", hf_config.get("projection_layer_norm_eps", 1e-5))

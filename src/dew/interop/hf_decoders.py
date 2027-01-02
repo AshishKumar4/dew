@@ -432,7 +432,7 @@ def _qwen35_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields
     text = _wrapper_text(hf_config, used)
     tower = translate_qwen35_vision_config(hf_config)
     projector = translate_qwen35_projector_config(
-        hf_config, _records.integer(text.get("emb_features"), "emb_features"))
+        hf_config, tower, _records.integer(text.get("emb_features"), "emb_features"))
     image = _records.integer(keys["image_token_id"], "image_token_id")
     # One resolution per call, so the soft-token count varies with the image
     # and the record leaves it open the way the Gemma 4 wrapper does.
@@ -459,7 +459,7 @@ def _muse_glimmer_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wr
     count varies with the image, as Qwen 3.5's does."""
     text = _wrapper_text(hf_config, used)
     tower = translate_muse_glimmer_vision_config(hf_config)
-    projector = translate_muse_glimmer_projector_config(hf_config)
+    projector = translate_muse_glimmer_projector_config(hf_config, tower)
     used.update(("out_hidden_size", "projector_hidden_size", "projector_hidden_act"))
     # MuseGlimmerConfig's placeholders where a config leaves them out (configuration_muse_glimmer.py:194).
     image, video = _placeholders(hf_config, used, _token("image_token_id", "image_token_id", default=200092),
@@ -486,7 +486,7 @@ def _lfm3_vl_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
                "decision layout reads yet")
     text = _wrapper_text(hf_config, used)
     tower = translate_lfm3_vl_vision_config(hf_config)
-    projector = translate_lfm3_vl_projector_config(hf_config, record_int(text, "emb_features"))
+    projector = translate_lfm3_vl_projector_config(hf_config, tower, record_int(text, "emb_features"))
     used.update(("downsample_factor", "projector_bias", "projector_hidden_act", "projector_hidden_size",
                  "projector_layer_norm_eps", "vision_start_token_id", "vision_end_token_id",
                  "auto_map", "bos_token_id", "eos_token_id", "pad_token_id", "dtype"))

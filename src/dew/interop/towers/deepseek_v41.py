@@ -18,7 +18,7 @@ from dew.interop.layouts import (
 from dew.nn.vision.deepseek_v41 import DeepseekV41Vision
 from dew.registry import Record
 
-from .common import BLOCK_NORMS, ProjectorLayout, TowerLayout, _vision_section, rope_part
+from .common import BLOCK_NORMS, ProjectorLayout, TowerLayout, _vision_section, rope_part, tower_size
 
 # A block's maps as the decoder block names them (`block_routes`).
 _BLOCK_MAPS = {"attn.wqkv": "self_attn/qkv_proj", "attn.wo": "self_attn/o_proj",
@@ -65,14 +65,14 @@ _CONFIG = ConfigLayout(
 """A DeepSeek-V4.1 vision_config's fields, both ways."""
 
 
-def translate_deepseek_v41_projector_config(hf_config: Mapping[str, object],
+def translate_deepseek_v41_projector_config(hf_config: Mapping[str, object], tower: Record,
                                             text_width: int) -> Record:
     """DeepSeek-V4.1's aligner fields: the ViT width, its downsample ratio and
     the decoder width its rows and span vectors enter."""
     vision = _vision_section(hf_config)
     return {
         "class": "deepseek_v41", "fields": {
-        "vision_width": _records.integer(vision["hidden_size"], "hidden_size"),
+        "vision_width": tower_size(tower, "hidden_size"),
         "downsample_ratio": _records.integer(vision.get("downsample_ratio", 3), "downsample_ratio"),
         "out_width": int(text_width),
     }}

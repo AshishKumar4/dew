@@ -160,19 +160,23 @@ def _vision_section(hf_config: Mapping[str, object]) -> Mapping[str, object]:
     return _records.record(hf_config.get("vision_config", hf_config), "vision_config")
 
 
-def merger_projector(hf_config: Mapping[str, object], text_width: int, kind: str, *,
+def tower_size(tower: Record, field: str) -> int:
+    """A translated tower's `field` (`translate_<tower>_config`'s record), the one reading of its config's
+    spellings and defaults, which its projector's geometry follows."""
+    return _records.integer(tower["fields"][field], field)
+
+
+def merger_projector(hf_config: Mapping[str, object], tower: Record, text_width: int, kind: str, *,
                      bias: bool = True) -> Record:
     """The `kind` projector record of a wrapper whose vision tower ends in its own merger
-    (`out_hidden_size`, `spatial_merge_size`), as Qwen 3.5's and MiMo-V2's do: the merged
+    (`out_hidden_size`), as Qwen 3.5's and MiMo-V2's do, over the translated `tower`: the merged
     features enter the text embeddings as they are, so a merger width beside the decoder width
     refuses."""
-    vision = _vision_section(hf_config)
-    merged = _records.integer(vision["out_hidden_size"], "out_hidden_size")
+    merged = _records.integer(_vision_section(hf_config)["out_hidden_size"], "out_hidden_size")
     if merged != int(text_width):
         raise ValueError(f"out_hidden_size ({merged}) is not the decoder width ({text_width}), "
                          "the merger output enters the text embeddings as it is")
-    width = _records.integer(vision["hidden_size"], "hidden_size")
-    merge = _records.integer(vision.get("spatial_merge_size", 2), "spatial_merge_size")
+    width, merge = tower_size(tower, "hidden_size"), tower_size(tower, "spatial_merge_size")
     return {"class": kind, "fields": {"hidden_size": width, "spatial_merge_size": merge,
                                       "width": width * merge ** 2, "out_width": merged, "bias": bias}}
 
