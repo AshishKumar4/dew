@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import math
 from typing import ClassVar
 
 import jax
@@ -33,6 +32,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.activations import logistic, silu
+from dew.nn.attention_masks import slope_schedule
 from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
@@ -55,21 +55,10 @@ ACTIVATIONS = {'silu': silu}
 
 
 def lightning_slopes(heads: int) -> tuple[float, ...]:
-    """Each head's slope, ALiBi's (`get_slopes`, :1237-1251), in double precision as the reference's
-    Python computes them before it stores them in fp32: the schedule of the bias's slopes
-    (`dew.nn.attention_masks.alibi_slopes`), which BLOOM's computes in float32."""
-
-    def power_of_two(n: int) -> list[float]:
-        start = 2 ** (-(2 ** -(math.log2(n) - 3)))
-        return [start * start ** index for index in range(n)]
-
-    def slopes(n: int) -> list[float]:
-        if math.log2(n).is_integer():
-            return power_of_two(n)
-        closest = 2 ** math.floor(math.log2(n))
-        return power_of_two(closest) + slopes(2 * closest)[0::2][:n - closest]
-
-    return tuple(slopes(heads))
+    """Each head's slope, ALiBi's (`get_slopes`, :1237-1251, `attention_masks.slope_schedule`), in double
+    precision as the reference's Python computes them before it stores them in fp32: each group's base
+    times itself to one power fewer (`start * start ** index`), which BLOOM's bias takes in float32."""
+    return tuple(base * base ** (power - 1) for base, powers in slope_schedule(heads) for power in powers)
 
 
 STATE = 'recurrent_state'

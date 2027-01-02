@@ -52,7 +52,7 @@ from dew.nn.attention_terms import (
 )
 from dew.nn.blocks import normal_kernel
 from dew.nn.cross_attention import sow_context_logits, with_context_logits
-from dew.nn.dense import Dense, column_product, intercepting, observed, watched_or_owned
+from dew.nn.dense import Dense, column_product, holds_group, intercepting, observed, watched_or_owned
 from dew.nn.dex import DEX_COLLECTION, DexStart, LayerDex, annealed, differential
 from dew.nn.documents import CrossDocuments, cached_documents, cached_segments
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
@@ -527,7 +527,7 @@ class CausalSelfAttention(nn.Module):
         return differenced(attention, reference.strength)
 
     def _packed(self) -> bool:
-        return self.packed or self.has_variable('params', 'qkv_proj')
+        return self.packed or holds_group(self, 'qkv_proj')
 
     @property
     def value_dim(self) -> int:
@@ -2436,10 +2436,11 @@ class QSAAttentionMixer(AttentionMixer):
 
 
 def placed(mixer: MixerBase | None, placement: str) -> MixerBase | None:
-    """`mixer` stating the placement it computes under a decoder's `placement` where it is an attention kind
-    (`AttentionMixer.placed`), any other as it is: two kinds that place their tokens alike, one stating it
-    and one following the decoder's, compare alike (an export's read-back, a resume's check)."""
-    return mixer.placed(placement) if isinstance(mixer, AttentionMixer) else mixer
+    """`mixer` stating the placement it computes under a decoder's `placement` (`MixerBase.placed`: an
+    attention kind's, a parallel layer's branches'), None none: two kinds that place their tokens alike,
+    one stating it and one following the decoder's, compare alike (an export's read-back, a resume's
+    check)."""
+    return None if mixer is None else mixer.placed(placement)
 
 
 def placed_fields(member: type, fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -2457,13 +2458,15 @@ def placed_fields(member: type, fields: Mapping[str, object]) -> Mapping[str, ob
     if held is None or "position_embedding" not in stated:
         return fields
     placement = str(fields.get("position_embedding", stated["position_embedding"]))
-    # Read as the decoder reads them (`read_arguments`), an alias's record among them.
+    # Read as the decoder reads them (`read_arguments`), an alias's record among them, a value as it is.
     read = read_arguments(held, {name: fields[name] for name in ("mixer", "kinds")
-                                 if fields.get(name) is not None})
+                                 if fields.get(name) is not None and (name != "kinds" or isinstance(
+                                     fields[name], Mapping))})
     mixer, kinds = read.get("mixer"), read.get("kinds")
     placing: dict[str, object] = {}
     if isinstance(mixer, MixerBase):
-        placing["mixer"] = placed(mixer, placement)
+        placing["mixer"] = mixer.placed(placement)
+    # An export's read-back states its kinds resolved, a tuple of them, placed where it reads them.
     if isinstance(kinds, Mapping):
         placing["kinds"] = {name: dataclasses.replace(kind, mixer=placed(kind.mixer, placement))
                             for name, kind in kinds.items()}

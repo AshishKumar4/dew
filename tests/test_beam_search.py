@@ -237,19 +237,21 @@ def _ends_on_what_it_holds(state, tokens):
     return jnp.isin(tokens, jnp.asarray(ENDS))
 
 
-@pytest.mark.parametrize("ends", ["eos ids", "a criterion of its own"])
+@pytest.mark.parametrize("ends", ["eos ids", "a criterion of its own", "a criterion of its own under x64"])
 def test_a_beam_search_carries_its_width_of_live_continuations_past_what_ends_a_beam(model, ends):
     """A beam search carries on its `width` best continuations no criterion ends: under three EOS ids that
     outrank a step's two ordinary continuations, by the ids counted (`max(2, 1 + stops) * width`,
     `decoding.Finished.ending_ids`), or under a caller's criterion ending the same three, which states no
     count, by the rest of its ranking read until two live ones are found (`_live_beyond`); its second beam
     the second token's either way, where a search counting one stop, or none, kept four, three of them
-    ended, and carried the first alone (the Pass-1 audit's beam expansion, then its custom stops)."""
+    ended, and carried the first alone (the Pass-1 audit's beam expansion, then its custom stops); its
+    counts held in int32 under x64, where a count of 64 bits parted from its loop's carry."""
     decoder, params = model
     held = ({"eos_token_ids": ENDS} if ends == "eos ids" else {"stopping": (_ends_on_what_it_holds,)})
-    found = generate(decoder, params, jnp.asarray([[7, 8, 9]], jnp.int32), 4, key=jax.random.key(0),
-                     sampling=Sampling(pad_token_id=0, logits=(_ending_first,),
-                                       strategy=Beam(width=2, early_stopping="never"), **held), n=2)
+    with jax.enable_x64(new_val=ends.endswith("x64")):
+        found = generate(decoder, params, jnp.asarray([[7, 8, 9]], jnp.int32), 4, key=jax.random.key(0),
+                         sampling=Sampling(pad_token_id=0, logits=(_ending_first,),
+                                           strategy=Beam(width=2, early_stopping="never"), **held), n=2)
     assert [int(token) for token in np.asarray(found.tokens)[:, 3]] == [FIRST, SECOND]
 
 

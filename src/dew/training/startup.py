@@ -429,14 +429,31 @@ def numerics_differs(saved: JSON | None) -> list[str]:
     if not isinstance(saved, dict) or not isinstance(numerics, dict):
         return []
     now = numerics_record()
-    found = _differing(_dtypes_named({key: value for key, value in numerics.items() if key != "matmul"}),
-                       _dtypes_named(now["numerics"]), "training.numerics")
+    found = _differing(_dtypes_named(_saved_numerics(numerics)), _dtypes_named(now["numerics"]),
+                       "training.numerics")
     if "products" in saved:
         return found + _differing(saved["products"], now["products"], "training.products")
     declared = generation.numerics().matmul
     if "matmul" in numerics and _declared(numerics["matmul"]) != _declared(declared):
         found.append("training.numerics.matmul")
     return found
+
+
+def _saved_numerics(numerics: dict) -> JSON:
+    """A checkpoint's numerics as this Dew writes those it computes under (`numerics_record`'s): read as a
+    saved record is (`_records.reading_saved`: a low-precision recipe's tensor scaling apart as its one
+    value since, `_records.RESHAPED`) and written again, its declared precision (`matmul`) left out, which
+    `numerics_differs` compares apart."""
+    from dew import _records
+    from dew.nn.numerics import Numerics
+    from dew.registry import from_record, to_record
+
+    with _records.reading_saved():
+        read = from_record(Numerics, numerics)
+    written = to_record(read, Numerics)
+    if isinstance(written, dict):
+        written.pop("matmul", None)
+    return written
 
 
 def _dtypes_named(numerics: JSON) -> JSON:
@@ -485,31 +502,38 @@ def _computing(before: JSON, after: JSON, name: str) -> tuple[JSON, JSON]:
     both hold, marks as how it runs (its recompute, dropout, kernels: `dew._records.RUNS`), the numbers it
     trains in kept, as a resume's check reads them (`_computing.computing_parts`, `RunConfig.check_resume`).
     Another class's field of one name, which may say what it computes, is compared."""
-    from dew import _records
     from dew._computing import computing_parts
     from dew._records import NUMBERS, ROUNDS, TRAINS
-    from dew.nn.mixers.attention import placed_fields
     from dew.registry import models
 
     match [before, after]:
         case [dict() as was, dict() as now] if name == "model" and was.get("name") == now.get("name"):
             member = models[str(now["name"])]
-            # Each attention kind as it places its tokens, the checkpoint's read as a saved record is (a
-            # placement it leaves out at the one it was saved under), so a kind stating the decoder's
-            # placement and one following it resume as one.
-            match was.get("fields"), now.get("fields"):
-                case dict() as held, dict() as holds:
-                    with _records.reading_saved():
-                        saved = placed_fields(member, held)
-                    was, now = {**was, "fields": saved}, {**now, "fields": placed_fields(member, holds)}
+            was = _wrappers_written(was)
             for part in ("fields", "defaults"):
                 match was.get(part), now.get(part):
                     case dict() as held, dict() as holds:
-                        parts = computing_parts(member, held, holds, kept=(NUMBERS, ROUNDS, TRAINS))
+                        # The checkpoint's read as a saved record is (`computing_parts`' `saved`).
+                        parts = computing_parts(member, held, holds, kept=(NUMBERS, ROUNDS, TRAINS),
+                                                saved=(True, False))
                         was, now = ({**record, part: json_value(kept, f"model {part}")}
                                     for record, kept in zip((was, now), parts, strict=True))
             return was, now
     return before, after
+
+
+def _wrappers_written(model: dict) -> dict:
+    """A checkpoint's model record (`ModelConfig.record`'s) with its wrappers as this Dew writes them: read as
+    a saved record is (`_records.reading_saved`: an adapter's whole-trained tensors each its layout,
+    `_records.RESHAPED`) and written again, as the resume's own record states them."""
+    from dew import _records
+    from dew.registry import ModelConfig
+
+    if "wrappers" not in model:
+        return model
+    with _records.reading_saved():
+        read = ModelConfig.from_dict(model)
+    return {**model, "wrappers": read.record()["wrappers"]}
 
 
 def _differing(before: JSON, after: JSON, path: str) -> list[str]:

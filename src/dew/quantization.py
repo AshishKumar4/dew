@@ -88,6 +88,7 @@ from dew.nn.dense import (
     packed_matrix,
     packed_ternary,
     rounding_rows,
+    storage_reads,
 )
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import (
@@ -707,34 +708,53 @@ def _decoded_among(variables: Variables, dense: Mapping[tuple[str, ...], object]
     return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
 
 
-def coded_tables(variables: Variables, *, sites: Sequence[str]) -> Variables:
-    """`variables` with each frozen lookup table of `sites` (`/`-joined paths of the modules holding one as
-    their `embedding`, under `params` or a frozen base's `FROZEN`: an n-gram table's `layers_1/engram/embed`)
-    held as its rows' codes (`formats.CodedRows`: one E4M3 block a row, `fake_quant.fp8_block_cast`, a host
-    array's cast on the host) in `QUANTIZATION` at its module's path, its parameter gone, which its lookup
-    reads by its rows and decodes where they land (`dew.nn.host_memory.rows_at`, row 19339), and a product
-    over every row (a tied head's) reads its rows decoded where it reads them
-    (`dew.nn.blocks.TokenEmbedding.contracted`, rows 19592 and 19623): a byte a weight where four were, a host
-    table's codes and scales alone crossing. A site of no such table is refused by its name; frozen, its
-    lookup takes no gradient in it."""
+def frozen_storage(model: nn.Module, variables: Variables, *inputs, windows: Sequence[str] = (),
+                   tables: Sequence[str] = (), **apply) -> Variables:
+    """`variables` with the frozen leaves of the sites named (`/`-joined module paths, "" the root's) held in
+    the formats their layers read, each where `model`'s own forward over `inputs` reads it through the
+    reader that takes the format (`dense.storage_reads` of `model.apply(variables, *inputs, **apply)`), in
+    `QUANTIZATION` at its module's path, its parameter gone; frozen, its layer takes no gradient in it.
+    Nothing is held so unless named.
+
+    `windows`: each bfloat16 `[in, out]` kernel a layer multiplies as a matrix (`dense.packed_matrix`: a
+    Dense's) as its lossless window (`formats.Bf16Window`, row 5387), 13 bits a weight where 16 were, each
+    weight its bits again decoded; a kernel no window holds (a group of more escapes than it stores) refused
+    by its site's name. One a mesh places is encoded where it lives, its planes placed as its columns are
+    (`_window`). `tables`: each lookup table a layer reads by its rows (`dense.lookup_table`: a token
+    embedding's, an n-gram table's), under `params` or a frozen base's `FROZEN`, as its rows' codes
+    (`formats.CodedRows`, lossy: one E4M3 block a row), which its lookup decodes where its rows land
+    (`dew.nn.host_memory.rows_at`, row 19339) and a product over every row (a tied head's) where it reads
+    them (`dew.nn.blocks.TokenEmbedding.contracted`, rows 19592 and 19623), a byte a weight where four were.
+    A named site its forward reads no such leaf at (a DenseGeneral's kernel, which it reads as its own
+    parameter; a path of no layer) is refused by its name, where its next forward would find no kernel."""
     from dew.batch import FROZEN
 
+    reads = storage_reads(model, variables, *inputs, **apply)
     trees = {name: flatten_dict(dict(variables[name])) for name in ("params", FROZEN) if name in variables}
     held = {}
-    for site in sorted({tuple(part for part in site.split("/") if part) for site in sites}):
-        path = (*site, "embedding")
+    for site, (leaf, reader) in {**dict.fromkeys(_sites(windows), ("kernel", "matrix")),
+                                 **dict.fromkeys(_sites(tables), ("embedding", "table"))}.items():
+        path = (*site, leaf)
         owner = next((name for name, tree in trees.items() if path in tree), None)
-        if owner is None:
-            raise ValueError(f"no lookup table at {'/'.join(site)}: its module holds no embedding under "
-                             f"params or {FROZEN}")
-        held[path] = _coded_table(meta.unbox(trees[owner].pop(path)))
+        if reads.get(path) != reader or owner is None:
+            read = ("multiplies a kernel through dense.packed_matrix" if reader == "matrix"
+                    else "looks up a table's rows through dense.lookup_table")
+            raise ValueError(f"no layer at {'/'.join(site) or 'the root'} {read}, the reader its stored "
+                             f"format needs, its leaf under params or {FROZEN}")
+        value = meta.unbox(trees[owner].pop(path))
+        held[path] = _coded_table(value) if reader == "table" else _window(value, "/".join(site))
     coded = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **held}
     return {**variables, **{name: unflatten_dict(tree) for name, tree in trees.items()},
             QUANTIZATION: unflatten_dict(coded)}
 
 
+def _sites(named: Sequence[str]) -> list[tuple[str, ...]]:
+    """The module paths `named`, `/`-joined, each as a tuple of its names, in order."""
+    return sorted({tuple(part for part in site.split("/") if part) for site in named})
+
+
 def _coded_table(table: jax.Array | np.ndarray) -> CodedRows:
-    """`table` `[..., D]` as its rows' codes (`formats.CodedRows`, `coded_tables`): each row one E4M3 block,
+    """`table` `[..., D]` as its rows' codes (`formats.CodedRows`, `frozen_storage`): each row one E4M3 block,
     cast where the table lies (a host array's on the host, `fp8_blocks_on_host`)."""
     width = table.shape[-1]
     if isinstance(table, jax.Array):
@@ -775,48 +795,37 @@ def matrix_geometry(variables: Variables, path: tuple[str, ...]) -> MatrixGeomet
     return MatrixGeometry(tuple(np.shape(held)), "kernel")
 
 
-def bf16_windows(variables: Variables, *, sites: Sequence[str]) -> Variables:
-    """`variables` with each frozen bfloat16 `[in, out]` kernel of `sites` (`/`-joined paths of `dew.nn.Dense`
-    layers under `params`, named, "" the root's: a kernel's rank and name do not say its layer reads a
-    window, a one-axis DenseGeneral's reads its parameter) stored as its lossless window
-    (`formats.Bf16Window`, row 5387) in `QUANTIZATION` at its layer's path, its parameter gone, which its
-    Dense serves as it is (`dense.packed_matrix`): 13 bits a weight where 16 were, each weight its bits
-    again decoded. A kernel no window holds (a group of more escapes than it stores) is refused by its
-    site's name, as is a named site of no such kernel; frozen, its layer takes no gradient in it. A kernel
-    resident on devices is encoded where it lives, its planes placed as its columns and depths are
-    (`_resident_window`), so no process reads a value it does not hold (row 13702)."""
-    params = flatten_dict(dict(variables.get("params", {})))
-    # A kernel boxed with its logical axes (`nn.LogicallyPartitioned`, a Dense's `kernel_axes`) read as its
-    # value, its window's planes placed as it is.
-    values = {path: meta.unbox(leaf) for path, leaf in params.items() if path[-1] == "kernel"}
-    kernels = {path[:-1]: leaf for path, leaf in values.items()
-               if isinstance(leaf, (jax.Array, np.ndarray)) and jnp.ndim(leaf) == 2
-               and jnp.result_type(leaf) == jnp.bfloat16}
-    named = {tuple(part for part in site.split("/") if part) for site in sites}
-    if missing := named - set(kernels):
-        raise ValueError(f"no two-axis bfloat16 kernel at {sorted('/'.join(site) for site in missing)}")
-    return _packed_beside(variables, {(*site, "kernel"): _window(kernels[site], "/".join(site))
-                                      for site in sorted(named)})
-
-
 def _window(kernel: jax.Array | np.ndarray, site: str):
-    """`kernel`'s lossless window (`Bf16Window.of`): a host array's encoded whole, as is a resident one on a
-    single process or one a process holds on a device of its own (its default's, no mesh's names). Under a
-    pool of processes one placed by a mesh's names is encoded where it lives (`_resident_window`) on every
-    process alike, its planes placed as its columns are, whichever processes hold it; every process agrees
-    on it where the mesh spans the pool (`agreed` meets every process), and none waits on a peer where it
-    does not (a mesh of one process's devices, which that process windows alone)."""
+    """A bfloat16 `[in, out]` kernel's lossless window (`Bf16Window.of`). One a mesh's names place is encoded
+    where it lives (`_resident_window`), each process's columns from the shards it holds, its planes placed
+    as its columns are, whichever processes hold it; every process agrees on it where the mesh spans the pool
+    (`agreed` meets every process), and none waits on a peer where it does not (a mesh of one process's
+    devices, which that process windows alone). A host array, one a device of its own holds (no mesh's
+    names), and on a single process one its mesh splits by its depth, which no device's shard holds a column
+    of whole, are encoded whole on the host."""
     from jax.sharding import NamedSharding
 
     from dew.nn.sharding import sums_taken
 
+    if jnp.ndim(kernel) != 2 or jnp.result_type(kernel) != jnp.bfloat16:
+        raise ValueError(f"{site}'s kernel is {jnp.result_type(kernel)} of shape {np.shape(kernel)}: a "
+                         "window holds a bfloat16 [in, out] kernel")
     if isinstance(kernel, jax.Array):
         kernel = sums_taken(kernel)
-    if (isinstance(kernel, jax.Array) and jax.process_count() > 1
-            and isinstance(sharding := kernel.sharding, NamedSharding)):
+    if (isinstance(kernel, jax.Array) and isinstance(sharding := kernel.sharding, NamedSharding)
+            and (jax.process_count() > 1 or _depth_split(sharding) == 1)):
         processes = {device.process_index for device in sharding.device_set}
         return _resident_window(kernel, sharding, site, agree=len(processes) == jax.process_count())
     return Bf16Window.of(np.asarray(kernel), site=site)
+
+
+def _depth_split(sharding: jax.sharding.NamedSharding) -> int:
+    """How many parts a `[depth, width]` kernel's `sharding` splits its depth into: a named axis of one device
+    leaves each column whole."""
+    from dew.nn.sharding import spec_partitions
+
+    rows = spec_partitions(sharding.spec, 2)[0]
+    return math.prod(sharding.mesh.shape[axis] for axis in ((rows,) if isinstance(rows, str) else rows or ()))
 
 
 def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, site: str, *, agree: bool):
@@ -842,10 +851,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
         sharding = kernel.sharding
     depth, width = kernel.shape
     rows, columns = spec_partitions(sharding.spec, 2)[:2]
-    # The depth's partition's size: a named axis of one device leaves each column whole.
-    named = (rows,) if isinstance(rows, str) else rows or ()
-    split = math.prod(sharding.mesh.shape[axis] for axis in named)
-    if split > 1:
+    if _depth_split(sharding) > 1:
         raise ValueError(f"{site}'s kernel is split by its depth ({rows!r}), which its window's decode reads "
                          "whole for each column: window it split by its columns alone")
     # The planes placed by the columns alone: a depth name of one device, kept on them, would mark the
@@ -947,13 +953,13 @@ def deferred_packed(variables: Variables) -> Variables:
     the leaf gone from the collection (and the collection where it held nothing else), each decoded as it
     is read (`PackedDecode`): the float tree an export or a save takes, holding one tensor's decode at a
     time under its shards' bound, as `decoded_frozen_fp8` decodes a frozen FP8 site. The one traversal of
-    every packed format: a coded lookup table (`coded_tables`) decoded in float32
+    every packed format: a coded lookup table (`frozen_storage`) decoded in float32
     at its original embedding path, a packed bank
     (`dew.nn.dense.packed_matrix`) decoded float32, an expert bank's `[..., experts, in, out]` (a scanned
     run's banks stacked on its layer axis before their experts) or a Linear's kernel `[..., in, out]`, each
     value its code times its block's scale, an NVFP4 one's times its matrix's, exactly (`packed_values`, on
     this host, `programs.on_host`; an MXFP8 one's `fake_quant.mxfp8_on_host`); a lossless bfloat16 window
-    (`bf16_windows`) its kernel bitwise the one it stored, once its format admits it (`Bf16Window.admitted`,
+    (`frozen_storage`) its kernel bitwise the one it stored, once its format admits it (`Bf16Window.admitted`,
     as every reader of it asks)."""
     memo: list = []
     return _decoded_matrices(variables, LINEAR_FORMATS, lambda _path, leaf: PackedDecode(leaf, memo))

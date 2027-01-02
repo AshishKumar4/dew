@@ -60,6 +60,7 @@ from dew.newton_schulz import (
     as_matrices,
     dot_algorithm,
     headed,
+    iterations,
     matrix_layout,
     muon_leaf,
     newton_schulz_flops,
@@ -303,6 +304,14 @@ def _coefficients(ns_coeffs, ns_steps: int) -> jax.Array:
         return optax.tree.get(transform.init({"matrix": jnp.zeros((1, 1))}), "ns_coeffs")
     initialized = optax.contrib.scale_by_muon(ns_coeffs=ns_coeffs, ns_steps=ns_steps).init({})
     return optax.tree.get(initialized, "ns_coeffs")
+
+
+def _iterations(ns_coeffs, ns_steps: int) -> int:
+    """The Newton-Schulz iterations the coefficients `_coefficients` resolves run
+    (`newton_schulz.iterations`), by their shape alone: a shape-only trace of the resolution
+    (`jax.eval_shape`), Optax's presets and schedules resolved as its Muon resolves them, no array made or
+    moved; the update alone makes them (`scale_by_muon`)."""
+    return iterations(jax.eval_shape(functools.partial(_coefficients, ns_coeffs, ns_steps)).shape, ns_steps)
 
 
 def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | None = None
@@ -1893,10 +1902,10 @@ class Muon(OptimizerSpec):
 
     def update_flops(self, params) -> float:
         """One update's Newton-Schulz products over each matrix it orthogonalizes (`muon_update_flops`), at
-        the iterations its coefficients hold (a schedule's rows)."""
-        table = _coefficients(self.ns_coeffs, self.ns_steps)
-        steps = self.ns_steps if table.ndim == 1 else table.shape[0]
-        return muon_update_flops(params, steps, None if self.per_head is None else dict(self.per_head))
+        the iterations its coefficients hold (a schedule's rows), read off their shape alone
+        (`_iterations`): a work estimate allocates and moves nothing."""
+        return muon_update_flops(params, _iterations(self.ns_coeffs, self.ns_steps),
+                                 None if self.per_head is None else dict(self.per_head))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2236,7 +2245,9 @@ class OptimConfig:
                 opts.update(_decay_masked(self.decay_mask, self.optimizer))
             solver = scheduled_solver(make, self.rate, steps, opts, clocked=clocked, stated=stated)
 
-        if self.clip > 0:
+        # Gauss-Newton caps its own direction (above), reading nothing of the gradient: no second cap.
+        solving = isinstance(self.optimizer, GaussNewton)
+        if self.clip > 0 and not solving:
             solver = optax.chain(_widened_clip(self.clip), solver)
         if self.forced_weight_normalization:
             from dew.nn.mp import forced_weight_normalization
@@ -2246,8 +2257,9 @@ class OptimConfig:
             solver = power_profiles(solver, self.ema_profiles)
         if self.stacked():
             _LAYERWISE[solver.update] = solver.init
-        if self.clip > 0:
-            # Its clip reads every leaf first, widened (`_widened_clip`); nothing before it does arithmetic.
+        if self.clip > 0 or solving:
+            # Its clip reads every leaf first, widened (`_widened_clip`), or its solve reads none of them
+            # (`gauss_newton.solved_directions`): nothing before either does arithmetic on the gradient.
             _WIDENING[solver.update] = solver.init
         return solver
 

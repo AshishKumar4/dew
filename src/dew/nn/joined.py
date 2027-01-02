@@ -44,6 +44,7 @@ from dew.nn.dense import (
     _promoted_read,
     _rounds_once,
     column_product,
+    held_matrix,
     intercepting,
     observed,
 )
@@ -68,14 +69,8 @@ from .kernels.projections import (
     shard_placement,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
-from .sharding import (
-    explicit_placement,
-    launched_whole,
-    on_shards,
-    placed_layout,
-    spec_partitions,
-    stored_path,
-)
+from .kernels.split_rows import split_map
+from .sharding import explicit_placement, launched_whole, placed_layout, spec_partitions, stored_path
 
 
 @dataclasses.dataclass(frozen=True)
@@ -153,10 +148,11 @@ def _leaves(projections: Sequence[Dense], depth: int | None) -> Leaves | None:
     """`projections`' leaves (`Leaves`) where each holds its kernel, and its bias where it takes one, of the
     shapes its own call declares them (`Dense._linear`'s params: `[depth, features]`, `depth` its input's
     width where given, and `[features]`), else None: its own call reports the tree's error, which a read of
-    its leaves would pass by (a missing bias left out, a one-wide one broadcast)."""
+    its leaves would pass by (a missing bias left out, a one-wide one broadcast), and its own call reads a
+    kernel its storage holds packed (`held_matrix`: a frozen storage's window)."""
     kernels, stored = [], []
     for projection in projections:
-        kernel = projection.get_variable('params', 'kernel')
+        kernel = held_matrix(projection, 'kernel')
         bias = projection.get_variable('params', 'bias') if projection.use_bias else None
         if kernel is None or (projection.use_bias and bias is None):
             return None
@@ -190,7 +186,8 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *
                     "projection's own call", row=INHERENT, kind='handoff'),
         Requirement('kernel', lambda case: of(case).held,
                     "a projection holds no kernel or bias of the width its own call declares, whose error "
-                    "its own call reports", row=INHERENT, kind='handoff'),
+                    "its own call reports, or its storage holds its kernel packed, which its own call reads",
+                    row=INHERENT, kind='handoff'),
         Requirement('observed', lambda case: not of(case).observed,
                     f"a caller reads a projection's own output as Flax captures it "
                     f"(`capture_intermediates`), which {stands_in} does not make", row=INHERENT,
@@ -901,7 +898,7 @@ def gated_site_seam(
             operands = (streams, whole, *kernels)
             scale_idx, k_shift = 1, 1
         shifted_gathered = {idx + k_shift: g_spec for idx, g_spec in gathered.items()}
-        made = on_shards(run_local, split, operands, whole=(scale_idx,), out_specs=out_specs,
+        made = split_map(run_local, split, operands, whole=(scale_idx,), out_specs=out_specs,
                          gathered=shifted_gathered)
     return (made[0], made[1], made[2]) if injects else (made[0], made[1], None)
 
@@ -910,11 +907,13 @@ def _mapped[R](product: Callable[..., R], inputs: jax.Array, kernels: tuple,
                shards: tuple[jax.sharding.PartitionSpec, dict] | None) -> R:
     """`product(inputs, *kernels)`, or, with `shards` (a split and the kernels' placements, `mapped_shards`'
     or `shard_placement`'s), each device's rows its own call, the kernels entering apart, each placed by the
-    layout and gathered whole there (`on_shards`), so each one's gradient leaves the map at its own shape."""
+    layout and gathered whole there (`on_shards`), so each one's gradient leaves the map at its own shape,
+    every recipe product a call runs splitting its rows as the map does (`split_rows.split_map`): their
+    NVFP4 scales the whole rows', as their projections' apart."""
     if shards is None:
         return product(inputs, *kernels)
     split, gathered = shards
-    return on_shards(product, split, (inputs, *kernels), gathered=gathered)
+    return split_map(product, split, (inputs, *kernels), gathered=gathered)
 
 
 def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> jax.Array:

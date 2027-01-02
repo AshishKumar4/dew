@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import functools
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +13,7 @@ import rime as _rime
 from jax import lax
 
 from dew._devices import deterministic_ops_requested
-from dew.nn.sharding import rows_taken
+from dew.nn.sharding import concatenated, rows_taken
 
 from .common import (
     SCHEMA,
@@ -69,8 +70,9 @@ def _scales_in_rows(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
 
 def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
     """Dequantize a block-scaled or step-scaled GEMM operand (`[M, K]` or `[G, N, K]`) to FP32: E8M0 scales as
-    `bits.e8m0_decoded` reads them, E2M1 codes as `bits.decoded` forms them."""
-    from dew.nn.kernels import bits
+    `bits.e8m0_decoded` reads them, NVFP4's codes and scales as their format decodes them
+    (`formats.nvfp4_values`)."""
+    from dew.nn.kernels import bits, product as formats_of
 
     if scale_mode == "step_scales_1x128":
         # A scale each row's 128-deep step, laid `[..., K / 128, rows]` as the kernels read them
@@ -84,22 +86,16 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     if scale_mode == "block_scaled_mxfp8":
         xf = x.astype(jnp.float32)
         rows, cols = xf.shape[-2], xf.shape[-1]
-        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 32)
+        block = formats_of.MXFP8.depth
+        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // block)
         sf = bits.e8m0_decoded(sb)
-        return (xf.reshape(*xf.shape[:-1], cols // 32, 32) * sf[..., None]).reshape(xf.shape)
+        return (xf.reshape(*xf.shape[:-1], cols // block, block) * sf[..., None]).reshape(xf.shape)
     if scale_mode == "block_scaled_nvfp4":
-        if x.dtype == jnp.float4_e2m1fn:
-            xf = x.astype(jnp.float32)
-        else:
-            raw = lax.bitcast_convert_type(x, jnp.uint8).astype(jnp.uint32)
-            # Each byte's two codes by integer arithmetic (`bits.decoded`): a table of their values would be a
-            # constant the composite takes as an operand ahead of its own.
-            codes = jnp.stack([raw & jnp.uint32(0x0F), raw >> jnp.uint32(4)], axis=-1)
-            xf = bits.decoded(codes, bits.E2M1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
-        rows, cols = xf.shape[-2], xf.shape[-1]
-        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 16)
-        sf = lax.bitcast_convert_type(sb, jnp.float8_e4m3fn).astype(jnp.float32)
-        return (xf.reshape(*xf.shape[:-1], cols // 16, 16) * sf[..., None]).reshape(xf.shape)
+        # The format's one decode of its block values, float4 or packed codes, scales in rows or tiles.
+        from dew.nn.kernels.formats import nvfp4_values
+
+        codes = x if x.dtype == jnp.float4_e2m1fn else lax.bitcast_convert_type(x, jnp.uint8)
+        return nvfp4_values(codes, lax.bitcast_convert_type(scales, jnp.uint8), tiled=scales.ndim > 3)
     raise ValueError(f"Unsupported GEMM scale_mode: {scale_mode!r}")
 
 
@@ -107,54 +103,121 @@ _WEIGHT_ONLY = {"mxfp8_w": "block_scaled_mxfp8", "nvfp4_w": "block_scaled_nvfp4"
 """The scale modes whose matrix alone is block-scaled, by the mode its codes decode as."""
 
 
-def _prepare_gemm_inputs(
-    a: jax.Array, b: jax.Array, operands: tuple[jax.Array, ...], extra_start: int, *, scale_mode: str,
-    output_dtype: str | None, has_a_tensor_scale: bool, has_b_tensor_scale: bool, gathered: bool = False,
-) -> tuple[jax.Array, jax.Array, list[jax.Array], jnp.dtype, jax.Array | None]:
-    """A product's operands decoded (`scale_mode`) and gathered, the tensor scales its sums take, its
-    output's dtype, and its gather table (if any)."""
-    out_dt = (_dtype_from_tag(output_dtype) if output_dtype is not None
-              else (jnp.dtype(jnp.float32) if a.dtype in (jnp.uint8, jnp.float4_e2m1fn) else a.dtype))
-    weight_mode = _WEIGHT_ONLY.get(scale_mode)
-    (a_scales, b_scales, gather_idx, *tensor_scales), _ = _take_optional(
-        operands, extra_start, scale_mode != "none" and weight_mode is None, scale_mode != "none", gathered,
-        has_a_tensor_scale, has_b_tensor_scale)
-    if a_scales is not None:
-        a = _dequantize_gemm_operand(a, a_scales, scale_mode)
-    if b_scales is not None:
-        b = _dequantize_gemm_operand(b, b_scales, weight_mode or scale_mode)
-    if gather_idx is not None:
-        from dew.nn.kernels.grouped_rows import rows_taken_oob
+class GemmOperands(NamedTuple):
+    """A product composite's operands by name (`rime.gemm`'s, `rime.grouped_gmm`'s), as its emit lays them
+    (`gemm`, `grouped_gmm`), in that order: rows `a`, matrices `b`; a K-pair's second rows `a1` and matrices
+    `b1` (`k_parts=2`), or the gated second half `b1` beside `b` (`b_parts=2`); a grouped product's running
+    `offsets`; A's block scales where its mode codes them, then each matrix's (`b_scales`); its rows' gather
+    table; the operands' tensor scales; its element programs' sides, its epilogue's, A's and B's; a bank's
+    `first` matrix and its rows' `scatter`. Rime's schema states every operand past the offsets as one slot
+    (`rime-xla` `schema.rs`, `scales_gather_epilogue`), so this is the one reading of that order, which its
+    decomposition, its inlined value and its work rule each take (`read`)."""
 
-        a_eff = rows_taken_oob(a, gather_idx)
-    else:
-        a_eff = a
-    return a_eff, b, [scale for scale in tensor_scales if scale is not None], out_dt, gather_idx
+    a: jax.Array
+    b: jax.Array
+    a1: jax.Array | None
+    b1: jax.Array | None
+    offsets: jax.Array | None
+    a_scales: jax.Array | None
+    b_scales: tuple[jax.Array, ...]
+    gather: jax.Array | None
+    tensor_scales: tuple[jax.Array, ...]
+    e_sides: tuple[jax.Array, ...]
+    a_sides: tuple[jax.Array, ...]
+    b_sides: tuple[jax.Array, ...]
+    first: jax.Array | None
+    scatter: jax.Array | None
+
+    @classmethod
+    def read(cls, operands: Sequence, *, grouped: bool, scale_mode: str = "none", gather_mode: str = "none",
+             b_parts: int = 1, k_parts: int = 1, has_a_tensor_scale: bool = False,
+             has_b_tensor_scale: bool = False, hook: str | None = None, prologue_a: str | None = None,
+             prologue_b: str | None = None, first: bool = False, scatter: bool = False) -> GemmOperands:
+        """`operands` by name, as a composite's attributes lay them."""
+        from dew._rime import hooks
+
+        scaled = scale_mode != "none"
+        (a1, b1, offsets, a_scales), at = _take_optional(
+            operands, 2, k_parts == 2, k_parts == 2 or b_parts == 2, grouped,
+            scaled and scale_mode not in _WEIGHT_ONLY)
+        coded = b_parts if scaled else 0
+        b_scales, at = tuple(operands[at:at + coded]), at + coded
+        (gather, *tensor_scales), at = _take_optional(operands, at, gather_mode == "gathered_rows",
+                                                      has_a_tensor_scale, has_b_tensor_scale)
+        sides = []
+        for text in (hook, prologue_a, prologue_b):
+            count = 0 if text is None else len(hooks.info(text)["sides"])
+            sides.append(tuple(operands[at:at + count]))
+            at += count
+        e_sides, a_sides, b_sides = sides
+        (bank_first, rows_at), _ = _take_optional(operands, at, first, scatter)
+        return cls(operands[0], operands[1], a1, b1, offsets, a_scales, b_scales, gather,
+                   tuple(scale for scale in tensor_scales if scale is not None), e_sides, a_sides, b_sides,
+                   bank_first, rows_at)
+
+    @property
+    def depths(self) -> tuple[jax.Array, ...]:
+        """The rows whose depths the product sums: `a`, and a K-pair's `a1`."""
+        return (self.a,) if self.a1 is None else (self.a, self.a1)
+
+    @property
+    def halves(self) -> tuple[jax.Array, ...]:
+        """The matrices whose columns the output lays side by side: `b`, and the gated second half `b1`."""
+        return (self.b,) if self.b1 is None or self.a1 is not None else (self.b, self.b1)
+
+    def decoded(self, a: jax.Array, b: jax.Array, b_scales: jax.Array | None, *, scale_mode: str,
+                output_dtype: str | None) -> tuple[jax.Array, jax.Array, jnp.dtype]:
+        """The product's rows `a` and matrices `b` (its own, or its parts joined) decoded (`scale_mode`), at
+        `b_scales` where its matrices are coded, its rows gathered where it gathers them, and its output's
+        dtype."""
+        out_dt = (_dtype_from_tag(output_dtype) if output_dtype is not None
+                  else (jnp.dtype(jnp.float32) if a.dtype in (jnp.uint8, jnp.float4_e2m1fn) else a.dtype))
+        if self.a_scales is not None:
+            a = _dequantize_gemm_operand(a, self.a_scales, scale_mode)
+        if b_scales is not None:
+            b = _dequantize_gemm_operand(b, b_scales, _WEIGHT_ONLY.get(scale_mode) or scale_mode)
+        if self.gather is not None:
+            from dew.nn.kernels.grouped_rows import rows_taken_oob
+
+            a = rows_taken_oob(a, self.gather)
+        return a, b, out_dt
 
 
-def _tensor_scaled(acc: jax.Array, scales: list[jax.Array]) -> jax.Array:
+class TgmmOperands(NamedTuple):
+    """`rime.grouped_tgmm`'s operands by name, as its emit lays them (`grouped_tgmm`), in that order: the rows
+    `a` (`[M, N]`) and `b` (`[M, K]`), each group's running `offsets`, both operands' scales where their mode
+    codes them, each operand's gather table where `gather_mode` states one, then its epilogue program's
+    `sides`: the one reading of them its decomposition and its work rule take (`read`)."""
+
+    a: jax.Array
+    b: jax.Array
+    offsets: jax.Array
+    a_scales: jax.Array | None
+    b_scales: jax.Array | None
+    gather_a: jax.Array | None
+    gather_b: jax.Array | None
+    sides: tuple[jax.Array, ...]
+
+    @classmethod
+    def read(cls, operands: Sequence, *, scale_mode: str = "none", gather_mode: str = "none") -> TgmmOperands:
+        """`operands` by name, as a composite's attributes lay them."""
+        scaled = scale_mode != "none"
+        (a_scales, b_scales, gather_a, gather_b), at = _take_optional(
+            operands, 3, scaled, scaled, gather_mode in ("gathered_rows", "gathered_both"),
+            gather_mode in ("gathered_steps", "gathered_both"))
+        return cls(operands[0], operands[1], operands[2], a_scales, b_scales, gather_a, gather_b,
+                   tuple(operands[at:]))
+
+
+def _joined(parts: tuple[jax.Array, ...], *, axis: int) -> jax.Array | None:
+    """`parts` side by side along `axis` (`sharding.concatenated`), one part as it is, None of none."""
+    return None if not parts else parts[0] if len(parts) == 1 else concatenated(parts, axis=axis)
+
+
+def _tensor_scaled(acc: jax.Array, scales: tuple[jax.Array, ...]) -> jax.Array:
     """`acc` times the product of its operands' tensor scales (`float32[1]` each), before its epilogue."""
     factors = [scale.astype(jnp.float32)[0] for scale in scales]
     return acc * functools.reduce(operator.mul, factors) if factors else acc
-
-
-def _programs_operands(operands: tuple[jax.Array, ...], hook: str | None, prologue_a: str | None,
-                       prologue_b: str | None, first: bool, scatter: bool = False
-                       ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...],
-                                  jax.Array | None, jax.Array | None]:
-    """The operands past a GEMM's own the kernel reads after them, in their order: the epilogue program's
-    sides, A's, B's (`dew._rime.hooks`), then a bank's `first` and the rows' `scatter` (`grouped_gmm`)."""
-    from dew._rime import hooks
-
-    counts = tuple(0 if text is None else len(hooks.info(text)["sides"])
-                   for text in (hook, prologue_a, prologue_b))
-    tail = len(operands) - sum(counts) - int(first) - int(scatter)
-    split, at = [], tail
-    for count in counts:
-        split.append(operands[at:at + count])
-        at += count
-    bank_first = operands[at] if first else None
-    return split[0], split[1], split[2], bank_first, operands[at + int(first)] if scatter else None
 
 
 def packing(group: int, words: int, *planes: tuple[int, int, int]) -> str:
@@ -263,20 +326,20 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, accumulat
                  prologue_b_packing: str | None = None, requested_splits: int = 0,
                  explicit: bool = False) -> CompositeOut:
     del accumulate, uses_pdl, accurate, requested_splits, explicit
-    past = b_parts - 1
-    b_in = (jnp.concatenate([operands[1], operands[2]], axis=1 if b_layout == "kn" else 0)
-            if b_parts == 2 else operands[1])
-    e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
-    a_eff, b, tensor_scales, out_dt, _ = _prepare_gemm_inputs(
-        operands[0], b_in, operands, 2 + past, scale_mode=scale_mode, output_dtype=output_dtype,
-        has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale)
-    a_eff = _read_through(a_eff, prologue_a, a_sides)
-    b_rows = _read_through(b.T if b_layout == "kn" else b, prologue_b, b_sides, packed=prologue_b_packing)
+    view = GemmOperands.read(operands, grouped=False, scale_mode=scale_mode, b_parts=b_parts,
+                             has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale,
+                             hook=hook, prologue_a=prologue_a, prologue_b=prologue_b)
+    b_in = view.b if view.b1 is None else jnp.concatenate(view.halves, axis=1 if b_layout == "kn" else 0)
+    a_eff, b, out_dt = view.decoded(view.a, b_in, _joined(view.b_scales, axis=1), scale_mode=scale_mode,
+                                    output_dtype=output_dtype)
+    a_eff = _read_through(a_eff, prologue_a, view.a_sides)
+    b_rows = _read_through(b.T if b_layout == "kn" else b, prologue_b, view.b_sides,
+                           packed=prologue_b_packing)
     acc = lax.dot_general(a_eff, b_rows, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
-    acc = _tensor_scaled(acc, tensor_scales)
+    acc = _tensor_scaled(acc, view.tensor_scales)
     if hook is None:
         return _rounded_sums(acc, epilogue, out_dt)
-    made = _epilogue_through(acc, epilogue, hook, e_sides)
+    made = _epilogue_through(acc, epilogue, hook, view.e_sides)
     return made[0] if len(made) == 1 else made
 
 
@@ -306,13 +369,14 @@ def _gemm_inlined(a: jax.Array, b: jax.Array, *extra: jax.Array, **attrs) -> Com
             return lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=jnp.bfloat16)
         if (hook is not None and epilogue == "plain" and _lanes_rounded_bf16(hook, 1)
                 and direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) == jnp.bfloat16):
-            e_sides = _programs_operands((a, b, *extra), hook, None, None, first=False)[0]
             acc = lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=jnp.bfloat16)
-            made = _epilogue_lanes((acc,), hook, e_sides)
+            made = _epilogue_lanes((acc,), hook, GemmOperands.read((a, b, *extra), grouped=False,
+                                                                   hook=hook).e_sides)
             return made[0] if len(made) == 1 else made
         return _gemm_decomp(a, b, *extra, **attrs)
     if b_parts == 2:
-        b1 = extra[0]
+        view = GemmOperands.read((a, b, *extra), grouped=False, b_parts=2, hook=hook)
+        _, b1 = view.halves
         both_bf16 = (direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) == jnp.bfloat16
                      and direct_dtype(a, 1, b1, at, jnp.bfloat16, None, None) == jnp.bfloat16)
         lane_count = 2 if epilogue != "plain" else 1
@@ -328,9 +392,8 @@ def _gemm_inlined(a: jax.Array, b: jax.Array, *extra: jax.Array, **attrs) -> Com
             if epilogue == "swiglu":
                 return (_silu_f32(first.astype(jnp.float32)) * second.astype(jnp.float32)).astype(out_dt)
             return jnp.concatenate([first, second], axis=-1).astype(out_dt)
-        e_sides = _programs_operands((a, b, *extra), hook, None, None, first=False)[0]
         lanes = (first, second) if lane_count == 2 else (jnp.concatenate([first, second], axis=-1),)
-        made = _epilogue_lanes(lanes, hook, e_sides)
+        made = _epilogue_lanes(lanes, hook, view.e_sides)
         return made[0] if len(made) == 1 else made
     return _gemm_decomp(a, b, *extra, **attrs)
 
@@ -342,7 +405,7 @@ def _parts_asked() -> int | None:
     return 1 if deterministic_ops_requested() else None
 
 
-def _scaled_width(operand: jax.ShapeDtypeStruct, axis: int, scale_mode: str,
+def _scaled_width(operand: jax.Array | jax.ShapeDtypeStruct, axis: int, scale_mode: str,
                   nvfp4_modes: tuple[str, ...]) -> int:
     """Operand extent along `axis`, accounting for packed 2-per-byte NVFP4 uint8 storage."""
     extent = operand.shape[axis]
@@ -353,14 +416,20 @@ def _gemm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ..
                scale_mode: str = "none", b_layout: str = "nk", b_parts: int = 1,
                **attrs: AttrInput) -> Work:
     del decomposition, attrs
-    a = operands[0]
-    m = a.shape[0]
-    k = _scaled_width(a, 1, scale_mode, ("block_scaled_nvfp4",))
-    b_axis = 1 if b_layout == "kn" else 0
+    view = GemmOperands.read(operands, grouped=False, scale_mode=scale_mode, b_parts=b_parts)
+    return _product_work(view, view.a.shape[0], scale_mode, b_axis=1 if b_layout == "kn" else 0,
+                         b_layout=b_layout, bounded=False)
+
+
+def _product_work(view: GemmOperands, rows: int, scale_mode: str, *, b_axis: int, b_layout: str,
+                  bounded: bool) -> Work:
+    """A product's work of `rows` rows (`view`'s, or its gathered ones): each row's depths (`depths`, NVFP4's
+    codes two to a byte) times the columns of each half it lays side by side (`halves`)."""
+    k = sum(_scaled_width(part, 1, scale_mode, ("block_scaled_nvfp4",)) for part in view.depths)
     b_modes = ("block_scaled_nvfp4", "nvfp4_w") if b_layout == "kn" else ()
-    n = sum(_scaled_width(operands[1 + i], b_axis, scale_mode, b_modes) for i in range(b_parts))
-    flops = float(2 * m * n * k)
-    return Work(flops, flops, bounded=False)
+    n = sum(_scaled_width(part, b_axis, scale_mode, b_modes) for part in view.halves)
+    flops = float(2 * rows * n * k)
+    return Work(flops, flops, bounded=bounded)
 
 
 def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = None,
@@ -401,19 +470,6 @@ def _row_groups(offsets: jax.Array, rows: int) -> jax.Array:
     return jnp.minimum(found, offsets.shape[0] - 2)
 
 
-def _halves_joined(operands: tuple[jax.Array, ...], scale_mode: str, *, axis: int) -> tuple[jax.Array, ...]:
-    """A grouped product's operands over one bank for the two halves of `b_parts=2`: `(a, w, w1, offsets)`,
-    A's block scales where its mode codes it, then each half's own scales, which lie as its rows do, in
-    blocks of rows or tiles of 128."""
-    from dew.nn.sharding import concatenated
-
-    a, w, w1, offsets, *rest = operands
-    if scale_mode != "none":
-        at = 0 if scale_mode in _WEIGHT_ONLY else 1
-        rest[at:at + 2] = [concatenated(rest[at:at + 2], axis=1)]
-    return a, concatenated([w, w1], axis=axis), offsets, *rest
-
-
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                         accumulate: bool, uses_pdl: bool, accurate: bool, b_layout: str = "nk",
                         b_parts: int = 1, k_parts: int = 1, output_dtype: str | None = None,
@@ -425,19 +481,23 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     from dew.nn.kernels.xla_products import ragged_placement
 
     del accumulate, uses_pdl, accurate
-    if k_parts == 2:
-        a_in = jnp.concatenate([operands[0], operands[2]], axis=1)
-        w_in = jnp.concatenate([operands[1], operands[3]], axis=1 if b_layout == "kn" else 2)
-        operands = (a_in, w_in, *operands[4:])
-    elif b_parts == 2:
-        operands = _halves_joined(operands, scale_mode, axis=2 if b_layout == "kn" else 1)
-    offsets = operands[2]
-    e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
-        operands, hook, prologue_a, prologue_b, first, scatter)
-    a_eff, w, tensor_scales, out_dt, gather_idx = _prepare_gemm_inputs(
-        operands[0], operands[1], operands, 3, scale_mode=scale_mode, output_dtype=output_dtype,
-        has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale,
-        gathered=gather_mode == "gathered_rows")
+    view = GemmOperands.read(operands, grouped=True, scale_mode=scale_mode, gather_mode=gather_mode,
+                             b_parts=b_parts, k_parts=k_parts, has_a_tensor_scale=has_a_tensor_scale,
+                             has_b_tensor_scale=has_b_tensor_scale, hook=hook, prologue_a=prologue_a,
+                             prologue_b=prologue_b, first=first, scatter=scatter)
+    # A K-pair's rows and matrices joined along their depth, a B-pair's halves along the output's columns, the
+    # block scales of a coded bank a half each.
+    if view.a1 is not None and view.b1 is not None:
+        a_in = jnp.concatenate(view.depths, axis=1)
+        w_in = jnp.concatenate([view.b, view.b1], axis=1 if b_layout == "kn" else 2)
+    else:
+        a_in = view.a
+        w_in = view.b if view.b1 is None else concatenated(view.halves, axis=2 if b_layout == "kn" else 1)
+    a_eff, w, out_dt = view.decoded(a_in, w_in, _joined(view.b_scales, axis=1), scale_mode=scale_mode,
+                                    output_dtype=output_dtype)
+    offsets, bank_first, rows_at, gather_idx = view.offsets, view.first, view.scatter, view.gather
+    e_sides, a_sides, b_sides, tensor_scales = view.e_sides, view.a_sides, view.b_sides, view.tensor_scales
+    assert offsets is not None
     groups = offsets.shape[0] - 1
     if bank_first is not None:
         # A bank's matrices from `first` on: group `g` multiplies matrix `first + g`.
@@ -488,23 +548,11 @@ def _grouped_gmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStr
                       scale_mode: str = "none", gather_mode: str = "none", b_layout: str = "nk",
                       b_parts: int = 1, k_parts: int = 1, **attrs: AttrInput) -> Work:
     del decomposition, attrs
-    a = operands[0]
-    k_past = 2 if k_parts == 2 else 0
-    if gather_mode == "gathered_rows":
-        gather_slot = 2 + b_parts + k_past
-        if scale_mode != "none":
-            gather_slot += (0 if scale_mode in _WEIGHT_ONLY else 1) + b_parts
-        m = operands[gather_slot].shape[0]
-    else:
-        m = a.shape[0]
-    k = _scaled_width(a, 1, scale_mode, ("block_scaled_nvfp4",))
-    if k_parts == 2:
-        k += _scaled_width(operands[2], 1, scale_mode, ("block_scaled_nvfp4",))
-    b_axis = 2 if b_layout == "kn" else 1
-    b_modes = ("block_scaled_nvfp4", "nvfp4_w") if b_layout == "kn" else ()
-    n = sum(_scaled_width(operands[1 + i], b_axis, scale_mode, b_modes) for i in range(b_parts))
-    flops = float(2 * m * n * k)
-    return Work(flops, flops, bounded=True)
+    view = GemmOperands.read(operands, grouped=True, scale_mode=scale_mode, gather_mode=gather_mode,
+                             b_parts=b_parts, k_parts=k_parts)
+    rows = (view.a if view.gather is None else view.gather).shape[0]
+    return _product_work(view, rows, scale_mode, b_axis=2 if b_layout == "kn" else 1, b_layout=b_layout,
+                         bounded=True)
 
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
@@ -598,18 +646,14 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     from dew.nn.kernels.xla_products import CONTRACTED_ROWS, ragged_placement
 
     del accumulate, uses_pdl, accurate, requested_splits
-    a, b, offsets = operands[0], operands[1], operands[2]
+    view = TgmmOperands.read(operands, scale_mode=scale_mode, gather_mode=gather_mode)
+    a, b, offsets, a_scales, b_scales = view.a, view.b, view.offsets, view.a_scales, view.b_scales
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
-    has_scales = scale_mode != "none"
-    gathers_a = gather_mode in ("gathered_rows", "gathered_both")
-    gathers_b = gather_mode in ("gathered_steps", "gathered_both")
-    (a_scales, b_scales, gather_a, gather_b), cursor = _take_optional(
-        operands, 3, has_scales, has_scales, gathers_a, gathers_b)
     if a_scales is not None and b_scales is not None:
         a = _kernel_gradient_operand(a, a_scales, scale_mode)
         b = _kernel_gradient_operand(b, b_scales, scale_mode)
-    a_eff = rows_taken(a, gather_a) if gather_a is not None else a
-    b_eff = rows_taken(b, gather_b) if gather_b is not None else b
+    a_eff = rows_taken(a, view.gather_a) if view.gather_a is not None else a
+    b_eff = rows_taken(b, view.gather_b) if view.gather_b is not None else b
     groups = offsets.shape[0] - 1
     rows = a_eff.shape[0]
     # Weight gradient: dW[g, n, k] = sum_{m in [offsets[g], offsets[g+1])} A_eff[m, n] * B_eff[m, k].
@@ -632,7 +676,7 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
 
         # The epilogue program at each element of `[G, N, K]`, its sides the operands after every other.
         _, rows_n, cols_k = dw.shape
-        (dw,) = hooks.apply(hook, [dw], operands[cursor:],
+        (dw,) = hooks.apply(hook, [dw], view.sides,
                             rows=jnp.arange(rows_n, dtype=jnp.int32)[None, :, None],
                             cols=jnp.arange(cols_k, dtype=jnp.int32)[None, None, :],
                             groups=jnp.arange(groups, dtype=jnp.int32)[:, None, None])
@@ -641,16 +685,14 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
 
 def _tgmm_work(operands: tuple[jax.ShapeDtypeStruct, ...], *, scale_mode: str = "none",
                gather_mode: str = "none", bounded: bool) -> Work:
-    a, b = operands[0], operands[1]
+    view = TgmmOperands.read(operands, scale_mode=scale_mode, gather_mode=gather_mode)
+    a, b = view.a, view.b
     if scale_mode in ("block_scaled_mxfp8", "block_scaled_nvfp4"):
         a_rows = _scaled_width(a, 1, scale_mode, ("block_scaled_nvfp4",))
         n, k = a.shape[0], b.shape[0]
     else:
         a_rows, n, k = a.shape[0], a.shape[1], b.shape[1]
-    if gather_mode in ("gathered_rows", "gathered_both"):
-        m = operands[3 + (2 if scale_mode != "none" else 0)].shape[0]
-    else:
-        m = a_rows
+    m = a_rows if view.gather_a is None else view.gather_a.shape[0]
     flops = float(2 * m * n * k)
     return Work(flops, flops, bounded=bounded)
 

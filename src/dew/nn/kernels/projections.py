@@ -142,7 +142,7 @@ def recipe_joins(shapes: Sequence[tuple[int, ...]]) -> bool | None:
     if not any(takes):
         return None
     held = recipe_role()
-    return all(takes) and held is not None and held[0].tensor_scaling != "delayed"
+    return all(takes) and held is not None and held[0].delayed is None
 
 
 def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bool:
@@ -267,7 +267,7 @@ def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: j
     trains in no recipe or the recipe does not take the projection: its role keeps the run's dtypes (a
     router's, a head's) or its widths hold no whole blocks of the recipe's, each such projection's route
     reported with the reason. `tensor_scale`, the rows' NVFP4 tensor scale under the run's delayed scaling
-    (`LowPrecision.tensor_scaling`, `dense.delayed_tensor_scale` of the run's amax history), which it
+    (`LowPrecision.delayed`, `dense.delayed_tensor_scale` of the run's amax history), which it
     requires and no other recipe takes (row 12721). `weight_scale`, the matrix's NVFP4 tensor scale in place
     of its own, where it is columns of a matrix the recipe scales whole (`kept_columns`); no other recipe
     takes one.
@@ -308,9 +308,9 @@ def _recipe_projection_normalized(rows: jax.Array | MxFp8, matrix: jax.Array,
                                   split: tuple[str, ...] = (), allow_map: bool = False) -> jax.Array:
     """Already-normalized body of `recipe_projection`, called once from `recipe_projection` and
     `_recipe_general` without repeating `reductions_dropped(sums_taken(...))`."""
-    if (recipe.tensor_scaling == "delayed") != (tensor_scale is not None):
+    if (recipe.delayed is not None) != (tensor_scale is not None):
         raise ValueError("a delayed-scaling NVFP4 recipe's projection takes its rows' tensor scale, and only "
-                         "it does (`LowPrecision.tensor_scaling`)")
+                         "it does (`LowPrecision.delayed`)")
     taken = RECIPES[recipe.recipe]
     edge = SCALE_DEPTH
     spec = _recipe_map(rows.codes if isinstance(rows, MxFp8) else rows) if allow_map else None
@@ -476,9 +476,9 @@ def planned_chain(rows, up, down, *, gate=None, names=None, group_sizes=None, te
             or ((grouped or _hidden_named(names)) and gate is None)):
         return None
     recipe = held[0]
-    if tensor_scales is not None and recipe.tensor_scaling != "delayed":
+    if tensor_scales is not None and recipe.delayed is None:
         raise ValueError("a chain's tensor scales are a delayed-scaling NVFP4 recipe's alone "
-                         "(`LowPrecision.tensor_scaling`)")
+                         "(`LowPrecision.delayed`)")
     # A current-scaled NVFP4 recipe's hidden activation's tensor scale is its own, known once it is whole;
     # a delayed one's chain without its scales a caller's probe its projections apart then take, each
     # given its own.

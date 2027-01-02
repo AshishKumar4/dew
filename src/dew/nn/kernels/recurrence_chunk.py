@@ -963,9 +963,10 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
     weights = jax.ShapeDtypeStruct((value_heads, key_width), jnp.float32) if own else None
     frames = (jax.ShapeDtypeStruct((batch, documents, value_heads, turns, 2), jnp.float32)
               if slots and turns else None)
+    operands = RuleOperands(keys, keys, values, g, scalars, state, starts, keys if reads else None, forks,
+                            forks, forks, entries, weights, frames)
     return rime_common.launch(
-        _delta_launches, keys, keys, values, g, scalars, state, starts, keys if reads else None, forks, forks,
-        forks, entries, weights, frames, key_width=key_width, held=held, delta=delta, state_read=state_read,
+        _delta_launches, *operands, key_width=key_width, held=held, delta=delta, state_read=state_read,
         training=training, leaves=leaves, lane=lane, independent=independent, wide=wide, whole=whole)
 
 
@@ -1402,31 +1403,61 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
     query, key = query.astype(dtype), key.astype(dtype)
     value = value.astype(jnp.promote_types(value.dtype, dtype))
     scale = key.shape[-1] ** -0.5 if scale is None else scale
-    four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
     firsts, loads, stores = (None,) * 3 if forked is None else (forked.firsts, forked.loads, forked.stores)
     entries = None if forked is None or forked.entry is None else _entry_writes(forked.entry, value.shape[2])
     turns = (None if forked is None or forked.turning is None
              else jnp.stack(forked.turning, axis=-1).astype(jnp.float32))
     starts = None if starts is None or forked is not None else jnp.asarray(starts, bool)
-    operands = (query, key, value, g, beta, state, starts, None if reads is None else reads.astype(dtype),
-                firsts, loads, stores, entries, own, turns)
-    # A forked call's table of memories has its slots beside its rows, as its documents' entry writes; its
-    # documents' slots are a row's.
-    table = memory if forked is None else jax.sharding.PartitionSpec(memory[0], None, *memory[1:])
-    documents = jax.sharding.PartitionSpec(memory[0], None)
-    weights = jax.sharding.PartitionSpec(memory[1], None)
-    specs = (four, four, four, decays, three, table, resets, four, documents, documents, documents, table,
-             weights, table)
-    absent = tuple(at for at, x in enumerate(operands) if x is None)
-    local = functools.partial(_without, functools.partial(
+    reads = None if reads is None else reads.astype(dtype)
+    operands = RuleOperands(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries,
+                            own, turns)
+    local = functools.partial(
         rime_delta.local_rule, scale=scale, delta=delta, readout=state_read, wide=wide, whole=whole,
         **({} if forked is None else {'held': forked.held, 'leaves': forked.leaves,
-                                     'lane': forked.lane, 'independent': forked.independent})),
-        absent)
-    present = [at for at, x in enumerate(operands) if x is not None]
-    left = table if forked is not None and forked.leaves else memory
-    return manual_map(local, tuple(specs[at] for at in present), (four, left))(
-        *(operands[at] for at in present))
+                                     'lane': forked.lane, 'independent': forked.independent}))
+    return operands.mapped(local, forked=forked is not None, leaves=forked is not None and forked.leaves)
+
+
+class RuleOperands(NamedTuple):
+    """A chunked rule's launch operands in `rime_delta.local_rule`'s order, each None where a call gives none:
+    the one record of them its admission prices as a shard's shapes (`_delta_launch`) and its execution maps
+    over its shards (`rime_rule`), each operand's placement its own (`specs`)."""
+
+    query: jax.Array | jax.ShapeDtypeStruct
+    key: jax.Array | jax.ShapeDtypeStruct
+    value: jax.Array | jax.ShapeDtypeStruct
+    g: jax.Array | jax.ShapeDtypeStruct | None
+    beta: jax.Array | jax.ShapeDtypeStruct
+    state: jax.Array | jax.ShapeDtypeStruct | None
+    starts: jax.Array | jax.ShapeDtypeStruct | None
+    reads: jax.Array | jax.ShapeDtypeStruct | None
+    firsts: jax.Array | jax.ShapeDtypeStruct | None
+    loads: jax.Array | jax.ShapeDtypeStruct | None
+    stores: jax.Array | jax.ShapeDtypeStruct | None
+    entries: jax.Array | jax.ShapeDtypeStruct | None
+    own: jax.Array | jax.ShapeDtypeStruct | None
+    turns: jax.Array | jax.ShapeDtypeStruct | None
+
+    def placements(self, *, forked: bool) -> tuple[tuple[P, ...], P]:
+        """Each operand's placement on a shard's map (`_shard_specs`), and its memory's: a forked call's table
+        of memories its slots beside its rows, as its documents' entry writes and turns; its documents' slots
+        a row's; its own write's weights a value head's."""
+        four, three, memory, decays, resets = _shard_specs(self.value.shape, self.key.shape[2],
+                                                           3 if self.g is None else self.g.ndim)
+        table = P(memory[0], None, *memory[1:]) if forked else memory
+        documents, weights = P(memory[0], None), P(memory[1], None)
+        return (four, four, four, decays, three, table, resets, four, documents, documents, documents, table,
+                weights, table), memory
+
+    def mapped(self, local: Callable, *, forked: bool, leaves: bool):
+        """`local(*self)` on each shard (`manual_map`, `placements`), an absent operand handed it as None
+        (`_without`): its output and its final memory, placed as its values and its memory (its table of
+        them where its forked documents leave theirs, `leaves`)."""
+        specs, memory = self.placements(forked=forked)
+        present = [at for at, x in enumerate(self) if x is not None]
+        absent = tuple(at for at, x in enumerate(self) if x is None)
+        return manual_map(functools.partial(_without, local, absent), tuple(specs[at] for at in present),
+                          (specs[0], specs[5] if leaves else memory))(*(self[at] for at in present))
 
 
 def _entry_writes(entry: tuple, heads: int) -> jax.Array:

@@ -51,20 +51,25 @@ def causal_attention_mask(query_positions, kv_len: int, sliding_window=None, *, 
     return seen if key_valid is None else seen & jnp.asarray(key_valid, bool)[:, None, None, :]
 
 
+def slope_schedule(num_heads: int) -> tuple[tuple[float, tuple[int, ...]], ...]:
+    """ALiBi's schedule of `num_heads` heads' slopes (`get_slopes`), each group's base, a Python double, and
+    the powers its heads take of it: the largest power of two `n` at most the count, `2 ** -(8 / n)` to the
+    powers 1 to n, and where that leaves heads, the next power of two's base to its odd powers 1, 3, ... for
+    the rest. The one schedule of BLOOM's bias (`alibi_slopes`) and lightning attention's decay rates
+    (`dew.nn.mixers.lightning.lightning_slopes`), each evaluated in its own arithmetic."""
+    power = 2 ** math.floor(math.log2(num_heads))
+    groups = [(power, tuple(range(1, power + 1)))]
+    if power != num_heads:
+        groups.append((2 * power, tuple(range(1, 2 * (num_heads - power), 2))))
+    return tuple((2 ** (-(2 ** -(math.log2(group) - 3))), powers) for group, powers in groups)
+
+
 def alibi_slopes(num_heads: int) -> np.ndarray:
     """BLOOM/Falcon's ALiBi slope of each of `num_heads` heads, float32, as transformers'
-    `build_alibi_tensor` computes them: a power-of-two head count's geometric run, and for another
-    count the odd powers of the next one's appended, base and powers taken in float32. Lightning
-    attention's decay rates follow the same schedule in Python doubles (`lightning_slopes`), as
-    MiniMax's source computes them."""
-    power = 2 ** math.floor(math.log2(num_heads))
-    base = np.float32(2 ** (-(2 ** -(math.log2(power) - 3))))
-    slopes = np.power(base, np.arange(1, power + 1, dtype=np.float32))
-    if power != num_heads:
-        extra = np.float32(2 ** (-(2 ** -(math.log2(2 * power) - 3))))
-        slopes = np.concatenate((slopes, np.power(
-            extra, np.arange(1, 2 * (num_heads - power), 2, dtype=np.float32))))
-    return slopes
+    `build_alibi_tensor` computes them (`slope_schedule`): each group's base and powers taken in
+    float32."""
+    return np.concatenate([np.power(np.float32(base), np.asarray(powers, np.float32))
+                           for base, powers in slope_schedule(num_heads)])
 
 
 def alibi_bias(key_positions, num_heads: int, *, dtype) -> jax.Array:

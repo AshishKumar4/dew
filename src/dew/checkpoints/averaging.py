@@ -240,7 +240,7 @@ def _refuse_another(model: ModelConfig, base: ModelConfig, directory: str, first
     else:
         differing = [f"{name} {theirs!r} where it has {ours!r}" for name, (ours, theirs) in
                      computing_differences(model.member, model.arguments, base.arguments,
-                                           kept=(_records.TRAINS,)).items()]
+                                           kept=(_records.TRAINS,), saved=(True, True)).items()]
     if differing:
         raise NotOneModel(f"the run in {directory} trains another model than {first}'s, so their weights "
                           f"are not one model's to average: {'; '.join(differing)}")

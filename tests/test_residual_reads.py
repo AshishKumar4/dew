@@ -307,7 +307,7 @@ def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_
     assert trained == {"gate_logit", "adapter_b"}, trained
 
 
-def _bridged_loops_on_fsdp(prepared=lambda variables: variables, *, by_layout: bool = False,
+def _bridged_loops_on_fsdp(prepared=lambda _model, variables, _tokens: variables, *, by_layout: bool = False,
                            **fields) -> tuple:
     """A decoder (`decoder`'s, of `fields`) over a bridged loop (`ResidualReads(bridge_init=...)`, its
     calibration among `constants`), ungathered and gathered, on `MeshSpec(fsdp=2)`: each one's loss over its
@@ -328,7 +328,7 @@ def _bridged_loops_on_fsdp(prepared=lambda variables: variables, *, by_layout: b
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
     tokens = ids(rows=2, length=8)
     axes = boxed_axes(jax.eval_shape(plain.init, jax.random.key(0), tokens))
-    variables = prepared(nn.unbox(jax.jit(plain.init)(jax.random.key(0), tokens)))
+    variables = prepared(plain, nn.unbox(jax.jit(plain.init)(jax.random.key(0), tokens)), tokens)
     placed_tokens = jax.device_put(tokens, NamedSharding(mesh, PartitionSpec("fsdp", None)))
     def placed(path, x):
         spec = layout.leaf_spec(mesh, path, x) if by_layout else PartitionSpec()
@@ -354,7 +354,7 @@ def _bridged_loops_on_fsdp(prepared=lambda variables: variables, *, by_layout: b
 @pytest.mark.mesh(devices=2)
 def test_a_gathered_loop_reads_its_resident_windows_on_its_region_mesh():
     """A float32 decoder's gathered loop on `MeshSpec(fsdp=2)` (an Auto axis outside its region, Explicit
-    within) whose MLP kernels are resident bfloat16 windows (`quantization.bf16_windows`, its `QUANTIZATION`
+    within) whose MLP kernels are resident bfloat16 windows (`quantization.frozen_storage`, its `QUANTIZATION`
     collection): the region places every collection it carries, the windows' planes beside the bridge's
     constants, on its own mesh (row 21722), where its rows meet them, its planes whole over the region's
     axes, replicated or split over fsdp outside it as the layout places them, and the loop computes and
@@ -367,7 +367,7 @@ def test_a_gathered_loop_reads_its_resident_windows_on_its_region_mesh():
         return (jax.tree_util.keystr(path[-1:], simple=True) == "kernel" and jnp.ndim(leaf) == 2
                 and "mlp" in jax.tree_util.keystr(path, simple=True, separator="/").lower())
 
-    def windowed(variables):
+    def windowed(model, variables, tokens):
         # Its MLP kernels in bfloat16, which a window holds whole, the decoder computing in float32.
         params = jax.tree_util.tree_map_with_path(
             lambda path, leaf: jnp.asarray(leaf, jnp.bfloat16) if windowed_site(path, leaf) else leaf,
@@ -375,7 +375,7 @@ def test_a_gathered_loop_reads_its_resident_windows_on_its_region_mesh():
         sites = sorted({jax.tree_util.keystr(path[:-1], simple=True, separator="/")
                         for path, leaf in jax.tree_util.tree_leaves_with_path(params)
                         if windowed_site(path, leaf)})
-        return quantization.bf16_windows({**variables, "params": params}, sites=sites)
+        return quantization.frozen_storage(model, {**variables, "params": params}, tokens, windows=sites)
 
     for by_layout in (False, True):
         # 128 wide, so each MLP kernel's depth is whole 128-deep groups, which a window encodes.

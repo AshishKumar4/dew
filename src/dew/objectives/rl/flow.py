@@ -45,6 +45,7 @@ from dew.rl.surrogate import clipped_surrogate_terms
 from dew.sampling.flow import FlowSDE, FlowTrajectory, GaussianTransition
 from dew.sampling.guidance import CFG, Guidance, Pair, Prediction, Walk, pair_of
 from dew.sampling.solvers import Euler, Solver
+from dew.sampling.walks import walk_grid
 
 from .sessions import ADVANTAGES_KEY, OLD_LOG_PROBS_KEY
 
@@ -503,7 +504,8 @@ class FlowRollout(GroupedRollout):
             raise ValueError("train_steps must select between one and steps-1 transitions")
         if self.objective.sde.noise_level == 0:
             raise ValueError("online FlowGRPO needs positive noise for stochastic transitions")
-        self.objective.sde.validate(self.objective.process, self.objective.process.times(self.steps))
+        # The grid its walks step (`walk_grid`), its endpoints checked as each walk's are.
+        self.objective.sde.validate(self.objective.process, walk_grid(self.objective.process, self.steps))
         reserved = {"latents", "next_latents", "timesteps", "next_timesteps", "rollout_steps", "spatial",
                     OLD_LOG_PROBS_KEY, ADVANTAGES_KEY, REWARDS_KEY, "transition_mask"}
         if any(condition.field in reserved for condition in self.objective.inputs.conditions.values()):

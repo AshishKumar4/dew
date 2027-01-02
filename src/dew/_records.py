@@ -403,13 +403,15 @@ def reading_saved(*, saved: bool = True) -> contextlib.AbstractContextManager[No
     return scoped(_SAVED, saved)
 
 
-def saved_fields[V](member: type, fields: Mapping[str, V], accepted: Collection[str]) -> Mapping[str, V]:
+def saved_fields(member: type, fields: Mapping[str, object], accepted: Collection[str]
+                 ) -> Mapping[str, object]:
     """`fields`, a record of the class `member`, read as a saved record is (`reading_saved`), without the
     fields `member` or a base lost since, or holding a value retired since (`DECODED_REMOVED`, by each
     class's import path in `member`'s order of resolution; `retired`), but those of the names its reader
     accepts (`accepted`, the names the decoder takes for it: a subclass that records a retired name keeps
-    it), and with each field whose default changed since that it leaves out at the default it was saved
-    under (`SAVED_DEFAULT`); `fields` itself outside a saved record's reading, or where it holds none."""
+    it), with each field whose default changed since that it leaves out at the default it was saved under
+    (`SAVED_DEFAULT`), and stating what its class has since made one value as that value (`RESHAPED`);
+    `fields` itself outside a saved record's reading, or where it holds none."""
     if not _SAVED.get():
         return fields
     paths = (f"{kind.__module__}:{kind.__qualname__}" for kind in reversed(member.__mro__))
@@ -418,7 +420,45 @@ def saved_fields[V](member: type, fields: Mapping[str, V], accepted: Collection[
     earlier = ({field.name: field.metadata[SAVED_DEFAULT] for field in dataclasses.fields(member)
                 if SAVED_DEFAULT in field.metadata and field.name not in held}
                if dataclasses.is_dataclass(member) else {})
+    reshaped = RESHAPED.get(f"{member.__module__}:{member.__qualname__}")
+    if reshaped is not None:
+        return reshaped({**held, **earlier})
     return fields if len(held) == len(fields) and not earlier else {**held, **earlier}
+
+
+def _low_precision(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """A low-precision recipe's record (`dew.nn.numerics.LowPrecision`) written when it stated its tensor
+    scaling apart, its `tensor_scaling` ("current" or "delayed") and `amax_history`: as the one value since
+    (`LowPrecision.delayed`), a `DelayedScaling` of that history where delayed, None where current."""
+    held = {name: value for name, value in fields.items() if name not in ("tensor_scaling", "amax_history")}
+    if fields.get("tensor_scaling") == "delayed":
+        held["delayed"] = {"history": fields["amax_history"]} if "amax_history" in fields else {}
+    return held
+
+
+def _adapter(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """A bound adapter's record (`dew.lora.AdapterRecord`) written when each tensor it trains whole stated
+    its paths `/`-joined beside its geometry, by the name a file writes it under: as that tensor's layout
+    (`dew.interop.streaming.WeightLayout`), its name the one it is keyed by, its paths split."""
+    trained = fields.get("trained")
+    if not isinstance(trained, Mapping):
+        return fields
+    laid = {}
+    for name, entry in trained.items():
+        if isinstance(entry, Mapping) and "name" not in entry:
+            paths = entry.get("paths")
+            entry = {"name": str(name), **entry,
+                     "paths": [str(path).split("/") for path in paths] if isinstance(paths, list) else paths}
+        laid[str(name)] = entry
+    return {**fields, "trained": laid}
+
+
+RESHAPED: Mapping[str, Callable[[Mapping[str, object]], Mapping[str, object]]] = {
+    "dew.nn.numerics:LowPrecision": _low_precision, "dew.lora:AdapterRecord": _adapter}
+"""How a saved record of a class, by its import path, reads where the class has since made fields of it one
+value: a low-precision recipe's tensor scaling and history its `delayed` (`_low_precision`), an adapter's
+whole-trained tensors each its layout (`_adapter`). A live record stating the fields apart is refused, as any
+field its class does not declare."""
 
 
 REMOVED_FIELDS: Mapping[str, frozenset[str]] = {

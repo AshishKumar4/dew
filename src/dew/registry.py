@@ -1579,6 +1579,26 @@ def _derives(member: type, base: type) -> bool:
     return _owned(member, called=False) if is_protocol(base) else issubclass(member, base)
 
 
+_ADDED_LEFT: contextvars.ContextVar[bool] = contextvars.ContextVar("added_left_out", default=False)
+
+
+def added_left_out() -> contextlib.AbstractContextManager[None]:
+    """Within the block, a record leaves out each field added to its class after records of it were written
+    (`_records.ADDED`) where it holds its default, at every depth (`record_fields`): a value setting none
+    of them records as it always did, a saved run's record unchanged (`dew.lora.AdapterRecord`'s)."""
+    return scoped(_ADDED_LEFT, value=True)
+
+
+def _left_out(field: dataclasses.Field, held: Configured) -> bool:
+    """Whether a record in `added_left_out` leaves `field`, holding `held`, out: one added since records of
+    its class were written, at its default."""
+    if not (_ADDED_LEFT.get() and field.metadata.get(_records.ADDED)):
+        return False
+    if field.default is not dataclasses.MISSING:
+        return held == field.default
+    return field.default_factory is not dataclasses.MISSING and held == field.default_factory()
+
+
 def record_fields(value: DataclassInstance, owner: type, *, without: Collection[str] = ()) -> dict[str, JSON]:
     """The record of a dataclass value's constructor fields, each as `owner`
     declares it, at every level of a nested value alike; the fields named
@@ -1599,7 +1619,7 @@ def record_fields(value: DataclassInstance, owner: type, *, without: Collection[
             binding = isinstance(value, nn.Module) and (field.name == 'parent' or (field.name == 'name'
                                                                                     and held is None))
             if (_recorded(field) and not binding and field.name not in without
-                    and not (callable(held) and held is field.default)):
+                    and not (callable(held) and held is field.default) and not _left_out(field, held)):
                 fields[field.name] = to_record(held, declared_type(owner, field.name))
     return fields
 
@@ -2290,6 +2310,21 @@ class ModelConfig(Bound):
     def from_dict(cls, values: Mapping[str, object]) -> Self:
         """Read back the record `RunConfig.to_dict` writes for this field."""
         return from_record(cls, values, dtypes=False)
+
+    @property
+    def field_records(self) -> dict[str, JSON]:
+        """`Bound.field_records`, a model's fields as its class says it computes where it says so
+        (`dew._computing.ComputesAs`: a decoder's attention kinds at the placement they resolve to, a
+        parallel layer's each branch's): a record written now reads back as the model it states, never at
+        the placement an earlier default left unsaid (`_records.SAVED_DEFAULT`, row 21899)."""
+        from dew._computing import ComputesAs
+
+        records = super().field_records
+        held = record_class(self.member)
+        if not isinstance(held, ComputesAs):
+            return records
+        return {name: json_value(value, f"{self.name}'s {name}")
+                for name, value in held.computing_record(records).items()}
 
     @classmethod
     def from_model(cls, model) -> Self:

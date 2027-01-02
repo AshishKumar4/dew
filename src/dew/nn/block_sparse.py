@@ -40,6 +40,8 @@ from dew.nn.sparse_selection import (
     SELECTING,
     block_maxima,
     block_runs,
+    compressed_agreement,
+    forced_blocks,
     selected_attention,
     selection_mask,
     top_k_selection,
@@ -149,10 +151,7 @@ def nsa_selection(compressed_weights: jax.Array, *, stride: int, length: int, bl
             if c < compressed:
                 spread[c, j] += 1
     scores = jnp.einsum("bgqc,ck->bgqk", weights, jnp.asarray(spread, weights.dtype))
-    own = jnp.arange(queries)[:, None] // block
-    forced = jnp.concatenate([jnp.broadcast_to(jnp.arange(initial)[None], (queries, initial)),
-                              own - jnp.arange(local)[None, ::-1]], axis=-1)
-    forced = jnp.where(forced >= 0, forced, -1)
+    forced = forced_blocks(queries, block, initial, local)
     return top_k_selection(scores, _earlier_blocks(queries, blocks, block), top_k,
                            forced=jnp.broadcast_to(forced, (*scores.shape[:2], *forced.shape)))
 
@@ -169,16 +168,10 @@ def nsa_attention(query: jax.Array, key: jax.Array, value: jax.Array, compressed
     of `window_key` and `window_value` (each branch its own keys and values, §3.3.3; the selected branch's
     where not given), combined by `gates` `[B, Q, H, 3]` in XLA (the gate combine a pointwise op,
     kernel-templates.md §A row 36). `query` `[B, Q, G * h, D]`, `key` and `value` `[B, K, G, D]`."""
-    rows, queries, heads, width = query.shape
-    groups, compressed = key.shape[2], compressed_key.shape[1]
-    per = heads // groups
+    rows, queries, heads, _ = query.shape
     # The compressed branch's weights (eq. 8), which the selection reads, over the compressed keys whose
     # last key a query reaches.
-    reach = jnp.arange(compressed)[None, :] * stride + length <= jnp.arange(queries)[:, None] + 1
-    grouped = query.reshape(rows, queries, groups, per, width).astype(jnp.float32)
-    logits = jnp.einsum("bqghd,bcgd->bghqc", grouped, compressed_key.astype(jnp.float32)) * width ** -0.5
-    logits = jnp.where(reach[None, None, None], logits, -jnp.inf)
-    weights = jnp.where(reach[None, None, None], jax.nn.softmax(logits, axis=-1), 0.0)
+    weights, _ = compressed_agreement(query, compressed_key, stride=stride, length=length)
     compressed_out = jnp.einsum("bghqc,bcgd->bqghd", weights, compressed_value.astype(jnp.float32))
     selected = nsa_selection(weights, stride=stride, length=length, block=block, top_k=top_k, queries=queries,
                              initial=initial, local=local)
@@ -228,9 +221,10 @@ def msa_candidates(index_scores: jax.Array, *, block: int = 128, initial: int = 
     blocks = pooled.shape[-1]
     queries = pooled.shape[-2]
     keep = _earlier_blocks(queries, blocks, block) & (pooled > -jnp.inf)
+    # The forced geometry's blocks (`forced_blocks`), those up to its own.
     own = jnp.arange(queries)[:, None] // block
-    index = jnp.arange(blocks)[None, :]
-    forced = ((index < initial) | ((index > own - local) & (index <= own))) & (index <= own)
+    forced = (selection_mask(forced_blocks(queries, block, initial, local)[None], blocks)[0]
+              & (jnp.arange(blocks)[None, :] <= own))
     return pooled, keep & ~forced, forced
 
 
@@ -379,10 +373,8 @@ def infllm_selection(query: jax.Array, key: jax.Array, *, block: int, top_k: int
     query = query.reshape(rows, queries, groups, query.shape[2] // groups, width)
     blocks = -(-keys // block)
     earlier = _earlier_blocks(queries, blocks, block)
-    own = jnp.arange(queries)[:, None] // block
-    forced = jnp.concatenate([jnp.broadcast_to(jnp.arange(initial)[None], (queries, initial)),
-                              own - jnp.arange(local)[None, ::-1]], axis=-1)
-    forced = jnp.broadcast_to(jnp.where(forced >= 0, forced, -1), (rows, groups, queries, initial + local))
+    forced = jnp.broadcast_to(forced_blocks(queries, block, initial, local),
+                              (rows, groups, queries, initial + local))
     windows = (keys - kernel) // stride + 1 if keys >= kernel else 0
     if optional == 0:
         # No pick is optional: the forced blocks alone, no score formed.
@@ -406,17 +398,16 @@ def infllm_selection(query: jax.Array, key: jax.Array, *, block: int, top_k: int
     summed = jax.lax.reduce_window(pooled_keys, 0.0, jax.lax.add, (1, kernel, 1, 1),
                                    (1, stride, 1, 1), "VALID")
     pooled = summed / kernel
-    logits = jnp.einsum("bqghd,bwgd->bghqw", query.astype(jnp.float32), pooled) * width ** -0.5
     # A query reaches a window whose last key is at or before its own (and, of a row with hidden keys, one
-    # holding a real key: `reach` `[B, Q, W]`, at the logits' rows, groups and heads).
-    reach = reach if reach.ndim == 2 else reach[:, None, None]
-    logits = jnp.where(reach, logits, -jnp.inf)
+    # holding a real key: `reach` `[B, Q, W]`).
+    agreed, reach = compressed_agreement(query.reshape(rows, queries, -1, width), pooled, stride=stride,
+                                         length=kernel, reach=reach)
     # Each window's weight summed over the group's heads, -inf at a window the query does not reach (and in
     # the padding past the last), so a block no reached window covers pools -inf and is no candidate (a
     # weight of 0 there took a slot where padding added a window no query reached), and
     # padding past a row's keys never moves its picks; a reached window of weight 0 stays a candidate.
-    reached = reach if reach.ndim == 2 else reach[:, 0]
-    weights = jnp.where(reached, jnp.where(reach, jax.nn.softmax(logits, axis=-1), 0.0).sum(axis=2), -jnp.inf)
+    reached = reach if reach.ndim == 2 else reach[:, None]
+    weights = jnp.where(reached, agreed.sum(axis=2), -jnp.inf)
     step = block // stride
     span = step + kernel // stride - 1
     padded = jnp.pad(weights, ((0, 0), (0, 0), (0, 0), (0, max(0, (blocks - 1) * step + span - windows))),

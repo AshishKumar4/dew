@@ -40,11 +40,12 @@ from dew.nn.kernels.grouped_rows import Gather
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import declared
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
+from dew.nn.kernels.split_rows import split_map
 from dew.nn.kernels.targets import GpuTarget, pricing_key
 from dew.nn.norms import RmsRead
 from dew.nn.precision import widened
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
-from dew.nn.sharding import launched_whole, on_shards
+from dew.nn.sharding import launched_whole
 
 RECIPE_DOWN_ROW = 'ledger 17087'
 """The row tracking a prologue on a recipe-quantized down product (the activation and its block quantize in
@@ -892,7 +893,8 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: activ
     if placement is None:
         return products(inputs, *kernels, *carried)
     split, gathered, _ = placement
-    return on_shards(products, split, (inputs, *kernels, *carried), gathered=gathered)
+    # Any recipe product of the chain splitting its rows as the map does (`split_map`).
+    return split_map(products, split, (inputs, *kernels, *carried), gathered=gathered)
 
 
 def _down_product(rows, matrix, bias, precision, interpret, squares, **options):

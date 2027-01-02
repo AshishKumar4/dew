@@ -397,3 +397,25 @@ def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_
         if ins.opcode == "reduce" and UPDATE_SCOPE in (ins.proto.metadata.op_name or "")
     ]
     assert not update_reduces, update_reduces
+
+
+@pytest.mark.parametrize(("coefficients", "steps"), [
+    ((3.4445, -4.7750, 2.0315), 4), (((3.0, -3.0, 1.0), (2.0, -1.5, 0.5)), 4), ("polar_express", 4)],
+    ids=["triple", "schedule", "polar express"])
+def test_a_muons_work_estimate_counts_the_iterations_its_update_runs_and_moves_nothing(coefficients, steps):
+    """A Muon's work estimate (`Muon.update_flops`) counts the Newton-Schulz iterations its update runs
+    (`newton_schulz.iterations`) over each coefficient form: one triple `ns_steps` times, a schedule's
+    rows, Dew's Polar Express's; and reads them off the coefficients' shape alone, no array made or moved
+    (`jax.transfer_guard`), where it initialized Optax's optimizer over a fresh matrix to resolve them (the
+    Pass-1 audit's allocation-free estimate)."""
+    from steady_state import guarded
+
+    from dew.newton_schulz import iterations
+    from dew.optim import Muon, _coefficients, muon_update_flops
+
+    params = {"kernel": jax.ShapeDtypeStruct((64, 32), jnp.float32)}
+    muon = Muon(ns_coeffs=coefficients, ns_steps=steps)
+    with guarded():
+        estimated = muon.update_flops(params)
+    ran = iterations(np.shape(_coefficients(coefficients, steps)), steps)
+    assert estimated == muon_update_flops(params, ran) > 0, (estimated, ran)

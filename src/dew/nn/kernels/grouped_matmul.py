@@ -102,7 +102,8 @@ class GroupedCase:
     `rime.gemm`, keeping plain BF16 products on Rime where auto defers to XLA)."""
     bound: HookPrograms | None = dataclasses.field(default=None, kw_only=True, compare=False, repr=False)
     """A row shard's hooks translated over the whole product before the split."""
-    stated: tuple = dataclasses.field(kw_only=True, compare=False, repr=False)
+    stated: tuple[ProductArguments | GradientArguments, dict] = dataclasses.field(
+        kw_only=True, compare=False, repr=False)
     """The arguments and options its call was made of (`gmm_call`'s, `tgmm_call`'s), the one statement of the
     call its route and its launch read (`case_launch`)."""
 
@@ -178,17 +179,17 @@ def _rime_gemv_candidate(case: GroupedCase) -> bool:
     args, options = case.stated
     hooks = options['hooks']
     return (options['trans_rhs'] and hooks.epilogue is None and hooks.prologue is None
-            and not hooks.out_dtypes and args[0].dtype == args[1].dtype)
+            and not hooks.out_dtypes and args.tokens.dtype == args.other.dtype)
 
 
 def _two_part(case: GroupedCase) -> bool:
     """Whether `case` is a two-part gated pair (`gmm_call`'s `paired`, no `beside` matrices), which Rime's
     `b_parts=2` dense and grouped GEMMs execute in one kernel with a two-lane element program."""
-    if _is_gradient(case):
-        return False
     args, _ = case.stated
-    return (len(args) > 5 and args[5] is not None and not (len(args) > 9 and args[9])
-            and args[5].shape == args[1].shape and args[5].dtype == args[1].dtype)
+    if not isinstance(args, ProductArguments):
+        return False
+    return (args.paired is not None and not args.beside and args.paired.shape == args.kernel.shape
+            and args.paired.dtype == args.kernel.dtype)
 
 
 def _needs_routed_prologue_a(gathered: bool, prologue_a: str | None) -> bool:
@@ -226,24 +227,15 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     _, prologue = case.programs
     args, options = case.stated
     hooks = options['hooks']
-    if prologue is None and any(args[3]):
+    if prologue is None and any(args.prologue_operands):
         return "prologue operands without a prologue hook"
     if hooks.ranges > 1:
         return f"a prologue over {hooks.ranges} column ranges of its rows side by side (a Parted prologue)"
-    # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`); a product's
-    # its pair or side matrices (refused as `case.paired`), then a bank's first matrix, gathered rows and
-    # scattered rows where it has them (`gmm_call`).
-    if gradient:
-        if len(args) > 5 and args[5]:
-            return "a kernel gradient of cotangents side by side"
-        if hooks.epilogue is None and len(args) > 6 and args[6]:
-            return "epilogue operands without an epilogue hook"
-        return None
-    optional = args[5:]
-    banked = len(optional) > 1 and optional[1] is not None
-    if hooks.epilogue is None and any(args[4]):
+    if hooks.epilogue is None and any(args.epilogue_operands):
         return "epilogue operands without an epilogue hook"
-    if case.kind.dense and (banked or case.gathered or case.scattered):
+    if isinstance(args, GradientArguments):
+        return "a kernel gradient of cotangents side by side" if args.beside else None
+    if case.kind.dense and (args.first is not None or case.gathered or case.scattered):
         return "a dense product of a bank's matrix, or gathered or scattered rows"
     if (_needs_routed_prologue_a(case.gathered, None if prologue is None else prologue.text)
             and not rime_gemm.ROUTED_PROLOGUE_A):
@@ -283,12 +275,9 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
 
 
 def _epilogue_operands(case: GroupedCase) -> tuple:
-    """`case`'s epilogue side operands as its product's call states them (`gmm_call`'s fifth argument,
-    `tgmm_call`'s seventh)."""
+    """`case`'s epilogue side operands as its call states them (`ProductArguments`, `GradientArguments`)."""
     args, _ = case.stated
-    if _is_gradient(case):
-        return tuple(args[6]) if len(args) > 6 else ()
-    return tuple(args[4])
+    return tuple(args.epilogue_operands)
 
 
 def epilogue_program(hooks: Hooks, sides: tuple, out_dtype, shape: tuple[int, int], *,
@@ -339,14 +328,15 @@ def _rime_prologue(case: GroupedCase) -> Program | None:
         return None
     if _is_gradient(case):
         raise rime_hooks.Untranslatable("a kernel gradient's prologue")
-    depth = args[0].shape[1]
-    if any(side.shape[at] * span != depth for side, axes in zip(args[3], hooks.prologue_axes, strict=True)
+    depth = args.tokens.shape[1]
+    if any(side.shape[at] * span != depth
+           for side, axes in zip(args.prologue_operands, hooks.prologue_axes, strict=True)
            for at, axis in enumerate(axes) if (span := blocks_of(axis)) is not None):
         raise rime_hooks.Untranslatable(f"a side in blocks of the depth whose blocks do not tile its {depth}")
-    dtype = jnp.dtype(args[0].dtype)
+    dtype = jnp.dtype(args.tokens.dtype)
     shape = case.extents[:2]
-    return rime_hooks.program(hooks.prologue, 1, _side_tiles(hooks, 'prologue', args[3], shape),
-                              ('rows', 'depth'), dtype, (dtype,), tile=shape)
+    sides = _side_tiles(hooks, 'prologue', args.prologue_operands, shape)
+    return rime_hooks.program(hooks.prologue, 1, sides, ('rows', 'depth'), dtype, (dtype,), tile=shape)
 
 
 def _side_tiles(hooks: Hooks, name: str, sides: tuple, shape: tuple[int, int]) -> list:
@@ -411,7 +401,7 @@ def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
     """Compare the unsplit GEMV with the proposed split and its actual merge launch."""
     args, options = case.stated
     out_dtype = jnp.dtype(options['out_dtype'])
-    operands = tuple(args[:2])
+    operands = (args.tokens, args.other)
 
     def direct(tokens, other):
         return rime_gemm.splitk_gemv(tokens, other[0], output_dtype=out_dtype)
@@ -419,7 +409,7 @@ def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
     single = RimeLaunch.planned(sm, direct, operands)
     if single.quote.reason is not None:
         return single
-    parts = rime_gemm.gemv_parts(sm, args[0], case.extents[2], out_dtype)
+    parts = rime_gemm.gemv_parts(sm, args.tokens, case.extents[2], out_dtype)
     if parts == 1:
         return single
 
@@ -499,7 +489,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
     rows at its table's entries where it has one, its FP32 sums where Rime's plan at `sm` splits a narrow
     output's into parts (`composites.gemm.tgmm_parts`); every other's at its one matrix."""
     args, options = case.stated
-    tokens, other = args[:2]
+    tokens, other = args.tokens, args.other
     out_dtype = jnp.dtype(options['out_dtype'])
     # Its hooks as programs, their sides the call's epilogue then prologue operands after the product's own.
     if isinstance(case.programs, str):
@@ -507,13 +497,13 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
     epilogue, prologue = case.programs
     hooks = options['hooks']
     two_part = _two_part(case)
-    paired = args[5] if two_part else None
+    paired = args.paired if two_part and isinstance(args, ProductArguments) else None
     ep_mode = "swiglu" if two_part else "plain"
     hook = epilogue.text if epilogue is not None else None
     prologue_a = prologue.text if prologue is not None else None
     sides = (*(epilogue.operands(_epilogue_operands(case), hooks.epilogue_axes)
                if epilogue and hooks.epilogue is not None else ()),
-             *(prologue.operands(args[3], hooks.prologue_axes) if prologue else ()))
+             *(prologue.operands(args.prologue_operands, hooks.prologue_axes) if prologue else ()))
     several = bool(hooks.out_dtypes) or (two_part and hooks.epilogue is None)
 
     def as_stated(made):
@@ -533,7 +523,8 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         return dense, (tokens, other, paired, sides)
 
     if plan is rime_gemm.grouped_tgmm:
-        tables = (args[4] if len(args) > 4 else None) or (None, None)
+        assert isinstance(args, GradientArguments)
+        tables = args.gather or (None, None)
         # Rime's kernel gradient loads rows that lie as they are by TMA, and rows a table gathers through its
         # staging threads' transpose of both operands, whose B300 rate is a small fraction of its tensor
         # cores' (row 20063): each operand's rows a table gathers are gathered before the launch, which takes
@@ -543,7 +534,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         # adds up alone, and rounds them once after (`tgmm_parts`). An epilogue program runs on whole sums
         # (`splits=1`), so it stores `out_dtype` directly.
         narrow = hook is None and jnp.dtype(out_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
-        summed = narrow and rime_gemm.tgmm_parts(sm, rows, steps, args[2].shape[0],
+        summed = narrow and rime_gemm.tgmm_parts(sm, rows, steps, args.sizes.shape[0],
                                                        gather_mode='none') > 1
 
         def _rime_gathered(operands: tuple, tbls: tuple) -> tuple:
@@ -565,8 +556,9 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
                         output_dtype=jnp.float32 if summed else out_dtype, hook=hook, whole=whole)
             return as_stated(made.astype(out_dtype))
 
-        return gradient, (tokens, other, args[2], tables, sides)
-    first, gather, scatter = (*args[6:9], None, None, None)[:3]
+        return gradient, (tokens, other, args.sizes, tables, sides)
+    assert isinstance(args, ProductArguments)
+    first, gather, scatter = args.first, args.gather, args.scatter
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
     def grouped(tokens, other, paired_w, sizes, gather, sides, first, scatter):
@@ -580,7 +572,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
                     routed_prologue_a=_needs_routed_prologue_a(bool(gathered), prologue_a))
         return as_stated(made)
 
-    return grouped, (tokens, other, paired, args[2], gather, sides, first, scatter)
+    return grouped, (tokens, other, paired, args.sizes, gather, sides, first, scatter)
 
 
 def _rime_direction(case: GroupedCase) -> bool:
@@ -687,6 +679,49 @@ GROUPED: selection.Op[GroupedCase] = selection.Op(generation.Choice.GROUPED_MATM
 """The grouped selector, in a fixed order: products in one launch apart, Rime's GEMMs where Rime's planner
 takes the call, else XLA's program."""
 
+
+class ProductArguments(NamedTuple):
+    """A product's arguments as `gmm_call` states them (`GroupedCase.stated`), each by its name: its rows
+    `tokens`, each group's matrix of `kernel` at `sizes`, its hooks' prologue and epilogue operands, and, None
+    where it has none, a `paired` second matrix, a bank's `first` matrix, its rows' `gather` and `scatter`
+    tables and matrices `beside` its own. The one view of them its admission, its work and its launch read."""
+
+    tokens: jax.Array | jax.ShapeDtypeStruct
+    kernel: jax.Array | jax.ShapeDtypeStruct
+    sizes: jax.Array | jax.ShapeDtypeStruct
+    prologue_operands: tuple = ()
+    epilogue_operands: tuple = ()
+    paired: jax.Array | jax.ShapeDtypeStruct | None = None
+    first: jax.Array | None = None
+    gather: jax.Array | None = None
+    scatter: jax.Array | None = None
+    beside: tuple | None = None
+
+    @property
+    def other(self) -> jax.Array | jax.ShapeDtypeStruct:
+        """The operand the rows multiply: its matrices."""
+        return self.kernel
+
+
+class GradientArguments(NamedTuple):
+    """A kernel gradient's arguments as `tgmm_call` states them (`GroupedCase.stated`), each by its name: its
+    rows `tokens` and `cotangent` at `sizes`, its prologue operands, its tables (`gather`, a pair, None where
+    neither operand has one, `tgmm_gather`), further cotangents `beside` its own and its epilogue operands."""
+
+    tokens: jax.Array | jax.ShapeDtypeStruct
+    cotangent: jax.Array | jax.ShapeDtypeStruct
+    sizes: jax.Array | jax.ShapeDtypeStruct
+    prologue_operands: tuple = ()
+    gather: tuple | None = None
+    beside: tuple = ()
+    epilogue_operands: tuple = ()
+
+    @property
+    def other(self) -> jax.Array | jax.ShapeDtypeStruct:
+        """The operand the rows multiply: the cotangent."""
+        return self.cotangent
+
+
 _GMMS = ('gmm',)
 """`gmm_call`'s launches: a product of rows by each group's matrix."""
 _TGMMS = ('tgmm',)
@@ -713,8 +748,8 @@ def tgmm_gather(gather: tuple | None) -> tuple | None:
     return None if all(table is None for table in gather) else tuple(gather)
 
 
-def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
-                 stages: tuple[generation.Choice, ...] = (), derived: bool = False,
+def grouped_case(launches, arguments: ProductArguments | GradientArguments, options, *, product: Product,
+                 whole: bool, stages: tuple[generation.Choice, ...] = (), derived: bool = False,
                  explicit: bool | None = None) -> GroupedCase:
     """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`), its
     kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s, an input
@@ -727,28 +762,26 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
         made = Made.EXACT_KERNEL_GRADIENT if options['exact_sums'] else Made.KERNEL_GRADIENT
     else:
         made = Made.INPUT_GRADIENT if options['trans_rhs'] else Made.FORWARD
-    fp8 = any(eight(argument.dtype) for argument in arguments[:2])
-    # A kernel gradient's tables (`tgmm_call`'s) are its fifth argument, a product's (`gmm_call`'s) its
-    # eighth.
-    tabled = 4 if gradient else 7
-    gathered = len(arguments) > tabled and arguments[tabled] is not None
-    scattered = not gradient and len(arguments) > 8 and arguments[8] is not None
-    # A pair or matrices side by side (`gmm_call`'s further operands) run apart.
-    paired = not gradient and any(value is not None for value in (*arguments[5:6], *arguments[9:]))
-    beside = gradient and len(arguments) > 5 and bool(arguments[5])
-    table = arguments[tabled] if len(arguments) > tabled else None
-    rows = walked_rows(arguments[0], table, gradient=gradient)
-    depth = arguments[0].shape[1] // options['hooks'].ranges
-    width = arguments[1].shape[1] if gradient else arguments[1].shape[1 if options['trans_rhs'] else 2]
+    fp8 = any(eight(argument.dtype) for argument in (arguments.tokens, arguments.other))
+    gathered = arguments.gather is not None
+    scattered = isinstance(arguments, ProductArguments) and arguments.scatter is not None
+    # A pair or matrices side by side (`gmm_call`'s further operands, a gradient's further cotangents) run
+    # apart.
+    paired = (bool(arguments.beside) if isinstance(arguments, GradientArguments)
+              else arguments.paired is not None or arguments.beside is not None)
+    rows = walked_rows(arguments.tokens, arguments.gather, gradient=gradient)
+    depth = arguments.tokens.shape[1] // options['hooks'].ranges
+    width = (arguments.other.shape[1] if gradient
+             else arguments.other.shape[1 if options['trans_rhs'] else 2])
     target = generation.gpu_target()
     cuda = targets.capability(target.generation)
     placed = cuda is not None and cuda[0] * 10 + cuda[1] >= generation.BF16_GPU
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
                 promoted=options['exact_sums'] is True)
     named = selection.forced(generation.Choice.GROUPED_MATMUL) == RIME.name if explicit is None else explicit
-    return GroupedCase(placed, whole, product, target, kind, (rows, depth, width), paired=paired or beside,
-                       groups=arguments[2].shape[0], stated=(arguments, options), required=required(stages),
-                       derived=derived, explicit=named)
+    return GroupedCase(placed, whole, product, target, kind, (rows, depth, width), paired=paired,
+                       groups=arguments.sizes.shape[0], stated=(arguments, options),
+                       required=required(stages), derived=derived, explicit=named)
 
 
 def route_scope(selected: generation.Route | None):
@@ -843,10 +876,8 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
     they lie, row 1376); `scatter`, int32 `[rows]` a permutation, the output row each product row lands at
     (its slots written in token order); `beside`, matrices of `kernel`'s groups and depth side by side with
     it, each its own output (row 6794), which its products apart take."""
-    optional = (paired, first, gather, scatter, tuple(beside) or None)
-    last = max((place for place, value in enumerate(optional) if value is not None), default=-1)
-    arguments = (tokens, kernel, sizes, tuple(prologue_operands), tuple(epilogue_operands),
-                 *optional[:last + 1])
+    arguments = ProductArguments(tokens, kernel, sizes, tuple(prologue_operands), tuple(epilogue_operands),
+                                 paired, first, gather, scatter, tuple(beside) or None)
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'trans_rhs': trans_rhs, 'hooks': hooks,
                'interpret': interpret, 'exact_sums': _summed(promoted, tokens, out_dtype), 'dense': dense}
     return _GMMS, arguments, options
@@ -878,12 +909,8 @@ def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: t
     `summed_as`, the dtype its sums are stored as where an epilogue rounds them before `out_dtype`
     (`gemm.gemm_t`'s), which its exact sums follow (`_summed`); `epilogue_operands`, its epilogue's side
     operands (`hooks`' axes over the gradient's `groups`, depth `rows` and width `columns`)."""
-    gather = tgmm_gather(gather)
-    # Positional as the launch binds them: each past the last one given, the ones before it given as none.
-    later = (*((tuple(beside),) if beside or epilogue_operands else ()),
-            *((tuple(epilogue_operands),) if epilogue_operands else ()))
-    arguments = (tokens, cotangent, sizes, tuple(prologue_operands),
-                 *(() if gather is None and not later else (gather,)), *later)
+    arguments = GradientArguments(tokens, cotangent, sizes, tuple(prologue_operands), tgmm_gather(gather),
+                                  tuple(beside), tuple(epilogue_operands))
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'hooks': hooks, 'interpret': interpret,
                'exact_sums': _summed(promoted, tokens, summed_as or out_dtype), 'dense': dense}
     return _TGMMS, arguments, options

@@ -83,12 +83,17 @@ class Spans(NamedTuple):
 
     def seen(self, key: jax.Array) -> jax.Array:
         """Whether each query sees each of the keys at positions `key` (int32 `[K]`, each within the call's),
-        `[B, Hq or 1, Sq, K]`."""
-        start, end = (bound if bound.ndim == 3 else bound[..., None] for bound in (self.start, self.end))
-        seen = jnp.any((key >= start[..., None]) & (key < end[..., None]), axis=-2)
+        `[B, Hq or 1, Sq, K]`: a key within one of its query's runs (`attention_masks.within`, the dense
+        masks' own membership) and its packed bit set (`attention_masks.unpacked`), of its document where ids
+        are given, a head's own where they are a head's."""
+        from dew.nn.attention_masks import unpacked, within
+
+        # A run axis stays last (`within`), the keys' axis beside the queries'.
+        start, end = ((bound[:, :, None, :] if bound.ndim == 3 else bound[:, :, None])
+                      for bound in (self.start, self.end))
+        seen = within(key[None, None, :], start, end)
         if self.bits is not None:
-            words = jnp.moveaxis(jnp.take(self.bits, key // 32, axis=1), 1, 2)  # [B, Sq, K]
-            seen = seen & (((words >> (key % 32)) & 1) != 0)
+            seen = seen & unpacked(self.bits, key)
         seen = seen[:, None]
         if self.query_ids is not None and self.key_ids is not None:
             ids = jnp.take(self.key_ids, key, axis=-1)

@@ -509,6 +509,28 @@ def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its
     assert {each["name"] for each in _composites(program, include_decode=True)} == {"rime.attention"}
 
 
+def test_a_decode_step_naming_rime_runs_rimes_decode_launches():
+    """A step's geometry makes it a decode step, whatever kernel its call names: a one-query step over a
+    dense cache naming Rime runs Rime's decode launches, as the decode selector gives them, not Rime's
+    attention (the Pass-1 audit's decode classification)."""
+    with ahead_on_the_host(wherever=True):
+        lengths = jnp.asarray([9, 32], jnp.int32)
+        keys = jax.random.split(jax.random.key(0), 3)
+        query, key, value = (jax.random.normal(each, (2, tokens, width, 64)).astype(jnp.bfloat16)
+                             for each, tokens, width in zip(keys, (1, 32, 32), (32, 8, 8), strict=True))
+
+    def call(query, key, value):
+        with generation.assumed("sm90"):
+            return attention.scaled_dot_product_attention(query, key, value, key_value_seq_lengths=lengths,
+                                                          implementation="rime")
+
+    with generation.routes() as routes:
+        program = jax.make_jaxpr(call)(query, key, value)
+    names = {each["name"] for each in _composites(program, include_decode=True)}
+    assert {route.choice for route in routes if route.kernel == "rime"} == {generation.Choice.DECODE}, routes
+    assert names and all(name.startswith("rime.attention_decode") for name in names), names
+
+
 MIXER_TOKENS = 64
 
 

@@ -379,7 +379,7 @@ def _check_packed_and_engram_gathered(layout) -> None:
     eg_loop = Loop(2, layers=(1, 3), gathered=True, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
     eg_model, eg_raw, _, eg_tables = looked_up_model("engram", loop=eg_loop)
     eg_site = "/".join(eg_tables[0][:-1])
-    eg_vars = quantization.coded_tables(eg_raw, sites=(eg_site,))
+    eg_vars = quantization.frozen_storage(eg_model, eg_raw, jnp.ones((1, 8), jnp.int32), tables=(eg_site,))
     eg_obj = LMObjective(eg_model, 8, variables=eg_vars)
     eg_run = Trainer(eg_obj, optax.adam(1e-3), key=0, mesh=fsdp2, checkpoints=None, tracker=None,
                      layout=layout)
@@ -417,7 +417,8 @@ def _check_packed_and_engram_gathered(layout) -> None:
     win_sites = sorted({jax.tree_util.keystr(p[:-1], simple=True, separator="/")
                         for p, leaf in jax.tree_util.tree_leaves_with_path(win_params)
                         if "mlp" in str(p) and leaf.ndim == 2})
-    win_vars = quantization.bf16_windows({**win_raw, "params": win_params}, sites=win_sites)
+    win_vars = quantization.frozen_storage(win_model, {**win_raw, "params": win_params},
+                                           batch["text"][:, :-1], windows=win_sites)
     win_plan = gathering_planned(LMObjective(win_model, 16, variables=win_vars), win_vars, fsdp2,
                                  layout=layout)
     win_leaves = [r for r in (win_plan.leaves if win_plan else ()) if "mlp" in r.path]

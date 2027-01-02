@@ -417,12 +417,12 @@ def frozen_engram_run(*, coded=False):
     from dew.lora import LoRA
     from dew.nn.dense import QUANTIZATION
     from dew.objectives.lm import LMObjective
-    from dew.quantization import coded_tables
+    from dew.quantization import frozen_storage
 
     model, variables, _, tables = looked_up_model("engram")
     adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
-    held = (coded_tables(adapter.variables, sites=("/".join(tables[0][:-1]),)) if coded
-            else adapter.variables)
+    held = (frozen_storage(adapter.model, adapter.variables, jnp.ones((1, 7), jnp.int32),
+                           tables=("/".join(tables[0][:-1]),)) if coded else adapter.variables)
     table = (QUANTIZATION if coded else FROZEN, *tables[0])
     layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
     return LMObjective(adapter.model, 7, variables=held, ema_decay=None), layout, table
@@ -635,7 +635,7 @@ def test_a_host_tables_update_compiles_for_a_gpu_leaving_the_table_and_its_momen
 @pytest.mark.parametrize("coded", [False, True], ids=["float", "coded"])
 def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_device(coded):
     """A LoRA run over a decoder whose n-gram table its frozen base holds, or holds as its rows' codes
-    (`quantization.coded_tables`), its layout keeping that table in host memory (`Layout.host_parameters`
+    (`quantization.frozen_storage`), its layout keeping that table in host memory (`Layout.host_parameters`
     over the frozen collection, `Layout.hosted`; row 19339: a fit's placement read no pattern, and a layer
     fetched a frozen base's table whole): it trains the factors the run with every weight on the device
     trains, exactly, and its table stays in host memory through it."""

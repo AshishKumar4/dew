@@ -20,6 +20,7 @@ then sums, and offer no step to widen it.
 """
 
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import importlib.util
@@ -38,6 +39,7 @@ from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
 from dew._cache import INPUT_ROWS, INTERCEPTED, PROJECTION_ROLE, qwix_module, unintercepted
+from dew._records import scoped
 from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
@@ -88,6 +90,46 @@ def dense_entry[T](read: Callable[[tuple[str, ...]], T | None], path: tuple[str,
     return read((*owner, FROZEN, *weight)) if held is None else held
 
 
+_READS: contextvars.ContextVar[dict[tuple[str, ...], str] | None] = contextvars.ContextVar(
+    "storage_reads", default=None)
+
+
+def storage_reads(model: nn.Module, variables: Mapping, *inputs, **apply) -> Mapping[tuple[str, ...], str]:
+    """Each leaf `model`'s forward over `inputs` (`model.apply(variables, *inputs, **apply)`, traced
+    abstractly) reads through a packed reader, by its path under `params`: "matrix", a matrix
+    `packed_matrix` reads (a Dense's kernel, an expert bank), or "table", a table `lookup_table` reads (a
+    token embedding's, an n-gram table's). The sites a frozen storage can hold each as its reader takes it
+    (`dew.quantization.frozen_storage`), the model's own declarations, whatever its leaves are named. A read
+    within a scanned run of layers (a stack's or a loop's, `layers_1_2`) is each member layer's, at the path
+    its tree stores it (`_stored_paths`)."""
+    held: dict[tuple[str, ...], str] = {}
+    with scoped(_READS, held):
+        jax.eval_shape(functools.partial(model.apply, **apply), variables, *inputs)
+    return {stored: reader for path, reader in held.items() for stored in _stored_paths(path)}
+
+
+def _stored_paths(path: tuple[str, ...]) -> list[tuple[str, ...]]:
+    """The stored paths of a leaf a forward read at `path`, its module path as the forward ran it: each
+    scanned run's name in it (`layer_names.run_members`: `layers_1_2` runs layers 1 and 2, stacked) as each
+    member's, every other name as it is."""
+    from dew.nn.backbones.layer_names import run_members
+
+    if not path:
+        return [()]
+    head, tails = path[0], _stored_paths(path[1:])
+    run = run_members(head)
+    heads = [head] if run is None or len(run[1]) == 1 else [f"{run[0]}{member}" for member in run[1]]
+    return [(name, *tail) for name in heads for tail in tails]
+
+
+def _read_through(module: nn.Module, name: str, reader: str) -> None:
+    """Note `module`'s leaf `name` as `reader` reads it, where a storage inventory is taken
+    (`storage_reads`)."""
+    held, scope = _READS.get(), module.scope
+    if held is not None and scope is not None:
+        held[(*scope.path, name)] = reader
+
+
 def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
     """`module`'s matrix `name`: the packed matrix its `QUANTIZATION` collection holds under the name (a
     checkpoint's weight served as its codes: `dew.nn.kernels.formats.NvFp4`'s 4-bit, an expert bank's
@@ -95,8 +137,29 @@ def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
     `TernaryWeights`, row 1464; a frozen bfloat16 kernel's lossless `Bf16Window`, row 5387), else its
     parameter, `make()`.
     The one reader of a packed matrix every layer that multiplies one takes (row 11641)."""
+    _read_through(module, name, "matrix")
     matrix = module.get_variable(QUANTIZATION, name) if module.has_variable(QUANTIZATION, name) else make()
     return fetched(matrix)
+
+
+def held_matrix(module: nn.Module, name: str) -> jax.Array | None:
+    """`module`'s matrix `name` where its parameter holds it, as a kernel joining its product with others'
+    reads it (`dew.nn.joined`): None where its storage holds it packed (`packed_matrix`'s `QUANTIZATION`: a
+    frozen storage's window, a server's codes), which its own call alone reads, or where it holds none. A
+    read of the matrix `packed_matrix` reads, noted as one where a storage inventory is taken
+    (`storage_reads`): a layer's storage is its own whether its product runs alone or joined."""
+    _read_through(module, name, "matrix")
+    if module.has_variable(QUANTIZATION, name) or not module.has_variable("params", name):
+        return None
+    return module.get_variable("params", name)
+
+
+def holds_group(module: nn.Module, name: str) -> bool:
+    """Whether `module` holds its submodule `name`'s weights (a packed group's: a server's QKV, gate-up or
+    input maps packed as one projection): as parameters, or its matrix stored packed where a frozen storage
+    moved it (`QUANTIZATION`, `dew.quantization.frozen_storage`), its parameter gone. The one test a layer
+    finds its packed group by."""
+    return module.has_variable("params", name) or module.has_variable(QUANTIZATION, name)
 
 
 def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int, ...], dtype
@@ -107,6 +170,7 @@ def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int,
     refuse; else the parameter `init` draws. The rows it holds are its own rounded up to the devices the
     rules in context split its vocabulary over on the mesh in context (`dew.mesh.vocabulary_held`), the
     shape its placement holds it in."""
+    _read_through(module, name, "table")
     # A lookup consumes selected rows. Keep both coded planes on their
     # original devices or host until that reader has the indices.
     if module.has_variable(QUANTIZATION, name):
@@ -504,7 +568,7 @@ def _reshaped(init, flat_shape):
 
 
 NVFP4_HISTORY = 'nvfp4'
-"""The collection of a delayed-scaling NVFP4 run's amax histories (`LowPrecision.tensor_scaling`, row
+"""The collection of a delayed-scaling NVFP4 run's amax histories (`LowPrecision.delayed`, row
 12721): each projection the run's recipe takes holds one (a `Dense`'s `'amax_history'`, an expert layer's
 each projection's by its name), float32 `[amax_history]` (`[layers, amax_history]` in a scanned stack), its
 rows' largest magnitudes of its last steps, newest first; zeros until a step records one (the scale of an
@@ -566,7 +630,8 @@ def amax_history(layer: nn.Module, name: str, shape: tuple[int, ...]) -> nn.Vari
         raise ValueError(f"{layer.name}'s run trains in delayed-scaling NVFP4, whose projections read their "
                          f"amax histories (the {NVFP4_HISTORY!r} collection), and its variables hold none: "
                          "initialize the model under the run's recipe")
-    length = recipe.amax_history
+    assert recipe.delayed is not None
+    length = recipe.delayed.history
     return layer.variable(NVFP4_HISTORY, name, lambda: jnp.zeros((length,), jnp.float32))
 
 
@@ -577,7 +642,7 @@ def delayed(shape: tuple[int, ...]) -> LowPrecision | None:
     from dew.nn.numerics import recipe_role
 
     held = recipe_role()
-    if held is None or held[0].tensor_scaling != "delayed" or not projections.recipe_takes(*shape[-2:]):
+    if held is None or held[0].delayed is None or not projections.recipe_takes(*shape[-2:]):
         return None
     return held[0]
 
@@ -720,7 +785,9 @@ class Dense(_LinearEnvelope, nn.Dense):
     def read_columns(self, inputs: Array, spans: Sequence[tuple[int, int]],
                      form: str | None) -> jax.Array | None:
         """`column_product` within the layer's own scope, as its whole call runs, so what a wrapper makes of
-        the layer is asked at its own path; `form`, what its input's rows round to (`_read_apart`)."""
+        the layer is asked at its own path; `form`, what its input's rows round to (`_read_apart`). Its
+        kernel is the matrix `packed_matrix` reads, noted as one where a storage inventory is taken."""
+        _read_through(self, "kernel", "matrix")
         depth = jnp.shape(inputs)[-1]
         if (self.promote_dtype is not promote_dtype or self.dot_general not in (None, float32_dot_general)
                 or self.dot_general_cls is not None):

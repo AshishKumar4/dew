@@ -43,7 +43,7 @@ from jax.sharding import PartitionSpec as P
 from dew._rime import rows_dispatch as _rime_rows
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, mesh_axes
-from dew.nn.dense import Dense, column_product, watched_or_owned
+from dew.nn.dense import Dense, column_product, holds_group, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
 from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kv_cache import (
@@ -1891,7 +1891,7 @@ class GatedDeltaNet(nn.Module):
             Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
             dot_general=float32_dot_general)
         maps = self.projections()
-        if self.has_variable('params', 'in_proj_all'):
+        if holds_group(self, 'in_proj_all'):
             group = self._input_group()
             maps = {group.packed: (self.emb_features, sum(group.widths)), 'out_proj': maps['out_proj']}
         for name, (_, outputs) in maps.items():
@@ -2011,7 +2011,7 @@ class GatedDeltaNet(nn.Module):
             # Each output named (`Residual.DELTA_IN_PROJ`), which a rung keeps rather than recompute the GEMM.
             return checkpoint_name(constrain(dense(x), axes), Residual.DELTA_IN_PROJ)
 
-        if self.has_variable('params', 'in_proj_all'):
+        if holds_group(self, 'in_proj_all'):
             group = self._input_group()
             if not self.fused_in_proj and generation.kernel_named(Choice.DELTA_GATES) == 'apart':
                 return self._gates_apart(x, group)

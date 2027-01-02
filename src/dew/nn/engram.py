@@ -51,7 +51,7 @@ from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_plac
 from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, host_rows, table_rows
-from dew.nn.dense import Dense, lookup_table
+from dew.nn.dense import Dense, holds_group, lookup_table
 from dew.nn.joined import concatenated_dense, concatenates
 from dew.nn.kernels.formats import CodedRows
 from dew.nn.protocols import ProjectionGroup
@@ -527,7 +527,7 @@ class Embedded(nn.Module):
         return table_axes(self.parts)
 
     def setup(self):
-        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`), or one its
+        # A frozen table its run holds as its rows' codes (`dew.quantization.frozen_storage`), or one its
         # placement holds padded, is read as it is held (`dense.lookup_table`).
         self.embedding = lookup_table(self, 'embedding', declared(nn.initializers.normal(1.0), self._axes),
                                       (self.parts, self.rows, self.features), jnp.float32)
@@ -614,7 +614,7 @@ class PLELayer(nn.Module):
         norm = functools.partial(RMSNorm, epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=dtype)
         # Each norm's rows placed as the residual's: its fused kernel runs on a mesh as a layer's norm does.
         group = self._kv_group()
-        if self.has_variable('params', group.packed):
+        if holds_group(self, group.packed):
             key, value = group.split(dense(sum(group.widths), name=group.packed)(looked))
         else:
             key_proj, value_proj = (dense(n, name=name)

@@ -6,6 +6,7 @@ type alone before any operand moves (`whole_rows_plan`), which a launch is sized
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import jax
 
@@ -199,28 +200,12 @@ def grouped_shard_specs(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, pa
             r_spec = placed_beside(r_spec, auto_part(logical_spec(axes, rhs.shape, mesh=mesh), mesh),
                                    rhs.ndim)
             r_known = True
-    l_parts = list(spec_partitions(l_spec, lhs.ndim))
-    r_parts = list(spec_partitions(r_spec, rhs.ndim))
-    (contracted, against), (batched, batched_rhs) = (tuple(map(tuple, pair)) for pair in dimension_numbers)
-    free = tuple(axis for axis in range(lhs.ndim) if axis not in contracted + batched)
-    free_rhs = tuple(axis for axis in range(rhs.ndim) if axis not in against + batched_rhs)
-    if any(l_parts[a] is not None for a in contracted) or any(r_parts[a] is not None for a in against):
+    placed = contraction_parts(spec_partitions(l_spec, lhs.ndim), spec_partitions(r_spec, rhs.ndim),
+                               dimension_numbers)
+    if placed is None:
         return None
-    for b_l, b_r in zip(batched, batched_rhs, strict=True):
-        lp, rp = l_parts[b_l], r_parts[b_r]
-        if lp is None and rp is not None:
-            l_parts[b_l] = rp
-        elif rp is None and lp is not None:
-            r_parts[b_r] = lp
-        elif lp != rp:
-            return None
-    out_parts = (*(l_parts[a] for a in (*batched, *free)), *(r_parts[a] for a in free_rhs))
-    l_axes = [a for entry in l_parts for a in mesh_axes(entry)]
-    r_axes = [a for entry in r_parts for a in mesh_axes(entry)]
+    l_parts, r_parts, out_parts = placed
     out_axes = [a for entry in out_parts for a in mesh_axes(entry)]
-    if (len(l_axes) != len(set(l_axes)) or len(r_axes) != len(set(r_axes))
-            or len(out_axes) != len(set(out_axes))):
-        return None
     # Leave any unowned Auto axis with the partitioner unless both operands' Auto placements are known.
     if (auto_active - set(out_axes)) and not (l_known and r_known):
         return None
@@ -235,6 +220,36 @@ def grouped_shard_specs(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, pa
     local_lhs = tuple(size // div for size, div in zip(lhs.shape, l_divs, strict=True))
     local_rhs = tuple(size // div for size, div in zip(rhs.shape, r_divs, strict=True))
     return lhs_spec, rhs_spec, out_spec, local_lhs, local_rhs
+
+
+def contraction_parts(l_parts: Sequence, r_parts: Sequence, dimension_numbers
+                      ) -> tuple[tuple, tuple, tuple] | None:
+    """A contraction's placement by its operands' partitions (`l_parts`, `r_parts`, a `dot_general`'s
+    `dimension_numbers`): the operands' parts, a batch dimension split on one side split alike on the other,
+    and the output's, its batch, its left free and its right free dimensions'; None where a contracted
+    dimension is split, the batch splits disagree, or an axis splits two dimensions of an operand or the
+    output. The one legality the batched products' maps share (`grouped_shard_specs`, `_sharded_batched_dot`),
+    their Auto and divisibility choices over it."""
+    lefts, rights = list(l_parts), list(r_parts)
+    (contracted, against), (batched, batched_rhs) = (tuple(map(tuple, pair)) for pair in dimension_numbers)
+    free = tuple(axis for axis in range(len(lefts)) if axis not in contracted + batched)
+    free_rhs = tuple(axis for axis in range(len(rights)) if axis not in against + batched_rhs)
+    if any(lefts[a] is not None for a in contracted) or any(rights[a] is not None for a in against):
+        return None
+    for b_l, b_r in zip(batched, batched_rhs, strict=True):
+        lp, rp = lefts[b_l], rights[b_r]
+        if lp is None and rp is not None:
+            lefts[b_l] = rp
+        elif rp is None and lp is not None:
+            rights[b_r] = lp
+        elif lp != rp:
+            return None
+    out_parts = (*(lefts[a] for a in (*batched, *free)), *(rights[a] for a in free_rhs))
+    for parts in (lefts, rights, out_parts):
+        axes = [a for entry in parts for a in mesh_axes(entry)]
+        if len(axes) != len(set(axes)):
+            return None
+    return tuple(lefts), tuple(rights), out_parts
 
 
 def grouped_bias_spec(bias: jax.Array | None, out_spec: jax.sharding.PartitionSpec,
@@ -301,17 +316,12 @@ def _sharded_batched_dot(lhs, rhs, dimension_numbers, out_dtype, precision, *,
     if batched != (0,) or batched_rhs != (0,) or contracted != (2,) or against not in ((1,), (2,)):
         return None
     l_placed, r_placed = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
-    l_parts = (None,) * 3 if l_placed is None else spec_partitions(l_placed.spec, 3)
-    r_parts = (None,) * 3 if r_placed is None else spec_partitions(r_placed.spec, 3)
+    # The Explicit placements' contraction legal (`contraction_parts`), the Auto axes the partitioner's.
+    if contraction_parts((None,) * 3 if l_placed is None else spec_partitions(l_placed.spec, 3),
+                         (None,) * 3 if r_placed is None else spec_partitions(r_placed.spec, 3),
+                         dimension_numbers) is None:
+        return None
     free_rhs_dim = 2 if against == (1,) else 1
-    if l_parts[2] is not None or r_parts[against[0]] is not None:
-        return None
-    if l_parts[0] is not None and r_parts[0] is not None and l_parts[0] != r_parts[0]:
-        return None
-    out_exp = [a for entry in (l_parts[0] or r_parts[0], l_parts[1], r_parts[free_rhs_dim])
-               for a in mesh_axes(entry)]
-    if len(out_exp) != len(set(out_exp)):
-        return None
     width = rhs.shape[free_rhs_dim]
     if bias is not None and (
             bias_fn is None or bias.ndim not in (1, 2, 3)

@@ -66,39 +66,49 @@ or an embedding's, keeps the run's dtypes under every recipe."""
 
 @cached_hash
 @dataclasses.dataclass(frozen=True)
+class DelayedScaling:
+    """NVFP4's delayed activation tensor scaling (Transformer Engine's): each projection's rows quantized at
+    the largest of the last `history` steps' largest magnitudes, which the run's state holds (`dense.
+    NVFP4_HISTORY`, float32 `[history]` a projection) and hands each projection (`recipe_projection`'s
+    `tensor_scale`): a scale known before the tensor is, so the product forming it may quantize it in its
+    epilogue (row 12721)."""
+
+    history: int = 16
+
+    def __post_init__(self):
+        if not isinstance(self.history, int) or isinstance(self.history, bool) or self.history < 1:
+            raise ValueError(f"an amax history holds a whole number of steps, at least one, not "
+                             f"{self.history!r}")
+
+
+@cached_hash
+@dataclasses.dataclass(frozen=True)
 class LowPrecision:
     """A low-precision training recipe for a run's projections by role (row 2513): `recipe`, one of
     `dew.nn.kernels.projections.RECIPES` (the one declaration of the recipes: their projections, blocks and
     routes), which a run's numerics check where they take effect (`generation.run_precision`), multiplies
     the projections whose role is among `roles` (`PROJECTION_ROLES`), each where its widths take the
     recipe's blocks; every other product keeps the run's dtypes, the routers, norms, embeddings and heads
-    among them, as every published low-precision recipe keeps them. `tensor_scaling`, NVFP4's activations'
-    tensor scale: "current" (the default), each tensor's own largest magnitude, exactly; "delayed" (opt-in,
-    NVFP4 alone), the largest of the last `amax_history` steps' (Transformer Engine's delayed scaling), which
-    the run's state holds and hands each projection (`recipe_projection`'s `tensor_scale`): a scale known
-    before the tensor is, so the product forming it may quantize it in its epilogue (row 12721)."""
+    among them, as every published low-precision recipe keeps them. `delayed`, NVFP4's activations' tensor
+    scale taken from a history of them (`DelayedScaling`, opt-in, NVFP4 alone); None (the default) scales
+    each tensor by its own largest magnitude, exactly, as it is quantized. A saved record stating the
+    scaling apart (its `tensor_scaling` and `amax_history`) reads as the one value
+    (`dew._records.RESHAPED`)."""
 
     recipe: str = "blockwise_fp8"
     roles: tuple[str, ...] = ("mixer", "mlp", "experts")
-    tensor_scaling: str = "current"
-    amax_history: int = 16
+    delayed: DelayedScaling | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "roles", tuple(self.roles))
         unknown = sorted(set(self.roles) - set(PROJECTION_ROLES))
         if unknown:
             raise ValueError(f"a recipe's roles are among {PROJECTION_ROLES}, not {unknown}")
-        if self.tensor_scaling not in ("current", "delayed"):
-            raise ValueError(f"tensor_scaling is 'current' or 'delayed', not {self.tensor_scaling!r}")
-        if self.tensor_scaling == "delayed":
+        if self.delayed is not None:
             from dew.nn.kernels.projections import RECIPES
 
             if self.recipe not in RECIPES or not RECIPES[self.recipe].tensor_scaled:
                 raise ValueError(f"delayed scaling requires a tensor scale, unavailable in {self.recipe!r}")
-        if (not isinstance(self.amax_history, int) or isinstance(self.amax_history, bool)
-                or self.amax_history < 1):
-            raise ValueError(f"an amax history holds a whole number of steps, at least one, not "
-                             f"{self.amax_history!r}")
 
 
 @contextlib.contextmanager

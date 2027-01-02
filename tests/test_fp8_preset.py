@@ -34,6 +34,7 @@ from dew.nn.numerics import (
     FP8,
     NUMERICS_PRESETS,
     NVFP4,
+    DelayedScaling,
     LowPrecision,
     Numerics,
     numerics_of,
@@ -80,6 +81,48 @@ def test_the_fp8_preset_names_the_recipe_and_keeps_the_runs_dtypes():
     unknown = Numerics(low_precision=LowPrecision(recipe="fp6"))
     with pytest.raises(ValueError), generation.run_precision(unknown):
         pass
+
+
+@pytest.mark.parametrize(("stated", "delayed"), [
+    ({"tensor_scaling": "delayed", "amax_history": 64}, DelayedScaling(64)),
+    ({"tensor_scaling": "delayed"}, DelayedScaling()),
+    ({"tensor_scaling": "current", "amax_history": 64}, None),
+], ids=["delayed", "delayed at its default history", "current"])
+def test_a_saved_recipe_stating_its_scaling_apart_reads_as_its_one_delayed_value(stated, delayed):
+    """A saved run's low-precision recipe written when it stated its tensor scaling and amax history apart
+    reads as the one value since (`LowPrecision.delayed`, `_records.RESHAPED`): a delayed one's history its
+    `DelayedScaling`'s, a current one none, whatever history it stated, which no current run reads; a live
+    record stating them is refused, as is a delayed scaling of a recipe no tensor scale takes or of no
+    step's history (the Pass-1 audit's scaling controls)."""
+    from dew import _records
+    from dew.registry import from_record
+
+    record = {"recipe": "nvfp4", **stated}
+    with _records.reading_saved():
+        assert from_record(LowPrecision, record).delayed == delayed
+    with pytest.raises(ValueError):
+        from_record(LowPrecision, record)
+    # A saved run's numerics stating it so read as the recipe they stated where a loader reads its run
+    # (`SavedRun.precision`) and where a resume compares them with its own (`numerics_differs`), which a
+    # change of the scaling refuses (row 21897).
+    from dew.inference.tasks import SavedRun
+    from dew.registry import to_record
+    from dew.training.startup import numerics_differs
+
+    numerics = Numerics(low_precision=LowPrecision(recipe="nvfp4", delayed=delayed))
+    written = to_record(numerics, Numerics)
+    assert isinstance(written, dict) and isinstance(written["low_precision"], dict)
+    saved = {**written, "low_precision": {**{key: value for key, value in written["low_precision"].items()
+                                             if key != "delayed"}, **stated}}
+    assert SavedRun("", {"precision": saved}, 0).precision == numerics
+    changed = LowPrecision(recipe="nvfp4", delayed=DelayedScaling(32) if delayed is None else None)
+    for now, differs in ((numerics, False), (Numerics(low_precision=changed), True)):
+        with generation.run_precision(now):
+            assert bool(numerics_differs({"numerics": saved})) is differs, now
+    with pytest.raises(ValueError):
+        LowPrecision(recipe="mxfp8", delayed=DelayedScaling())
+    with pytest.raises(ValueError):
+        DelayedScaling(history=0)
 
 
 def test_a_grouped_output_projection_takes_the_recipe_group_by_group():
@@ -297,6 +340,31 @@ def test_a_masters_packed_columns_on_rows_split_over_devices_take_the_whole_rows
         # The master split as fully sharded data parallelism places it, gathered whole in the map.
         split = jax.jit(functools.partial(product, shards=(P("fsdp"), {1: P("fsdp")})))(rows, master)
         whole = jax.jit(functools.partial(product, shards=None))(rows, master)
+    np.testing.assert_array_equal(np.asarray(split).view(np.uint32), np.asarray(whole).view(np.uint32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_joined_projection_on_rows_split_over_devices_takes_the_whole_rows_nvfp4_scale():
+    """A joined projection's map over rows split over two devices (`joined._mapped`, as `joined_dense` maps a
+    fully sharded run's joined QKV or a delta net's gates), its rows' halves peaking 64 times apart, under
+    NVFP4's current scaling: each device's recipe product at the whole rows' tensor scale
+    (`split_rows.split_map`), so the product is one device's bit for bit, as its projections' apart (row
+    21896: each device's rows took their own share's scale)."""
+    from jax.sharding import AxisType, Mesh, PartitionSpec as P
+
+    from dew.nn.joined import _mapped
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Auto,))
+    rows, master, _ = _packed_columns(1.0, rows_peaks=(1.0, 64.0))
+    kernel = master.astype(jnp.bfloat16)
+
+    def product(rows, kernel):
+        return projections.recipe_general(rows, kernel, DOT, jnp.float32)
+
+    with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
+        split = jax.jit(lambda rows, kernel: _mapped(product, rows, (kernel,), (P("fsdp"), {1: P("fsdp")})))(
+            rows, kernel)
+        whole = jax.jit(product)(rows, kernel)
     np.testing.assert_array_equal(np.asarray(split).view(np.uint32), np.asarray(whole).view(np.uint32))
 
 
@@ -703,7 +771,7 @@ def test_a_training_step_in_the_fp8_preset_is_on_par_with_a_fake_quantized_model
 
 def _delayed_nvfp4():
     return Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
-                                                                             tensor_scaling="delayed"))
+                                                                             delayed=DelayedScaling()))
 
 
 def _summed_recording(module, held, *args):

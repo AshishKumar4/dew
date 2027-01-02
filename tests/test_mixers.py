@@ -605,6 +605,37 @@ def test_a_resume_holds_an_attention_kind_to_the_placement_its_checkpoint_comput
     assert bool(found) == refused, found
 
 
+@pytest.mark.parametrize("parallel", [False, True], ids=["attention", "a parallel layer's branch"])
+def test_a_named_resume_compares_decoders_by_the_placement_their_attention_computes(parallel):
+    """A named resume's check (`RunConfig.check_resume`'s model changes, `computing_differences` with its
+    first side a saved record) compares two decoders' attention kinds by the placement each computes: a kind
+    stating a rotary decoder's rotation and no ALiBi, alone or a parallel layer's branch, is one with one
+    stating none, where their records differed and the resume was refused; a learned-position decoder's
+    kind saved leaving its placement out rotated, so one following it now is another."""
+    from dew.config import _model_changes
+    from dew.registry import ModelConfig
+
+    def model(placing: dict, placement: str) -> dict:
+        kind = {"class": "attention", "fields": placing}
+        if parallel:
+            mamba = {"class": "mamba2", "fields": {}}
+            kind = {"class": "parallel", "fields": {"branches": [{"name": "attention", "mixer": kind},
+                                                                {"name": "mamba", "mixer": mamba}]}}
+        fields = {**TINY, "position_embedding": placement, "mixer": kind}
+        return {"name": "causal_transformer", "fields": fields, "defaults": {}}
+
+    # The checkpoint's kind stating its rotation, this run's the value a live kind records (None, None).
+    saved = model({"nope": False, "alibi": False}, "rotary")
+    now = model({"nope": None, "alibi": None}, "rotary")
+    assert not _model_changes(ModelConfig.read(saved, dtypes=False), saved, now)
+    learned = model({}, "learned")
+    assert _model_changes(ModelConfig.read(learned, dtypes=False), learned, learned)
+    # A run's own record states the placement its kinds compute (`ModelConfig.field_records`), so a run
+    # stating its kind by a bare record resumes itself, a parallel layer's branch alike (row 21899).
+    current = ModelConfig.read(learned, dtypes=False).record()
+    assert not _model_changes(ModelConfig.read(current, dtypes=False), current, current)
+
+
 def test_a_decoders_export_reads_back_an_attention_kind_by_the_placement_it_computes():
     """An export's read-back (`refuse_rebuilt`) holds a decoder's attention kind to the placement it
     computes: one stating a rotary decoder's rotation and no ALiBi reads back as one stating none, and one

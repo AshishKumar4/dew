@@ -19,6 +19,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import orbax.checkpoint as ocp
 from flax.core import FrozenDict
 
@@ -69,6 +70,36 @@ class Migration(NamedTuple):
     optimizer's mirrors of it, which the template keeps none of, `dropped`. A frozen split's leaf is read
     from the collection's record in the store, which the read of the moved template asks
     (`asks_records`)."""
+    led: frozenset[Path] = frozenset()
+    """Each optimizer state of the template, by its path's names, the step holds one chain deeper, after a
+    stateless transform's (`optax.EmptyState`): a Gauss-Newton run's, which an earlier Dew led with a second
+    cap of the gradient its solve never read (`dew.optim.OptimConfig.build`), `_led`."""
+
+
+def _led(template, own: Mapping[Path, Mapping[str, object]],
+         held: Mapping[Path, Mapping[str, object]]) -> frozenset[Path]:
+    """Each path of `template`'s (a restore's tree, its leaves `own`) Gauss-Newton solver state the step
+    holding `held` holds one chain deeper (`Migration.led`): the shortest under which every leaf of the
+    template's lies at the path past it and index 1 in the step, and none where the template's does."""
+    from dew.gauss_newton import solves_equations
+
+    if not solves_equations(template):
+        return frozenset()
+    leaves = [(*path, name) for path, names in own.items() for name in names]
+
+    def lies(leaf: Path) -> bool:
+        return leaf[-1] in held.get(leaf[:-1], {})
+
+    found = set()
+    for leaf in leaves:
+        if lies(leaf) or any(leaf[:len(head)] == head for head in found):
+            continue
+        under = next((leaf[:at] for at in range(1, len(leaf))
+                      if all(lies((*each[:at], "1", *each[at:])) and not lies(each)
+                             for each in leaves if each[:at] == leaf[:at])), None)
+        if under is not None:
+            found.add(under)
+    return frozenset(found)
 
 
 def _paths(tree) -> set[str]:
@@ -262,7 +293,8 @@ def migration(template, stored, records: tuple[str, Mapping[str, Mapping[str, st
                 moved[(*path, name)] = (*place, name)
     for path, gone in _moved_mirrors(moved, held, own).items():
         dropped[path] = dropped.get(path, frozenset()) | gone
-    return Migration(renames, rows, dropped, wrapped_schedules, short_horizons, moved)
+    return Migration(renames, rows, dropped, wrapped_schedules, short_horizons, moved,
+                     _led(template, own, held))
 
 
 def _mirrored(own: Mapping[Path, object]) -> dict[Path, Path]:
@@ -393,6 +425,11 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
 
     tree = _relocated(tree, held.moved)
     tree = _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
+    if held.led:
+        from dew.checkpoints._state_trees import _at, _with
+
+        for path in held.led:
+            tree = _with(tree, path, (optax.EmptyState(), _at(tree, path)))
     if not held.wrapped_schedules and not held.short_horizons:
         return tree
     from dew.optim_schedules import RateState, _scheduled, wrapped_schedule_state_type
@@ -452,6 +489,14 @@ def migrated(tree, held: Migration, placed=None):
     device array put there, one in host memory taken in its devices' own, a shape or a placement's leaf
     carrying it, a host array's rows taken."""
     named = _relocated(migrated_paths(tree, held), {stored: own for own, stored in held.moved.items()})
+    if held.led:
+        from dew.checkpoints._state_trees import _at, _with
+
+        for path in held.led:
+            # The step's chain of the earlier cap's state and the solver's, the solver's alone kept.
+            chain = _at(named, path)
+            assert isinstance(chain, tuple), chain
+            named = _with(named, path, chain[1])
     if held.short_horizons:
         from dew.optim_schedules import STEPPED_HORIZONS, RateState, _scheduled
 
@@ -621,7 +666,8 @@ def _below(held: Migration, name: str) -> Migration:
 
     moved = {own[1:]: stored[1:] for own, stored in held.moved.items() if own[:1] == stored[:1] == (name,)}
     return Migration(below(held.renames), below(held.rows), below(held.dropped),
-                     below(held.wrapped_schedules), below(held.short_horizons), moved)
+                     below(held.wrapped_schedules), below(held.short_horizons), moved,
+                     frozenset(path[1:] for path in held.led if path[:1] == (name,)))
 
 
 def _rekeyed(tree, renames: Mapping[Path, Mapping[str, str]], path: Path = (), *,

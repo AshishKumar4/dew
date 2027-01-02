@@ -26,7 +26,7 @@ from dew.nn.precision import at_least_fp32, widened
 
 from .guidance import Guidance, Walk
 from .solvers.common import _check_endpoint_domain
-from .walks import sample
+from .walks import sample, walk_grid
 
 
 @struct.dataclass
@@ -209,11 +209,13 @@ class FlowSDE:
         if jax.tree.leaves(Walk.over(denoise, guidance, steps - 1).init(x_T)):
             raise ValueError("a flow trajectory's transitions are rescored one at a time, so its "
                              "guidance carries nothing between steps; APG's momentum does")
+        # The grid the walk steps, resolved once: the trajectory records the one it stepped.
+        times = walk_grid(denoise.process, steps)
         _, (states, log_probs, stochastic) = sample(
-            denoise, x_T, steps, solver=self, guidance=guidance, key=key, final_denoise=False,
+            denoise, x_T, solver=self, guidance=guidance, key=key, times=times, final_denoise=False,
             record=lambda following, state, denoised: (following, *state))
         states = jnp.concatenate((x_T[:, None], jnp.swapaxes(states, 0, 1)), axis=1)
-        return FlowTrajectory(states, denoise.process.times(steps), log_probs.T, stochastic.T)
+        return FlowTrajectory(states, times, log_probs.T, stochastic.T)
 
 
 @struct.dataclass

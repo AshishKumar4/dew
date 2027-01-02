@@ -416,11 +416,16 @@ class SavedRun:
     @property
     def precision(self) -> Numerics | None:
         """The numerics the run's step trained in (`Objective.inference_record`,
-        `dew.nn.numerics.Numerics`); None for a record written before it named them."""
+        `dew.nn.numerics.Numerics`), read as a saved record is (`_records.reading_saved`: a low-precision
+        recipe's tensor scaling apart as its one value since, `_records.RESHAPED`); None for a record
+        written before it named them."""
         from dew.registry import from_record
 
         recorded = self.record.get("precision")
-        return None if recorded is None else from_record(Numerics, named_fields(recorded, "precision"))
+        if recorded is None:
+            return None
+        with _records.reading_saved():
+            return from_record(Numerics, named_fields(recorded, "precision"))
 
     @property
     def kernels(self) -> tuple[tuple[str, str], ...]:
@@ -1335,10 +1340,13 @@ class BlockSettings(TaskSettings):
 
 
 def saved_model(record: Mapping[str, object], dtype: DTypeLike | None) -> ModelConfig:
-    """Read the run's model record, with `dtype` overriding the computation it saved."""
+    """Read the run's model record as a saved record is (`_records.reading_saved`: a wrapper's record as its
+    class reads it since, an adapter's whole-trained tensors each its layout, `_records.RESHAPED`), with
+    `dtype` overriding the computation it saved."""
     from dew.registry import ModelConfig, dtype_name, resolve_dtype
 
-    config = ModelConfig.from_dict(named_fields(record["model"], "model"))
+    with _records.reading_saved():
+        config = ModelConfig.from_dict(named_fields(record["model"], "model"))
     return config.with_dtype(dtype_name(resolve_dtype(dtype)))
 
 

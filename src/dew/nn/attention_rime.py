@@ -445,20 +445,6 @@ def decode_plans(sm: str, facts: tuple[int, int], rows: int, queries: int, keys:
     return split["kv_splits"], None
 
 
-def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                  value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool,
-                  ids: bool) -> int:
-    """The splits a decode step's launches take its keys in on `sm` (`decode_plans`) in the run's forms, as
-    its launches state them, a step its selector admitted (`decode_declined`): one Rime's plan declines
-    reached no launch."""
-    splits, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype,
-                                  page_size, softcap=softcap, sinks=sinks, ids=ids,
-                                  accurate=generation.numerics().accurate)
-    if reason is not None:
-        raise ValueError(f"a decode step reached Rime's launch its plan declines: {reason}")
-    return splits
-
-
 @on_device
 def decode_tile(sm: str, facts: tuple[int, int], queries: int, keys: int, heads: int, kv_heads: int,
                 head_dim: int, value_dim: int, dtype: str, page_size: int, *, softcap: bool,
@@ -486,82 +472,133 @@ def band_dtype(dtype, *, accurate: bool) -> jnp.dtype:
     return jnp.dtype(jnp.bfloat16 if fast else jnp.float32)
 
 
-def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                    value_dim: int, dtype: str, page_size: int, *, value_dtype: str, softcap: bool,
-                    sinks: bool, spans: bool, sources: bool = False, in_key: bool = False,
-                    quantized: KVDtype | None = None, query_sinks: bool = False,
-                    precision: str, band_width: int | None = None, walks: int | None = None,
-                    carried: bool = False, gate: rime_attention.GateForm | None = None) -> str | None:
-    """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
-    keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
-    length, or within `spans` of its own, its queries and keys `dtype` and its values `value_dtype`, the
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DecodeStep:
+    """A decode step as its selector asks Rime's planner of it (`decode_declined`): `queries` a row over
+    `keys` keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its
+    row's length, or within `spans` of its own, its queries and keys `dtype` and its values `value_dtype`, the
     keys' leading columns where `in_key`, or codes and their scales in a cache's `quantized` format; its
     `sinks` a head's, or each query's own (`query_sinks`); from a `carried` state of keys read elsewhere; of
     whose keys a row walks at most `walks`, which its split is planned over (`planned_keys`); its output
-    gated in its launch where it states the `gate`'s form (its values' own dtype, row 21572).
-    The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
-    themselves, traced abstractly on no mesh, as a device runs them (`rime_common.declined`, their verdicts'
-    reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
-    and in the run's forms, which they state: a kernel for these heads may take one of those forms and not
-    another. None where it takes them."""
-    return _decode_declined(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim,
-                            dtype, value_dtype, page_size, softcap, sinks, generation.numerics().accurate,
-                            spans, sources, in_key, quantized, query_sinks, precision, band_width, walks,
-                            carried, gate)
+    gated in its launch where it states the `gate`'s form (its values' own dtype, row 21572); its products at
+    `precision` as `decode`'s launches take them (`attention.products_precision`). Its launch's operands are
+    shape-only views (`operands`), laid as `decode` reads them (`views`): the planner is asked of the very
+    query, cache and spans the launch reads (`_step_plan`)."""
+
+    rows: int
+    queries: int
+    keys: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    value_dim: int
+    dtype: str
+    value_dtype: str
+    precision: str
+    page_size: int = 0
+    softcap: bool = False
+    sinks: bool = False
+    query_sinks: bool = False
+    spans: bool = False
+    sources: bool = False
+    in_key: bool = False
+    quantized: KVDtype | None = None
+    band_width: int | None = None
+    walks: int | None = None
+    carried: bool = False
+    gate: rime_attention.GateForm | None = None
+
+    def operands(self, *, accurate: bool) -> tuple:
+        """The step's launch operands as shape-only views, in the order `views` takes them: its query, its
+        pools, the table or sources choosing their rows, each query's span, each row's length, its sinks, its
+        pools' scales, its band (in the run's forms, `accurate`), its carried state and its gate."""
+        rows, queries, heads = self.rows, self.queries, self.heads
+        held, whole = jax.ShapeDtypeStruct, functools.partial(jax.ShapeDtypeStruct, dtype=jnp.int32)
+        if self.page_size:
+            pages = self.keys // self.page_size
+            lead, owner = (self.kv_heads, rows * pages, self.page_size), (rows, pages)
+        else:
+            lead, owner = (rows, self.keys, self.kv_heads), (rows,)
+        form = None if self.quantized is None else format_of(self.quantized)
+        widths = (self.head_dim,) if self.in_key else (self.head_dim, self.value_dim)
+        pools = [(*lead, width) for width in widths]
+        stored = (self.dtype,) if self.in_key else (self.dtype, self.value_dtype)
+        scales = () if form is None else tuple(
+            held(form.scale_shape(pool, paged=self.page_size > 0), form.scale_dtype) for pool in pools)
+        band = (() if self.band_width is None else
+                (held((rows, heads, queries, self.band_width), band_dtype(self.dtype, accurate=accurate)),
+                 whole((rows, queries))))
+        state = () if not self.carried else (*(held((rows, heads, queries), jnp.float32),) * 2,
+                                             held((rows, queries, heads, self.value_dim), jnp.float32))
+        gating = None if self.gate is None else held(
+            (rows, queries, heads, 1 if self.gate.per_head else self.value_dim), self.gate.dtype)
+        return (held((rows, queries, heads, self.head_dim), self.dtype),
+                tuple(held(pool, kind if form is None else form.code_dtype)
+                      for pool, kind in zip(pools, stored, strict=True)),
+                whole(owner) if self.page_size or self.sources else None,
+                whole((rows, queries)), whole((rows, queries)), whole((rows,)),
+                held((rows, queries, heads) if self.query_sinks else (heads,), jnp.float32), scales, band,
+                state, gating)
+
+    def views(self, query, pools, owner, start, end, lengths, sink, scales, band, state, gating
+              ) -> tuple[jax.Array, rime_attention.DecodeCache, KeySpans]:
+        """`operands` (or arrays laid as they are) as `decode` reads its query, its `DecodeCache` and its
+        `KeySpans`."""
+        del sink, band, state, gating
+        cache = rime_attention.DecodeCache(*pools, table=owner if self.page_size else None,
+                                           sources=owner if self.sources else None, scales=scales or None,
+                                           value_dim=self.value_dim if self.in_key else None)
+        return query, cache, KeySpans(start, end, None, None, keys=self.keys,
+                                      lengths=None if self.spans else lengths)
+
+    def decoded(self, sm: str, *operands: jax.Array) -> jax.Array:
+        """`decode`'s launches for `sm` of `operands` (`operands`'s, or arrays laid as they are), its sides
+        (sinks, band, carried state, gate) as `decode` takes them."""
+        query, cache, seen = self.views(*operands)
+        *_, sink, _, band, state, gating = operands
+        gate = (None if self.gate is None
+                else rime_attention.Gate(gating, self.gate.activation, self.gate.scale))
+        return _decoded(sm, query, cache, seen, sinks=sink if self.sinks else None,
+                        bias=rime_attention.Bias("band", (band[0],), band[1]) if band else None,
+                        softcap=1.0 if self.softcap else None, scale=None, precision=self.precision,
+                        walks=self.walks, carried=rime_attention.Carried(*state) if state else None,
+                        gate=gate)
+
+
+def decode_declined(sm: str, step: DecodeStep) -> str | None:
+    """Why Rime's planner declines on `sm` the launches `decode` makes of `step`: asked of its split
+    (`_step_plan`, its verdict's reason), then of the launches themselves, traced abstractly on no mesh, as a
+    device runs them (`rime_common.declined`, their verdicts' reasons), in the run's forms, which they state:
+    a kernel for these heads may take one of those forms and not another. None where it takes them."""
+    return _decode_declined(sm, step, accurate=generation.numerics().accurate)
 
 
 @on_device
-def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
-                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, value_dtype: str,
-                     page_size: int, softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool,
-                     in_key: bool,
-                     quantized: KVDtype | None, query_sinks: bool, precision: str,
-                     band_width: int | None, walks: int | None, carried: bool,
-                     gate: rime_attention.GateForm | None) -> str | None:
+def _decode_declined(sm: str, facts: tuple[int, int], step: DecodeStep, *, accurate: bool) -> str | None:
     """`decode_declined`'s verdict on the device whose `facts` its launches' plans read (`decode_plans`,
     `rime_common._plan_of`), in the run's forms (`accurate`) its launches state."""
-    _, reason = decode_plans(sm, rows, queries, planned_keys(keys, walks), heads, kv_heads, head_dim,
-                             value_dim, dtype, page_size, softcap=softcap, sinks=sinks, ids=False,
-                             accurate=accurate)
+    del facts
+    operands = step.operands(accurate=accurate)
+    _, reason = _step_plan(sm, *step.views(*operands), walks=step.walks, softcap=step.softcap,
+                           sinks=step.sinks, accurate=accurate)
     if reason is not None:
         return reason
-    if page_size:
-        pages = keys // page_size
-        lead, owner = (kv_heads, rows * pages, page_size), (rows, pages)
-    else:
-        lead, owner = (rows, keys, kv_heads), (rows,)
-    held, whole = jax.ShapeDtypeStruct, functools.partial(jax.ShapeDtypeStruct, dtype=jnp.int32)
-    form = None if quantized is None else format_of(quantized)
-    pools = [(*lead, width) for width in ((head_dim,) if in_key else (head_dim, value_dim))]
-    scales = () if form is None else tuple(
-        held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
-    band = (() if band_width is None else
-            (held((rows, heads, queries, band_width), band_dtype(dtype, accurate=accurate)),
-             whole((rows, queries))))
-    state = () if not carried else (*(held((rows, heads, queries), jnp.float32),) * 2,
-                                    held((rows, queries, heads, value_dim), jnp.float32))
-    stored = (dtype,) if in_key else (dtype, value_dtype)
-    operands = (held((rows, queries, heads, head_dim), dtype),
-                tuple(held(pool, kind if form is None else form.code_dtype)
-                      for pool, kind in zip(pools, stored, strict=True)),
-                whole(owner) if page_size or sources else None,
-                whole((rows, queries)), whole((rows, queries)), whole((rows,)),
-                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band, state,
-                None if gate is None else held((rows, queries, heads, 1 if gate.per_head else value_dim),
-                                               gate.dtype))
-
-    def launch(query, pools, owner, start, end, lengths, sink, scales, band, state, gating):
-        bias = None if not band else rime_attention.Bias("band", (band[0],), band[1])
-        cache = rime_attention.DecodeCache(*pools, table=owner if page_size else None,
-                                           sources=owner if sources else None, scales=scales or None,
-                                           value_dim=value_dim if in_key else None)
-        seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
-        gated = None if gate is None else rime_attention.Gate(gating, gate.activation, gate.scale)
-        return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
-                        softcap=1.0 if softcap else None, scale=None, precision=precision, walks=walks,
-                        carried=rime_attention.Carried(*state) if state else None, gate=gated)
-
+    launch = functools.partial(step.decoded, sm)
     return generation.unplaced(lambda: rime_common.declined(sm, launch, *operands))
+
+
+def _step_plan(sm: str, query, cache: rime_attention.DecodeCache, spans: KeySpans, *, walks: int | None,
+               softcap: bool, sinks: bool, accurate: bool) -> tuple[int, str | None]:
+    """The splits Rime's plan takes a decode step's keys in on `sm`, and why it declines them
+    (`decode_plans`), of the shapes its launch reads: `query`'s rows, queries, heads and width, `cache`'s keys
+    as far as a row walks them (`planned_keys`), its key heads, value width and pages, and the ids `spans`
+    carry. The one plan its selector (`decode_declined`) and its launch (`_decoded`) read, of arrays or their
+    shape-only views."""
+    rows, queries, heads, head_dim = query.shape
+    return decode_plans(sm, rows, queries, planned_keys(cache.length, walks), heads, cache.kv_heads,
+                        head_dim, cache.width, jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap,
+                        sinks=sinks, ids=spans.lengths is None and spans.query_ids is not None,
+                        accurate=accurate)
 
 
 def planned_keys(keys: int, walks: int | None) -> int:
@@ -590,7 +627,7 @@ def decode(query: jax.Array, cache: rime_attention.DecodeCache, spans: KeySpans,
     each query's own `[B, T, H]`): `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads
     those; any other its spans, to their furthest key: each row's `reach` `[B]` where its caller made it
     beside the spans (`KVStore.attend_rows`), which a loop over layers then makes once. Rime's plan sizes its
-    split over the keys a row walks at most, `walks` where its caller bounds them (`decode_splits`,
+    split over the keys a row walks at most, `walks` where its caller bounds them (`_step_plan`,
     `planned_keys`): one runs `attention_decode_direct`, more `attention_decode_split` (its launches at that
     count and their merge, which folds the sinks and a carried state; its derivative the direct walk's); a
     host targeting no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its
@@ -619,7 +656,7 @@ def _decoded(sm: str | None, query: jax.Array, cache: rime_attention.DecodeCache
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in the run's forms, their products at
     `precision`."""
     held = spans.per_query()
-    rows, queries, heads, head_dim = query.shape
+    head_dim = query.shape[-1]
     if held.lengths is not None:
         lengths, visible = held.lengths.astype(jnp.int32), None
     else:
@@ -629,10 +666,11 @@ def _decoded(sm: str | None, query: jax.Array, cache: rime_attention.DecodeCache
         lengths = furthest(visible.end) if reach is None else reach
     scale = float(head_dim ** -0.5 if scale is None else scale)
     sinks = None if sinks is None else sinks.astype(jnp.float32)
-    splits = 1 if sm is None else decode_splits(
-        sm, rows, queries, planned_keys(cache.length, walks), heads, cache.kv_heads, head_dim, cache.width,
-        jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,
-        ids=visible is not None and visible.query_ids is not None)
+    splits, reason = (1, None) if sm is None else _step_plan(
+        sm, query, cache, spans, walks=walks, softcap=softcap is not None, sinks=sinks is not None,
+        accurate=generation.numerics().accurate)
+    if reason is not None:
+        raise ValueError(f"a decode step reached Rime's launch its plan declines: {reason}")
     given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision,
              "sinks": sinks, "carried": carried}
     if splits == 1:

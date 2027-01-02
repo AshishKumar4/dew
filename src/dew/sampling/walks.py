@@ -52,6 +52,29 @@ def sample[StateT, RecordT](
 ) -> tuple[jax.Array, RecordT]: ...
 
 
+def walk_grid(process, steps: int | None = None, times: ArrayLike | Sequence[float] | None = None
+              ) -> jax.Array:
+    """A walk's descending time grid (`sample`), on the host: the process's of `steps` (`process.times`,
+    its schedule's shifts among it), or the `times` given, at least one point, checked finite and descending
+    where concrete (a traced one its caller's). Exactly one of the two. The one grid a walk steps and its
+    caller records or checks (`dew.sampling.flow.FlowSDE.trajectory`, `FlowRollout`)."""
+    if (steps is None) == (times is None):
+        raise ValueError("pass exactly one of steps and times")
+    if steps is not None and (type(steps) is not int or steps < 1):
+        raise ValueError("steps must be a positive integer")
+    with on_host():
+        if times is None:
+            assert steps is not None
+            return process.times(steps)
+        times = jnp.asarray(times)
+        if times.ndim != 1 or times.shape[0] < 1:
+            raise ValueError(f"times must be a descending grid of at least one point, got {times.shape}")
+        if not isinstance(times, Tracer) and not holds(
+                lambda xp, grid: xp.isfinite(grid).all() & ~(xp.diff(grid) > 0).any(), times):
+            raise ValueError("times must be a finite descending grid")
+    return times
+
+
 def sample[StateT, RecordT](
     denoise: Denoiser | DiscreteDenoiser,
     x_T: jax.Array,
@@ -107,30 +130,16 @@ def sample[StateT, RecordT](
     call it. Called eagerly, it traces and compiles the scan again every
     time.
     """
-    if (steps is None) == (times is None):
-        raise ValueError("pass exactly one of steps and times")
-    if steps is not None and (type(steps) is not int or steps < 1):
-        raise ValueError("steps must be a positive integer")
-    key = _sampling_key(key, solver, x_T.shape[0])
     process = denoise.process
+    times = walk_grid(process, steps, times)
+    if isinstance(times, Tracer) and initial is None:
+        raise ValueError("a traced grid needs the solver state its caller built from the concrete grid "
+                         "(initial=)")
+    key = _sampling_key(key, solver, x_T.shape[0])
 
     # A process whose model predicts over an interval reads, at each step,
     # the interval to the next grid point.
     spanned = denoise if isinstance(denoise, Denoiser) and denoise.process.interval else None
-    with on_host():
-        if times is None:
-            assert steps is not None
-            times = process.times(steps)
-        else:
-            times = jnp.asarray(times)
-            if times.ndim != 1 or times.shape[0] < 1:
-                raise ValueError(f"times must be a descending grid of at least one point, got {times.shape}")
-        if isinstance(times, Tracer):
-            if initial is None:
-                raise ValueError("a traced grid needs the solver state its caller built from the "
-                                 "concrete grid (initial=)")
-        elif not holds(lambda xp, grid: xp.isfinite(grid).all() & ~(xp.diff(grid) > 0).any(), times):
-            raise ValueError("times must be a finite descending grid")
     count = times.shape[0] - 1
     walk = Walk.over(denoise, guidance, count)
     batch = x_T.shape[0]

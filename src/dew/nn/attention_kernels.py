@@ -595,12 +595,12 @@ def _decode_refusal(case: AttentionCase) -> str | None:
     from . import attention_rime
 
     rows, heads, kv_heads = case.launched
-    return attention_rime.decode_declined(
-        sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
-        jnp.dtype(case.dtype).name, 0, value_dtype=jnp.dtype(case.value_dtype).name,
-        softcap=case.softcap is not None, sinks=case.sinks,
-        query_sinks=case.query_sinks, spans=case.starts, in_key=case.in_key, precision=case.products,
-        gate=case.gate)
+    return attention_rime.decode_declined(sm, attention_rime.DecodeStep(
+        rows=rows, queries=case.queries, keys=case.keys, heads=heads, kv_heads=kv_heads,
+        head_dim=case.head_dim, value_dim=case.value_dim, dtype=jnp.dtype(case.dtype).name,
+        value_dtype=jnp.dtype(case.value_dtype).name, precision=case.products,
+        softcap=case.softcap is not None, sinks=case.sinks, query_sinks=case.query_sinks, spans=case.starts,
+        in_key=case.in_key, gate=case.gate))
 
 
 

@@ -202,6 +202,10 @@ class ParallelMixer(MixerBase):
         their first pass's apart, and each later pass reads its own."""
         return self._branch_names(name, lambda mixer, held: mixer.pass_kv_names(held))
 
+    def placed(self, placement: str) -> ParallelMixer:
+        return dataclasses.replace(self, branches=tuple(dataclasses.replace(branch, mixer=branch.mixer.placed(
+            placement)) for branch in self.branches))
+
     def _branch_names(self, name: str, names: Callable[[MixerBase, str], tuple[str, ...]]) -> tuple[str, ...]:
         """What each branch's mixer publishes for a loop's later passes (`names` of it and a name), under
         the layer's `name` with its own beneath it by its branch's name (`branched`)."""

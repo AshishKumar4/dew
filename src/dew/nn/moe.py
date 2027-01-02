@@ -1754,7 +1754,7 @@ def _sorted_locally[Parameters](
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     experts = indices.ravel()
-    ordered, fused_bounds, fused_inverse = routed_order(experts, num_experts)
+    ordered = routed_order(experts, num_experts)
     order = ordered.slots
     with placed_rows(None if ordinals is None else slot_places(ordinals, top_k)[order]):
 
@@ -1762,7 +1762,7 @@ def _sorted_locally[Parameters](
         def inverse() -> jax.Array:
             # The slots back in their own order, gathered alike forward and back (`_permute`), found once
             # where a reordering reads it: a gathered projection's rows come back in slot order already.
-            return _inverted(order) if fused_inverse is None else fused_inverse
+            return ordered.inverse()
 
         def kept(projected: jax.Array, ids: jax.Array) -> jax.Array:
             # A dropped slot's row, in no group, holds whatever the product left there: zeroed where any may
@@ -1770,8 +1770,7 @@ def _sorted_locally[Parameters](
             return jnp.where((ids < num_experts)[:, None], projected, 0) if dropped else projected
 
         if sizes is None:
-            sizes = (ordered.runs(num_experts)[1] if fused_bounds is None
-                     else fused_bounds[1:] - fused_bounds[:-1])
+            sizes = ordered.runs(num_experts)[1]
         if combined:
             assert input_weights is not None  # the slots' output weights, which `combined` sums them by
             # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the
@@ -1861,8 +1860,8 @@ def _exchange_shard[Parameters](
     most = slots if capacity is None else min(slots, math.prod(indices.shape[:-2]) * per_shard * capacity)
     share = min(most, exchange_share(slots, shards))
     ordered = expert_order(indices.ravel(), num_experts)
-    order, experts = ordered
-    inverse = _inverted(order)
+    order, experts = ordered.slots, ordered.ids
+    inverse = ordered.inverse()
 
     def routed() -> jax.Array:
         # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and

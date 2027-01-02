@@ -34,15 +34,12 @@ def eight(dtype) -> bool:
     return _floating_bits(dtype) == 8
 
 
-TPU_ALGORITHMS = {
-    preset: precision_name
-    for preset in (
-        jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
-        jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
-        jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
-    )
-    if (precision_name := _rime.facts_tpu_algorithm_precision(preset.name)) is not None
-}
+TPU_ALGORITHMS = {preset: precision_name for preset in jax.lax.DotAlgorithmPreset
+                  if (precision_name := _rime.facts_tpu_algorithm_precision(preset.name)) is not None}
+"""Each dot algorithm JAX states that XLA:TPU runs, by the precision it runs it at: Rime's facts' answer
+(`tpu_algorithm_precision`) for each preset JAX exposes, asked once; XLA:TPU refuses the rest at compile
+(`dew.nn.kernels.dot_precisions._lowered`)."""
+
 
 def _dot_mode_inputs(
     precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype

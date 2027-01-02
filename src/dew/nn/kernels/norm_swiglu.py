@@ -291,8 +291,8 @@ def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation,
     """A norm call's launches as Rime's planner is asked of them (`NormCase.launch`, `_norm_launches`), its
     epsilon, an attribute no plan reads, fp32's; None where the activation after it is no element program
     of its entry (`rows_dispatch.norm_rime_desc`)."""
-    if _rime_rows.norm_rime_desc(x, scale, branch, gate, epilogue, inject,
-                                 epilogue_info=epilogue_info) is None:
+    if epilogue is not None and (epilogue_info is None or epilogue_info.programs is None):
+        # No element program of Rime's row norm states the activation after it (`epilogue_programs`).
         return None
     norm = _norm(float(jnp.finfo(jnp.float32).eps), dtype, weight_offset, after_cast, scale,
                  'silu' if activation is None else activation)._replace(
@@ -303,7 +303,8 @@ def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation,
                               stream_out=stream_out)
 
 
-def _norm_launches(x, branch, scale, gate, inject, total, *, norm: "_Norm", stream_out: bool = False):
+def _norm_launches(x, branch, scale, gate, inject, total, *, norm: _rime_rows.RowNorm,
+                   stream_out: bool = False):
     """A norm's launches as its dispatch makes them, forward then reverse, every cotangent given: a
     hyper-connection's collapsed read's (`collapsed_rms_norm`), a seam's (`stream_rms_norm`, an injected
     branch's included) or a plain, projected or gated one's (`_normed`)."""
@@ -531,36 +532,13 @@ def _realized(forward, backward) -> Realization:
     return Realization(value, launch=True, forward=forward, pulled=pulled, primal=value)
 
 
-class _Norm(NamedTuple):
-    """One fused norm's static arithmetic: its weight read in its original `stored` dtype (a sharded call's
-    widened before the map so its transpose sums its partials before rounding), any offset added in it. The
-    activation gates only a norm called with a gate."""
-    epsilon: float
-    dtype: str
-    offset: bool
-    stored: str
-    after_cast: bool
-    activation: str
-    inverse_rounded: bool = False
-    weight_first: bool = False
-    """The weight folded into the inverse before the rows (`precision.rms_weighted`'s, Flax's association):
-    the forward's one multiply's order, which the reverse repeats where an epilogue reads the product."""
-    epilogue: Callable[[jax.Array], jax.Array] | None = None
-    """An activation after the norm, on its fp32 result before the one cast (`RMSNorm.activation`, row 821;
-    Rime's element program of it, `rows_dispatch.epilogue_programs`); None for none."""
-    gate_first: bool = False
-    """A gated norm's gate before the norm (`norms.OutputNorm.gate_first`, Mamba-2's): the rows normalized
-    the gated ones."""
-    rounded: bool = False
-
-
-def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm, inject=None, total=None):
+def _rms_with_mean_square(x, branch, scale, gate, norm: _rime_rows.RowNorm, inject=None, total=None):
     """`(stream, y)` and each row's mean square with epsilon, Rime's launch (`rows_dispatch.rime_rms_fwd`):
     each row's sum of squares read from `total` where a projection supplies it."""
     return _rime_rows.rime_rms_fwd(x, branch, scale, gate, inject, norm, total=total)
 
 
-def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, branch=None):
+def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _rime_rows.RowNorm, branch=None):
     """The stream's cotangent (the norm's plus `ds`, None for none), the gate's and the weight's, and with an
     injected `branch` (`[..., features]`, a row of each token's groups) each group's injection's (`[...,
     groups]`, fp32), its stream's cotangent times the branch summed along it in the launch; None without.
@@ -574,12 +552,12 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, br
     return _rime_rows.rime_rms_bwd(stream, scale, gate, mean_square, dy, ds, norm, branch)
 
 
-def _collapsed_with_mean_square(streams, pre, scale, norm: _Norm):
+def _collapsed_with_mean_square(streams, pre, scale, norm: _rime_rows.RowNorm):
     """`(read, y)` and each row's mean square with epsilon: Rime's launch (`rime.mhc_collapsed_norm`)."""
     return _rime_rows.rime_collapsed_fwd(streams, pre, scale, norm)
 
 
-def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: _Norm):
+def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: _rime_rows.RowNorm):
     """The streams' cotangent, `pre`'s (fp32) and the weight's: the read's (the norm's plus `dread`, None for
     none) times each stream's weight, and each stream times it summed along its features, Rime's launch;
     with no norm cotangent, the read's alone in XLA."""
@@ -596,9 +574,10 @@ def _cotangent(value):
     return None if isinstance(value, SymbolicZero) else value
 
 
-def _norm(epsilon: float, dtype, offset: bool, after_cast: bool, scale, activation: str = 'silu') -> _Norm:
+def _norm(epsilon: float, dtype, offset: bool, after_cast: bool, scale,
+          activation: str = 'silu') -> _rime_rows.RowNorm:
     stored = jnp.dtype(jnp.float32 if scale is None else scale.dtype).name
-    return _Norm(float(epsilon), jnp.dtype(dtype).name, offset, stored, after_cast, activation)
+    return _rime_rows.RowNorm(float(epsilon), jnp.dtype(dtype).name, offset, stored, after_cast, activation)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -607,7 +586,7 @@ class _Stored:
     operand, in its stored dtype (a sharded call may have widened it before the map so the transpose can sum
     its weight partials before rounding)."""
     portable: Callable
-    norm: _Norm
+    norm: _rime_rows.RowNorm
     at: int
 
     def __call__(self, *operands):
@@ -753,7 +732,7 @@ def gated_rms_norm(x, gate, scale, epsilon: float | jax.Array, dtype, activation
     return _normed(norm, portable, axes, x, gate, scale)
 
 
-def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_eps=None):
+def _normed(norm: _rime_rows.RowNorm, portable, axes, x, gate, scale, *, total=None, dynamic_eps=None):
     """`norm`'s launch over `x` (gated by `gate`, None for none) and the weight `scale`, bound by its
     meaning, `portable` over the same operands (`x, scale` or `x, gate, scale`), each map's shard its own
     rows (`_per_shard`): its forward the norm and each row's mean square, its reverse every operand's

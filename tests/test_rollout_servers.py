@@ -400,12 +400,13 @@ def test_a_push_publishes_the_model_rows_of_a_host_table(tmp_path, coded):
     from dew.inference.rollouts import SafetensorsReload, _published
     from dew.interop.safetensors_io import read_weights
     from dew.objectives.lm import LMObjective
-    from dew.quantization import coded_tables
+    from dew.quantization import frozen_storage
     from dew.training import Layout, MeshSpec, Trainer
     from dew.training.rollout import on_devices
 
     source = Pretrained.load(FIXTURE.with_name("qwen3-tiny"), dtype="float32", param_dtype="float32")
-    tree = coded_tables(source.variables, sites=("embed_tokens",)) if coded else source.variables
+    tree = (frozen_storage(source.model, source.variables, jnp.ones((1, 7), jnp.int32),
+                           tables=("embed_tokens",)) if coded else source.variables)
     collection = "quantization" if coded else "params"
     table = f"{collection}/embed_tokens/embedding"
     layout = Layout(min_shard=1, tolerance=1.0, stage_local=False, host_parameters=(table,))

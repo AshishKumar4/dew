@@ -293,6 +293,26 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     )
 
 
+def test_a_target_with_overrides_round_trips_through_a_records_json_with_its_provenance():
+    """A target a record stores (`value_json`: a kept lowering's, a restart's), one whose facts were
+    overridden (`replace`), reads back the target it was, its semantic key, facts and provenance, through
+    Rime's versioned state of it (`TargetHandle.to_state_dict`), as its pickle does; a record an earlier Dew
+    wrote of its constructor's arguments reads back the same (the Pass-1 audit's target codec)."""
+    def handle(target) -> facts.TargetHandle:
+        return target if isinstance(target, facts.TargetHandle) else target._rime_handle
+
+    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3").replace(multiprocessors=1)
+    for target in (h100, h100._rime_handle):
+        stored = value_json.encoded(target)
+        assert isinstance(stored, dict) and "state" in stored and "args" not in stored, stored
+        read = value_json.decoded(stored)
+        assert read == target and handle(read).to_state_dict() == handle(target).to_state_dict()
+        assert handle(pickle.loads(pickle.dumps(target))).to_state_dict() == handle(target).to_state_dict()
+        earlier = {**{key: value for key, value in stored.items() if key != "state"},
+                   "args": value_json.encoded(handle(target).__reduce__()[1])}
+        assert value_json.decoded(earlier) == target
+
+
 def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     """A walk waits for dependent products, barriers and cold copies at the measured latencies
     (rows 4123, 12371)."""

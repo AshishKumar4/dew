@@ -37,7 +37,7 @@ from dew.nn.activations import logistic, silu
 from dew.nn.attention import chosen_attention, scaled_dot_product_attention
 from dew.nn.attention_masks import KeySpans
 from dew.nn.categorical import parted_softmax
-from dew.nn.dense import Dense, watched_or_owned
+from dew.nn.dense import Dense, holds_group, watched_or_owned
 from dew.nn.kernels.generation import Choice, backend, route
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kv_cache import (
@@ -334,12 +334,12 @@ class DraftAttention(nn.Module):
         spec = self.spec
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision)
         keys = spec.num_kv_heads * spec.head_dim
-        if self.has_variable('params', 'qkv_proj'):
+        if holds_group(self, 'qkv_proj'):
             self.qkv_proj = dense(spec.num_heads * spec.head_dim + 2 * keys, name='qkv_proj')
         else:
             self.q_proj = dense(spec.num_heads * spec.head_dim)
             self.k_proj, self.v_proj = dense(keys), dense(keys)
-        if self.has_variable('params', 'kv_proj_ctx'):
+        if holds_group(self, 'kv_proj_ctx'):
             self.kv_proj_ctx = dense(2 * keys, name='kv_proj_ctx')
         else:
             self.k_proj_ctx, self.v_proj_ctx = dense(keys), dense(keys)
@@ -361,7 +361,7 @@ class DraftAttention(nn.Module):
         """The context's rotated keys and values `[B, M, kv_heads, head_dim]` from the layer's mix of the
         target's taps `mixed` `[B, M, D]` at `places` `[B, M]` (`store_context_kv`)."""
         heads = self.spec.num_kv_heads
-        if self.has_variable('params', 'kv_proj_ctx'):
+        if holds_group(self, 'kv_proj_ctx'):
             k_raw, v_raw = self._ctx_group().split(self.kv_proj_ctx(mixed))
         else:
             k_raw, v_raw = self.k_proj_ctx(mixed), self.v_proj_ctx(mixed)
@@ -396,7 +396,7 @@ class DraftAttention(nn.Module):
         spec = self.spec
         rows, length = x.shape[:2]
         places = context.anchor[:, None] + jnp.arange(length)[None]
-        if self.has_variable('params', 'qkv_proj'):
+        if holds_group(self, 'qkv_proj'):
             q_raw, k_raw, v_raw = self._qkv_group().split(self.qkv_proj(x))
         else:
             q_raw, k_raw, v_raw = self.q_proj(x), self.k_proj(x), self.v_proj(x)
@@ -510,14 +510,14 @@ class DraftMLP(nn.Module):
 
     def setup(self):
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision)
-        if self.has_variable('params', 'gate_up_proj'):
+        if holds_group(self, 'gate_up_proj'):
             self.gate_up_proj = dense(2 * self.features, name='gate_up_proj')
         else:
             self.gate_proj, self.up_proj = dense(self.features), dense(self.features)
         self.down_proj = dense(self.emb_features)
 
     def __call__(self, x):
-        if self.has_variable('params', 'gate_up_proj'):
+        if holds_group(self, 'gate_up_proj'):
             gate, up = self._group().split(self.gate_up_proj(x))
         else:
             gate, up = self.gate_proj(x), self.up_proj(x)

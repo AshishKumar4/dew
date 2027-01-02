@@ -536,7 +536,8 @@ def _model_changes(saved: ModelConfig, before: JSON, now: JSON) -> list[str]:
     stated = [{**_records.record(record.get("defaults") or {}, "model.defaults"),
                **_records.record(record.get("fields") or {}, "model.fields")} for record in records]
     return [f"model.{name}" for name in _computing.computing_differences(
-        saved.member, *stated, kept=(_records.NUMBERS, _records.ROUNDS, _records.TRAINS))]
+        saved.member, *stated, kept=(_records.NUMBERS, _records.ROUNDS, _records.TRAINS),
+        saved=(True, False))]
 
 
 def _learns_alike(before: ObjectiveConfig | None, now: ObjectiveConfig | None) -> bool:

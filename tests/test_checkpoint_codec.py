@@ -201,10 +201,10 @@ def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
     from flax import struct
 
     from dew.objectives import DistillationObjective
-    from dew.quantization import coded_tables
+    from dew.quantization import frozen_storage
 
     variables = LMObjective(TINY, 7).init(jax.random.key(3))
-    coded = coded_tables(variables, sites=("embed_tokens",))
+    coded = frozen_storage(TINY, variables, jnp.ones((1, 7), jnp.int32), tables=("embed_tokens",))
     task = DistillationObjective(LMObjective(TINY, 7, variables=variables),
                                  LMObjective(TINY, 7, variables=coded))
     state = Trainer(task, optax.sgd(0.01), key=0, mesh=one_device()).place()[0]

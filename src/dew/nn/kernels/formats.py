@@ -1077,6 +1077,20 @@ def _block_values(codes: jax.Array, scales: jax.Array, block: int, dtype) -> jax
     return codes.astype(dtype) * jnp.repeat(held.astype(dtype), block, axis=-1)
 
 
+def nvfp4_values(codes: jax.Array, scales: jax.Array, *, tiled: bool, dtype=jnp.float32) -> jax.Array:
+    """NVFP4 codes' block-scaled values, their tensor's scale apart: each code, a float4 one (`[..., depth]`)
+    or two a byte (`[..., depth / 2]` uint8, the even depth's in its low nibble, as `NvFp4Block.packed`
+    reads them), times its sixteen depths' E4M3 scale (`scales`, in rows or in their tiles where `tiled`),
+    exactly, in `dtype` (`_block_values`): the one decode `NvFp4Block.decoded` and the native products'
+    meaning (`dew._rime.composites.gemm`) take."""
+    if codes.dtype == jnp.uint8:
+        codes = jax.lax.bitcast_convert_type(codes, jnp.float4_e2m1fn).reshape(*codes.shape[:-1], -1)
+    if tiled:
+        *_, rows, depth = codes.shape
+        scales = scales_in_rows(scales, (rows, depth // formats_of.NVFP4.depth))
+    return _block_values(codes, scales, formats_of.NVFP4.depth, dtype)
+
+
 def live_rows(x, live):
     """Read the same prefix for the whole-tensor scale and the values it quantizes."""
     if live is None:
@@ -1158,7 +1172,7 @@ class NvFp4Block:
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Its block-scaled values, exactly, in `dtype` (`[..., depth]`, float32 or a float64 truth's): each
         code times its block's scale, the tensor's apart (`scale`)."""
-        return _block_values(self.codes, _row_scales(self), formats_of.NVFP4.depth, dtype)
+        return nvfp4_values(self.codes, self.scales, tiled=self.tiled, dtype=dtype)
 
 
 TERNARY_STAGE = TERNARY_GROUP
@@ -1435,7 +1449,7 @@ def window_values(words, meta, layout: WindowLayout = WINDOW) -> jax.Array:
 @dataclasses.dataclass(frozen=True)
 class CodedRows:
     """A lookup table held as its rows' codes: `codes` `[..., D]` float8_e4m3fn, each row beside its float32
-    scale in `scales` `[..., 1]`, the row its codes times its scale (`dew.quantization.coded_tables`: one
+    scale in `scales` `[..., 1]`, the row its codes times its scale (`dew.quantization.frozen_storage`: one
     E4M3 block a row, `fake_quant.fp8_block_cast`): a frozen table's storage, which a lookup reads by its
     rows and decodes there (`dew.nn.host_memory.rows_at`), a host table's codes and scales alone crossing
     (row 19339)."""

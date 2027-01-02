@@ -509,6 +509,12 @@ def matrix_bytes(stack: jax.Array | jax.ShapeDtypeStruct, work) -> int:
     return rows * columns * (3 * moved_in(stack.dtype, work).itemsize + 3 * wide) + 3 * side * side * wide
 
 
+def iterations(table: tuple[int, ...], steps: int) -> int:
+    """The iterations a Newton-Schulz table of shape `table` runs (`newton_schulz`): one triple's `steps`
+    times, a schedule's rows once each."""
+    return steps if len(table) == 1 else table[0]
+
+
 def newton_schulz_flops(matrices: int, rows: int, columns: int, steps: int) -> float:
     """The FLOPs of `steps` iterations of `newton_schulz` over `matrices` matrices of `rows` by `columns`, its
     products' (each multiply and add two): of a short side m and a long side n, the Gram product `2 m² n`, its
@@ -593,7 +599,7 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
     elif preconditioning == "spectral":
         x = x / (jnp.linalg.norm(x, ord=2, axis=(-2, -1), keepdims=True) + eps)
     table = jnp.asarray(coeffs).astype(x.dtype)
-    triples = [table] * steps if table.ndim == 1 else [table[index] for index in range(table.shape[0])]
+    triples = [table if table.ndim == 1 else table[index] for index in range(iterations(table.shape, steps))]
     for index, triple in enumerate(triples):
         x = (firsts[preconditioning] if index == 0 else base)(x, triple)
     return x
