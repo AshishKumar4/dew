@@ -113,6 +113,7 @@ const { hero } = recording;
 
 <style>
 	.landing-cell { display: grid; gap: 0.75rem; min-width: 0; }
+	.landing-cell + .landing-cell, :global(.live-sampler) + .landing-cell { margin-top: 2rem; }
 	.landing-cell-code, .landing-cell-result, .landing-cell-showcase { display: grid; gap: 0.65rem; align-content: start; min-width: 0; }
 	.landing-cell-showcase[hidden] { display: none; }
 	.landing-cell .live-text-output { min-height: 0; max-height: 28rem; overflow: auto; }
