@@ -571,26 +571,40 @@ def _after_their_own[T](unordered: list[T], key: Callable[[T], Hashable],
     return ordered
 
 
-def collective_groups(module: NativeModule | Module | bytes, collectives: AbstractSet[tuple[str, str]]
-                      ) -> dict[tuple[str, str], tuple[tuple[int, ...], ...]]:
-    """The device groups of `collectives` (each by its computation's name and its own) in `module`
-    (`native_module`'s), as XLA's own reader states them: each group the positions in the module's device
-    assignment that take part together, however its schema writes them (listed, an iota, over a mesh's axes:
-    `HloInstruction.replica_groups`), a collective-permute's pairs a group each (`source_target_pairs`), none
-    where every device takes part."""
-    if not collectives:
-        return {}
+class Collective(NamedTuple):
+    """A collective instruction of a module (`collectives`): its opcode as XLA prints it
+    (`dew.telemetry.trace.COLLECTIVES`, or an async half of one), and its device groups as XLA's own reader
+    states them: each group the positions in the module's device assignment that take part together, however
+    its schema writes them (listed, an iota, over a mesh's axes: `HloInstruction.replica_groups`), a
+    collective-permute's pairs a group each (`source_target_pairs`), none where every device takes part."""
+
+    op: str
+    groups: tuple[tuple[int, ...], ...]
+
+
+@functools.cache
+def _collective_opcodes() -> Mapping[Hashable, str]:
+    """The opcodes XLA's bindings state (`HloOpcode`) of each collective `trace.COLLECTIVES` names and of its
+    async halves, each to its name as XLA prints it (`kAllReduceStart`, `all-reduce-start`)."""
+    from dew.telemetry.trace import COLLECTIVES
+
+    opcodes = importlib.import_module("jaxlib._hlo").HloOpcode
+    printed = (f"{op}{half}" for op in COLLECTIVES for half in ("", "-start", "-done"))
+    return {found: name for name in printed
+            if (found := getattr(opcodes, "k" + name.title().replace("-", ""), None)) is not None}
+
+
+def collectives(module: NativeModule | Module | bytes) -> dict[tuple[str, str], Collective]:
+    """Each collective instruction of `module` (`native_module`'s), those a generic async op's computation
+    wraps among them, by its computation's name and its own (`Collective`): read by its opcode and groups
+    alone, no instruction decoded, what an admission of a program's communicators reads of a module and a
+    description of its collectives adds to their decoded instructions."""
     native: Any = native_module(module)
-    within = {computation for computation, _ in collectives}
-    found = {}
-    for computation in native.computations():
-        if computation.name not in within:
-            continue
-        for instruction in computation.instructions():
-            if (key := (computation.name, instruction.name)) in collectives:
-                read = instruction.source_target_pairs() or instruction.replica_groups() or ()
-                found[key] = tuple(map(tuple, read))
-    return found
+    named = _collective_opcodes()
+    return {(computation.name, instruction.name): Collective(named[instruction.opcode], tuple(map(
+        tuple, instruction.source_target_pairs() or instruction.replica_groups() or ())))
+        for computation in native.computations() for instruction in computation.instructions()
+        if instruction.opcode in named}
 
 
 def scheduled(module: NativeModule | Module | bytes) -> dict[str, tuple[str, ...]]:

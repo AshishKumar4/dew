@@ -7,6 +7,33 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `mix(..., by="tokens", field=...)` weighs each member by the valid targets of the field it names. A row or a
+  store that counted its targets from another field (its `text`) was weighed by that count.
+- `compile(train, validation=...)` reads, loads and batches the validation chain as it states, a streamed
+  validation beside a memory read included. It was read and loaded as the training chain.
+- A step on `pool="processes"` runs where it is defined in a notebook or `python -c`, handed over as a loading
+  worker's is. It was refused. A `images.fetch(threads=...)` asked to run on processes too is refused.
+- A data step that raises `StopIteration` fails the read naming the step; the read ended there as if its data
+  had. A `map_with_index` after a batched step that makes rows of its own is refused as the chain compiles.
+- Phases that share a corpus continue it through a host step after the batch, such as a projection.
+- `dew data export ./rows.json` reads a local JSON file of rows as the store it is; a chain's record still
+  reads as the chain.
+- A lone shard of `Files(url, format=...)` records in a store their reader cannot open (`s3://`, `https://`)
+  is read by index off its mirrored copy, and only a directory of shards is offered provisioning. A mirror with no room for a new shard
+  takes it back from any source's idle reader.
+- A local cache on a small disk keeps an eighth of it free, at most 2 GiB. It kept 2 GiB of every disk.
+- `dew.io.publish` carries the scores an evaluation published for the step late, so a downloaded run resumes
+  with them; a run config's `Wandb(publish=True)` publishes the save the run ended on where `restore_best`
+  returns an earlier model.
+- `Trainer(sampled_passes=..., layout=Layout(host=("variables",)))` trains, each microbatch at the count it
+  draws.
+- A `TokenScores` artifact keeps its correctness mask beside its losses and weights, and an MLflow run keeps
+  every preview reported at one step.
+- A batch's document table and row counts stay whole over a sequence axis, and a preference pair's tokens
+  split past its halves.
+- `dew tpu` looks a TPU up in the configured zones and project alone; its cached zone only orders them.
+- A flow RL reward of a metric where lower is better (`lpips`, `clip`) is maximized as its negative.
+
 - `Trainer.fit` takes `eval_every="epoch"` and `checkpoint_every="epoch"` (and `"passes"`), as a recipe's
   `TrainerConfig` does, a suite's `every` too. It refused them. Both fall where each pass ends, a recipe's
   too, which counted its first pass's steps over and over: a batch ramp makes the first passes longer, and a

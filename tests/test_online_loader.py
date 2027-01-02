@@ -223,22 +223,29 @@ def rebuilt() -> BuiltOnce:
 
 
 DECLARED_IN_MAIN = """import multiprocessing
+import os
 
+from dew.data.compile import compile
+from dew.data.dataset import DataPartition, Loading
 from dew.data.pipeline import Pipeline
 from dew.data.sources import Memory
 
+offset = 10
+
 
 def step(row):
-    return row
+    return {"id": row["id"] + offset, "pid": os.getpid()}
 
 
+chain = Pipeline(Memory([{"id": index} for index in range(4)])).map(step, pool="processes").batch(2)
+reader = compile(chain, read="streamed", loading=Loading(workers=0)).train(DataPartition())
 try:
-    Pipeline(Memory([{"id": 0}])).map(step, pool="processes")
-except ValueError:
-    print("refused")
-Pipeline(Memory([{"id": 0}])).map(step, pool="threads")
-print("threads")
-# The declaration fixed no start method, which the process may still choose.
+    batches = [next(reader) for _ in range(2)]
+finally:
+    reader.close()
+print(*(int(value) for batch in batches for value in batch["id"]))
+print(all(int(pid) != os.getpid() for batch in batches for pid in batch["pid"]))
+# Neither the declaration nor its read fixed the start method, which the process may still choose.
 multiprocessing.set_start_method("spawn")
 print("chosen")
 """
@@ -272,16 +279,15 @@ finally:
 """
 
 
-def test_a_process_stage_no_process_can_rebuild_is_refused_and_a_lost_record_raises(tmp_path):
+def test_a_process_stage_of_a_main_no_process_can_import_runs_and_a_lost_record_raises(tmp_path):
     """A step defined in a `__main__` no process started afresh can import (`python -c`, a notebook's cell)
-    is refused on processes as it is declared, and read on threads; and a record whose process dies raises
-    in the read, never waits. Such a step passed the declaration, its process died unpickling it and the
-    read waited forever (train 967's review, F1); and the declaration leaves the process's start method
-    unchosen, which asking spawn chose (train 977's review, F3)."""
+    runs on processes, handed to them as a loading worker is, by value with what it reads; and a record
+    whose process dies raises in the read, never waits. Such a step was refused as it was declared, though
+    a loading worker ran it; and the process's start method stays unchosen, which asking spawn once chose."""
     declared = subprocess.run([sys.executable, "-c", DECLARED_IN_MAIN], capture_output=True, text=True,
                               check=False, timeout=300)
     assert declared.returncode == 0, declared.stderr[-3000:]
-    assert declared.stdout.split() == ["refused", "threads", "chosen"]
+    assert declared.stdout.split() == ["10", "11", "12", "13", "True", "chosen"]
     (tmp_path / "dying.py").write_text(DIES)
     read = subprocess.run([sys.executable, "-c", READ_DYING, str(tmp_path)], capture_output=True, text=True,
                           check=False, timeout=300)

@@ -316,11 +316,17 @@ reader's position (`position`, base64), which is what a process count reads."""
 
 @dataclasses.dataclass(frozen=True)
 class Phased:
-    """A read of phases' saved place (`STEP_PHASES`, `dew.data.dataset.StepPhases`): the phase it stands in,
-    the steps each phase it finished ended at (`ends`), each finished phase's plan identity as saved
-    (`identities`), its phase's own reader's position (None for a phase it has read nothing of) and whether
-    that position is its reader's bytes as they are (`encoded`) or their JSON, the steps it has read and the
-    committed tokens each finished phase ended at (`tokens`)."""
+    """A read of phases' saved place (`STEP_PHASES`, `dew.data.dataset.StepPhases`), the one wire schema its
+    writer (`record`) and every reader (`phased`) share: the phase it stands in, the steps each phase it
+    finished ended at (`ends`), each finished phase's plan identity as saved (`identities`), its phase's own
+    reader's position (None for a phase it has read nothing of) and whether that position is its reader's
+    bytes as they are (`encoded`) or their JSON, the steps it has read, the committed tokens each
+    finished phase ended at (`tokens`, None on the step clock), the plan version its identities are written
+    under (None saved before the envelope stated one), and of phases that share corpora the rule they
+    continue them by (`rule`, `StepPhases.CONTINUES`), the mix reads' positions the phases before left of
+    each (`carried`), the draws trained in its phase (`trained`) and the corpora whose carried draws are its
+    share's alone (`apart`); of a phase it has read nothing of, whether the phase it read last kept a
+    position any process count reads (`translates`)."""
 
     phase: int
     ends: tuple[int, ...]
@@ -328,9 +334,27 @@ class Phased:
     position: bytes | None
     encoded: bool
     steps: int
-    tokens: tuple[int, ...]
+    tokens: tuple[int, ...] | None
     stages: str | None = None
     """The rule the run staged its phases by, None of a run an earlier Dew staged (`Global.stages`)."""
+    version: JSON = None
+    rule: str | None = None
+    carried: Mapping[str, object] = dataclasses.field(default_factory=dict)
+    trained: tuple[object, ...] = ()
+    apart: tuple[str, ...] = ()
+    translates: bool = False
+
+    def record(self) -> dict[str, object]:
+        """Its wire record, each field in its place and those it does not hold left out (`phased`)."""
+        shared: dict[str, object] = {} if self.rule is None else {
+            "phases": self.rule, "carried": dict(self.carried), "trained": list(self.trained),
+            **({"apart": list(self.apart)} if self.apart else {})}
+        return {"steps": self.steps, "phase": self.phase, "ends": list(self.ends), **shared,
+                **({} if self.tokens is None else {"tokens": list(self.tokens)}),
+                "identities": list(self.identities),
+                "position": None if self.position is None else base64.b64encode(self.position).decode(),
+                "encoded": self.encoded, "version": self.version, "stages": self.stages,
+                **({"translates": self.translates} if self.position is None else {})}
 
 
 def phased(held: Mapping[str, object]) -> Phased:
@@ -359,16 +383,25 @@ def phased(held: Mapping[str, object]) -> Phased:
             raise MalformedPosition("a saved phase's stream position holds no mapping of its reader's state: "
                                     "it was written by dew and is damaged")
     steps = integer(held.get("steps"), "the saved steps")
-    tokens = tuple(listed(held.get("tokens", []), "saved phase tokens", read=integer,
-                          what="a list of committed tokens"))
-    if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens) and steps == ends[-1]):
+    tokens = None if "tokens" not in held else tuple(listed(
+        held["tokens"], "saved phase tokens", read=integer, what="a list of committed tokens"))
+    if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens or ())
+                            and steps == ends[-1]):
         # No reader's position stands only for a phase on the committed-token clock the run had read
         # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
         raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
                                 "reader: it was written by dew and is damaged")
-    stages = held.get("stages")
+    stages, rule = held.get("stages"), held.get("phases")
     return Phased(phase, ends, identities, own, encoded, steps, tokens,
-                  None if stages is None else text(stages, "the saved staging rule"))
+                  None if stages is None else text(stages, "the saved staging rule"),
+                  json_value(held.get("version"), "the saved phases' plan version"),
+                  None if rule is None else text(rule, "the saved phases rule"),
+                  record(held.get("carried", {}), "carried corpora"),
+                  tuple(listed(held.get("trained", []), "trained draws", read=json_value,
+                               what="a list of draws")),
+                  tuple(listed(held.get("apart", []), "corpora carried apart", read=text,
+                               what="a list of strings")),
+                  own is None and boolean(held.get("translates", False), "whether its position translates"))
 
 
 def per_share(position: bytes) -> Mapping[str, object]:
@@ -610,9 +643,9 @@ def translates(position: bytes) -> bool:
     a phase it has read nothing of, whose reader it holds none of, as the reader of the phase it read last
     said (`translates`)."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
-        own = phased(held).position
-        read = bool(held.get("translates")) if own is None else translates(own)
-        return read and not held.get("apart")
+        saved = phased(held)
+        read = saved.translates if saved.position is None else translates(saved.position)
+        return read and not saved.apart
     # A global position by its envelope alone: one a reader refuses (`decode`) still translates.
     return (_enveloped(position, ENVELOPE) is not None or replicated(position) is not None
             or ramped(position) is not None)
