@@ -582,7 +582,7 @@ GEMMA3N_TEXT = DecoderFamily(
     # Gemma3nTextConfig's window, which an omitted sliding_window means.
     defaults={'max_position_embeddings': 32768, 'hidden_activation': 'gelu_pytorch_tanh',
               'final_logit_softcapping': 30.0, 'pad_token_id': 0,
-              'sliding_window': 512, 'num_key_value_heads': 2},
+              'sliding_window': 512, 'num_key_value_heads': 2, 'head_dim': 256},
     padding_idx=True,
 )
 

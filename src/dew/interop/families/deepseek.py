@@ -1239,7 +1239,7 @@ DEEPSEEK_V32 = DecoderFamily(
     padding_idx=True,
     # DeepseekV32Config's defaults for the fields its decoder and routing read.
     defaults={'max_position_embeddings': 163840, 'n_shared_experts': 1, 'routed_scaling_factor': 2.5,
-              'n_group': 8, 'topk_group': 4, 'q_lora_rank': 1536},
+              'n_group': 8, 'topk_group': 4, 'q_lora_rank': 1536, 'num_key_value_heads': 128},
 )
 
 DEEPSEEK_V2 = DecoderFamily(

@@ -412,6 +412,6 @@ GLM_MOE_DSA = DecoderFamily(
     export_nulls=('q_lora_rank',),
     # GlmMoeDsaConfig's defaults for the fields its decoder and routing read.
     defaults={'max_position_embeddings': 202752, 'rms_norm_eps': 1e-5, 'q_lora_rank': 2048,
-              'n_shared_experts': 1, 'routed_scaling_factor': 2.5},
+              'n_shared_experts': 1, 'routed_scaling_factor': 2.5, 'num_key_value_heads': 64},
     padding_idx=True,
 )
