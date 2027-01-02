@@ -117,6 +117,39 @@ def gauss_newton_arm(rows: int, features: int, accumulation: int, optimizer=None
     return stepped
 
 
+def test_a_gauss_newton_step_an_earlier_dew_capped_twice_resumes_as_its_solver_state(tmp_path):
+    """A Gauss-Newton run whose config sets a clip caps its solve's direction alone (`OptimConfig.build`),
+    its optimizer's state the solver's own; a step an earlier Dew wrote of it, which led that state with a
+    second cap of the gradient the solve never read (`optax.chain(clip, solver)`, whose state holds
+    nothing), restores through the run's template (`_legacy.Migration.led`), its state as the step holds
+    it, and steps on (the Pass-1 audit's double cap)."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.optim import GaussNewton, OptimConfig
+
+    trainer = Trainer(LeastSquares(8), OptimConfig(optimizer=GaussNewton(damping=1e-3), clip=0.05).build(4),
+                      key=0, layout=LAYOUT)
+    x, y = least_squares_draw(64, 8, 0x6E)(0)
+    batch = {"x": x, "y": y}
+    state = trainer.initial_state()
+    step = trainer.compile(state, batch)
+    state, *_ = step(state, batch)
+    earlier = dataclasses.replace(state, opt_state=(optax.EmptyState(), state.opt_state))
+    template = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding),
+                            state)
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, earlier)
+        checkpoints.wait()
+        restored, _ = checkpoints.restore(template)
+    assert jax.tree.structure(restored.opt_state) == jax.tree.structure(state.opt_state)
+    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(restored.opt_state),
+                                 jax.tree.leaves(state.opt_state), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
+    stepped, *_ = step(restored, batch)
+    assert int(stepped.updates) == 2
+
+
 @pytest.mark.parametrize("clip", [0.0, 0.05])
 def test_a_run_that_names_gauss_newton_and_sets_no_rate_takes_its_whole_damped_step(clip, tmp_path):
     """A run whose command line names Gauss-Newton by its record and its damping 1e-3, setting no

@@ -15,7 +15,9 @@ sequence out of every one that exists, under whatever length normalization is
 asked for.
 """
 
+import functools
 import json
+import math
 from pathlib import Path
 
 import jax
@@ -23,12 +25,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending, initialized_decoder
+from model_support import allocated_cache, attending, initialized_decoder
 from recorded_runs import assert_arms_as_recorded
 
 from dew.interop import Pretrained
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import KVCache, regrouped_layout
+from dew.nn.kv_cache import POOLED, KVCache, gather_cache_rows, leaf_name, regrouped_layout
 from dew.sampling import Beam, Sampling, generate
 
 
@@ -182,3 +184,34 @@ def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(
                                   sampling=Sampling(pad_token_id=0, strategy=Beam(width=3)), n=2)
                    for name, held in (("dense", decoder), ("paged", decoder.with_kv_cache(layout)))}
     np.testing.assert_array_equal(np.asarray(tripped["paged"].tokens), np.asarray(tripped["dense"].tokens))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_split_pools_rows_regroup_on_the_device_that_holds_their_pages(model):
+    """Rows over a pool split between two devices' groups are regrouped (`gather_cache_rows`) as they are on
+    one device, each device copying the pages of its own rows: nothing as large as a page goes between the
+    two."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from sharded import collectives
+
+    decoder = model[0].clone(max_seq_len=24).with_kv_cache(KVCache(page_size=4, groups=2))
+    params = nn.unbox(model[0].init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
+    tokens = jax.random.randint(jax.random.key(1), (8, 5), 1, decoder.vocab_size)
+    cache = decoder.apply({**params, "cache": allocated_cache(decoder, params, 8)}, tokens, decode=True,
+                          mutable=["cache"])[1]["cache"]
+    rows, mesh = jnp.asarray([1, 1, 0, 3, 5, 4, 4, 4]), Mesh(np.array(jax.devices()[:2]), ("data",))
+    # A pool's pages lie by group, every other leaf by row.
+    by_page, by_row = (NamedSharding(mesh, PartitionSpec(*axes)) for axes in ((None, "data"), ("data",)))
+    lies = jax.tree_util.tree_map_with_path(
+        lambda path, _: by_page if leaf_name(path) in POOLED else by_row, cache)
+    step = functools.partial(gather_cache_rows, groups=2)
+    compiled = jax.jit(step, in_shardings=(lies, by_row), out_shardings=lies).lower(cache, rows).compile()
+    regrouped = compiled(jax.device_put(cache, lies), jax.device_put(rows, by_row))
+    jax.tree.map(np.testing.assert_array_equal, regrouped, jax.jit(step)(cache, rows))
+    page = min(leaf[:, 0].size for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
+               if leaf_name(path) in {"cached_key", "cached_value"})
+    # The rows' own numbers may go between them.
+    assert page > rows.size
+    moved = [shapes for _, shapes in collectives(compiled)
+             if any(math.prod(shape) >= page for shape in shapes)]
+    assert not moved, moved

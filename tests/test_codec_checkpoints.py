@@ -84,6 +84,9 @@ def test_a_quantized_checkpoint_computes_its_reference(name):
             np.testing.assert_array_equal(quantize(block)[0, 1], np.float32(5) / np.float32(6))
 
 
+E2M1_VALUES = np.asarray([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
+"""Each E2M1 code's value, its sign bit 3, code 8 read as +0 (ModelOpt's reader's)."""
+
 PACKED_MLP = ("gate_proj", "up_proj", "down_proj")
 """The Linears `_w4a16_qwen3` stores as ModelOpt W4A16_NVFP4."""
 
@@ -164,6 +167,114 @@ def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None 
     (directory / "config.json").write_text(json.dumps(config))
     save_file(tensors, str(directory / "model.safetensors"), metadata={"format": "pt"})
     return directory
+
+
+W4A4_SEEDS = 8
+"""The draws check 1 declares for a W4A4 source's packed logits (`seeds_for`'s, sized on armada)."""
+
+
+@attending("reference")
+def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_decoded_ones_do(tmp_path):
+    """Packed and decoded weights use the same input scales. Changing a scale must move
+    logits. Refuse compute dtypes that would round the quantized rows twice."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+    from reference_error import as_given, assert_as_exact
+
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import INPUT_SCALES, QUANTIZATION
+
+    source = _w4a16_qwen3(tmp_path / "source", activations=True)
+    packed = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+    decoded = Pretrained.load(source, dtype="bfloat16")
+    held = flatten_dict(dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4))
+    banks = {path[:-1] for path, leaf in held.items() if isinstance(leaf, NvFp4)}
+    scales = {path[:-1]: np.asarray(leaf) for path, leaf in held.items() if path[-1] == INPUT_SCALES["nvfp4"]}
+    assert sorted(path[-1] for path in banks) == sorted(PACKED_MLP) and set(scales) == banks
+    stored = flatten_dict(dict(decoded.variables[QUANTIZATION]))
+    for site, scale in scales.items():
+        np.testing.assert_array_equal(scale, np.asarray(stored[(*site, INPUT_SCALES["nvfp4"])]))
+
+    def draw(seed: int):
+        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
+
+    exact = jax.jit(decoded.model.clone(dtype="float64").apply)
+
+    @as_given
+    def truth(tokens):
+        # The source's input QDQ computes its scales in fp32 by its format (`quantization.nvfp4_input_qdq`):
+        # a stated rounding, which the gate reads only as casts; every other operation float64.
+        with jax.enable_x64(new_val=True):
+            variables = jax.tree.map(lambda leaf: np.asarray(leaf, np.float64) if np.issubdtype(
+                np.asarray(leaf).dtype, np.floating) else np.asarray(leaf), decoded.variables)
+            return np.asarray(exact(variables, np.asarray(tokens)))
+
+    served = jax.jit(packed.model.apply)
+    assert_as_exact(lambda tokens: served(packed.variables, tokens),
+                    jax.jit(lambda tokens: decoded.model.apply(decoded.variables, tokens)), draw,
+                    "a ModelOpt W4A4 model served packed", seeds=W4A4_SEEDS, truth_fn=truth)
+    # A power of two moves no product: E4M3 local scales take it exactly. 1.37 moves their rounding.
+    moved = {path: (leaf * np.float32(1.37) if path[-1] == INPUT_SCALES["nvfp4"] and path[-2] == "down_proj"
+                    else leaf) for path, leaf in held.items()}
+    rescaled = {**packed.variables, QUANTIZATION: unflatten_dict(moved)}
+    tokens, = draw(0)
+    changed = np.asarray(served(rescaled, tokens))
+    assert not np.array_equal(changed, np.asarray(served(packed.variables, tokens)))
+    packed.save(tmp_path / "calibrated", variables=rescaled)
+    reread = Pretrained.load(tmp_path / "calibrated", dtype="bfloat16", packed_weights=True)
+    np.testing.assert_array_equal(served(reread.variables, tokens), changed)
+    with pytest.raises(ValueError):
+        Pretrained.load(source, dtype="float32", packed_weights=True)
+
+
+@attending("reference")
+def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_decoded(tmp_path):
+    """A ModelOpt source's W4A16_NVFP4 Linears loaded packed (`Pretrained.load`'s `packed_weights`, row
+    8550): each kernel an NVFP4 matrix in the `QUANTIZATION` collection, no parameter beside it, holding
+    exactly the values its codes, block scales and global scale state (decoded, bitwise, against the
+    stored tensors read here); the packed model's logits on par with the same model over those values
+    decoded (check 1 in bf16, the truth the decoded model in float64); and its export the source's own
+    bytes."""
+    from flax.traverse_util import flatten_dict
+    from reference_error import assert_as_exact, dew_path
+
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import QUANTIZATION, decoded_packed
+
+    source = _w4a16_qwen3(tmp_path / "source")
+    packed = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+    banks = {path: bank for path, bank in flatten_dict(
+        dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()
+        if isinstance(bank, NvFp4)}
+    assert sorted(path[-2] for path in banks) == sorted(PACKED_MLP)
+    assert all(path[-1] == "kernel" for path in banks)
+    params = flatten_dict(dict(packed.variables["params"]))
+    assert not set(banks) & set(params)
+    stored = {name: np.asarray(value) for name, value in read_weights(source).items()}
+    dense = decoded_packed(packed.variables)
+    held = flatten_dict(dict(dense["params"]))
+    for path in banks:
+        stem = f"model.layers.0.mlp.{path[-2]}.weight"
+        codes = stored[stem]
+        values = E2M1_VALUES[np.stack([codes & 15, codes >> 4], axis=-1).reshape(codes.shape[0], -1)]
+        scales = np.repeat(stored[stem + "_scale"].astype(np.float32), 16, axis=-1)
+        expected = (values * scales * stored[stem + "_scale_2"]).T
+        np.testing.assert_array_equal(np.asarray(held[path], np.float32).view(np.uint32),
+                                      expected.view(np.uint32), err_msg=stem)
+
+    def draw(seed: int):
+        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
+
+    truth = _decoded_truth(packed.model, dense)
+
+    assert_as_exact(jax.jit(lambda tokens: packed.model.apply(packed.variables, tokens)),
+                    dew_path(jax.jit(lambda tokens: packed.model.apply(dense, tokens))), draw,
+                    "a ModelOpt W4A16 model served packed", seeds=8, truth_fn=truth)
+    exported = packed.export()
+    for name in PACKED_MLP:
+        stem = f"model.layers.0.mlp.{name}.weight"
+        parts = (stem, stem + "_scale", stem + "_scale_2")
+        assert_same_stored_tensors({part: np.asarray(exported[part]) for part in parts},
+                                   {part: stored[part] for part in parts})
 
 
 @attending("reference")
@@ -260,6 +371,80 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout
         bundle = PretrainedDecoder.from_model(model, variables)
         with pytest.raises(ExportRefused):
             bundle.export()
+
+
+def _decoded_truth(model, dense):
+    """`model`'s float64 twin over the `dense` variables (a packed load's banks decoded), widened: the truth a
+    packed model and its decoded twin are judged against."""
+    wide = ModelConfig.from_model(model).with_dtype("float64").build()
+
+    def truth(tokens):
+        # Widened where the truth runs, under its float64.
+        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64) if jnp.issubdtype(
+            jnp.asarray(leaf).dtype, jnp.floating) else leaf, dense)
+        return wide.apply(variables, tokens)
+
+    return truth
+
+
+@attending("reference")
+@pytest.mark.parametrize("experts", [0, 4], ids=["linears", "expert banks"])
+def test_an_adapter_over_matrices_served_packed_runs_saves_and_loads_beside_their_codes(tmp_path, experts):
+    """An adapter over a ModelOpt W4A16 source's down projections served packed (`packed_weights`: NVFP4
+    codes, its Linears' or its routed banks'), its factors bound to each packed matrix's shape
+    (`quantization.matrix_geometry`) and its update added beside the packed product: its logits and its
+    factors' gradients on par with the same adapter's over the codes decoded (check 1, the truth that
+    model in float64); saved and loaded back, its logits bit for bit, the codes as they were; a merge, which
+    would rewrite the codes, refused by name (row 19373: an adapter over a packed base was refused)."""
+    from reference_error import assert_as_exact, dew_path
+
+    from dew.lora import LoRA
+    from dew.quantization import QUANTIZATION, decoded_packed
+
+    source = _w4a16_qwen3(tmp_path / "source", experts=experts)
+    packed = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+    adapter = LoRA(rank=4, modules=("down_proj",)).apply(packed.model, packed.variables, key=3,
+                                                         layouts=packed.layouts)
+    rng = np.random.default_rng(7)
+    # Its second factors moved off their zeros, so the update shows.
+    variables = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: (leaf + rng.normal(0.0, 0.05, leaf.shape).astype(leaf.dtype)
+                            if "lora_B" in jax.tree_util.keystr(path) else leaf), adapter.variables)
+    assert any("lora_A" in jax.tree_util.keystr(path)
+               for path, _ in jax.tree_util.tree_leaves_with_path(variables["params"]))
+    dense = decoded_packed(variables)
+
+    def run(model, tree):
+        def at(tokens):
+            def loss(params):
+                logits = model.apply({**tree, "params": params}, tokens)
+                return jnp.sum(jnp.square(logits.astype(jnp.promote_types(logits.dtype, jnp.float32))))
+
+            grads = jax.tree_util.tree_leaves_with_path(jax.grad(loss)(tree["params"]))
+            return (model.apply(tree, tokens),
+                    *(leaf for path, leaf in grads if "lora_" in jax.tree_util.keystr(path)))
+        return at
+
+    def draw(seed: int):
+        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
+
+    def truth(tokens):
+        with jax.enable_x64(new_val=True):
+            wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64) if jnp.issubdtype(
+                jnp.asarray(leaf).dtype, jnp.floating) else leaf, dense)
+            return run(adapter.model.clone(dtype=jnp.float64), wide)(tokens)
+
+    assert_as_exact(jax.jit(run(adapter.model, variables)), dew_path(jax.jit(run(adapter.model, dense))),
+                    draw, "an adapter over matrices served packed", seeds=8, truth_fn=truth)
+    adapter.save(variables, tmp_path / "adapter")
+    loaded = LoRA.load(packed.model, packed.variables, tmp_path / "adapter", layouts=packed.layouts)
+    tokens = draw(0)[0]
+    np.testing.assert_array_equal(jax.jit(loaded.model.apply)(loaded.variables, tokens),
+                                  jax.jit(adapter.model.apply)(variables, tokens))
+    jax.tree.map(np.testing.assert_array_equal, dict(loaded.variables[QUANTIZATION]),
+                 dict(packed.variables[QUANTIZATION]))
+    with pytest.raises(ValueError):
+        adapter.merge(variables)
 
 
 @pytest.mark.mesh(devices=2)

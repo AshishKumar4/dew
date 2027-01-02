@@ -41,9 +41,17 @@
    "comparisons": 4,
    "lane": "Training"
   },
+  "tests/test_end_to_end.py": {
+   "comparisons": 1,
+   "lane": "Training"
+  },
   "tests/test_gate_findings.py": {
    "comparisons": 1,
    "lane": "Accuracy Gate"
+  },
+  "tests/test_hf_decoder_moe.py": {
+   "comparisons": 1,
+   "lane": "Models, Serving & RL"
   },
   "tests/test_lora.py": {
    "comparisons": 4,
@@ -54,7 +62,7 @@
    "lane": "Kernels"
   },
   "tests/test_multiprocess.py": {
-   "comparisons": 3,
+   "comparisons": 8,
    "lane": "Training"
   },
   "tests/test_plan.py": {

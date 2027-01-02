@@ -14,7 +14,8 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict
 from interop_support import clearing_selections, fixture_ids, transformers_arms, transformers_model
 from model_support import attending, flat_tree, predicted, prediction_logits
-from reference_error import as_given, assert_as_exact, assert_moves
+from one_draw import assert_as_exact_as_the_reference
+from reference_error import as_given, assert_as_exact, assert_moves, recording
 from test_hf_decoders import causal_logits, fixture_config
 
 from dew.interop import Pretrained, PretrainedDecoder
@@ -251,6 +252,26 @@ def test_a_resumed_run_over_packed_experts_trains_on_bitwise_as_an_uninterrupted
     for left, right in zip(jax.tree.leaves((whole.variables, whole.opt_state)),
                            jax.tree.leaves((resumed.variables, resumed.opt_state)), strict=True):
         np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
+
+
+@attending("xla")
+@pytest.mark.network
+def test_gpt_oss_20b_matches_transformers_on_the_real_weights():
+    """The released MXFP4 checkpoint through the loader, its weights in the bf16 the blocks decode to
+    (`param_dtype="auto"`, 42 GB on the device, where FP32 master weights would take 84), on the prompt
+    the recording read: Dew's bf16 logits as near the float64 truth as transformers' own bf16 forward
+    on a GPU, its experts dequantized as Dew's are (the one-draw rule, ledger 1719). Both are recorded
+    by tools/gpt_oss_20b_reference.py: the truth holds the released weights in float64, 168 GB, which
+    no test process holds."""
+    from tools.gpt_oss_20b_reference import FIXTURE, RELEASED
+
+    recorded = recording(FIXTURE)
+    ids, reference, truth = (recorded[name] for name in ("input_ids", "reference", "truth"))
+    repo, revision = RELEASED
+    pretrained = Pretrained.load(repo, dtype="bfloat16", param_dtype="auto",
+                                 max_seq_len=int(ids.shape[1]), revision=revision)
+    logits = np.asarray(pretrained.model.apply(pretrained.variables, jnp.asarray(ids)), np.float32)[0]
+    assert_as_exact_as_the_reference(logits, reference, truth, "GPT OSS 20B logits")
 
 
 # --------------------------------------------------------------------------
