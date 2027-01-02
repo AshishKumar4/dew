@@ -370,20 +370,19 @@ class Pretrained(decoders.ReleaseRecord):
         from dew.data.text import HFTokenizer, tokenizer_for
         from dew.inference.tasks import RunProcessor, saved_custom
 
-        custom = None if self.settings is None else saved_custom(self.settings.custom)
         match self.tokenizer:
-            case _ if custom is not None:
-                # A saved run's processor of its user's own, its record built under the load's trust, before
-                # the files its export wrote beside it.
-                return custom
-            case _ if self.processor is not None:
-                return self.processor
             case HFTokenizer() as held:
-                return RunProcessor(held)
+                tokenizer = held
             case str(name):
-                return RunProcessor(tokenizer_for(name, local_files_only=True))
+                tokenizer = tokenizer_for(name, local_files_only=True)
             case _:
-                return self.processor
+                tokenizer = None
+        # A saved run's processor of its user's own, its record built under the load's trust, before the files
+        # its export wrote beside it.
+        custom = None if self.settings is None else saved_custom(self.settings.custom, tokenizer)
+        if custom is not None:
+            return custom
+        return self.processor if self.processor is not None or tokenizer is None else RunProcessor(tokenizer)
 
     @classmethod
     def from_run(cls, directory: str | Path, *, step: int | str | None = None,

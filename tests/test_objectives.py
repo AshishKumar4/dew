@@ -104,8 +104,9 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
             product = jax.lax.Precision.HIGHEST
             priced = search.tiled(dataclasses.replace(candidate, head_product=product))
             assert priced is not None
-            assert priced((8, 32), (4, 32), False, 4) == ppo.actor.tiled_logits(
-                (8, 32), (4, 32), False, 4, product=product) is not None
+            tile = {"whole": (8, 32), "tile": (4, 32), "fused": False, "itemsize": 4}
+            held = priced(**tile)
+            assert held is not None and held == ppo.actor.tiled_logits(**tile, product=product)
 
         trainer_g._compiler.climb_to({"loop_gathered": True})
         assert trainer_g._compiler.stated_gathering(trainer_g._stepping(), state_g.variables) is True

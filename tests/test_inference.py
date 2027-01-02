@@ -322,27 +322,28 @@ def test_every_saved_text_kind_constructs_through_its_own_task_class(
     assert all(isinstance(row, str) for row in direct.decode(drawn))
 
 
+@dataclasses.dataclass(frozen=True)
 class Shouting(RunProcessor):
-    """A user's processor: the run tokenizer's over the upper case of each text."""
+    """A user's processor: the run tokenizer's over each text in upper case, `mark` after it."""
 
-    def encode(self, text, *args, **named):
-        return super().encode(text.upper(), *args, **named)
+    mark: str = ""
+
+    def encode(self, text, *, specials):
+        return super().encode(text.upper() + self.mark, specials=specials)
 
 
-def test_a_run_whose_processor_overrides_the_run_tokenizers_says_its_reload_reads_the_base(tmp_path, caplog):
-    """A run saved with a subclass of the run tokenizer's processor loads with the base one, and its load
-    says which class it stands in for; one saved with the base says nothing."""
+def test_a_run_whose_processor_extends_the_run_tokenizers_reloads_with_it(tmp_path):
+    """A run saved with a user's own subclass of the run tokenizer's processor loads with that class, its
+    fields and the run's tokenizer, under the package the load trusts; it loaded with the base one, which
+    encodes as the run never did."""
     from dew.inference import tasks
 
-    make_masked_run(tmp_path / "base")
-    make_masked_run(tmp_path / "shouting", processor=Shouting)
-    with caplog.at_level("WARNING"):
-        tasks.MaskedGeneration.from_run(str(tmp_path / "base"), ema=False)
-    assert not [record for record in caplog.records if record.name == "dew.inference.tasks"]
-    with caplog.at_level("WARNING"):
-        task = tasks.MaskedGeneration.from_run(str(tmp_path / "shouting"), ema=False)
-    assert type(task.processor) is RunProcessor
-    assert any(Shouting.__name__ in record.getMessage() for record in caplog.records)
+    processor = functools.partial(Shouting, mark="!")
+    make_masked_run(tmp_path, processor=processor)
+    task = tasks.MaskedGeneration.from_run(str(tmp_path), ema=False, trust=(__name__,))
+    assert type(task.processor) is Shouting
+    assert task.processor.encode("ab", specials=False) == processor(ByteTokenizer()).encode(
+        "ab", specials=False) != RunProcessor(ByteTokenizer()).encode("ab", specials=False)
 
 
 @attending("reference")

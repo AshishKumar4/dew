@@ -35,7 +35,7 @@ import numpy as np
 import optax
 from flax import linen as nn
 
-from dew.batch import VALID_ROWS, Batch, Variables, dicts, merge
+from dew.batch import Batch, Variables, dicts, merge
 from dew.diffusion.presets import Preset
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import FlowMatchingScheduler

@@ -329,7 +329,7 @@ def test_a_cell_of_the_workflow_holds_the_conservation_contract(cell, backbone, 
     else:
         task.save_pretrained(tmp_path / "release")
         again = Decide.from_pretrained(tmp_path / "release")
-        assert again.layout == task.layout
+        assert isinstance(task, Decide) and again.layout == task.layout
         [released] = again(requests, contexts=contexts)
         np.testing.assert_array_equal(np.asarray(released["intent"].probabilities),
                                       np.asarray(choice.probabilities))

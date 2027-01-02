@@ -1483,20 +1483,26 @@ def recorded_custom(processor: Processor | None) -> JSON:
     names none of, a field no record carries, a constructor its record's keywords build none of), which a
     run saves without, as before, the load naming why; None for a run tokenizer's adapter or a source's
     processor, which their own readers rebuild over the run's held tokenizer or the source's files
-    (`recorded_tokenizer`, `recorded_processor`). A user's subclass of either is unrecorded: those readers
-    build the base, which reads none of what the subclass overrides."""
+    (`recorded_tokenizer`, `recorded_processor`). A user's subclass of the run tokenizer's adapter is recorded
+    as any class is, over a byte tokenizer in place of its own, which the run holds and a load puts back
+    (`saved_custom`); one of a source's processor is unrecorded, its load building the base."""
+    from dew.data.text import ByteTokenizer
     from dew.registry import Unrecordable, class_record, to_record
 
-    if processor is None:
+    if processor is None or type(processor) is RunProcessor:
         return None
-    if isinstance(processor, RunProcessor) or recorded_processor(processor) is not None:
-        own = type(processor)
+    own = type(processor)
+    if recorded_processor(processor) is not None:
         return None if own.__module__.partition(".")[0] == "dew" else {
             "unrecorded": f"{own.__qualname__} changes a {own.__mro__[1].__qualname__}, which a load builds "
                           "in its place"}
+    if isinstance(processor, RunProcessor) and recorded_tokenizer(processor) is None:
+        return {"unrecorded": f"{own.__qualname__} reads a {type(processor.tokenizer).__qualname__}, which "
+                              "no run holds"}
     try:
-        record = to_record(processor, Processor | None)
-    except Unrecordable as refused:
+        record = to_record(replace(processor, tokenizer=ByteTokenizer())
+                           if isinstance(processor, RunProcessor) else processor, Processor | None)
+    except (Unrecordable, TypeError) as refused:
         return {"unrecorded": f"{type(processor).__qualname__}: {refused}"}
     named = class_record(record) if isinstance(record, Mapping) else None
     if named is None:
@@ -1510,9 +1516,10 @@ def recorded_custom(processor: Processor | None) -> JSON:
     return record
 
 
-def saved_custom(record: JSON) -> Processor | None:
+def saved_custom(record: JSON, tokenizer: Tokenizer | None) -> Processor | None:
     """The processor of the user's own a run's record keeps (`TaskSettings.custom`): built from its class
-    record under the packages the load trusts (`dew.registry.owned_built`), a processor (`Processor`); None
+    record under the packages the load trusts (`dew.registry.owned_built`), a processor (`Processor`), one
+    that adapts the run's tokenizer (`RunProcessor`) over `tokenizer`, the run's as its load holds it; None
     where it kept none or none was recorded (`{"unrecorded": ...}`, `unrecorded_custom`), its reason said
     once a process, whichever load reads it (a run's, an export's)."""
     from dew.registry import owned_built
@@ -1525,7 +1532,12 @@ def saved_custom(record: JSON) -> Processor | None:
     if not isinstance(built, Processor):
         raise ValueError(f"a run's processor record builds a {type(built).__qualname__}, no processor "
                          f"(`dew.inference.tasks.Processor`)")
-    return built
+    if not isinstance(built, RunProcessor):
+        return built
+    if tokenizer is None:
+        raise ValueError(f"a run's {type(built).__qualname__} adapts the run's tokenizer, and this run "
+                         "holds none")
+    return replace(built, tokenizer=tokenizer)
 
 
 @functools.cache
@@ -1573,14 +1585,14 @@ def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> P
     from dew.data.text import tokenizer_for
     from dew.interop.pretrained import load_processor
 
-    custom = saved_custom(settings.custom)
+    tokenizer = None if settings.tokenizer is None else tokenizer_for(
+        settings.tokenizer, files=settings.tokenizer_files, held=run)
+    custom = saved_custom(settings.custom, tokenizer)
     if custom is not None:
         return custom
     if settings.processor is not None:
         return load_processor(settings.processor, config.build(), run=run, files=settings.processor_files)
-    if settings.tokenizer is None:
-        return None
-    return RunProcessor(tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=run))
+    return None if tokenizer is None else RunProcessor(tokenizer)
 
 
 def resident(model: nn.Module, variables: Variables, *, split: bool = False,

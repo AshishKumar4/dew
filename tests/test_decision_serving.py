@@ -178,9 +178,8 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     # The first live answer remains usable if the allocator cannot hold the remaining
     # programs. Lazy warming must report the same refusal as warming the declared ladder.
     stated = replace(task, budget=replace(task.budget, options=4))
-    with stand_in_gpus(jax.devices(), 1, share=1):
-        with pytest.raises(MemoryError):
-            ScoringServer.from_task(*stated.scoring(), ahead=True)
+    with stand_in_gpus(jax.devices(), 1, share=1), pytest.raises(MemoryError):
+        ScoringServer.from_task(*stated.scoring(), ahead=True)
     lazy = ScoringServer.from_task(*stated.scoring())
     initial = lazy.submit(bodies[0])
     with stand_in_gpus(jax.devices(), small * 2, share=1):

@@ -112,7 +112,6 @@ from dew.sampling.text import (
 from dew.sampling.trees import TreeBlock
 from dew.telemetry.compiles import making
 
-
 ArrayT = TypeVar("ArrayT", bound=jax.Array | np.ndarray, default=jax.Array, covariant=True)
 
 

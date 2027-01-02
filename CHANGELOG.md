@@ -33,8 +33,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   environments left where they stood. It was refused.
 - A `DreamerRollout(checkpointed_replay=True)` run in x64 resumes its running returns at fp64.
 - A generation run holds the files of its source's media processor, so it reloads once the source is moved or
-  gone, and a run saved with a user's subclass of a run tokenizer's or a source's processor says, as it loads,
-  that it reads the base in its place.
+  gone. One saved with a user's subclass of `RunProcessor` reloads with that class, as `trust=` admits it, and
+  one saved with a subclass of a source's processor says, as it loads, that it reads the base in its place.
 - A masked-diffusion run over a model that names no mask token reloads, under its process's.
 - `Pretrained.load` reads a Gemma 4 config's `per_layer_config` by layer. An override of the sliding layers'
   heads was read as the full layers'. Layers of one kind that differ are refused, as transformers refuses them.

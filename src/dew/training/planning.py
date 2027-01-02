@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import numpy as np
@@ -128,16 +128,6 @@ if TYPE_CHECKING:
     from dew.training.trainer import StepFn
 
 _log = logging.getLogger(__name__)
-
-
-@runtime_checkable
-class PricedHead(Protocol):
-    """An objective that prices the one vocabulary head it tiles: a `HeadedObjective`, or one that trains
-    another's head as its own (`PPOObjective`, its actor's)."""
-
-    def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool, itemsize: int, *,
-                     product: jax.lax.PrecisionLike | None) -> int | None: ...
-
 
 def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: Layout,
                rollout: Rollout | None) -> str | None:
@@ -1728,8 +1718,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         took as it traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles
         no head, no step was lowered there, or its trace stated no one product (no table, two, or none
         observed)."""
-        if (not isinstance(self.objective, PricedHead) or candidate is None
-                or candidate.head_product is None):
+        if candidate is None or candidate.head_product is None:
             return None
         return functools.partial(self.objective.tiled_logits, product=candidate.head_product)
 
