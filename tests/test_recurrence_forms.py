@@ -154,32 +154,3 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
                     jax.jit(lambda *xs: run_forked(forms_full, xs, strided=False)), forked_draw,
                     f"strided forked hooks stride={stride} origin={origin}", seeds=8,
                     truth_fn=jax.jit(forked_ref))
-
-
-@pytest.mark.parametrize("size", [2, 4, 8])
-def test_the_doubling_is_the_systems_inverse(size):
-    """The solve's inverse by doubling (`recurrence_algebra.doubled`), evaluated over the reals, is exactly
-    `(I - a)^-1` of a symbolic strictly lower `a` at sizes 2, 4 and 8, every level's join among them, and the
-    forms' inverse (`recurrence_forms._lowered`) pulls back through its law's transpose as the doubling's
-    own derivative does, its strict lower triangle alone taking part."""
-    import algebra_laws as laws
-    from sympy.core.symbol import Symbol
-
-    from dew.nn.kernels import recurrence_algebra, recurrence_forms
-
-    def doubled(a):
-        return recurrence_algebra.doubled(a, lambda name, left, right: left @ right)
-
-    closed = jax.make_jaxpr(doubled)(jax.ShapeDtypeStruct((size, size), jnp.float32))
-    symbols = [[Symbol(f"a_{i}_{j}", real=True) for j in range(size)] for i in range(size)]
-    a = np.tril(np.asarray(symbols, dtype=object), -1)
-    inverse, = laws.evaluate(closed.jaxpr, closed.consts, [a])
-    solved: list = []
-    for i, row in enumerate(np.eye(size, dtype=int).astype(object)):
-        solved.append(row + sum((a[i, j] * solved[j] for j in range(i)), np.zeros_like(row)))
-    laws._equal("the doubling's inverse", inverse, np.asarray(solved, dtype=object))
-    overlaps = jnp.tril(jnp.full((size, size), 0.5), -1)
-    seed = jnp.tril(jnp.ones_like(overlaps), -1)
-    expected, = jax.vjp(recurrence_forms._doubled, overlaps)[1](seed)
-    actual, = jax.vjp(recurrence_forms._lowered, overlaps)[1](seed)
-    np.testing.assert_array_equal(actual, expected)

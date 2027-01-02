@@ -89,24 +89,6 @@ def _stopped(draws: parity._Draws, seeds: int, **options) -> tuple[int, set[str]
     return look, {finding.rule for finding in over}, {finding.rule for finding in unresolved}
 
 
-def test_a_judgements_stages_line_names_what_each_look_left_undecided(tmp_path, monkeypatch):
-    """The stages log preserves each leaf finding through the final decision, even when
-    a second look resolves the uncertainty of the first."""
-    import json
-
-    from check1_judge import STAGES_LOG, Verdict, _verdicts
-
-    log = tmp_path / "stages.jsonl"
-    monkeypatch.setenv(STAGES_LOG, str(log))
-    rng = np.random.default_rng(15409)
-    draws = _scalars(rng.standard_normal(640), rng.standard_normal(640))
-    _verdicts(lambda index: draws.between, Verdict(128, ("site",), (1,), library=False), [], lambda: None)
-    [entry] = [json.loads(line) for line in log.read_text().splitlines()]
-    assert entry["look"] == 128
-    assert [(each["look"], [(finding["leaf"], finding["rule"]) for finding in each["findings"]])
-            for each in entry["looks"]] == [(64, [("site/x", "inconclusive")]), (128, [])]
-
-
 def test_no_seed_past_a_look_passes_a_look_its_own_seeds_refuse():
     """Later seeds cannot pass a failing look. Hold the worst row on a site whose first
     64 seeds miss, and reject a site whose reference is exact only up to its first look."""

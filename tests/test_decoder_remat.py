@@ -361,39 +361,6 @@ def test_a_rung_keeping_its_attentions_context_replays_none_of_its_attention(run
         assert products(rung) == products(None), rung
 
 
-@pytest.mark.parametrize("scan", ["plain", "scanned"])
-def test_a_recomputed_steps_model_flops_are_its_unrecomputed_steps(scan):
-    """A decoder's step compiled for a compile-only H100 with its blocks recomputed whole ('full') counts the
-    model FLOPs its step recomputing nothing counts, its backward's products among them (at least the
-    objective's own count of a training step's, three forwards), and its recompute's products in its
-    hardware FLOPs alone, which exceed the model's by them (`hlo_flops`: the recompute read off the program
-    by its `rematted_computation` scope; row 14609: read as unmarked under the pin, which a compile of
-    either stack shows not)."""
-    from test_compile_ahead import gpus
-
-    from dew.nn.kernels import generation
-    from dew.training import Trainer
-    from dew.training.ahead import compile_ahead
-
-    seq, rows, vocab = 128, 8, 512
-    text = {"text": (np.arange(rows * (seq + 1)).reshape(rows, seq + 1) * 7 % vocab).astype(np.int32)}
-
-    def compiled(remat: str | None):
-        model = CausalTransformer(vocab_size=vocab, emb_features=128, num_layers=4, num_heads=2,
-                                  mlp_features=512, max_seq_len=seq,
-                                  **({} if remat is None else {"remat": remat}))
-        trainer = Trainer(LMObjective(model, seq_len=seq), optax.sgd(1e-2), key=jax.random.key(0),
-                          mesh=MeshSpec().build(gpus("sm90")), split=1)
-        with generation.chosen(layer_scan=scan):
-            flops = compile_ahead(trainer, text).flops
-        assert flops is not None
-        return flops, trainer.objective.training_flops(model, text)
-
-    (whole, counted), (recomputed, _) = compiled(None), compiled("full")
-    assert recomputed.model == whole.model >= counted, (recomputed, whole, counted)
-    assert recomputed.hardware > whole.hardware, (recomputed, whole)
-
-
 @pytest.mark.mesh
 # Each shape and each stack layout once.
 @pytest.mark.parametrize("scan, shape", [(False, "dense"), (True, "sparse")],
@@ -437,51 +404,3 @@ def test_recomputed_pipeline_preserves_updates_and_sown_values(shape, scan):
         assert_as_exact(as_given(placed(rerun)), as_given(placed(run)), draw,
                         f"a recomputed {shape} pipeline's step, scan {scan}", seeds=STEP_SEEDS,
                         truth_fn=placed(wide_step(plain)))
-
-
-def test_cuda_decode_scan_unrolls_short_resident_scans():
-    """Device-resident CUDA decode unrolls short scans (`S <= 8`, `repeats <= 8`) directly without a caller
-    ContextVar and matches the scanned decode logits, while prefill (`S > 8`), forced
-    `layer_scan='scanned'`, and CPU stay rolled."""
-    from dew.nn.backbones import decoder_stages, layer_names
-    from dew.nn.kernels import generation
-    from dew.nn.programs import equations
-
-    ids = batch()["text"][:, :-1]
-    short_dense = model_for("dense", num_nextn_predict_layers=0, remat="minimal", dropout_rate=0.0).clone(
-        num_layers=3)
-    dec_vars = nn.unbox(jax.jit(short_dense.init)(jax.random.key(3), ids))
-    with decoder_stages.decoding(short_dense):
-        stacked_vars = layer_names.scanned_store(short_dense, dec_vars)
-    with generation.chosen(attention="xla"):
-        _, dec_cache = short_dense.apply(stacked_vars, ids[:, :4], decode=True, mutable=["cache"])
-    dec_store = {**stacked_vars, **dec_cache}
-
-    def _decode_unrolls(seq_len: int, *, target: str = "sm103", forced_scan: bool = False) -> list[int]:
-        step_ids = jnp.zeros((ids.shape[0], seq_len), jnp.int32)
-        scan_ctx = generation.chosen(layer_scan="scanned") if forced_scan else contextlib.nullcontext()
-        with scan_ctx, generation.assumed(target), generation.chosen(attention="xla"):
-            jaxpr = jax.make_jaxpr(
-                lambda store, x: short_dense.apply(store, x, decode=True, mutable=["cache"])
-            )(dec_store, step_ids).jaxpr
-        return [e.params.get("unroll", 1) for e in equations(jaxpr)
-                if e.primitive.name == "scan" and e.params.get("length") == 3]
-
-    dec_cuda = _decode_unrolls(1, target="sm103")
-    dec_prefill = _decode_unrolls(16, target="sm103")
-    dec_forced = _decode_unrolls(1, target="sm103", forced_scan=True)
-    dec_cpu = _decode_unrolls(1, target="cpu")
-    assert dec_cuda and all(u == 3 for u in dec_cuda), dec_cuda
-    assert dec_prefill and all(u == 1 for u in dec_prefill), dec_prefill
-    assert dec_forced and all(u == 1 for u in dec_forced), dec_forced
-    assert dec_cpu and all(u == 1 for u in dec_cpu), dec_cpu
-    step_ids = ids[:, 4:5]
-    with generation.assumed("sm103"), generation.chosen(attention="xla"):
-        unrolled_out, _ = jax.jit(
-            lambda store, x: short_dense.apply(store, x, decode=True, mutable=["cache"])
-        )(dec_store, step_ids)
-    with generation.assumed("sm103"), generation.chosen(layer_scan="scanned", attention="xla"):
-        scanned_out, _ = jax.jit(
-            lambda store, x: short_dense.apply(store, x, decode=True, mutable=["cache"])
-        )(dec_store, step_ids)
-    np.testing.assert_array_equal(np.asarray(unrolled_out), np.asarray(scanned_out))

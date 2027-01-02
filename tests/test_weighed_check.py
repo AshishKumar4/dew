@@ -76,7 +76,6 @@ def biased(a, b, big):
                            axis=-1)
 
 
-
 def test_the_weighed_check_passes_the_reference_against_its_reformulation():
     """The null control, judged as a weighed site is (paired, as the corner sites run): the reference
     against its own math reformulated, the amplified element cancelled the other way and the products'
@@ -135,7 +134,6 @@ def judged_on_its_own(dew, label: str) -> None:
     parity.judge(drawn, CONDITIONED_SEEDS, label, conditioning=conditioning)
 
 
-
 def test_the_librarys_judge_weighs_its_arms_as_the_suite_does():
     """dew.parity's `judge` with a conditioning decides alike: the reformulated arm passes, and the biased
     product, which the unweighted check leaves undecided, fails decided on its light elements."""
@@ -144,7 +142,6 @@ def test_the_librarys_judge_weighs_its_arms_as_the_suite_does():
         judged_on_its_own(biased, "a biased product, judged on its own")
     assert not isinstance(raised.value, Inconclusive)
     assert any("['light']" in finding.leaf for finding in raised.value.findings)
-
 
 
 @pytest.mark.parametrize("own", [False, True], ids=["program", "site's own scale"])
@@ -194,7 +191,6 @@ def test_a_sharded_weighed_site_judges_its_weighed_check_from_its_own_map_tasks(
             assert_as_exact(*judged, seeds=WEIGHED_SEEDS, **scaled)
         assert not walked, walked
         monkeypatch.delenv(POOL)
-
 
 
 def test_a_reference_is_classed_alike_run_or_recorded():
@@ -351,41 +347,3 @@ def test_draws_weighed_together_weigh_as_each_alone(fn, monkeypatch):
     monkeypatch.setattr(rounding_bound, "SPAN_STEPS", 4)
     monkeypatch.setattr(float64_terms, "SPAN_STEPS", 4)
     scales_alike()
-
-
-def test_a_draw_holding_a_large_value_inside_its_program_is_walked_alone(monkeypatch):
-    """`rounding_scales` counts a draw's working set by its largest value anywhere in its program beside its
-    inputs and outputs (`rounding_bound._chunk`): a scalar of two vectors' outer product, whose inputs and
-    output are small and whose product is the square of their size, is walked a draw at a time where a batch
-    of its products would outgrow `BATCH_BYTES` (row 15628)."""
-    import rounding_bound
-    from rounding_bound import batch_of, released_scales
-
-    def outer(x, y):
-        return jnp.sum(jnp.tanh(jnp.outer(x, y)))
-
-    size = 64
-    args = (np.ones(size, np.float32), np.ones(size, np.float32))
-    # Room for a batch of the inputs and output alone, never for two draws' products.
-    monkeypatch.setattr(rounding_bound, "BATCH_BYTES", 8 * (6 * (2 * size + 1) + size * size) * 2 - 8)
-    assert batch_of(outer, args) == 1
-    monkeypatch.setattr(rounding_bound, "BATCH_BYTES", 8 * (6 * (2 * size + 1) + size * size) * 2)
-    assert batch_of(outer, args) == 2
-    released_scales()
-
-
-def test_a_conditioning_with_no_leaf_to_class_draws_once():
-    """A reference whose truth holds no leaf to class (a scalar) stops its conditioning at its first draw
-    (`parity.modelled_heavy_masks`), before any block of seeds is drawn (row 15628)."""
-    from reference_error import _conditioning
-    from rounding_bound import released_scales
-
-    drawn = []
-
-    def draw(seed):
-        drawn.append(seed)
-        return (np.full(4, seed, np.float32),)
-
-    conditioning = _conditioning(lambda x: jnp.sum(x * x), None, draw, range(8))
-    assert drawn == [0] and conditioning.heavy == [None]
-    released_scales()

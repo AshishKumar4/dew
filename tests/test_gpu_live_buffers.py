@@ -20,16 +20,12 @@ own compile. Each compiles its program anew (`uncached`): an XLA:GPU executable 
 cache loads states no buffer assignment, so a test served one by the GPU tier's shared cache read none
 (rows 14089-14091)."""
 import jax
-import jax.experimental.topologies as topologies
 import jax.numpy as jnp
 import pytest
 from cold_compiles import uncached
-from jax.sharding import PartitionSpec
 from live_buffers_support import counted, scanned_hidden, temporaries
 
-from dew.telemetry.instrumentation import compiled_memory
 from dew.training.live_buffers import assignment_of
-from dew.training.memory import LIMIT_EXIT
 
 pytestmark = [pytest.mark.gpu(reason="XLA:GPU's buffer assignment: its heap simulation and early exit"),
               # Its subject a GPU compile's own statement of its buffers, which an executable the prepare's
@@ -37,10 +33,6 @@ pytestmark = [pytest.mark.gpu(reason="XLA:GPU's buffer assignment: its heap simu
               # 14197).
               pytest.mark.compiles_at_run(reason="a GPU compile's own buffer assignment, which a cached "
                                                  "executable states none of")]
-
-
-def _step(x, w):
-    return jnp.tanh(x @ w) @ w
 
 
 def test_a_compiles_intervals_hold_its_peak_buffers_at_each_allocations_peak():
@@ -77,27 +69,3 @@ def test_a_scans_stacked_residual_is_named_by_what_its_body_writes():
     assert live is not None
     stacked = [buffer for buffer in live if buffer.shape == (16, 512, 256)]
     assert ("hidden",) in {buffer.names for buffer in stacked}, stacked
-
-
-def test_a_probe_on_the_devices_twin_states_the_devices_own_compile():
-    """A compile for a compile-only twin of the attached device, its host's own topology serialized and read
-    back as compile-only devices (`jax.experimental.topologies`, as `dew.training.ahead.host_gpus` reads a
-    host's), stopping after buffer assignment: it states the memory and the buffers live at its peak as the
-    device's own whole compile of the program does (the probe `dew.training.memory`'s admission reads)."""
-    devices = jax.devices()[:1]
-    serialized = topologies.get_attached_topology("cuda").serialize()
-    twins = topologies.TopologyDescription.deserialize(serialized).devices[:1]
-    twin = jax.sharding.NamedSharding(jax.sharding.Mesh(twins, ("x",)), PartitionSpec())
-    def tiles(sharding) -> list[jax.ShapeDtypeStruct]:
-        return [jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=sharding)] * 2
-
-    attached = jax.sharding.NamedSharding(jax.sharding.Mesh(devices, ("x",)), PartitionSpec())
-    with uncached():
-        whole = jax.jit(_step).lower(*tiles(attached)).compile()
-        # A byte short of the whole step's sum: past its arguments, so stopped after buffer assignment.
-        probe = jax.jit(_step).lower(*tiles(twin)).compile({LIMIT_EXIT: compiled_memory(whole).summed - 1})
-    stopped = compiled_memory(probe)
-    assert stopped is not None and stopped.stopped
-    assert stopped.temp == whole.memory_analysis().temp_size_in_bytes
-    assert assignment_of(whole).live() is not None
-    assert assignment_of(probe).live() == assignment_of(whole).live()

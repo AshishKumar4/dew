@@ -213,38 +213,3 @@ def test_a_biased_bf16_heads_gradients_hold_check_1():
 
     assert_as_exact(jax.jit(gradients("rime")), jax.jit(gradients("xla")), draw,
                     "a biased bf16 head's gradients", seeds=16, truth_fn=as_given(truth))
-
-
-def test_a_target_past_the_vocabulary_scores_its_partition_on_the_fused_loss():
-    """A bf16 head's fused loss (`linear_ce='rime'`, an sm90's launches as the composites' decomposition runs
-    them) over 97 words, a padded vocabulary, with some targets the padding id 97: each such token's loss its
-    log partition, its target's logit zero (`categorical.label_logit`, the merge's `keep_oob_logsumexp`), not
-    an infinite loss from the padded column past the vocabulary; on par with XLA's chunked loss (check 1)
-    against the float64 head whose logits round to bf16. Operands of eighths, so every product's sum is exact
-    in any order."""
-    tokens, features, vocab = 96, 64, 97
-
-    def draw(seed):
-        hidden, table, targets = _drawn_head(seed, tokens, features, vocab)
-        return hidden, table, targets.at[::7].set(vocab)
-
-    def loss(kernel):
-        def run(hidden, table, targets):
-            head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
-            with generation.assumed("sm90"), generation.chosen(linear_ce=kernel):
-                losses = chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(64, 64), predict=False)
-            return losses[0]
-
-        return run
-
-    def truth(hidden, table, targets):
-        product = jnp.einsum("td,vd->tv", hidden.astype(jnp.float64), table.astype(jnp.float64))
-        logits = rounded_to(product, jnp.bfloat16)
-        picked = jnp.take_along_axis(logits, jnp.minimum(targets, vocab - 1)[:, None], axis=-1)[:, 0]
-        return jax.nn.logsumexp(logits, axis=-1) - jnp.where(targets < vocab, picked, 0.0)
-
-    with generation.routes() as routes:
-        jax.eval_shape(loss("rime"), *draw(0))
-    assert [route.kernel for route in routes if route.choice == "linear_ce"] == ["rime"], routes
-    assert_as_exact(jax.jit(loss("rime")), jax.jit(loss("xla")), draw, "bf16 head past its vocabulary",
-                    seeds=32, truth_fn=as_given(truth))

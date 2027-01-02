@@ -1,7 +1,7 @@
 {
 	"about": "The screen grpo.py left on a terminal, written by site/scripts/capture_snippets.py.",
 	"arguments": [],
-	"script_sha256": "b8c0ff180e2879a7acdb2472b86dc401ca853f97d044aeeb8a68733651cb5d5d",
+	"script_sha256": "be4b9da1537f5f6a88e378151736abc51b3f4acfdb840e1d7db35dd6c0ae257f",
 	"meta": {
 		"where": "a 4-vCPU Cloudflare container",
 		"python": "3.12.15",

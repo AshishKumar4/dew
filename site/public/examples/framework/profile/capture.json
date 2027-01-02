@@ -1,7 +1,7 @@
 {
 	"about": "The screen profile.py left on a terminal, written by site/scripts/capture_snippets.py.",
 	"arguments": [],
-	"script_sha256": "f472a757536ac675e3f2667af51d513490dcfbf4e10f581f2c3aa2b850386dd1",
+	"script_sha256": "589dd38a013c0e03627c3588439037d2886a5056e8bc3b2d6b55d3b0e4588643",
 	"meta": {
 		"where": "a 4-vCPU Cloudflare container",
 		"python": "3.12.15",

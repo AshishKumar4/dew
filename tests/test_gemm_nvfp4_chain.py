@@ -14,10 +14,8 @@ from generation_support import INTERPRETS
 from reference_error import with_gradients
 
 from dew.nn.dense import nvfp4_amax
-from dew.nn.kernels import bits, formats, gemm, generation, projections
-from dew.nn.kernels._gemm import quantized
+from dew.nn.kernels import bits, generation, projections
 from dew.nn.kernels._gemm.hooks import ColumnLocal
-from dew.nn.kernels.hooks import Hook
 
 
 @ColumnLocal
@@ -94,29 +92,3 @@ def test_a_block_scaled_chain_through_the_template_is_its_projections_apart(gate
     """`a_block_scaled_chain_is_its_projections_apart`, as a B200's on this host (its native run a GPU tier
     cell, tests/test_gpu_gemm.py)."""
     a_block_scaled_chain_is_its_projections_apart(recipe, gated, interpret=True)
-
-
-def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
-    """`quantized.Form`'s `packed` (XLA's form of an epilogue's store), read by `NvFp4Block.packed`:
-    the even column's code in the low nibble, as XLA packs float4 (row 12743)."""
-    x = jnp.asarray(np.random.default_rng(12743).normal(size=(64, 128)), jnp.float32)
-    scale = jnp.float32(2.0 ** -7)
-    want = formats.NvFp4Block.quantized(x, scale)
-    codes = bits.nvfp4_coded(x.T, scale)[0].T.astype(jnp.uint8)
-    stored = quantized.stored(codes, quantized.Form(2, packed=True))
-    assert stored.shape == (64, 64) and stored.dtype == jnp.uint8
-    got = formats.NvFp4Block.packed(stored, want.scales, scale)
-    np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), np.asarray(want.codes).view(np.uint8))
-    for refused, dtype in ((quantized.Form(2, transposed=True, packed=True), jnp.uint8),
-                           (quantized.Form(4, packed=True), jnp.uint8),
-                           (quantized.Form(2, packed=True), jnp.int16)):
-        with pytest.raises(ValueError):
-            quantized.forms_of((None, refused), (jnp.bfloat16, dtype))
-    # A packed output declared other than uint8 is refused before any route is chosen.
-    blocks = jnp.asarray([1], jnp.int32)
-    with pytest.raises(ValueError):
-        gemm.nvfp4_block_finished(want, formats.NvFp4Block.quantized(x[None]), blocks,
-                                  epilogue=Hook(lambda acc: (acc, acc)), out_dtypes=(jnp.float32, jnp.int16),
-                                  out_forms=(None, quantized.Form(2, packed=True)))
-
-

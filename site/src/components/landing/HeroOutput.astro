@@ -6,13 +6,10 @@ interface Props {
 	seconds: number;
 	replay?: string;
 	rows?: number;
-	columns: number;
-	source_rows: number;
-	playbackSeconds: number;
-	meta: { where: string; jax: string; dew: string; date: string };
+	meta: { where: string; jax: string; dew: string };
 	command?: string;
 }
-const { screen, seconds, meta, replay, rows = screen.length, columns, source_rows, playbackSeconds, command = 'python train.py' } = Astro.props;
+const { screen, seconds, meta, replay, rows = screen.length, command = 'python train.py' } = Astro.props;
 
 // pyte names the eight ANSI colours (yellow as "brown") and gives any other
 // colour as hex. The named ones take the site's palette, so they read in either
@@ -42,12 +39,9 @@ const attributes = (run: Run) => {
 		screen.map((row) => [...row.map((run) => (run.fg || run.bold || run.dim ? <span {...attributes(run)}>{run.text}</span> : run.text)), '\n'])
 	}</pre>
 	<p class="hero-output-meta">
-		Recorded on {meta.where} with JAX {meta.jax} and Dew{' '}
-		<a href={`https://github.com/AshishKumar4/dew/commit/${meta.dew}`}><code>{meta.dew.slice(0, 7)}</code></a> on {meta.date}.{' '}
-		The run took {Math.round(seconds)} s.{replay && <> The replay lasts about {Math.round(playbackSeconds)} s.</>}
-		{replay && <> The terminal was {columns}×{source_rows}; scroll the panel for earlier lines.</>}
-		{replay && <> <span data-terminal-note>The replay needs JavaScript; with reduced motion you see the last frame.</span>{' '}
-			<a href="/hero/train.cast" download>Original recording</a>.</>}
+		Recorded on {meta.where} in {Math.round(seconds)} s · JAX {meta.jax} · Dew{' '}
+		<a href={`https://github.com/AshishKumar4/dew/commit/${meta.dew}`}><code>{meta.dew.slice(0, 7)}</code></a>
+		{replay && <> · <a href="/hero/train.cast" download>Recording</a> <span data-terminal-note /></>}
 	</p>
 </div>
 

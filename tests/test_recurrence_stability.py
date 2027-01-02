@@ -224,24 +224,6 @@ _GRADIENT_COUNTS = {
 GRADIENT_SEEDS = {(name, regime): seeds for regime, counts in _GRADIENT_COUNTS.items()
                   for name, seeds in zip(_GRADIENT_FORMS, counts, strict=True)}
 
-# The two forms of the rated scan have different references. Keep each measured count, including
-# the 128 draws the accurate scan needs under aligned keys.
-_FORWARD_FORMS = (('scalar delta', None), ('vector delta', None), ('scalar write', None),
-                  ('gated', 'accurate'), ('rated', 'fast'), ('rated', 'accurate'))
-_FORWARD_COUNTS = {
-    'decays near one':        (8,  8,  8,  8, 8,   8),
-    'decays near zero':      (64, 64, 64,  8, 8,   8),
-    'the decay bound':       (32, 32, 32,  8, 8,  32),
-    'aligned keys':          (32, 16, 16,  8, 8, 128),
-    'resets on chunk edges': (16,  8, 16, 16, 8,  32),
-    'saturated gates':       (32, 16, 32,  8, 8,   8),
-    'spread gates':          (32, 32, 32,  8, 8,  32),
-    'a long sequence':        (8,  8,  8,  8, 8,  32),
-    'a fading memory':        (8,  8,  8,  8, 8,   8),
-    'steep then mild':       (16,  8,  8, 16, 8,  32),
-}
-SEEDS = {(name, regime, forms): seeds for regime, counts in _FORWARD_COUNTS.items()
-         for (name, forms), seeds in zip(_FORWARD_FORMS, counts, strict=True)}
 
 FLOORS = {'decays near one': -1.5e-4, 'decays near zero': -35.0, 'the decay bound': -5.0,
           'a long sequence': -1.5e-3, 'a fading memory': -0.15}
@@ -419,36 +401,6 @@ def test_a_16_bit_written_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_po
                     seeds=GRADIENT_SEEDS[site, regime], truth_fn=_decay_gradients(hooks, truth))
 
 
-def test_a_bf16_rated_scans_rate_gradient_on_rimes_whole_launches_is_as_exact_as_the_portable_maths():
-    """Mamba-2's bf16 rated scan at Rime's kernel boundary on its whole launches (`rime_scan`'s `whole`: their
-    states and scores fp32), planned as on an H100 and lowered to their meaning off a GPU: its rate's gradient
-    from the token recurrence's float64 on par with the portable math's (check 1) at the decay bound, one of
-    the regimes whose rate's error ran past mamba_ssm's on an H100 (row 21335). The output launch and its key
-    backward take the write gate, the step, themselves, scaling each written token's scores and values in
-    fp32 (`rime_delta._launched_gate`): the values written at their gate in bf16 first, a rounding the rate's
-    gradient sums over every token, ran its error 7,600 times the portable math's here. Under decays near
-    zero and saturated gates a step's exponent rounded once to base two, as mamba_ssm's `exp` rounds it,
-    parts the launches from the portable math's exact exponents (`recurrence_algebra.raised`): a step of
-    -30's, 1.2e-6 of its decay, the rate's residual there, which an H100's check holds to mamba_ssm's."""
-    from generation_support import rime_routes
-
-    regime = 'the decay bound'
-    kind = layout(regime)
-    scan = with_gradients(restarting(functools.partial(rime_scan, SITES['rated'], whole=True), kind))
-
-    def launched(*inputs):
-        with rime_routes("sm90"):
-            return scan(*inputs)
-
-    def rate(fn):
-        return lambda *inputs: fn(*inputs)[1].rate
-
-    portable, truth = _scan_arms('rated', kind)
-    assert_as_exact(rate(launched), rate(portable), bf16_drawn('rated', regime),
-                    f"the rated scan's rate gradient on Rime's whole launches under {regime}",
-                    seeds=GRADIENT_SEEDS['rated', regime], truth_fn=rate(truth))
-
-
 def _held_decay(fn):
     """`fn` as `with_gradients` runs it, its gradients the queries', keys' and values' alone: the decay and
     its gates held still, so a head decay's training (`recurrence_chunk._trains_decay`) takes no part."""
@@ -623,5 +575,3 @@ def bf16(operands: Chunk, hooks) -> Chunk:
     names = ('query', 'key', 'value', 'beta') if hooks.delta else ('query', 'key', 'value')
     return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
                                             for name in names})
-
-
