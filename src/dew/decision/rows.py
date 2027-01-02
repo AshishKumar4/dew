@@ -119,15 +119,18 @@ class Encoding:
         return min(row.length, laid(drop=True, names=shorter))
 
     def _rows(self, example: Example, asked: Mapping[str, Question], rng: np.random.Generator | None,
-              tokens: np.ndarray | None, twins: "tuple[_TwinOrders, GroupOf] | None" = None) -> list[Encoded]:
+              tokens: np.ndarray | None, twins: "tuple[_TwinOrders, GroupOf] | None" = None,
+              dropped: Mapping[str, str | None] | None = None) -> list[Encoded]:
         """The rows of `asked` as this read lays them out, a choice's options in a fresh order where it
-        shuffles them: a consistency group's member's drawn with its group's (`twins`, `_TwinOrders`)."""
+        shuffles them: a consistency group's member's drawn with its group's (`twins`, `_TwinOrders`), a "none
+        of the above" the augmentation added (`dropped`) read as the option it stands for."""
         orders = None
         if rng is not None and self.shuffle:
             orders, drawing = {}, None if twins is None else (twins[0].drawing(), twins[1])
             for name, question in asked.items():
                 if isinstance(question, Choice):
-                    drawn = None if drawing is None else drawing[0].order(drawing[1], name, question, rng)
+                    drawn = None if drawing is None else drawing[0].order(drawing[1], name, question, rng,
+                                                                          dropped or {})
                     orders[name] = (drawn if drawn is not None
                                     else [int(slot) for slot in rng.permutation(len(question.options))])
         return self.layout.rows(self.tokenizer, self.specials, example.state, asked, orders=orders,
@@ -181,7 +184,7 @@ class Encoding:
             asked[name] = question
             if gold is not None:
                 golds[name] = gold
-        rows = self._rows(example, asked, rng, tokens, joint)
+        rows = self._rows(example, asked, rng, tokens, joint, dropped)
         # A drawn row the layout refuses (a schema past the context, `Layout.refusal`) has no context to
         # resolve; one it admits is read with its context, whose cut it may deepen (`drawn_refusal`).
         rows = rows if dropped and any(self.layout.refusal(row, self.context_length) is not None
@@ -221,7 +224,7 @@ class Encoding:
                if field.when == "trained"},
         }
         if joint is not None:
-            joint[0].shown(joint[1], encoded, asked)
+            joint[0].shown(joint[1], encoded, asked, dropped)
         if groups is not None:
             row["groups"], row["canonical"] = _grouped(groups, encoded, asked, dropped, self.width)
             # A row of its own is a unit of one row (`_unit`).
@@ -290,35 +293,55 @@ def _own_groups(example: Example) -> GroupOf:
     return found
 
 
+def _canonical_keys(group_of: GroupOf, name: str, options: Sequence[str], dropped: Mapping[str, str | None]
+                    ) -> tuple[int, list[str], list[str | None]] | None:
+    """The group question `name` stands in (`group_of`), its group's canonical keys in order, and each of its
+    `options`' canonical key, None for an option the group does not map; None for a question in no group. A
+    "none of the above" the augmentation added (`dropped` names the question) that stands for the option it
+    dropped is that option's, and one added beside every option none; a question's own option of that name
+    maps as its group says. The one reading of a member's options its loss slots (`_grouped`) and its drawn
+    and shown orders (`_TwinOrders`) share."""
+    found = group_of(name)
+    if found is None:
+        return None
+    index, mapped = found
+    stood = [dropped[name] if option == NONE_OF_THE_ABOVE and name in dropped else option
+             for option in options]
+    return index, sorted(set(mapped.values())), [None if key is None else mapped.get(key) for key in stood]
+
+
 def _grouped(group_of: GroupOf, encoded: Encoded, asked: Mapping[str, Question],
              dropped: Mapping[str, str | None], width: int) -> tuple[np.ndarray, np.ndarray]:
     """The row's consistency fields along its questions: each question's group in its unit
-    (`group_of`), -1 for none, and each of its option slots' canonical option in that group,
-    the slot as the row shows it (`Laid.order`), -1 for padding and for an option the group does not
-    map. A "none of the above" the augmentation added (`dropped` names the question) that stands for
-    the option it dropped maps to that option's canonical one, and one added beside every option to
-    none; a question's own option of that name maps as its group says."""
+    (`group_of`), -1 for none, and each of its option slots' canonical option in that group
+    (`_canonical_keys`), the slot as the row shows it (`Laid.order`), -1 for padding and for an option
+    the group does not map."""
     declared = {field.name: field for field in TRAINING_FIELDS}
     groups, canonical = (declared[name].empty(len(encoded.questions), width)
                          for name in ("groups", "canonical"))
     for slot, laid in enumerate(encoded.questions):
-        found = group_of(laid.name)
+        found = _canonical_keys(group_of, laid.name, asked[laid.name].options, dropped)
         if found is None:
             continue
-        index, mapped = found
-        keys = sorted(set(mapped.values()))
-        groups[slot] = index
-        options = asked[laid.name].options
+        groups[slot], keys, held = found
         for shown, option in enumerate(laid.order):
-            key = options[option]
-            if key == NONE_OF_THE_ABOVE and laid.name in dropped:
-                key = dropped[laid.name]
-            if key is not None and key in mapped:
-                canonical[slot, shown] = keys.index(mapped[key])
+            if held[option] is not None:
+                canonical[slot, shown] = keys.index(held[option])
     return groups, canonical
 
 
-TWIN_ORDERS = "unshown-arrangements"
+type TwinKey = tuple[int, str]
+"""An option's place in its group's arrangements (`_TwinOrders`): its canonical key's, `(0, key)`, or for an
+option its group maps none of (`_canonical_keys`), its own text's, `(1, option)`, which no canonical key
+matches."""
+
+
+def _twin_keys(found: tuple[int, list[str], list[str | None]], options: Sequence[str]) -> list[TwinKey]:
+    """Each of `options`' place in its group's arrangements (`TwinKey`), by its canonical keys (`found`)."""
+    return [(1, option) if key is None else (0, key) for key, option in zip(found[2], options, strict=True)]
+
+
+TWIN_ORDERS = "unshown-canonical-arrangements"
 """How a training read draws the option orders of a consistency group's members (`_TwinOrders`), which a run
 whose rows carry their groups states (`ConfigureLayout.twins`). A behaviour change of it is a new value
 (docs/design/data.md, the rules)."""
@@ -330,8 +353,8 @@ class _TwinOrders:
     (`shown`), or among them all once every one is shown, and its options of one key in a fresh order among
     themselves; a member's shown order the one its row lays out, a draw its row discarded none."""
 
-    def __init__(self, seen: Mapping[int, set[tuple[str, ...]]] | None = None):
-        self.seen: dict[int, set[tuple[str, ...]]] = collections.defaultdict(
+    def __init__(self, seen: Mapping[int, set[tuple[TwinKey, ...]]] | None = None):
+        self.seen: dict[int, set[tuple[TwinKey, ...]]] = collections.defaultdict(
             set, {group: set(held) for group, held in (seen or {}).items()})
 
     def drawing(self) -> "_TwinOrders":
@@ -339,15 +362,14 @@ class _TwinOrders:
         draws (`order`); the unit's own hold only what a row lays out (`shown`)."""
         return _TwinOrders(self.seen)
 
-    def order(self, group_of: GroupOf, name: str, question: Choice, rng: np.random.Generator
-              ) -> list[int] | None:
+    def order(self, group_of: GroupOf, name: str, question: Choice, rng: np.random.Generator,
+              dropped: Mapping[str, str | None]) -> list[int] | None:
         """Member `name`'s option slots in a drawn order, which its group's later members are shown; None for
         a question in no group."""
-        found = group_of(name)
+        found = _canonical_keys(group_of, name, question.options, dropped)
         if found is None:
             return None
-        group, mapped = found
-        keys = [mapped.get(option, option) for option in question.options]
+        group, keys = found[0], _twin_keys(found, question.options)
         slots = {key: [int(slot) for slot in rng.permutation([at for at, held in enumerate(keys)
                                                               if held == key])]
                  for key in sorted(set(keys))}
@@ -355,17 +377,19 @@ class _TwinOrders:
         self.seen[group].add(arranged)
         return [slots[key].pop() for key in arranged]
 
-    def shown(self, group_of: GroupOf, encoded: Encoded, asked: Mapping[str, Question]) -> None:
+    def shown(self, group_of: GroupOf, encoded: Encoded, asked: Mapping[str, Question],
+              dropped: Mapping[str, str | None]) -> None:
         """Record each grouped question's order as `encoded` lays it out."""
         for laid in encoded.questions:
-            found = group_of(laid.name)
+            options = asked[laid.name].options
+            found = _canonical_keys(group_of, laid.name, options, dropped)
             if found is not None:
-                options = asked[laid.name].options
-                self.seen[found[0]].add(tuple(found[1].get(options[at], options[at]) for at in laid.order))
+                keys = _twin_keys(found, options)
+                self.seen[found[0]].add(tuple(keys[at] for at in laid.order))
 
 
-def _unshown(keys: Sequence[str], seen: Collection[tuple[str, ...]], rng: np.random.Generator
-             ) -> tuple[str, ...]:
+def _unshown(keys: Sequence[TwinKey], seen: Collection[tuple[TwinKey, ...]], rng: np.random.Generator
+             ) -> tuple[TwinKey, ...]:
     """An arrangement of the multiset `keys` drawn uniformly among those `seen` holds none of, or among them
     all where it holds every one: a rank among the arrangements not seen, in their lexicographic order,
     passed over each seen one's rank at or below it (`_ranked`, `_arranged`)."""
@@ -385,7 +409,7 @@ def _arrangements(counts: collections.Counter) -> int:
     return math.factorial(counts.total()) // math.prod(math.factorial(count) for count in counts.values())
 
 
-def _ranked(arrangement: Sequence[str], counts: collections.Counter) -> int:
+def _ranked(arrangement: Sequence[TwinKey], counts: collections.Counter) -> int:
     """`arrangement`'s rank among its multiset's (`counts`) in lexicographic order."""
     left, rank = collections.Counter(counts), 0
     for key in arrangement:
@@ -397,7 +421,7 @@ def _ranked(arrangement: Sequence[str], counts: collections.Counter) -> int:
     return rank
 
 
-def _arranged(rank: int, counts: collections.Counter) -> tuple[str, ...]:
+def _arranged(rank: int, counts: collections.Counter) -> tuple[TwinKey, ...]:
     """The arrangement of the multiset `counts` of lexicographic `rank` (`_ranked`'s inverse)."""
     left, arranged = collections.Counter(counts), []
     for _ in range(counts.total()):

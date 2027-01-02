@@ -233,8 +233,9 @@ def test_a_small_disks_cache_keeps_an_eighth_of_it_free(tmp_path, monkeypatch):
 
 
 def test_the_data_commands_read_a_local_json_dataset_and_a_chains_record(tmp_path):
-    """`dew data` reads a local `.json` file of rows as the store it is, an array of them or JSON lines, and a
-    chain's record as the chain; a record missing its version is refused, never read as rows."""
+    """`dew data` reads a local `.json` file of rows as the store it is, an array of them or JSON lines (rows
+    whose columns name a `source` and a `version` among them), and a chain's record as the chain; a record
+    missing its version is refused, never read as rows."""
     from dew._cli.main import chain_of
     from dew.data import records
 
@@ -243,7 +244,8 @@ def test_the_data_commands_read_a_local_json_dataset_and_a_chains_record(tmp_pat
     read = batches(compile(chain_of(str(rows), "train").batch(1), read="memory", loading=READ), 3)
     assert [int(batch["id"][0]) for batch in read] == [0, 1, 2]
     lines = tmp_path / "lines.json"
-    lines.write_text("\n".join(json.dumps({"id": index}) for index in range(3)))
+    lines.write_text("\n".join(json.dumps({"id": index, "source": "web", "version": 2})
+                               for index in range(3)))
     read = batches(compile(chain_of(str(lines), "train").batch(1), read="memory", loading=READ), 3)
     assert [int(batch["id"][0]) for batch in read] == [0, 1, 2]
     written = records.encode(Files(str(rows)).batch(1))

@@ -124,46 +124,50 @@ def test_a_run_updating_in_its_backward_moves_as_the_whole_steps_update_would(ba
 
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_run_reading_frozen_rows_where_they_lie_updates_its_weights_in_its_backward():
-    """A scanned run of three layers held as one bank, one leaf of it frozen and read a row an iteration where
-    each row lies (`LAYER_ROWS`, a frozen base's), updates its trained weights in its backward
+    """A scanned run of three layers held by stage (`StackView.stage_form`), one leaf of each layer frozen on
+    its stored layer beside it, as `thaw` joins a frozen base into the parameters, which the scan reads a row
+    an iteration where it lies (`LAYER_ROWS`), updates its trained weights in its backward
     (`dew.nn.in_backward.scanned_run`): each layer's step the one the whole gradient of the ordinary scan,
     reading the same rows, takes, and each layer's norm its trained weights' gradient's alone, the rows never
     differentiated."""
     from flax.traverse_util import flatten_dict, unflatten_dict
 
     from dew.nn import in_backward
-    from dew.nn.backbones.layer_names import LAYER_ROWS, rowed
+    from dew.nn.backbones.layer_names import stacked_rows
 
     scanned = decoder()
     ids = jnp.zeros((2, SEQ), jnp.int32)
     layered = nn.unbox(scanned.init(jax.random.key(0), ids))["params"]
-    layers = [f"layers_{index}" for index in range(3)]
-    bank = flatten_dict(jax.tree.map(lambda *rows: jnp.stack(rows), *(layered[name] for name in layers)))
+    [site] = scanned.stage_sites({"params": layered}, 1)
+    staged = site.view.stage_form("params", layered, stacked_rows)
+    [run] = staged["stages"]
+    bank = flatten_dict(staged["stages"][run])
     frozen = sorted(bank)[0]
-    rows = {"layers_0_2": {"params": rowed([unflatten_dict({frozen: bank[frozen][index]})
-                                            for index in range(3)])}}
-    trained = unflatten_dict({path: leaf for path, leaf in bank.items() if path != frozen})
-    params = {**{name: tree for name, tree in layered.items() if name not in layers}, "layers_0_2": trained}
+    rows = {name: unflatten_dict({frozen: flatten_dict(layered[name])[frozen]})
+            for name in (f"layers_{index}" for index in range(3))}
+    trained = {**{name: tree for name, tree in staged.items() if name not in rows},
+               "stages": {run: unflatten_dict({path: leaf for path, leaf in bank.items() if path != frozen})}}
     tokens = jax.random.randint(jax.random.key(1), (2, SEQ), 0, VOCAB)
 
     def loss(params, extra):
-        logits = scanned.apply({"params": params, LAYER_ROWS: rows, **extra}, tokens, train=True)
+        logits = scanned.apply({"params": merge(rows, params), **extra}, tokens, train=True)
         return jnp.mean(logits ** 2)
 
     def update(path, index, gradient, weights, moments):
         return jax.tree.map(jnp.subtract, weights, gradient), {}
 
-    norms = {"layers_0_2": {"sumsq": jnp.zeros((3,)), "nonfinite": jnp.zeros((3,))}}
-    with in_backward.planned(in_backward.InBackward(update=update, moments=())):
-        moved, written = jax.jit(jax.grad(loss, argnums=(0, 1)))(params, {in_backward.NORMS: norms})
-    gradient = jax.jit(jax.grad(loss))(params, {})["layers_0_2"]
-    stepped = jax.tree.map(jnp.subtract, moved["layers_0_2"], trained)
-    taken = flatten_dict(stepped)
+    plan = in_backward.InBackward(update=update, moments=())
+    norms = {"stages": {run: {"sumsq": jnp.zeros((1, 3)), "nonfinite": jnp.zeros((1, 3))}}}
+    with in_backward.planned(plan):
+        moved, written = jax.jit(jax.grad(loss, argnums=(0, 1)))(trained, {in_backward.NORMS: norms})
+    assert plan.handled, "the run updates in its backward"
+    gradient = jax.jit(jax.grad(loss))(trained, {})["stages"][run]
+    taken = flatten_dict(jax.tree.map(jnp.subtract, moved["stages"][run], trained["stages"][run]))
     for path, leaf in flatten_dict(gradient).items():
         assert_rows_near(taken[path].reshape(3, -1), -leaf.reshape(3, -1), str(path), scaled=1e-6)
     squares = sum(jnp.sum(jnp.square(leaf.reshape(3, -1)), axis=1) for leaf in jax.tree.leaves(gradient))
-    assert_rows_near(written[in_backward.NORMS]["layers_0_2"]["sumsq"][:, None], squares[:, None], "norms",
-                     scaled=1e-6)
+    assert_rows_near(written[in_backward.NORMS]["stages"][run]["sumsq"].reshape(3, 1), squares[:, None],
+                     "norms", scaled=1e-6)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

@@ -10,6 +10,7 @@ import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from decision_support import brief_joint_row, decision_rows, fitted
 from model_support import attending
 from reference_error import assert_rows_near
@@ -125,23 +126,32 @@ TWINS = Example("the site is down", {"team": Choice("Which team?", ["billing", "
 """One question asked twice, its options re-ordered: a group of two choices of three options."""
 
 
-def test_a_groups_members_are_shown_in_orders_no_other_member_of_it_shows():
+@pytest.mark.parametrize("none", [0.0, 0.5], ids=["as asked", "none of the above drawn"])
+def test_a_groups_members_are_shown_in_orders_no_other_member_of_it_shows(none):
     """A consistency group's members, two choices over one set of options, are drawn together (`TWIN_ORDERS`):
     every training row shows them in two orders of their canonical options, the first member in any of the
-    six as often, where members drawn apart showed one order in a sixth of the rows."""
+    six as often, where members drawn apart showed one order in a sixth of the rows. A "none of the above"
+    drawn in place of a member's right option stands for it there as in its loss's slots
+    (`_canonical_keys`): such a member and one asked as it is show two orders too."""
     layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [TWINS])
     head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
     objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
-                                  specials=SPECIALS, layout=layout, head=head, consistency=0.5)
+                                  specials=SPECIALS, layout=layout, head=head, consistency=0.5,
+                                  none_of_the_above=none)
     reader = decision_rows([TWINS] * 8, None, objective=objective.data(), tokens=layout.max_len)
     firsts = []
-    for batch in itertools.islice(reader.train(DataPartition()), 96):
+    for batch in itertools.islice(reader.train(DataPartition()), 192 if none else 96):
         groups, canonical = np.asarray(batch["groups"]).reshape(-1), np.asarray(batch["canonical"])
         rows = canonical.reshape(len(groups), -1)[groups >= 0]
-        shown = [tuple(int(key) for key in row[:3]) for row in rows]
-        assert len(shown) == 2 and shown[0] != shown[1], shown
-        firsts.append(shown[0])
-    assert len(set(firsts)) == 6 and max(firsts.count(order) for order in set(firsts)) <= 32, firsts
+        # Each member's slots over the group's three options: one beside them, none of the above added
+        # beside every option, maps to none, and its member's order is no arrangement of those three.
+        shown = [tuple(int(key) for key in row[:3]) for row in rows if row[3] < 0 and min(row[:3]) >= 0]
+        assert len(rows) == 2 and (len(shown) == 2 or none), shown
+        assert len(shown) < 2 or shown[0] != shown[1], shown
+        if not none:
+            firsts.append(shown[0])
+    if not none:
+        assert len(set(firsts)) == 6 and max(firsts.count(order) for order in set(firsts)) <= 32, firsts
 
 
 @attending("xla")
