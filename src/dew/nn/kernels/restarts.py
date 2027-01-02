@@ -659,8 +659,14 @@ class Restart:
             # Its arguments by their places alone: the next process holds their tree.
             exported = dataclasses.replace(
                 exported, in_tree=jax.tree.structure(((0,) * exported.in_tree.num_leaves, {})))
+            try:
+                written = exported.serialize()
+            except KeyError as unnamed:
+                # A typed key's implementation JAX's format names none of: it names threefry2x32's and the
+                # RBGs' alone (`jax.export`'s dtype table).
+                raise TypeError(f"JAX's export format names no dtype {unnamed}") from unnamed
             # Called as the next process reads it, so both lower one module.
-            exported = jax.export.deserialize(exported.serialize())
+            exported = jax.export.deserialize(written)
         except (NotImplementedError, TypeError) as unwritten:
             _log.info("%s is traced again by each process: %s", self.program.called, str(unwritten))
             return traced.lower()
