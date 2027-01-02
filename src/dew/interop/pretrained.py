@@ -2131,8 +2131,8 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
     if component is not None:
         pinned = source.component(component.config_folder)
         remote = None if code is None else pinned.directory(code)
-        routed = routed_source(component.config, remote=remote, pinned=pinned, text_only=False,
-                               overrides=options.overrides, prediction_depths=options.prediction_depths)
+        routed = _component_route(component, source.name, remote=remote, pinned=pinned,
+                                  overrides=options.overrides, prediction_depths=options.prediction_depths)
         weight_source = source.component(component.weights_folder)
 
         config_root = root
@@ -2314,10 +2314,24 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
                  else description.backbone)
     if component is None:
         raise ValueError(f"{folder} holds a standalone readout and no native backbone")
-    translated = _translated(component.config, lazy_route(component.config),
-                             component.own_tensors(read_weights(folder / component.weights_folder)), folder,
+    config, tensors = component.config, component.own_tensors(read_weights(folder / component.weights_folder))
+    if component.text_only:
+        routed = _component_route(component, str(folder), remote=None, pinned=None, overrides=None)
+        config = routed.config
+        tensors = tensors if routed.language is None else _language_model_tensors(tensors, routed.language)
+    translated = _translated(config, lazy_route(config), tensors, folder,
                              _Options("float32", param_dtype, _as_read, streaming=True))
-    return component.config, translated.built.variables
+    return config, translated.built.variables
+
+
+def _component_route(component: NativeComponent, name: str, **routing) -> RoutedSource:
+    """A composite release's native component's route (`routed_source`): its media wrapper's language model
+    alone where the component is taken so (`NativeComponent.text_only`), refused where it has no wrapper's
+    language model to take (`_no_language_model`)."""
+    routed = routed_source(component.config, text_only=component.text_only, **routing)
+    if component.text_only and routed.language is None:
+        _no_language_model(name, "decoder with no media wrapper")
+    return routed
 
 
 def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, object], route: SourceRoute,

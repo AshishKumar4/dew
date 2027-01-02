@@ -1835,6 +1835,7 @@ source_kinds: Aliases[type[SourceKind], SourceKind] = Aliases("source", {
     "decision": "dew.decision.sources:DecisionSource",
     "slot": "dew.decision.slot_source:SlotSource",
     "glide": "dew.decision.glide_source:GlideSource",
+    "mobius": "dew.decision.mobius_source:MobiusSource",
 }, base="dew.interop.composite:SourceKind")
 
 

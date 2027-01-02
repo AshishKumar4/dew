@@ -24,12 +24,14 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class NativeComponent:
-    """A native component's config, weight folder and optional stored tensor-name prefix."""
+    """A native component's config, weight folder and optional stored tensor-name prefix, and whether a
+    media wrapper's language model alone is taken of it (`text_only`, as `Pretrained.load` takes one)."""
 
     config: Mapping[str, object]
     config_folder: str = ""
     weights_folder: str = ""
     tensor_prefix: str = ""
+    text_only: bool = False
 
     def own_tensors[T](self, shared: Mapping[str, T]) -> Mapping[str, T]:
         """This component's tensors of the shard set it shares with a readout: those under its tensor

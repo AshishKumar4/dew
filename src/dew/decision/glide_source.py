@@ -5,7 +5,7 @@ engine, read as its semantics)."""
 
 import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from dew import _records
@@ -29,7 +29,8 @@ BODY_TAIL = "\n\nThink it through briefly, then answer with the option letter on
 ANSWER = "\n</think>\n\nAnswer: ("
 """The assistant's turn past its opened thought: the empty thought closed, and the answer's cue, whose
 last token the readout reads (glide/prompt.py `Prompter.post`)."""
-_PATHS = {"weight": ("rows",)}
+_PATHS = {"weight": ("rows",), "readout": ("rows",)}
+"""The readout's rows, under either name a release stores them by."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -132,17 +133,16 @@ def prefill(tokenizer: HFTokenizer) -> str:
 def _code_rows(fields: Mapping[str, object], width: int, shapes: Mapping[str, tuple[int, ...]] | None
                ) -> None:
     codes = len(_records.integers(fields["label_ids"], "label_ids"))
-    if shapes is not None and shapes != {"weight": (codes, width)}:
+    if shapes is not None and shapes not in ({name: (codes, width)} for name in _PATHS):
         raise ValueError(f"{READOUT} holds one weight of [{codes}, {width}], got {dict(shapes)}")
 
 
 class GlideSource(SourceKind):
     """A GLiDE release: `decision_config.json` (`format_version` 1) and `readout.safetensors` beside a
-    native decoder whose checkpoint keeps no vocabulary head, read as a decision bundle: its decoder as its
-    family reads it, keeping no head and no prediction depth, its full attention reading each row whole
-    both ways and its recurrence its loop (`modeling_overrides`); its readout's rows (`CodeReadout`) under
-    its codes, which its tokenizer writes as their own token ids; its prompt (`layout`) and its
-    temperature. A save of it is refused: no release format holds its readout yet."""
+    native decoder whose checkpoint keeps no vocabulary head, read as a decision bundle (`readout_release`):
+    its prompt (`layout`) and its temperature. A sidecar naming another format (a `format_id`,
+    `dew.decision.mobius_source`) is no GLiDE release's. A save of it is refused: no release format holds
+    its readout yet."""
 
     @staticmethod
     def describe(directory: Path, overrides: Mapping[str, object] | None = None) -> CompositeSource | None:
@@ -151,28 +151,47 @@ class GlideSource(SourceKind):
         # (`weight_file`) and its decoder's own fetch read once it is recognized.
         if not path.is_file() or not (directory / "config.json").is_file():
             return None
-        read = DecisionConfig.read(_records.record(json.loads(path.read_text()), DECISION_CONFIG))
-        config = _records.record(json.loads((directory / "config.json").read_text()), "config.json")
-        if "modeling_overrides" in config:
-            raise ValueError("a GLiDE release states its decoder's attention, loop and head in "
-                             f"{DECISION_CONFIG}, and its config.json states modeling_overrides too")
-        native = {"attention": {"full_attention": "block_bidirectional"}, "head": "none",
-                  **({} if read.loop is None else {"loop": read.loop})}
-        tokenizer = HFTokenizer(str(directory), local_files_only=True)
-        labels = Labels(variants=("{}",), names=read.codes)
-        if labels.ids(tokenizer, len(read.codes)) != tuple((token,) for token in read.token_ids):
-            raise ValueError(f"{DECISION_CONFIG}'s codes are not its tokenizer's tokens of their ids")
-        head = DecisionHeadSource({"class": import_path(CodeReadout),
-                                   "fields": {"label_ids": list(read.token_ids)}},
-                                  _PATHS.get, weight_file=READOUT, bind_shapes=_code_rows)
+        fields = _records.record(json.loads(path.read_text()), DECISION_CONFIG)
+        if "format_id" in fields:
+            return None
+        read = DecisionConfig.read(fields)
         # The release's temperature as its engine applies it, held within no narrower bounds.
         temperatures = Temperatures(default=read.temperature,
                                     lowest=min(Temperatures.lowest, read.temperature),
                                     highest=max(Temperatures.highest, read.temperature))
-        # The engine reads the trunk's final states alone (glide/model.py `Qwen3_5TextModel`): no
-        # prediction depth, which the release's config may count and its checkpoint holds none of.
-        decoder = {**config, "mtp_num_hidden_layers": 0, "modeling_overrides": native}
-        return CompositeSource(NativeComponent(decoder), head,
-                               PretrainedDecision, PretrainedDecision.from_components, "",
-                               {"layout": layout(labels, prefill(tokenizer)),
-                                "calibration": Calibration(temperatures), "strict_specials": False})
+        return readout_release(directory, read.codes, read.token_ids, read.loop, temperatures,
+                               lambda labels, tokenizer: layout(labels, prefill(tokenizer)))
+
+
+def readout_release(directory: Path, codes: Sequence[str], token_ids: Sequence[int],
+                    loop: Mapping[str, object] | None, temperatures: Temperatures,
+                    laid: Callable[[Labels, HFTokenizer], SegmentLayout]) -> CompositeSource:
+    """A decision release of a native decoder and a readout of its `codes` beside it (`READOUT`, their rows,
+    `CodeReadout`), read as a decision bundle: its decoder as its family reads it, a media wrapper's language
+    model alone (`NativeComponent.text_only`), keeping no head and no prediction depth (the trunk's final
+    states alone, which the release's config may count depths beside and its checkpoint holds none of), its
+    full attention reading each row whole both ways and its recurrence its `loop` (`modeling_overrides`);
+    its codes its tokenizer's own tokens of `token_ids`, its prompt `laid` over their labels, and its
+    `temperatures`."""
+    config = _records.record(json.loads((directory / "config.json").read_text()), "config.json")
+    if "modeling_overrides" in config:
+        raise ValueError(f"a decision release states its decoder's attention, loop and head in "
+                         f"{DECISION_CONFIG}, and its config.json states modeling_overrides too")
+    native = {"attention": {"full_attention": "block_bidirectional"}, "head": "none",
+              **({} if loop is None else {"loop": loop})}
+    tokenizer = HFTokenizer(str(directory), local_files_only=True)
+    labels = Labels(variants=("{}",), names=tuple(codes))
+    if labels.ids(tokenizer, len(codes)) != tuple((token,) for token in token_ids):
+        raise ValueError(f"{DECISION_CONFIG}'s codes are not its tokenizer's tokens of their ids")
+    head = DecisionHeadSource({"class": import_path(CodeReadout), "fields": {"label_ids": list(token_ids)}},
+                              _PATHS.get, weight_file=READOUT, bind_shapes=_code_rows)
+    # A media wrapper's decoder under its text_config, its language model taken alone.
+    held = config.get("text_config")
+    wrapped = isinstance(held, Mapping)
+    text = {**(held if isinstance(held, Mapping) else config), "mtp_num_hidden_layers": 0,
+            "modeling_overrides": native}
+    return CompositeSource(NativeComponent({**config, "text_config": text} if wrapped else text,
+                                           text_only=wrapped),
+                           head, PretrainedDecision, PretrainedDecision.from_components, "",
+                           {"layout": laid(labels, tokenizer), "calibration": Calibration(temperatures),
+                            "strict_specials": False})

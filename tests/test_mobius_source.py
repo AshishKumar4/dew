@@ -1,0 +1,152 @@
+"""MOBIUS decision releases (`dew.decision.mobius_source`): a media wrapper's language model read alone
+beside its codes' readout, its prompt, its recurrence and its temperatures, as the release states them."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+from flax.traverse_util import flatten_dict
+from model_support import attending
+from safetensors.numpy import load_file, save_file
+from tokenizers import Tokenizer, decoders, pre_tokenizers
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
+
+from dew.decision import Choice, Decide, Noul, Score
+from dew.decision.calibration import Calibration
+from dew.decision.glide_source import GlideSource
+from dew.decision.mobius_source import MobiusSource
+from dew.decision.task import Budget
+from dew.eval.calibration import softmax
+
+WRAPPER = Path(__file__).resolve().parent / "fixtures" / "hf" / "qwen35-tiny-mm"
+CODES = list("ABCDEFGHIJK")
+TEMPLATE = ("{%- for message in messages -%}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}"
+            "<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n"
+            "{%- if enable_thinking is defined and enable_thinking is false -%}<think>\n\n</think>\n\n"
+            "{%- endif -%}{%- endif -%}")
+
+
+def release(directory: Path, decision: dict) -> dict[str, int]:
+    """A release over the tiny multimodal wrapper (its vision tower among its weights) whose tokenizer
+    writes a character a token, its readout's rows drawn, and `decision` its sidecar, its codes' ids
+    filled in; the vocabulary back."""
+    directory.mkdir(parents=True)
+    vocab = {"<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "\n": 3, "\t": 4}
+    vocab |= {chr(code): index for index, code in enumerate(range(32, 127), start=len(vocab))}
+    characters = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    characters.pre_tokenizer = pre_tokenizers.Split("", behavior="isolated")
+    characters.decoder = decoders.Fuse()
+    PreTrainedTokenizerFast(tokenizer_object=characters, unk_token="<unk>", eos_token="<|im_end|>",
+                            pad_token="<|im_end|>", additional_special_tokens=["<|im_start|>", "<|im_end|>"],
+                            chat_template=TEMPLATE).save_pretrained(directory)
+    config = json.loads((WRAPPER / "config.json").read_text())
+    config["text_config"]["max_position_embeddings"] = 1024
+    (directory / "config.json").write_text(json.dumps(config))
+    weights = load_file(str(WRAPPER / "model.safetensors"))
+    assert any(name.startswith("model.visual.") for name in weights)
+    save_file({name: held for name, held in weights.items() if name != "lm_head.weight"},
+              str(directory / "model.safetensors"))
+    rows = np.random.default_rng(7).standard_normal((len(CODES), config["text_config"]["hidden_size"]))
+    save_file({"readout": (0.25 * rows).astype(np.float32)}, str(directory / "readout.safetensors"))
+    ids = "token_ids" if decision["format_id"] == "meteor-code-readout-v1" else "code_token_ids"
+    (directory / "decision_config.json").write_text(json.dumps(
+        {**decision, "codes": CODES, ids: [vocab[code] for code in CODES]}))
+    return vocab
+
+
+D4 = {"format_id": "d4-code-readout-v1", "layout": "mobius-qwen/1", "mode": "prefix_bidir",
+      "question_list": {"most": 2, "beyond": "none"},
+      "temperature": {"default": 1.0, "noul": 0.5, "score": 2.0,
+                      "choice": {"2": 0.5, "3-4": 1.5, "5-9": 2.0, "10+": 4.0}}}
+RECURRENCE = {"scope": "all", "blocks": [[0, 2], [2, 4]], "steps": [0.5, 0.5]}
+
+
+def served(directory: Path, **budget) -> Decide:
+    loaded = Decide.from_pretrained(directory, param_dtype="float32")
+    return replace(loaded, layout=replace(loaded.layout, max_len=1024),
+                   budget=Budget(tokens=1024, rows=4, options=11, lengths=1, **budget))
+
+
+@attending("xla")
+def test_a_d4_release_reads_its_language_model_alone_under_its_prompt_recurrence_and_temperatures(tmp_path):
+    """A `d4-code-readout-v1` release is MOBIUS's alone, no GLiDE's: its wrapper's language model read alone
+    (no vision tower in its variables, the tree a lazy read of its backbone holds), its blocks run as a
+    damped Euler recurrence that moves its answers, its request's questions listed where there are no more
+    than its most, a noul's and a score's options written by their descriptions, each question reading no
+    sibling's options, and each answer divided by its kind's temperature for its option count."""
+    from dew.interop.pretrained import native_backbone
+
+    release(tmp_path / "looped", {**D4, "recurrence": RECURRENCE})
+    release(tmp_path / "plain", D4)
+    assert GlideSource.describe(tmp_path / "looped") is None
+    task, plain = served(tmp_path / "looped", counts=(1,)), served(tmp_path / "plain", counts=(1,))
+    loop = task.model.backbone.loop
+    assert (loop.blocks, loop.steps, loop.euler, loop.step_norm) == (((0, 2), (2, 4)), 2, True, False)
+    assert plain.model.backbone.loop is None
+    backbone = flatten_dict(task.variables["params"]["backbone"])
+    assert not any("visual" in part for path in backbone for part in path)
+    _, lazy = native_backbone(tmp_path / "plain", param_dtype="float32")
+    assert set(flatten_dict(lazy["params"])) == set(flatten_dict(plain.variables["params"]["backbone"]))
+
+    state = {"service": "auth", "status": "degraded"}
+    noul, score = Noul("Is auth degraded?"), Score("Rate severity.", ["low", "medium", "high"])
+    owner = Choice("Pick owner.", {"ops": "Operations", "sec": "Security", "net": "Network"})
+    [listed] = task.layout.rows(task.tokenizer, task.specials, state, {"a": noul, "b": score})
+    text = task.tokenizer.decode(listed.tokens)
+    assert "Questions in this request:\n1. Is auth degraded?\n2. Rate severity.\n\nState:\n" in text
+    assert "A: No / false\nB: Yes / true" in text and "A: low\nB: medium\nC: high" in text
+    [unlisted] = task.layout.rows(task.tokenizer, task.specials, state, {"a": noul, "b": score, "c": owner})
+    assert "Questions in this request:" not in task.tokenizer.decode(unlisted.tokens)
+
+    retry = task(state, {"a": owner, "b": Choice("Pick action.", ["retry", "drop"])})["a"].probabilities
+    other = task(state, {"a": owner, "b": Choice("Pick action.", ["page", "escalate", "hold"])})["a"]
+    assert float(np.max(np.abs(np.asarray(retry) - np.asarray(other.probabilities)))) <= 1e-5
+    assert float(np.max(np.abs(np.asarray(retry) - np.asarray(plain(state, {"a": owner})["a"].probabilities)))
+                 ) > 1e-4
+
+    asked = {"n": noul, "s": score, "c2": Choice("Pick lane.", ["fast", "slow"]), "c3": owner,
+             "c5": Choice("Pick region.", [f"r{at}" for at in range(5)]),
+             "c10": Choice("Pick shard.", [f"s{at}" for at in range(10)])}
+    raw, calibrated = replace(task, calibration=Calibration())(state, asked), task(state, asked)
+    for key, temperature in {"n": 0.5, "s": 2.0, "c2": 0.5, "c3": 1.5, "c5": 2.0, "c10": 4.0}.items():
+        held = np.log(np.clip(np.asarray(raw[key].probabilities, np.float64), 1e-30, 1.0))
+        gap = np.asarray(calibrated[key].probabilities, np.float64) - softmax(held, temperature)
+        assert float(np.max(np.abs(gap))) <= 1e-5, key
+
+
+@attending("xla")
+def test_a_meteor_release_reads_each_question_whole_and_refuses_adapters_beside_it(tmp_path):
+    """A `meteor-code-readout-v1` release reads each question a row of its own, the row whole both ways,
+    under its one temperature, no question list; an `ia3.safetensors` beside it is refused, not read."""
+    meteor = tmp_path / "meteor"
+    release(meteor, {"format_version": 1, "format_id": "meteor-code-readout-v1", "prompt": "meteor",
+                     "temperature": 1.25, "attention_mode": "noncausal_full_attention", "pooling": "last"})
+    assert GlideSource.describe(meteor) is None
+    task = served(meteor, counts=(2,))
+    assert (task.layout.split, task.layout.shared_state, task.model.backbone.loop) == ("whole", None, None)
+    assert task.calibration.temperatures.of("choice", 3) == 1.25
+    state, asked = {"host": "web-01"}, {"a": Choice("Pick team.", ["ops", "sec", "net"]), "b": Noul("Now?")}
+    rows = task.layout.rows(task.tokenizer, task.specials, state, asked)
+    assert len(rows) == 2 and "Questions in this request:" not in task.tokenizer.decode(rows[0].tokens)
+    answers = task(state, asked)
+    assert abs(float(np.sum(answers["a"].probabilities)) - 1.0) <= 1e-5 and 0.0 <= answers["b"].noul <= 1.0
+    save_file({"scale": np.ones((4,), np.float32)}, str(meteor / "ia3.safetensors"))
+    with pytest.raises(ValueError):
+        MobiusSource.describe(meteor)
+
+
+def test_a_component_taken_text_only_that_wraps_no_language_model_is_refused():
+    """A release's native component taken text_only whose config is a decoder of its own, no media wrapper,
+    is refused, not read whole."""
+    from dew.interop.composite import NativeComponent
+    from dew.interop.pretrained import _component_route
+
+    decoder = json.loads((WRAPPER / "config.json").read_text())["text_config"]
+    with pytest.raises(ValueError):
+        _component_route(NativeComponent(decoder, text_only=True), "decoder", remote=None, pinned=None,
+                         overrides=None)
