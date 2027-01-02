@@ -629,8 +629,7 @@ class Aux(Generic[Effects]):
 
     `metrics` go to the tracker. `variables` replace whole nonparameter
     collections. `effects` are additive observations that the optimizer
-    applies once per committed update, not once per microbatch.
-    """
+    applies once per committed update, not once per microbatch."""
     metrics: Mapping[str, jax.Array | Pooled]
     """The step's metrics, each the loss's own report, a number however it was stated: a metric stated as a
     `Pooled` statistic (a `Ratio`, its numerator and its mass; an `Exponentiated` one, its exponential; a
@@ -698,8 +697,7 @@ class Shown:
     display colours its change as progress or regress by it. `percent` shows a
     fraction as a percentage. `group` puts the metric under a heading other
     than its name's prefix, and `label` shows it under another name than its
-    own. A metric with no `Shown` is shown under its name, without colour.
-    """
+    own. A metric with no `Shown` is shown under its name, without colour."""
     better: Literal["higher", "lower"] | None = None
     percent: bool = False
     group: str | None = None
