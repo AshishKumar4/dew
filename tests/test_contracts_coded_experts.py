@@ -30,8 +30,10 @@ from dew.interop.decoder_parts import ExportRefused
 from dew.interop.sources import load_shards
 from dew.mesh import DEFAULT_RULES, mesh_axes
 from dew.nn.activations import Situ
-from dew.nn.coded_rows import coded_rows, fp8_bank_product, fp8_row_codes
+from dew.nn.coded_experts import fp8_experts_product
+from dew.nn.coded_rows import RoundedRows, coded_rows, fp8_bank_product, fp8_linear_product, fp8_row_codes
 from dew.nn.dense import Dense
+from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.kernels import formats, generation
 from dew.nn.kernels.lowered import read_operations
 from dew.nn.kernels.selection import KernelRefused
@@ -622,6 +624,51 @@ def test_an_fp8_banks_product_holds_every_order(precision):
     assert_rows_near(np.asarray(pull(out)[0]), back(np.asarray(out)), 'an FP8 bank, gradient', scaled=1e-5)
     _, twice = jax.jvp(jax.grad(lambda x: jnp.sum(product(x) ** 2)), (x,), (moved,))
     assert_rows_near(np.asarray(twice), 2 * back(turned(moved)), 'an FP8 bank, second order', scaled=1e-5)
+
+
+@pytest.mark.parametrize('owner', ['linear', 'experts'])
+def test_a_laid_fp8_shares_product_lays_no_codes_a_call(owner):
+    """Compiled for two Hoppers (`sm90`, compile-only) splitting an FP8 release's 384 inputs inside a step, a
+    product of the matrix its placement laid (`Fp8Bank.laid_over`), its planes placed as laid, holds no FP8
+    array as large as a layer's share of the codes but its parameters and the launch reading them, where one
+    over the matrix as it lies whole lays that share into zeros every call, and a scanned stack's layer out of
+    the stack first (row 21502: 64 MiB a decode step of Qwen3-30B-A3B's experts split four ways)."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import element_type
+
+    depth, width = 384, 256
+    layers, experts = (2, 4) if owner == 'experts' else (1, 1)
+    whole = formats.Fp8Bank(np.zeros((layers * experts, width, depth), ml_dtypes.float8_e4m3fn),
+                            np.ones((layers * experts, depth // 128, width), np.float32))
+
+    def product(x, codes, scales, laid):
+        bank = dataclasses.replace(whole, codes=codes, scales=scales, laid=laid)
+        if owner == 'linear':
+            return fp8_linear_product(x, 'fp8_128', jax.tree.map(lambda plane: plane[0], bank),
+                                      ('mlp', 'embed'), out_dtype=x.dtype)
+        kernel = Layered(jax.tree.map(lambda plane: plane.reshape(layers, experts, *plane.shape[1:]), bank),
+                         jnp.int32(1))
+        return fp8_experts_product(RoundedRows(x, 'fp8_128', x.dtype), None, kernel, EXPERT_AXES['down_proj'],
+                                   jnp.asarray([3, 2, 2, 1], jnp.int32))
+
+    def held(bank, scales) -> list[tuple[str, str]]:
+        planes = (jax.ShapeDtypeStruct((8, depth), jnp.bfloat16),
+                  *(jax.ShapeDtypeStruct(plane.shape, plane.dtype) for plane in (bank.codes, bank.scales)))
+        specs = (None, PartitionSpec(None, None, 'tensor'), scales)
+        with nn.logical_axis_rules(DEFAULT_RULES):
+            compiled = lowered_for(functools.partial(product, laid=bank.laid), planes, 'sm90',
+                                   Expected((('tensor', 2),), specs, frozenset())).compile()
+        (module,) = hlo.compiled_modules(compiled)
+        share, passed = experts * width * depth // 2, ('parameter', 'bitcast', 'get-tuple-element', 'tuple')
+        return [(op.name, op.opcode) for op in hlo.instructions(module)
+                if op.opcode not in (*passed, 'custom-call') and element_type(op.proto.shape) == 'f8e4m3fn'
+                and np.prod(op.proto.shape.dimensions) >= share]
+
+    assert held(whole, PartitionSpec()), 'a share laid every call'
+    assert not held(whole.laid_over(2), PartitionSpec(None, 'tensor', None))
 
 
 @pytest.mark.parametrize('form', ['fp8_128', 'nvfp4'])

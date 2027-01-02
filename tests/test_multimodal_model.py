@@ -35,7 +35,8 @@ from multimodal_families import (
 )
 from one_draw import assert_as_exact_as_the_reference
 from recorded_runs import assert_arms_as_recorded
-from reference_error import GateFailure, as_given, assert_as_exact, dew_path, widened
+from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path, widened
+from safetensors.numpy import load_file
 
 from dew.batch import VALIDITY_FIELD
 from dew.data.dataset import Loader
@@ -192,6 +193,99 @@ def gemma4_video_batch():
                        'max_soft_tokens': 70, 'input_data_format': 'channels_last',
                        'video_metadata': metadata}))
     return loaded, values
+
+
+MIXED_VIDEO_SEEDS = 8
+"""The mixed image and video forward's draws against Transformers' Gemma 4 (check 1), sized as the trainer
+step's (`TRAINER_STEP_SEEDS`) by `seeds_for` on armada."""
+
+
+@attending("reference")
+@pytest.mark.parametrize('grouped', [False, True], ids=['causal_without_mmtypes', 'vision_groups'])
+def test_gemma4_mixed_video_forward_matches_unmodified_reference(gemma4_video_batch, grouped):
+    """Dew's logits over a batch of images and videos on par with Transformers' unmodified Gemma 4 at every
+    valid slot by check 1, over pixels drawn near the processor's, the reference in float64 the truth: with
+    its vision groups (`mm_token_type_ids`), and without them, its vision tokens read causally."""
+    import torch
+    from transformers import Gemma4ForConditionalGeneration
+
+    loaded, original = gemma4_video_batch
+    values = dict(original)
+    if not grouped:
+        del values['mm_token_type_ids']
+    inputs = loaded.processor.from_hf(values)
+    if not grouped:
+        assert 'image_groups' not in inputs.token_fields
+    pixels = {name: value for name, value in values.items() if np.issubdtype(value.dtype, np.floating)}
+    valid = np.asarray(values['attention_mask'], dtype=bool)[..., None]
+    logits = _logits(loaded.model)
+
+    def transformers(dtype, attention):
+        model = Gemma4ForConditionalGeneration.from_pretrained(
+            FIXTURE.parent / 'gemma4-native-tiny', dtype=dtype).eval()
+        model.set_attn_implementation(attention)
+
+        @as_given
+        def run(conditioning, drawn):
+            given = {**values, **drawn}
+            with torch.no_grad():
+                out = model(**{name: torch.from_numpy(np.asarray(value)) for name, value in given.items()},
+                            use_cache=False).logits.numpy()
+            return np.where(valid, out, 0)
+        return run
+
+    def dew(conditioning, drawn):
+        given = dataclasses.replace(inputs, conditioning=conditioning)
+        return jnp.where(jnp.asarray(valid), logits(loaded.variables, given), 0)
+
+    def draw(seed):
+        rng = np.random.default_rng([2024, seed])
+        drawn = {name: value + rng.standard_normal(value.shape).astype(value.dtype) * 0.01
+                 for name, value in pixels.items()}
+        return dict(loaded.processor.from_hf({**values, **drawn}, on_host=True).conditioning), drawn
+
+    # The float64 truth attends by SDPA: eager attention in float64 turns a padded row's masked query into
+    # NaN, which reaches every position of the row.
+    assert_as_exact(dew, transformers(torch.float32, 'eager'), draw,
+                    f"gemma4 mixed video logits, {'its vision groups' if grouped else 'causal'}",
+                    seeds=MIXED_VIDEO_SEEDS, truth_fn=transformers(torch.float64, 'sdpa'))
+
+
+@attending("reference")
+def test_gemma4_standardization_buffers_are_frozen_by_real_adamw_training(tmp_path):
+    """The exported HF buffers stay bitwise unchanged while AdamW updates weights."""
+    directory = FIXTURE.parent / "gemma4-tiny-mm"
+    loaded = Pretrained.load(directory, dtype="float32")
+    patches = np.load(directory / "pixels.npy")
+    batch, count, _ = patches.shape
+    side = int(count ** 0.5)
+    patch = loaded.model.vision.patch_size
+    images = patches.reshape(batch, side, side, patch, patch, 3).transpose(
+        0, 5, 1, 3, 2, 4).reshape(batch, 1, 3, side * patch, side * patch)
+    tokens = jnp.asarray(np.load(directory / "input_ids.npy"))
+    marks = tokens == loaded.model.image_token_id
+    inputs = ModelInputs(tokens, {"image_indices": jnp.where(marks, jnp.cumsum(marks, axis=1) - 1, -1)},
+                         {"pixel_values": jnp.asarray(images)})
+    rows = 2 * jax.device_count()
+    repeated = inputs.take_rows(jnp.arange(rows) % 2)
+    objective = LMObjective(loaded, tokens.shape[1] - 1,
+                            ema_decay=None, pad_id=0)
+    data = Loader(train=lambda partition: iter([{"text": repeated}]), val=None, records=rows, batch=rows)
+    trainer = Trainer(objective, optax.adamw(1e-3, weight_decay=0.1), key=jax.random.key(12),
+                      mesh=MeshSpec(), layout=Layout(min_shard=2**30))
+    state = trainer.fit(data, steps=1, log_every=1)
+    loaded.save(tmp_path, variables=state.variables)
+    before = load_file(str(directory / "model.safetensors"))
+    after = load_file(str(tmp_path / "model.safetensors"))
+    for name in ("std_bias", "std_scale"):
+        key = "model.vision_tower." + name
+        np.testing.assert_array_equal(after[key], before[key])
+    for name in before:
+        if name.endswith("layer_scalar"):
+            np.testing.assert_array_equal(after[name], before[name])
+    trained = "model.vision_tower.patch_embedder.input_proj.weight"
+    # AdamW moved the trained weight: an update is a structural change, exact inequality says enough.
+    assert not np.array_equal(after[trained], before[trained])
 
 
 def _one_layer_negated(gradient):
@@ -445,6 +539,10 @@ def test_source_trained_export_and_frozen_buffers_match_reference(family_source,
 SEEDS = {"gemma3": 256, "llama4": 512}
 """Each drawn site's declared seeds (multimodal_families.DRAWN), sized by `seeds_for` paired as its recording
 confirmed them."""
+SLIP_SEEDS = {"gemma3": 256, "llama4": 64}
+"""The seeds a site's slip draws (`test_a_drawn_sites_slip_fails_its_check`): a slip needs only the seeds
+that decide it, and fewer than that raise Inconclusive, which the test refuses; llama4's two slips are
+decided at 32 on armada (row 6960), 64 holding them with room."""
 
 
 def drawing(family: str):
@@ -544,3 +642,22 @@ def test_a_drawn_site_is_on_par_with_its_reference(family):
     taking the same step: a family's valid logits, its summed next-token loss, its pixel gradient and its
     logits after one SGD step of every parameter over drawn images and audio."""
     assert_arms_as_recorded(pipeline_arms(family), f"multimodal-{family}", SEEDS[family], family)
+
+
+@attending("reference")
+# Each family and each slip once.
+@pytest.mark.parametrize("family, slipped", [("llama4", "inputs"), ("gemma3", "gradient")],
+                         ids=["llama4-inputs", "gemma3-gradient"])
+def test_a_drawn_sites_slip_fails_its_check(family, slipped):
+    """`test_a_drawn_site_is_on_par_with_its_reference`'s site with its characteristic slip, or one layer's
+    gradient with its sign flipped, in its narrow arm alone fails the same check, decided: a slip the
+    site leaves undecided (`Inconclusive`, a `GateFailure` too) is no slip caught. A test of its own, as
+    each is a check-1 run of the site's whole draws."""
+    recording, draw, dew, leaves = pipeline_arms(family)
+    slip = computing(family, slipped=slipped)
+    with pytest.raises(GateFailure) as failed:
+        # The slip is the narrow arm's alone: the truth stays the recorded one's (`dew`'s float64 run).
+        assert_arms_as_recorded(
+            (recording, draw, lambda dtype, inputs: (dew if dtype == jnp.float64 else slip)(dtype, inputs),
+             leaves), f"multimodal-{family}", SLIP_SEEDS[family], f"{family} slipped {slipped}")
+    assert not isinstance(failed.value, Inconclusive)

@@ -492,3 +492,40 @@ def test_a_packed_row_of_gated_delta_net_computes_what_its_documents_compute_alo
     """`assert_packs_as_alone` over the gated delta net, its 512 seeds drawn in map tasks of 128
     (ledger 4039)."""
     assert_packs_as_alone("gated_delta_net")
+
+
+@pytest.mark.parametrize("placement", ["alibi", "learned"])
+def test_attention_named_without_a_placement_places_tokens_as_its_decoders_position_embedding(placement):
+    """A decoder naming attention without a placement of its own (`AttentionMixer()`), as its mixer or a
+    layer kind's, computes what the decoder naming none computes: ALiBi's bias on unrotated heads, or a
+    learned table and no rotation, as its `position_embedding` places its tokens
+    (`AttentionMixer.positions`), where the kind's own two False defaults rotated the heads and dropped the
+    bias (the Pass-1 audit's positional override)."""
+    from dew.nn.mixers import AttentionMixer
+
+    implicit = tiny(position_embedding=placement)
+    tokens = jax.random.randint(jax.random.key(1), (2, 12), 1, VOCAB)
+    variables = implicit.init(jax.random.key(0), tokens)
+    want = np.asarray(implicit.apply(variables, tokens))
+    kinds = {"full_attention": LayerKind(mixer=AttentionMixer())}
+    for named in (tiny(position_embedding=placement, mixer=AttentionMixer()),
+                  tiny(position_embedding=placement, kinds=kinds)):
+        np.testing.assert_array_equal(np.asarray(named.apply(variables, tokens)), want)
+
+
+@pytest.mark.parametrize(("stated", "placed"), [({}, (True, True)), ({"alibi": False}, (True, False))],
+                         ids=["following its decoder", "stating no ALiBi"])
+def test_a_point_overriding_a_decoders_placement_places_the_attention_kinds_following_it(stated, placed):
+    """A run whose attention kind is a bare record and whose point overrides its decoder's placement
+    (`RunConfig.override`, a sweep's) places that kind as the point says where it follows its decoder, and as
+    it states where it states its own (ALiBi off): the run's record states a following kind's positions as
+    following (None), not the placement the default resolved them to (row 21902)."""
+    from dew.config.lm import LMRunConfig
+    from dew.nn.mixers import AttentionMixer
+    from dew.registry import ModelConfig
+
+    mixer = {"class": "attention", "fields": stated}
+    config = LMRunConfig(model=ModelConfig(functools.partial(CausalTransformer, **TINY, mixer=mixer)))
+    built = config.override({"model.position_embedding": "alibi"}).model.build()
+    assert isinstance(built.mixer, AttentionMixer), built.mixer
+    assert built.mixer.positions(built.position_embedding) == placed

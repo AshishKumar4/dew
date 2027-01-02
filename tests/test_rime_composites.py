@@ -448,6 +448,94 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     _check_seam_numerical_parity(rng, x, g, w)
 
 
+@COMPILES_ON_CPU
+def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work():
+    """A step's FLOP count (`instrumentation.step_flops`, MFU's) sizes each of Rime's launches by the work its
+    composite states (`common.Work`), compiled for a B300: a projection and its gradients on Rime's GEMMs
+    three products of 2 x rows x depth x width, exact (its kernel gradient one group of every row); a causal
+    attention's forward, delta and backward the pairs its mask computes as a fused attention's are counted
+    (`instrumentation.attention_work`: its forward one product at each width, its delta none, its backward
+    two and the scores it recomputes, the hardware's alone; a sink's products-form delta the scores and `dP`
+    it recomputes, the hardware's alone), never its decomposition's walk of the square;
+    a selection's (QSA's: spans hiding keys, each query reading at most its budget, `reads`) the most its
+    spans let it read, a bound; a grouped weight gradient each row's product once, a bound, never its
+    decomposition's once a group. Every Rime launch went unsized and MFU counted none (row 20217)."""
+    from dew.nn.kernels import gemm, generation
+    from dew.telemetry.instrumentation import step_flops
+
+    def counted(step, specs, launches, expected):
+        # `step` compiled for a B300, its Rime launches as `launches` reads them, its count `expected`.
+        with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+            lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in specs))
+            flops = step_flops(lowered.compile())
+        launched = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+        assert launches(launched) and flops is not None, (launched, flops)
+        assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == expected, (launched, flops)
+
+    rows, depth, width = 256, 128, 384
+
+    def project(x, w):
+        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32,
+                         precision=jax.lax.Precision.DEFAULT)
+
+    def projected(x, w, cotangent):
+        out, pull = jax.vjp(project, x, w)
+        return out, *pull(cotangent)
+
+    product = 2.0 * rows * depth * width
+    counted(projected, (((rows, depth), jnp.bfloat16), ((width, depth), jnp.bfloat16),
+                        ((rows, width), jnp.float32)), bool, (3 * product, 3 * product, 0, 0))
+
+    batch, length, head = 4, 128, 64
+    given = {"layout": "bhsd", "mask": "causal", "scale": 0.125}
+    operands = [((batch, length, head), jnp.bfloat16)] * 4
+
+    def three(launched):
+        return launched.count("attention") == 3
+
+    def attended(q, k, v, cotangent):
+        out, lse, tail = rime_attention.attention_surface(q, k, v, **given)
+        (delta,) = rime_attention.attention_surface_delta(q, k, v, cotangent, out, lse, tail, **given)
+        return out, *rime_attention.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+
+    pairs = 2.0 * batch * (length * (length + 1) // 2)
+    forward = pairs * (head + head)
+    counted(attended, operands, three, (3 * forward, 3 * forward + pairs * head, 0, 0))
+
+    def sunk(q, k, v, cotangent, sinks):
+        out, lse, tail = rime_attention.attention_surface(q, k, v, sinks=sinks, **given)
+        (delta,) = rime_attention.attention_surface_delta(q, k, v, cotangent, out, lse, tail, products=True,
+                                                          **given)
+        return out, *rime_attention.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+
+    counted(sunk, [*operands, ((1,), jnp.float32)], three, (3 * forward, 4 * forward + pairs * head, 0, 0))
+
+    reads = 32
+
+    def selected(q, k, v, cotangent, start, end, *, fill=None):
+        bounds = dict(given, spans=rime_attention.Spans(start, end), reads=reads, reached=(reads - 1, 0),
+                      fill=fill)
+        out, lse, tail = rime_attention.attention_surface(q, k, v, **bounds)
+        (delta,) = rime_attention.attention_surface_delta(q, k, v, cotangent, out, lse, tail,
+                                                          products=fill is not None, **bounds)
+        return out, *rime_attention.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **bounds)
+
+    chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
+    hardware = 3 * chosen * (head + head) + chosen * head
+    selected_specs = [*operands, *[((batch, length), jnp.int32)] * 2]
+    counted(selected, selected_specs, three, (3 * chosen * (head + head), hardware, 0, hardware))
+    square = 2.0 * batch * length * length
+    full = square * (head + head)
+    counted(lambda *xs: selected(*xs, fill=0.0), selected_specs, three,
+            (3 * full, 4 * full + square * head, 0, 0))
+
+    tokens, columns, groups = 512, 128, 4
+    product = 2.0 * tokens * depth * columns
+    counted(lambda a, b, offsets: rime_gemm.grouped_tgmm(a, b, offsets),
+            (((tokens, depth), jnp.bfloat16), ((tokens, columns), jnp.bfloat16), ((groups + 1,), jnp.int32)),
+            lambda launched: launched == ["grouped_tgmm"], (product, product, 0, product))
+
+
 def _check_sm103_post35_native_contracts() -> None:
     """Verify post35 native sm103 contracts: masked decode step, host S(5) intermediates, and S(7) EP GEMM."""
     from jax.experimental.compute_on import compute_on
