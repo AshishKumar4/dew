@@ -7,6 +7,7 @@ import dataclasses
 import functools
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -118,6 +119,18 @@ def dreamer(root: Path):
     env = Batched(FlightEnv(racing(), VIEWS), 4)
     return run, objective, DreamerRollout(objective, env, capacity=32, batch=8, length=4, train_ratio=16.0,
                                           prefill=4)
+
+
+def test_a_dreamers_restore_template_is_its_starts_own_state_at_the_runs_width():
+    """What a checkpointed Dreamer rollout says it saves, before any call, is what its start makes: in x64
+    its running returns are fp64, which a resume read at fp32."""
+    with jax.enable_x64(new_val=True):
+        rollout = DreamerRollout(DreamerV3Objective(world_model()), Batched(FlightEnv(racing(), VIEWS), 4),
+                                 capacity=32, batch=8, length=4, train_ratio=16.0, prefill=4,
+                                 checkpointed_replay=True)
+        shapes = rollout.saved_shapes()
+    assert shapes["returns"].dtype == np.float64 and shapes["returns"].shape == (4,)
+    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes))
 
 
 def transdreamer_race(root: Path):

@@ -194,6 +194,41 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     assert initial.result() == final.result() == futures[0].result()
 
 
+def test_a_requests_image_reads_alike_as_bytes_as_base64_and_as_a_data_url():
+    """An image sent as encoded bytes, as a base64 string and as a `data:` URL decodes to the same pixels; a
+    URL of no payload is refused."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    from dew.decision.task import decoded_images
+
+    pixels = np.arange(48, dtype=np.uint8).reshape(4, 4, 3)
+    encoded = io.BytesIO()
+    Image.fromarray(pixels).save(encoded, format="PNG")
+    text = base64.b64encode(encoded.getvalue()).decode("ascii")
+    for image in decoded_images([encoded.getvalue(), text, f"data:image/png;base64,{text}"]):
+        np.testing.assert_array_equal(np.asarray(image), pixels)
+    with pytest.raises(ValueError):
+        decoded_images(["data:image/png;base64"])
+
+
+def test_a_laya_release_of_an_unknown_option_layout_is_refused(tmp_path):
+    """A Laya checkpoint whose config spells an option layout Laya has none of is refused as it loads, where
+    it was read as the default one."""
+    import shutil
+
+    from dew.decision.laya import CONFIG_FILE
+
+    release = tmp_path / "release"
+    shutil.copytree(FIXTURES / "tiny", release)
+    stated = json.loads((release / CONFIG_FILE).read_text())
+    (release / CONFIG_FILE).write_text(json.dumps({**stated, "option_layout": "diagonal"}))
+    with pytest.raises(ValueError):
+        Decide.from_pretrained(release)
+
+
 @attending("xla")
 def test_a_server_stepped_by_an_engine_compiles_its_declared_passes_behind_the_first(decide):
     """A lazy server an engine steps, never run to its end, compiles the rest of its declared programs behind

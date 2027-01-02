@@ -106,8 +106,15 @@ def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
 
         assert isinstance(bundle, PretrainedDecision)
         np.testing.assert_array_equal(bundle.head_variables["params"]["rows"], CODE_ROWS)
-        with pytest.raises(ValueError):
-            bundle.save(tmp_path / "saved")
+        # No head file holds a readout of codes: it is released as Dew's own record of the task.
+        from dew.decision.task import Decide
+        from dew.inference.loading import pipeline
+
+        bundle.save(tmp_path / "saved")
+        again, own = pipeline(str(tmp_path / "saved")), bundle.pipeline()
+        assert isinstance(again, Decide)
+        assert (again.layout, again.calibration) == (own.layout, own.calibration)
+        np.testing.assert_array_equal(again.variables["params"]["head"]["rows"], CODE_ROWS)
         weights = str(source / "readout.safetensors")
         save_file({"weight": CODE_ROWS[:1]}, weights)
         with pytest.raises(ValueError):

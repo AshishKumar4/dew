@@ -322,8 +322,8 @@ def test_a_cell_of_the_workflow_holds_the_conservation_contract(cell, backbone, 
     assert_fp32_reduction_bound(np.sum(probabilities), 1.0, np.sum(np.abs(probabilities)), len(INTENTS))
     # Export then reload is identical: a task a release format writes (`release_plan`) reads back from its
     # release as the bundle it released (`Decide.of`), every weight and answer bit for bit, as the joint
-    # checkpoint's release does (tests/test_decision_joint_checkpoint.py); one none writes is released as Dew's
-    # own record of the task, which answers as it did.
+    # checkpoint's release does (tests/test_decision_joint_checkpoint.py); one none writes is released as
+    # Dew's own record of the task, which answers as it did.
     if cell.released:
         assert_released_as_its_bundle(task, tmp_path / "release", requests, contexts)
     else:

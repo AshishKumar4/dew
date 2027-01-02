@@ -103,6 +103,19 @@ def unread_weights(monkeypatch) -> Iterator[None]:
         yield
 
 
+def test_a_pipeline_refuses_a_size_that_cuts_its_latent_tokens(pipelines):
+    """A pipeline asked for a height its latent tokens do not divide is refused as it is bound, which decoded
+    a smaller image than was asked for; one a token longer binds at that size."""
+    from dew.interop.pretrained import load_diffusion_source
+
+    source = str(pipelines / "sd3" / "pipeline")
+    height, width, _ = load_diffusion_source(source).inputs.sample.shape
+    with pytest.raises(ValueError):
+        load_diffusion_source(source, size=(height + 1, width))
+    assert load_diffusion_source(source, size=(2 * height, width)).inputs.sample.shape[:2] == (
+        2 * height, width)
+
+
 @attending("xla")
 def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
     """A run that fine-tunes a published pipeline resumes from its own step, whose record and shapes it
