@@ -11,7 +11,7 @@ When a model uses Dew's layers (`dew.nn.dense.Dense`, attention, MoE grouped pro
 
 Nothing in a model or training script mentions kernel names, tile sizes, or shared-memory swizzles. See [How Dew works](../design/architecture.md) for the exact Python compile seam (`OuterProgram`) and layer contracts.
 
-<!-- ILLUSTRATION: Dew Python Layer to Rime Native Kernel Flow - End-to-end trace from a user Flax model and Dew Trainer through jax.jit and StableHLO composites into Rime Stage 5 (librime_xla.so inside XLA:GPU) or Stage 6 (rime_cuda PJRT monolithic CUDA graph), with identical fallback semantics on CPU and TPU. -->
+![From a layer to a kernel: Trainer.fit traces a Flax step with jax.jit, each Dew layer call emits a rime composite, and Stage 5 or Stage 6 builds a native kernel from its operands, attributes and hooks. On a CPU or a TPU, or where a vendor kernel is faster, XLA compiles its reference body.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/engine-lowering.svg)
 
 ## Algebraic optimization: escaping greedy compiler traps
 
@@ -34,7 +34,7 @@ Dew bridges typed regions (`dew._rime.algebra`, hash-consed `Term` DAGs and iter
 
 Today Dew runs `rime-algebra`'s saturation and derivation at dev time to generate verified tangents (`dew.nn.derived.tangent_cases`, see [algebraic optimization](../design/algebra.md)), while calling Rime's Rust cost model (`dew._rime.pricing`) at compile time to price XLA regions and fusion candidates.
 
-<!-- ILLUSTRATION: Greedy Pass Trap vs Rime E-Graph + Certified MILP in a Dew Transformer Block - Comparison showing greedy fusion triggering a register spill or global copy on a residual/norm/SwiGLU block versus rime-algebra equality saturation + HiGHS MILP + Lean-proved check_choice/check_optimal selecting the globally optimal fused DAG while preserving Protected numerical spans. -->
+![A residual add, an RMSNorm and a SwiGLU fused two ways. The greedy pass fuses the first pair, overruns registers and shared memory, and sends the norm's output out to HBM and back. The e-graph plan fuses the norm into the SwiGLU, fits, leaves the protected two_sum span alone, and passes check_choice and check_optimal.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/engine-fusion.svg)
 
 ## Physics-bounded cost model, `nvgpu-lean`, and 2-second online calibration
 
@@ -49,7 +49,7 @@ $$\hat{t}(x) = \max\Bigl(t_{\text{floor}}(x),\; t_{\text{roofline}}(x) \cdot \ex
 3. **`nvgpu-lean` as spec source, SASS tie-breaker, and synthetic data engine:** `rime-facts` reads `nvgpu-lean`'s sourced `facts-*.json` hardware parameters, uses Monte Carlo finalist pruning (`bounds::select_candidates`) so only candidates with overlapping uncertainty bands are compiled to SASS and timed off-GPU in `nvgpu-lean`'s C++ `tsim` engine (fused via precision-weighted Bayesian updating in log space), and runs `nvgpu-lean` to generate cycle-accurate calibration receipts for Hopper and Blackwell off-GPU.
 4. **Two-second online silicon calibration (`online_cal`):** real datacenter nodes vary in sustained boost clocks, thermal throttling, HBM throughput, and host launch gaps. A one-time ~2-second startup microbenchmark (`SiliconProbeReading`) measures sustained SM clock, HBM streaming bandwidth, L2 bandwidth, 16-bit tensor throughput, and empty-kernel launch gap, separating scaled work time (`work * mult`) from fixed per-launch gap (`launch_count * measured_gap`) so fusion decisions adapt automatically to live or newly released GPUs.
 
-<!-- ILLUSTRATION: Dew + Rime Physics-Bounded Cost Stack with nvgpu-lean & Online Calibration - Layered diagram showing exact hardware floors (ExactRate), 23 dimensionless ratios with bounded log-residual, Bayesian finalist tie-breaking in nvgpu-lean tsim off-GPU, and 2-second online_cal adjusting work slopes and launch-gap intercepts for live silicon. -->
+![A schedule's price on one axis of time: exact floors set by the slowest part of the chip, a capped residual learned over 23 ratios, close finalists timed in nvgpu-lean's tsim, and a two-second probe that stretches work by the live GPU's rates and adds its measured launch gap.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/engine-cost.svg)
 
 ## Unified kernel lowering (`rime-cute`, `TiledProgram`, and `certify_kernel`)
 
@@ -76,7 +76,7 @@ Dynamic training workloads, looped decode steps, ragged KV caches, and MoE routi
 - **Device-side `WHILE`/`IF`/`SWITCH` and PDL edges:** CUDA Graph conditional nodes drive loops and branches entirely on device, while Programmatic Dependent Launch (`griddepcontrol`) overlaps the next kernel's launch setup with the tail of the previous kernel.
 - **Verified workspace packing and deadlock-free NCCL:** `rime-graph` computes minimal waits and packs transient tensors into non-overlapping static workspaces (proved in `Rime.Graph.Check`), and verifies identical branch conditions (`alike.rs`) plus cross-rank collective turn ordering (`Rime.Graph.Ranks`) so multi-GPU graphs never hang waiting on a diverging rank.
 
-<!-- ILLUSTRATION: Monolithic Shape-Polymorphic CUDA Graph Execution in Dew + Rime Stage 6 - Timeline showing a <1 us O(1) host patch to DynamicWorkHeader driving persistent CTAs (~20 ns idle exit), device-side WHILE/IF/SWITCH decode loops, PDL overlapped kernel preambles, statically packed workspaces, and deadlock-free multi-GPU NCCL collectives with zero per-shape graph duplication. -->
+![One CUDA graph replayed for three batches. Each replay changes only the active rows, tiles and decode steps in DynamicWorkHeader: CTAs with a tile compute and the rest exit, kernel 2 sets up while kernel 1 ends, a SWITCH and a WHILE run on the GPU, NCCL runs in one order on every rank, and every tensor has its place in one workspace.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/engine-graph.svg)
 
 ## Where to go next
 
