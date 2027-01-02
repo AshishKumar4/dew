@@ -290,10 +290,11 @@ def test_an_annotation_or_a_table_no_other_run_reads_reruns_only_the_runs_that_r
     constants by `dict.fromkeys` are their names' bindings alone where making them runs nothing: an annotation
     subscripting a builtin's or a `collections.abc` generic, or joining types by `|`, changed, reruns the runs
     that read the function and no other importer's, and a key or a value of the table the runs that read the
-    table; a `vars(x)` read where it is made reads no name of the module's. A `typing` generic, which
-    checks its operands and may raise, and a module that may write a `vars` it makes, whose names it may
-    bind by text, keep every importer's run theirs (2027-01-02: a signature edit of `dew._code`'s reran 914
-    of 989 rows)."""
+    table; a `vars(x)` read where it is made reads no name of the module's. What may raise as the module is
+    imported (a `typing` generic, which checks its operands, a name not yet bound, a division by zero) or
+    run other code (a union comparing aliases of values as it drops repeats), and a module that may write a
+    `vars` it makes, whose names it may bind by text, keep every importer's run theirs (2027-01-02: a
+    signature edit of `dew._code`'s reran 914 of 989 rows)."""
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_keyed.py": ON_SRC + "import m\ndef test_keyed():\n    assert m.keyed(1) == 1\n",
         "test_other.py": ON_SRC + "import m\ndef test_other():\n    assert m.other([2]) == {'x': 2}\n",
@@ -306,6 +307,9 @@ def test_an_annotation_or_a_table_no_other_run_reads_reruns_only_the_runs_that_r
              ("m.py", '("b", "c"), 2)', '("b", "c"), 3)', [True, True, False, True]),
              ("m.py", '("b", "c")', '("b", "c", "d")', [True, True, False, True]),
              ("m.py", "typing.Optional[int]", "typing.Optional[str]", [False, False, False, True]),
+             ("m.py", "x: list[int]", "x: list[Missing]", [False, False, False, True]),
+             ("m.py", "-> int | None", "-> list[TABLE] | list[TABLE]", [False, False, False, True]),
+             ("m.py", '("b", "c"), 2)', '("b", "c"), 1 // 0)', [False, False, False, True]),
              ("w.py", "Mapping[str, object]", "Mapping[str, int]", [True, True, True, False])]
     for name, old, changed, rerun in edits:
         text = (tmp_path / "src" / name).read_text()
