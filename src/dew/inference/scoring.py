@@ -22,8 +22,8 @@ from __future__ import annotations
 import collections
 import contextlib
 import contextvars
-import functools
 import itertools
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -52,6 +52,9 @@ from dew.inference.tasks import held, held_devices
 from dew.nn.inputs import mesh_of
 from dew.nn.protocols import StagedStacks
 from dew.nn.sharding import FORWARD, placing
+from dew.telemetry.records import traceback_text
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -158,11 +161,12 @@ class PooledScoring[Row](Protocol):
     hold together, so they enter none of them alone (`ScoringServer._agreed`). Of a task that says nothing,
     they agree whether each has a row."""
 
-    def enters(self, rows: Sequence[Row]) -> JSON:
+    def enters(self, rows: Sequence[Row], *, called: bool) -> JSON:
         """What every process beside this one's pass of `rows` (as its plan finalized them, `finalized`)
-        enters alike: its program, and whatever its call takes that is not a process's own rows. Of no rows,
-        what a process with none left enters beside its peers' pass, where the task pads its part of it
-        (`Scoring.forward` and `compile_passes` of none), else None."""
+        enters alike: its program, and, of a pass `called` rather than compiled ahead, whatever the call takes
+        that is not a process's own rows. Of no rows, what a process with none left enters beside its peers'
+        pass, where the task pads its part of it (`Scoring.forward` and `compile_passes` of none), else
+        None."""
         ...
 
 
@@ -233,8 +237,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         (`compile_waiting(behind=True)`), or every program the task states behind a lazy server's first
         answer (`from_task`), and the future it settles, which `run` waits on as it ends."""
         self._lazy = False
-        """Whether every program the task states compiles behind the first pass once it has answered
-        (`from_task`)."""
+        """Whether every program the task states compiles behind the first pass once it has answered,
+        whoever steps it (`from_task`)."""
 
     @classmethod
     def from_task(cls, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
@@ -330,7 +334,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             return []
 
         try:
-            entered = self._agreed("scoring pass", taken)
+            entered = self._agreed("scoring pass", taken, called=True)
             if not entered:
                 return None
             (served, ran), = entered
@@ -353,22 +357,27 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             self._waiting.queue.remove(request)
             request.future.finished = now
             settled(request.future, answer)
+        if self._lazy:
+            self._lazy = False
+            self._compile_behind(lambda: served.task.compile(served.variables))
         return served
 
     def _agreed(self, phase: str, find: Callable[[], list[tuple[_Served, Sequence[Row]]]], *,
-                behind: bool = False) -> list[tuple[_Served, Sequence[Row]]]:
-        """The passes this process runs of those it `find`s, each a served pair's and its rows: over several
-        processes as many as any has, one with fewer entering the rest with no row, over the pair served as
-        it began. What they ask of each (`PooledScoring.enters`), its pair and whether it runs `behind` are
-        held to one another's before any enters it: a pass is one program over the weights they share, and
-        one that ran another beside it would hold the rest in a collective it never came to."""
+                called: bool, behind: bool = False) -> list[tuple[_Served, Sequence[Row]]]:
+        """The passes this process runs, or compiles where none is `called`, of those it `find`s, each a
+        served pair's and its rows: over several processes as many as any has, one with fewer entering the
+        rest with no row, over the pair served as it began. What they ask of each (`PooledScoring.enters`),
+        its pair and whether it runs `behind` are held to one another's before any enters it: a pass is one
+        program over the weights they share, and one that ran another beside it would hold the rest in a
+        collective it never came to."""
         if not self.pooled:
             return find()
         idle: tuple[_Served, Sequence[Row]] = (self._served, ())
 
         def asked(served: _Served, rows: Sequence[Row]) -> JSON:
             task = served.task
-            enters = task.enters(rows) if isinstance(task, PooledScoring) else "rows" if rows else None
+            enters = (task.enters(rows, called=called) if isinstance(task, PooledScoring)
+                      else "rows" if rows else None)
             return [served.version, enters, behind]
 
         # A process's own passes, then what it asks of one it has no row for.
@@ -467,7 +476,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         # pair whose requests a reload's interleaved compiled together. One of no row here is its task's to
         # lay beside its peers' (`Scoring.compile_passes`).
         warmed: dict[int, tuple[_Served, list[Sequence[Row]]]] = {}
-        for served, rows in self._agreed("scoring passes to warm", found, behind=behind):
+        for served, rows in self._agreed("scoring passes to warm", found, called=False, behind=behind):
             own = warmed.setdefault(served.version, (served, []))[1]
             if rows:
                 own.append(rows)
@@ -479,11 +488,16 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         else:
             self._held(let(lambda: self._compiled(pairs)))
 
-    def _compile_behind[T](self, compiling: Callable[[], T]) -> None:
+    def _compile_behind(self, compiling: Callable[[], Sequence[object]]) -> None:
         """Run `compiling` behind the passes (`compiled_behind`), the server's until it has ended (`_joined`),
-        its votes over several processes beside the passes' own."""
-        self._behind = compiled_behind(self._context, compiling, name="scoring-compiles-behind",
-                                       stream=self._stream, collective=self.pooled)
+        its votes over several processes beside the passes' own; the shapes it compiled are among `programs`
+        as it ends."""
+        self._behind = compiled_behind(self._context, lambda: self._held(compiling()),
+                                       name="scoring-compiles-behind", stream=self._stream,
+                                       collective=self.pooled)
+        self._behind[1].add_done_callback(lambda ended: (failed := ended.exception()) is None or _log.warning(
+            "a scoring server's programs did not compile behind its passes, which compile their own\n%s",
+            traceback_text(failed)))
 
     def _compiled(self, pairs: Sequence[tuple[_Served, Sequence[Sequence[Row]]]]) -> list:
         """Compile each pair's passes' programs (`Scoring.compile_passes`) under the server's context: their
@@ -582,10 +596,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         end, on each."""
         with interrupts_held_but() as let, within(self._processes):
             def passed() -> BaseException | None:
-                while (served := self._passed(lambda: let(_nothing))) is not None:
-                    if self._lazy:
-                        self._lazy = False
-                        self._compile_behind(functools.partial(served.task.compile, served.variables))
+                while self._passed(lambda: let(_nothing)) is not None:
+                    pass
                 return self._joined(let)
 
             try:
@@ -596,6 +608,12 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                     self._joined(let)
                 raise
         if unmade is not None:
+            raise unmade
+
+    def warmed(self) -> None:
+        """Wait for the programs compiling behind the passes, raising what they failed by, as `run` does
+        where it ends: an engine's close (`dew.inference.engine.Warming`)."""
+        if (unmade := self._joined(lambda work: work())) is not None:
             raise unmade
 
     def reload(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables) -> None:

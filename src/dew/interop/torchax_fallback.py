@@ -2155,10 +2155,15 @@ def load(source: sources.SourceReference, root: Path, *, dtype: str,
     except ImportError as error:
         raise ImportError(f"fallback='torchax' needs torch, torchax and transformers: {INSTALL}") from error
     if weights:
-        directory = source.directory(source.weights(root))
+        root = source.weights(root)
+        directory = source.directory(root)
+    # Whose classes build the model, before any is: transformers' or the source's, no other repository's.
+    classes = verify.ModelSource.of(
+        str(config.get("model_type")), config,
+        source.directory(sources.remote_code(source.name, root)) if source.remote_code else None)
     # Before transformers, whose reader fails on a malformed file without naming it.
     generation_config = read_generation_config(directory)
-    model, by_name = _built(directory, param_dtype, weights)
+    model, by_name = _built(directory, param_dtype, weights, remote_code=classes.remote is not None)
     model.eval()
     jittable = JittableModule(model)
     head = model.get_output_embeddings()
@@ -2172,7 +2177,7 @@ def load(source: sources.SourceReference, root: Path, *, dtype: str,
     # same class at the probe's sizes (`verify.shrink`), since a forward on the meta device reads no
     # values, which some forwards do.
     if head_name is not None and not (_plain_head(model, head) if weights and by_name is None
-                                      else _shrunk_plain_head(config)):
+                                      else _shrunk_plain_head(classes, config)):
         head_name = None
     # After the head's eager check: the functional parts and Dew's attention run only inside the traced
     # forward. The parts keep their parameters, which the jittable module holds already.
@@ -2252,19 +2257,16 @@ def _shapes(leaves: Mapping[str, np.ndarray | SourceLeaf | jax.ShapeDtypeStruct]
     return {name: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for name, leaf in leaves.items()}
 
 
-def _shrunk_plain_head(config: Mapping[str, object]) -> bool:
-    """`_plain_head` of the class `config` builds, at the probe's sizes and depth (`verify.shrink`,
-    `verify.shallow`) with transformers' own initialization: the head's structure, which no size
+def _shrunk_plain_head(source: verify.ModelSource, config: Mapping[str, object]) -> bool:
+    """`_plain_head` of the class of `source`'s that `config` builds, at the probe's sizes and depth
+    (`verify.shrink`, `verify.shallow`) with its own initialization: the head's structure, which no size
     changes."""
-    import torch
-    from transformers import AutoConfig, AutoModelForCausalLM
-
-    model_type = str(config["model_type"])
-    probed = verify.shallow(verify.ModelSource(model_type), verify.shrink(config))
-    fields = {key: value for key, value in _records.decoded_floats(probed).items() if key != "model_type"}
-    stated = AutoConfig.for_model(model_type, **fields)
-    model = AutoModelForCausalLM.from_config(stated, dtype=torch.float32, experts_implementation=_experts())
-    return _plain_head(model.eval(), model.get_output_embeddings())
+    probed = verify.shallow(source, verify.shrink(config, source))
+    fields = {key: value for key, value in probed.items() if key != "model_type"}
+    model = source.causal_lm(source.configured({**fields, "experts_implementation": _experts()})).float()
+    head = model.get_output_embeddings()
+    assert head is not None, "the loaded class has output embeddings (`load`)"
+    return _plain_head(model.eval(), head)
 
 
 def _host_cost(weights: bool, by_name: Mapping[str, np.ndarray] | None) -> str:
@@ -2277,7 +2279,7 @@ def _host_cost(weights: bool, by_name: Mapping[str, np.ndarray] | None) -> str:
     return "the load holds the torch model on the host, at least 2x the checkpoint"
 
 
-def _built(directory: Path, param_dtype: str, weights: bool
+def _built(directory: Path, param_dtype: str, weights: bool, *, remote_code: bool
            ) -> tuple[PreTrainedModel, dict[str, np.ndarray] | None]:
     """The causal LM `directory`'s config describes, and with `weights` its tensors by name
     (`_stored_tensors`): its parameters on torch's meta device, its buffers computed as its modules
@@ -2287,7 +2289,8 @@ def _built(directory: Path, param_dtype: str, weights: bool
     own load infers it, so its computed buffers are the ones that load computes. A checkpoint a tensor
     operation of transformers' converts (a fused expert's merge) loads through transformers' own load,
     which alone applies them, and its tensors are the model's (None), refused where the checkpoint
-    lacks a parameter its class names. Without `weights`, the model on the meta device alone."""
+    lacks a parameter its class names. Without `weights`, the model on the meta device alone. Under
+    `remote_code` its classes are the source's own, which its config's `auto_map` names."""
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -2297,7 +2300,8 @@ def _built(directory: Path, param_dtype: str, weights: bool
         raise ImportError(f"fallback='torchax' builds its model's parameters on the meta device with "
                           f"accelerate: {INSTALL}") from error
     storage = "auto" if param_dtype == AUTO else getattr(torch, param_dtype)
-    stated = AutoConfig.from_pretrained(str(directory), local_files_only=True)
+    stated = AutoConfig.from_pretrained(str(directory), local_files_only=True, trust_remote_code=remote_code)
+    options = {"experts_implementation": _experts(), "trust_remote_code": remote_code}
     built_as = stated.dtype if storage == "auto" else storage
     shards = sources.load_shards(directory) if weights else {}
     if built_as is None:
@@ -2305,19 +2309,17 @@ def _built(directory: Path, param_dtype: str, weights: bool
         built_as = next((getattr(torch, dtype.name) for dtype in floating), None)
     if not weights:
         with torch.device("meta"):
-            built = AutoModelForCausalLM.from_config(stated, dtype=built_as,
-                                                     experts_implementation=_experts())
+            built = AutoModelForCausalLM.from_config(stated, dtype=built_as, **options)
         return built, None
     with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(stated, dtype=built_as, experts_implementation=_experts())
+        model = AutoModelForCausalLM.from_config(stated, dtype=built_as, **options)
     # Its tied parameters one, as transformers' load ties them, which `_stored_tensors` reads by each name.
     model.tie_weights()
     stored = _stored_tensors(model, shards)
     if stored is not None:
         return model, stored
     loaded = AutoModelForCausalLM.from_pretrained(
-        str(directory), dtype=storage, local_files_only=True, experts_implementation=_experts(),
-        output_loading_info=True)
+        str(directory), dtype=storage, local_files_only=True, output_loading_info=True, **options)
     # The model and what its load read and drew (`output_loading_info`).
     assert isinstance(loaded, tuple)
     converted, loading = loaded

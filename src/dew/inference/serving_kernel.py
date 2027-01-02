@@ -15,7 +15,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Mapping
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, Generic, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +27,7 @@ from jax._src.interpreters import pxla
 from jax.experimental import checkify
 from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
+from typing_extensions import TypeVar
 
 from dew._cache import donated_state
 from dew._coordination import agreed_values
@@ -110,6 +111,8 @@ from dew.sampling.text import (
 )
 from dew.sampling.trees import TreeBlock
 from dew.telemetry.compiles import making
+
+ArrayT = TypeVar("ArrayT", bound=jax.Array | np.ndarray, default=jax.Array, covariant=True)
 
 
 @struct.dataclass
@@ -202,52 +205,35 @@ class Admission:
 
 
 @struct.dataclass
-class Draws:
+class Draws(Generic[ArrayT]):
     """What one step drew, per slot: its tokens, `[slots, emitted]`, one a
     step or a speculative block's slots, which of them the row kept, whether
     a criterion finished the row and whether one that ends a row did
     (`decoding.Finish`), and both likelihoods of each token, and where the server's policy asks for them,
     each token's distribution's likeliest tokens and their log-probabilities, `[slots, emitted, head]`
-    (`Sampling.head`)."""
+    (`Sampling.head`). A call's, as the host reads them (`Told.read`), lead each field with its steps:
+    `[steps, slots, ...]` of NumPy's arrays."""
 
-    token: jax.Array
-    drawn: jax.Array
-    stopped: jax.Array
-    ended: jax.Array
-    behavior: jax.Array
-    raw: jax.Array
-    head_ids: jax.Array | None = None
-    head_log_probs: jax.Array | None = None
-    pending: jax.Array | None = None
+    token: ArrayT
+    drawn: ArrayT
+    stopped: ArrayT
+    ended: ArrayT
+    behavior: ArrayT
+    raw: ArrayT
+    head_ids: ArrayT | None = None
+    head_log_probs: ArrayT | None = None
+    pending: ArrayT | None = None
     """Whether each row's last draw waits for its next speculative block to feed it first
     (`DecoderState.pending`), `[slots]`; None where rows sample a token a step."""
-    acceptance: jax.Array | None = None
+    acceptance: ArrayT | None = None
     """What each row's next block drafts by, `[slots, 3]` (`DecoderState.acceptance`); None where a plan
     prices no draft."""
-    offered: jax.Array | None = None
-    matched: jax.Array | None = None
-    bonus: jax.Array | None = None
+    offered: ArrayT | None = None
+    matched: ArrayT | None = None
+    bonus: ArrayT | None = None
     """How many candidates each row's block was offered and how many it matched, its first among both, zero
     for a row that drew none, and whether it took a bonus past them, `[slots]` (`strategies.Survival`); None
     where rows sample a token a step."""
-
-
-class Drawn(NamedTuple):
-    """A call's `Draws` as the host holds them, each field `[steps, slots, ...]`."""
-
-    token: np.ndarray
-    drawn: np.ndarray
-    stopped: np.ndarray
-    ended: np.ndarray
-    behavior: np.ndarray
-    raw: np.ndarray
-    head_ids: np.ndarray | None = None
-    head_log_probs: np.ndarray | None = None
-    pending: np.ndarray | None = None
-    acceptance: np.ndarray | None = None
-    offered: np.ndarray | None = None
-    matched: np.ndarray | None = None
-    bonus: np.ndarray | None = None
 
 
 @struct.dataclass
@@ -279,7 +265,7 @@ class Told:
         """The iterations whose draws it holds."""
         return max((shape[0] for _, shape, _ in self.fields), default=0)
 
-    def read(self, words: np.ndarray) -> tuple[bool, Drawn | None]:
+    def read(self, words: np.ndarray) -> tuple[bool, Draws[np.ndarray] | None]:
         """Whether a check failed, and the draws, of `words` as the host holds them."""
         held, start = {}, 1
         for name, shape, dtype in self.fields:
@@ -288,7 +274,7 @@ class Told:
             part = part.astype(bool) if dtype == "bool" else part.view(dtype)
             held[name] = part.reshape(len(words), *shape).swapaxes(0, 1)
             start = stop
-        return bool(words[:, 0].any()), Drawn(**held) if held else None
+        return bool(words[:, 0].any()), Draws(**held) if held else None
 
 
 def _words(value: jax.Array) -> jax.Array:
@@ -519,8 +505,9 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
 
 
 @dataclasses.dataclass(frozen=True)
-class Dense:
-    """Admission over a dense cache: whole prompts, each into its own rows, in `groups` groups.
+class Placement:
+    """How a server's steps admit prompts over its cache (`Dense`, `Paged`) and run its rows, in `groups`
+    groups.
 
     `mixed` runs the admitting step as one forward over the decoding rows'
     tokens, or the speculative blocks they verify, and the prompts
@@ -547,7 +534,7 @@ class Dense:
     (`_admitted_alone`): the prompts that end in it draw their first token
     where rows sample one a step.
     `rows` is the rows of each group a step runs, None for every row, as a
-    dense cache's steps always do (`Paged.rows`).
+    dense cache's steps always do (`Paged`).
     """
 
     groups: int = 1
@@ -560,6 +547,16 @@ class Dense:
     reach: int | None = None
     alone: bool = False
     rows: int | None = None
+
+    def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
+                  admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
+        """The resident carry with the admitted prompts, or their next pieces, prefilled, and the real slots
+        of what ran, at the run's `progress` (`Server.progress`)."""
+        raise NotImplementedError
+
+
+class Dense(Placement):
+    """Admission over a dense cache: whole prompts, each into its own rows."""
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -611,11 +608,14 @@ class Piece(NamedTuple):
 
 class Held(NamedTuple):
     """What sizes a step beside its prompts: the `slots` it reads of each row (`Dense.reach`), the `tokens` of
-    a block it feeds one (`Dense.width`), and the `rows` of each group it runs (`Paged.rows`)."""
+    a block it feeds one (`Dense.width`), the `rows` of each group it runs (`Paged.rows`), and of a decoding
+    step whether those run at their own counts of a loop's passes (`Dense.counted`), which an admitting step's
+    `AdmittedSize` states."""
 
     slots: int
     tokens: int
     rows: int
+    counted: bool = False
 
 
 class AdmittedSize(NamedTuple):
@@ -632,30 +632,16 @@ class AdmittedSize(NamedTuple):
     """Pieces laid end to end. Their inputs carry history offsets instead of whole histories."""
 
 
-@dataclasses.dataclass(frozen=True)
-class Paged:
-    """Admission over a paged cache: prompt pieces, each continuing its row, in `groups` groups.
+class Paged(Placement):
+    """Admission over a paged cache: prompt pieces, each continuing its row.
 
-    `mixed` runs the admitting step as one forward, as `Dense.mixed` does;
-    `continuing` pieces (chunks, or a shared prefix's pages) read their
-    row's earlier keys; `plan`, `prng`, `counted`, `width`, `reach` and `alone` are `Dense`'s,
-    a reach reading each row's first pages of its table alone. `rows` is the
-    rows of each group a step runs, its first: the server seats its requests
-    there (`Server._compacted`), so a step costs what its busy rows do. The
-    pool is every row's, and only the rows' own state is taken out and put
-    back (`_running`); None runs every row over the state where it lies.
+    `continuing` pieces are chunks, or what follows a shared prefix's pages; a
+    `reach` reads each row's first pages of its table alone. `rows` is each
+    group's first: the server seats its requests there (`Server._compacted`),
+    so a step costs what its busy rows do. The pool is every row's, and only
+    the rows' own state is taken out and put back (`_running`); None runs
+    every row over the state where it lies.
     """
-
-    groups: int = 1
-    mixed: bool = False
-    continuing: bool = False
-    plan: Speculative | None = None
-    prng: str = dataclasses.field(default_factory=lambda: str(jax.config.jax_default_prng_impl))
-    counted: bool = False
-    width: int | None = None
-    reach: int | None = None
-    alone: bool = False
-    rows: int | None = None
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -812,6 +798,7 @@ def _prefilled_apart(model: nn.Module, params: Variables, pad_id: int, placement
         left, real = _pieces_prefilled(merge_sized(model, slots), params, pad_id, placement, own,
                                        progress, _rows_first(lent, back=True), None)
         return _rows_first(left), real
+    assert isinstance(placement, Paged)
     return _pages_prefilled_apart(model, params, pad_id, placement, slots, admission, progress, lent)
 
 
@@ -884,10 +871,6 @@ def _continuing(decoder: DecoderState, held: Variables, fresh: Variables, admiss
                            ran=admission.ran if drafting else None)
     return cache, Continued.of(decoder, admission.cursors, admission.ran,
                                lambda leaf: _taken(leaf, admission.slots, groups)) if drafting else None
-
-
-Placement = Dense | Paged
-"""How the step program writes an admission into the resident cache."""
 
 
 def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Placement, state: Slots,

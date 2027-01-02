@@ -1,7 +1,5 @@
 """`Decide`: a decision model answering requests, in Dew's types and in Jev's wire form."""
 
-import base64
-import binascii
 import contextlib
 import functools
 import io
@@ -87,6 +85,7 @@ from dew.inference.tasks import (
     traced_in_its_form,
 )
 from dew.inputs.spec import Condition
+from dew.interop.own_processors import inline_bytes
 from dew.interop.processors import Processor
 from dew.interop.safetensors_io import MAX_SHARD_SIZE
 from dew.interop.sources import SourceReference
@@ -134,9 +133,9 @@ class Budget:
     None rounds each pass's widest up to a power of two, a program for each, compiled as it comes. A
     request of more widens its pass, compiling it."""
     lengths: int = 2
-    """The window lengths a pass may take, longest first: the layout's window and its quarters, as many
-    as this names and none shorter than the layout's shortest row (`dew.inference.tasks.length_ladder`);
-    1 is the layout's window alone."""
+    """The window lengths a pass may take, longest first: the layout's window, or `tokens` where that is
+    fewer, and its quarters, as many as this names and none shorter than the layout's shortest row
+    (`dew.inference.tasks.length_ladder`); 1 is the longest alone. A row past the longest is refused."""
     counts: tuple[int | Literal["powers", "eighth", "most"], ...] = ("eighth", "most")
     """The window counts a pass of each length may take: "most", as many as `tokens` and `rows` allow;
     "eighth", an eighth of that most; "powers", the powers of 8 below that most (1, 8, 64, ...); or a count
@@ -817,8 +816,9 @@ class Decide(SavedRunTask, InItsForm):
         task = replace(task, budget=replace(task.budget, options=widest))
         return task if calibrate_on is None else task.calibrated(calibrate_on)
 
-    def release_plan(self) -> "ReleasePlan | Unwritable":
-        """This task's release (`dew.decision.formats.decision_plan`), or why none states it.
+    def release_plan(self) -> "ReleasePlan":
+        """This task's release (`dew.decision.formats.decision_plan`), or where no format states it its native
+        one (`native_plan`), which the one decision loader reads back whole.
 
         The files are those of the format its head is released in (`Head.release_format`): Laya's layout
         for a `DecisionHead` (the files llama.cpp's converter and `/v1/systemone` server read too), the
@@ -832,7 +832,8 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.sources import PretrainedDecision
 
         why = format_unstated(self.model.head.release_format, self.model.backbone)
-        return why if why is not None else decision_plan(PretrainedDecision.of(self), task=self)
+        return (self.native_plan(why.reason) if why is not None
+                else decision_plan(PretrainedDecision.of(self), task=self))
 
     def native_plan(self, why: str) -> "ReleasePlan":
         """Keep products absent from the head's file format with their activation rules and calibration."""
@@ -854,9 +855,7 @@ class Decide(SavedRunTask, InItsForm):
 
     def save_pretrained(self, directory: str | Path, *, max_shard_size: int | str = MAX_SHARD_SIZE) -> None:
         """Write this task as a released checkpoint (`release_plan`), which `from_pretrained` reads back."""
-        from dew.interop.releases import writable
-
-        writable(self.release_plan(), "decision task").write(directory, max_shard_size=max_shard_size)
+        self.release_plan().write(directory, max_shard_size=max_shard_size)
 
     def save(self, directory: str) -> None:
         """Write this task's calibration, budget and name into the run `directory`.
@@ -1046,7 +1045,7 @@ class Decide(SavedRunTask, InItsForm):
         counts, an eighth of its capacity and the full capacity, capped by both rows and tokens."""
         shapes = []
         for length, bounds in self._bounds.items():
-            most = max(1, min(self.budget.rows, self.budget.tokens // length))
+            most = min(self.budget.rows, self.budget.tokens // length)
             counts = set()
             for count in self.budget.counts:
                 if count == "powers":
@@ -1093,18 +1092,22 @@ class Decide(SavedRunTask, InItsForm):
     @functools.cached_property
     def _bounds(self) -> dict[int, Bounds]:
         """Each pass length's window bounds, as a run's windows of that length hold them
-        (`DecisionObjective.bounds`): the layout's window and its halvings, none shorter than the
-        shortest row it lays out (`_probe`). A length shorter than the row its bounds count by, or a
-        context shorter than that row's schema (`Layout.shortest_row`, a question of a one-character
-        option), holds one row a window, of one question unless the row asks more (`packing`)."""
+        (`DecisionObjective.bounds`): the layout's window, or the budget's tokens where those are fewer,
+        and its quarters, none shorter than the shortest row it lays out (`_probe`). A length shorter than the
+        row its bounds count by, or a context shorter than that row's schema (`Layout.shortest_row`, a
+        question of a one-character option), holds one row a window, of one question unless the row asks more
+        (`packing`)."""
         shortest, schema = self.layout.shortest_row(self.tokenizer, self.specials)
         held, segments = self.context_length, self._scoring.segments
         counted = held is None or schema <= held
+        top, least = min(self.layout.max_len, self.budget.tokens), len(self._probe[0].tokens)
+        if top < min(least, self.layout.max_len):
+            raise ValueError(f"Budget(tokens={self.budget.tokens}) holds no row of this layout, whose "
+                             f"shortest takes {least} tokens")
         return {length: replace(self.layout, max_len=length).bounds(
             self.tokenizer, self.specials, held, segments, None if held is None else max(length, held))
             if length >= shortest and counted else Bounds(1, 1, None)
-            for length in length_ladder(self.layout.max_len, len(self._probe[0].tokens),
-                                        self.budget.lengths)}
+            for length in length_ladder(top, least, self.budget.lengths)}
 
     @functools.cached_property
     def _packs(self) -> dict[tuple[int, int], Pack]:
@@ -1210,10 +1213,9 @@ class Decide(SavedRunTask, InItsForm):
         encoded = [row.encoded for row in planned.rows]
         seen = [(row.encoded, row.media) for row in planned.rows if row.media is not None]
         # Laid out on the host, its images too, as a text pass's windows are.
-        inputs = DecisionInputs.collate(
-            encoded, self.specials.pad, questions=shape.questions, options=planned.options,
-            context_length=self.context_length, width=shape.length, attention=self.layout.attention,
-            whole_blocks=whole_blocks_of(self.layout))
+        inputs = one_a_window(
+            encoded, questions=shape.questions, options=planned.options, context_length=self.context_length,
+            width=shape.length, attention=self.layout.attention, whole_blocks=whole_blocks_of(self.layout))
         held = self.variables if variables is None else variables
         media = Images.joined(self.processor, seen)
         # On the default device, uncommitted: an image's patches are no rows a mesh splits by.
@@ -1947,7 +1949,18 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         whole = _WirePlan(self.decide, joins=self.confidence_exit is None)
         return whole if self.kept is None else _ContinuedPlan(self.kept, whole)
 
-    def enters(self, rows: Sequence[_Row]) -> JSON:
+    def _within(self, rows: Sequence[_Row]) -> tuple[_Row, ...]:
+        """`rows`, each of which a pass within the budget holds (`Decide.pass_shapes`); one longer is refused
+        as its request is admitted, its images' row held to the budget's tokens alone."""
+        longest = self.decide.pass_shapes[-1].length
+        for row in rows:
+            most = longest if row.media is None else self.decide.budget.tokens
+            if len(row.encoded.tokens) > most:
+                raise Refused("unfit", f"a row of {len(row.encoded.tokens)} tokens is past the {most} one "
+                                       f"pass holds (Budget.tokens={self.decide.budget.tokens})")
+        return tuple(rows)
+
+    def enters(self, rows: Sequence[_Row], *, called: bool) -> JSON:
         """What a pool's processes run beside a pass of `rows` (`dew.inference.scoring.PooledScoring`): its
         images' program, their fields' shapes among it, or its text windows'. A server keeping parts fits
         text of any shape, or no row, to its pool's one (`KeptParts.pooled`)."""
@@ -2025,7 +2038,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         """Measure the queue's distinct programs together, keeping the plan's question and option widths. A
         pass short of room holds the windows its compile's memory reads room for (`admitted_shares`), each
         pass on its mesh then at most their tokens as its devices run them (whole device batches, `RowPlan`),
-        a width above them admitted again; a pass whose compile alone was refused, a smaller declared one."""
+        a width above them admitted again; a pass whose compile alone was refused, a smaller declared one, or
+        half its device batches where the budget declares none."""
         from dew._devices import is_gpu, stated_share
         from dew.decision.walking import admitted_shares
 
@@ -2076,23 +2090,22 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                     chosen[key] = shape.rows
                     del pending[key]
                     continue
+                # Sized over the windows its devices run (`RowPlan`), fewer each time, its least tried.
+                count = RowPlan.over(weights_mesh, shape.rows).count
+                if count <= least:
+                    raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
+                                      "memory than its devices hold"
+                                      + ("" if share is None else f", room for {share:.0%} of it"))
                 if share is not None:
-                    # Sized over the windows its devices run (`RowPlan`), fewer each time, its least tried.
-                    count = RowPlan.over(weights_mesh, shape.rows).count
-                    if count <= least:
-                        raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
-                                          f"memory than its devices hold, room for {share:.0%} of it")
                     rows = min(max(math.floor(count * share) // least * least, least), count - least)
                     room = held(rows, shape.length)
                     self._tokens[mesh] = room = min(self._tokens.get(mesh, room), room)
                     _log.warning("a scoring pass of %d windows of %d tokens is past its devices' memory: it "
                                  "holds %d, each pass %d tokens", shape.rows, shape.length, rows, room)
                 else:
-                    smaller = [s.rows for s in self.decide.pass_shapes
-                               if s.length == shape.length and s.rows < shape.rows]
-                    if not smaller:
-                        raise MemoryError(f"no declared scoring pass of {shape.length} tokens fits")
-                    rows = max(smaller)
+                    rows = max((s.rows for s in self.decide.pass_shapes if s.length == shape.length
+                                and RowPlan.over(weights_mesh, s.rows).count < count),
+                               default=max(count // 2 // least * least, least))
                 pending[key] = next(text.parts(rows))[1]
             # Past every result its admission read, a width settled above the cap is admitted again (`kept`).
             for key in [key for key, width in chosen.items() if not kept(key, width)]:
@@ -2164,7 +2177,7 @@ class RowScoring(_DecideScoring[_Row, None, np.ndarray]):
     `[Q, K]` logits, the passes a server of Jev bodies runs (`Decide.logits`, `Decide._rows_scored`)."""
 
     def admit(self, request: _Row) -> scoring.ScoringRequest[_Row, None]:
-        return scoring.ScoringRequest((request,), None)
+        return scoring.ScoringRequest(self._within((request,)), None)
 
     def answer(self, payload: None, outputs: Sequence[RowScores]) -> np.ndarray:
         return outputs[0].logits
@@ -2197,7 +2210,7 @@ class WireScoring(_DecideScoring[Mapping[str, object], _Admitted, dict[str, JSON
         decide = self.decide
         state, questions, images, context = decide._read_wire(request, strict=self.strict)
         try:
-            rows = tuple(decide.request_rows(state, questions, images, context))
+            rows = self._within(decide.request_rows(state, questions, images, context))
         except Refused as refused:
             with self.counting:
                 self.counts.dropped(Rejected(refused.reason))
@@ -2299,10 +2312,9 @@ def decoded_images(images: object) -> list[Image.Image]:
             case bytes():
                 decoded.append(_opened(image, index))
             case str():
-                payload = image.split(",", 1)[1] if image.startswith("data:") else image
                 try:
-                    raw = base64.b64decode(payload, validate=True)
-                except binascii.Error as error:
+                    raw = inline_bytes(image)
+                except ValueError as error:
                     raise ValueError(f"images[{index}] is not base64: {error}") from error
                 decoded.append(_opened(raw, index))
             case _:
@@ -2365,6 +2377,39 @@ def laid_out(batch: Mapping[str, object], max_segments: int, *, spans_in_context
                           fragments=1 if attention is None else attention[1], max_segments=max_segments,
                           spans_in_context=spans_in_context, whole_blocks=whole_blocks and "blocks" in batch,
                           fork_depth=fork_depth, joint_forks=joint_forks)
+
+
+def one_a_window(rows: Sequence[Encoded], *, questions: int | None = None, options: int | None = None,
+                 context_length: int | None = None, width: int | None = None,
+                 attention: tuple[tuple[tuple[int, ...], ...], int] | None = None,
+                 whole_blocks: bool = False) -> DecisionInputs:
+    """`rows`, each a window of its own, laid as the packer lays a window (`placed_windows`, `PackedRows`) on
+    the host: what a pass of images reads, whose rows share none. `questions`, `options` and `width` widen
+    its question slots, its option slots and its tokens to shapes a caller keeps fixed, each else the widest
+    row's; the real options take the batch's most, rounded up to `OPTION_TILE`, where that is fewer than the
+    grid's slots (`compacted`)."""
+    from dew.data.packing import placed_windows
+    from dew.decision.rows import PackedRows, model_row
+
+    count = max(questions or 1, *(len(row.questions) for row in rows))
+    slots = max(options or 1, *(len(laid.options) for row in rows for laid in row.questions))
+    length = max(width or 1, *(len(row.tokens) for row in rows))
+    documents = [model_row(row, slots, context_length) for row in rows]
+    held = tuple(name for name, value in documents[0].items()
+                 if name in ("tokens", "positions", "slots", "blocks", "streams", "forked", "forked_parents"))
+    along = tuple((name, count) for name in documents[0] if name not in (*held, "context"))
+    if context_length is not None:
+        along = (*along, ("context", context_length))
+    windows = placed_windows(documents, range(len(rows)), Pack(length, held, segments=1, along=along))
+    most = max(sum(len(laid.options) for laid in row.questions) for row in rows)
+    compact = -(-max(most, 1) // OPTION_TILE) * OPTION_TILE
+    chained, in_context = "forked_parents" in held, rows[0].spans_in_context
+    read = PackedRows(length, compact if compact < count * slots else None, in_context,
+                      documents=count + 1 if "forked" in held else None)
+    fields = [read.map(window) for window, _ in windows]
+    return laid_out({name: np.stack([window[name] for window in fields]) for name in fields[0]}, 1,
+                    spans_in_context=in_context, whole_blocks=whole_blocks, attention=attention,
+                    fork_depth=count if chained else 1, joint_forks=chained, on_host=True)
 
 
 def whole_blocks_of(layout: Layout) -> bool:

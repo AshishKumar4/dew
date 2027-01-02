@@ -17,6 +17,7 @@ import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
+from dew._records import SAVED_DEFAULT
 from dew.layout import coordinates
 from dew.nn.conv import Conv
 from dew.nn.dense import Dense
@@ -60,6 +61,10 @@ class MiMoAudioTokenizer:
     swa_per_block: int = 2
     rope_theta: float = 10000.0
     codebook_size: tuple[int, ...] = (1024, 1024, 256) + (128,) * 17
+    key_bias: bool = dataclasses.field(default=False, metadata={SAVED_DEFAULT: True})
+    """Whether the encoder's keys are biased beside its queries and values, which the release's are not. A run
+    saved before this field held a bias there, drawn zero and trained with the rest: its record reads as
+    biased, since the keys are rotated after it, so no bias but zero could be dropped and compute the same."""
 
     def windowed(self, index: int) -> bool:
         """Whether layer `index` keeps a window of keys (AudioTokenizerEncoder's attn_window_sizes)."""
@@ -110,6 +115,12 @@ class MiMoAudio(TowerBase):
         return np.arange(capacity)[None, :] < groups[:, None]
 
 
+def _unbiased_keys(features: int, *, name: str, use_bias: bool, **fields) -> Dense:
+    """An attention's projection `name`, biased as its others are unless it is the keys'."""
+    return Dense(features, name=name, use_bias=use_bias and name != "k_proj",
+                 dot_general=float32_dot_general, **fields)
+
+
 class AudioTokenizerEncoder(nn.Module):
     """The tokenizer's encoder up to its codes (AudioTokenizerEncoder.get_features, then the
     quantizer). Each row is one sequence of `lengths` mel frames: two GELU convolutions, the second
@@ -142,10 +153,11 @@ class AudioTokenizerEncoder(nn.Module):
                                    tower_counts(jnp.broadcast_to(batch_lengths, lengths.shape), cfg)[0])
         valid = jnp.arange(x.shape[1])[None, :] < counts[:, None]
         heads = cfg.encoder_attention_heads
+        linear = {} if cfg.key_bias else {"linear": _unbiased_keys}
         skip = None
         for index in range(cfg.encoder_layers):
             attention = functools.partial(
-                CausalSelfAttention, ctx=MixerContext(
+                CausalSelfAttention, **linear, ctx=MixerContext(
                     emb_features=cfg.d_model, num_heads=heads, num_kv_heads=heads,
                     head_dim=cfg.d_model // heads, max_seq_len=1, causal=cfg.encoder_causal, qk_norm=False,
                     attention_bias=True, rope_theta=cfg.rope_theta,

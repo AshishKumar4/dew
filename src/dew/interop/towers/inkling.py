@@ -26,7 +26,7 @@ from dew.interop.weights import placed
 from dew.nn.vision.inkling import InklingVision
 from dew.registry import Record, towers
 
-from .common import ProjectorLayout, TowerLayout, _vision_section, attention_maps, axial_rope_part
+from .common import ProjectorLayout, TowerLayout, _vision_section, attention_maps, axial_rope_part, tower_size
 
 _TENSORS = MappingProxyType({
     "embeddings.patch_embedding.weight": ("patch_embed", "kernel"),
@@ -163,7 +163,8 @@ def translate_inkling_vision_config(hf_config: Mapping[str, object]) -> Record:
     return record
 
 
-def translate_inkling_projector_config(hf_config: Mapping[str, object], text_width: int) -> Record:
+def translate_inkling_projector_config(hf_config: Mapping[str, object], tower: Record,
+                                       text_width: int) -> Record:
     """Inkling 2's merger fields: each merge block's patches joined, `projection_hidden_dim` wide between
     two maps, biased where `projector_bias`, into the decoder's `text_width`, which `text_hidden_size`
     states."""
@@ -171,11 +172,9 @@ def translate_inkling_projector_config(hf_config: Mapping[str, object], text_wid
     stated = _records.integer(vision.get("text_hidden_size", text_width), "text_hidden_size")
     if stated != int(text_width):
         raise ValueError(f"text_hidden_size ({stated}) is not the decoder width ({text_width})")
-    width = _records.integer(vision.get("hidden_size", 1024), "hidden_size")
-    merge = _records.integer(vision.get("adapter_merge_size", vision.get("spatial_merge_size", 2)),
-                             "adapter_merge_size")
     return {"class": "inkling2", "fields": {
-        "hidden_size": width, "spatial_merge_size": merge,
+        "hidden_size": tower_size(tower, "hidden_size"),
+        "spatial_merge_size": tower_size(tower, "spatial_merge_size"),
         "width": _records.integer(vision.get("projection_hidden_dim", 4096), "projection_hidden_dim"),
         "out_width": int(text_width), "norm": False, "activation": "gelu",
         "bias": bool(vision.get("projector_bias", False))}}

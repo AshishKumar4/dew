@@ -36,7 +36,9 @@ from dew.diffusion.schedules.source import SourceGrid
 from dew.distributed.batches import row_origins, shared_host_fields, split_fields, with_host
 from dew.inputs import InputSpec
 from dew.nn.autoencoders import AutoEncoder
+from dew.nn.inputs import local_rows
 from dew.nn.inspection import INSPECTED
+from dew.nn.kernels.options import program
 from dew.nn.precision import at_least_fp32, weighted_total
 from dew.objectives.base import OMITTED, Aux, Objective, Omitted, Pooled, Ratio, Shown, Step, own_objective
 from dew.objectives.diffusion.objective import DiffusionObjective
@@ -301,11 +303,8 @@ type FlowReward = Callable[[np.ndarray, Batch], np.ndarray | jax.Array | Sequenc
 """A function that scores decoded [-1, 1] samples, given their repeated source rows, one scalar per sample."""
 
 
-def real_samples(context: Batch) -> np.ndarray | None:
-    """Which of a rollout's samples come of real source rows (`VALID_ROWS`, each source row's repeated
-    into its group as the context's are): a share of a pool whose read ran out partway fills its batch
-    with repeats of its rows that consume no example and train nothing. None where every row is real."""
-    return None if VALID_ROWS not in context else np.asarray(context[VALID_ROWS], bool)
+def _same(tree):
+    return tree
 
 
 @dataclass(frozen=True)
@@ -318,8 +317,8 @@ class GroupedRollout:
 
     The trainer passes global arrays on every process. Generation runs on every process, rewards are
     computed once on process zero, and the result holds only the rows this process owns, for the
-    trainer's `shard_batch`. Gathering to the host uses `collective_host`, which copies the whole
-    generation to every process before each selects its local rows."""
+    trainer's `shard_batch`. Process zero alone copies every decoded sample and its context home
+    (`collective_host`); each process copies its own rows of the walks that train (`_rows_held`)."""
 
     objective: DiffusionObjective
     reward: FlowReward
@@ -343,12 +342,33 @@ class GroupedRollout:
                          if field.name not in ("objective", "reward"))
         return f"{type(self).__name__}({held})"
 
-    def _training_rows(self, generated, context: Batch, rewards: np.ndarray,
+    def _training_rows(self, generated, rewards: np.ndarray, real: np.ndarray,
                        owned: slice | np.ndarray) -> Batch:
-        """This process's training rows of a generation and its float64 rewards, beside the rows of its
-        conditions and spatial fields `__call__` cuts for every method alike."""
+        """This process's training rows of its own rows of a generation (`_rows_held`) and every sample's
+        float64 `rewards`, `real` where a sample's source row is no filler, its own those at `owned`;
+        beside its rows of the conditions, the spatial fields, the rewards and the mask, which `__call__`
+        cuts for every method alike."""
         raise NotImplementedError
 
+    def _rows_placed(self, conditions, walk, source: jax.Array):
+        """`conditions` and `walk` between the devices as the source's rows are, in one program that every
+        process enters, so each then reads its own rows (`_rows_held`) whatever becomes of another's read:
+        a row a sample of each leaf of the conditions, and of each of the walk's of two axes or more, its
+        others whole."""
+        if source.is_fully_addressable:
+            return conditions, walk
+        placed = source.sharding
+        assert isinstance(placed, jax.sharding.NamedSharding), "a pooled source is placed on its mesh"
+        rows = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*placed.spec[:1]))
+        whole = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec())
+        return program(_same, out_shardings=tuple(
+            jax.tree.map(lambda leaf, least=least: rows if leaf.ndim >= least else whole, tree)
+            for least, tree in ((1, conditions), (2, walk))))((conditions, walk))
+
+    def _rows_held(self, placed):
+        """This process's rows of each leaf of `placed` (`_rows_placed`), and each whole one, on the host."""
+        return jax.tree.map(lambda leaf: np.asarray(leaf) if leaf.is_fully_replicated else local_rows(leaf),
+                            placed)
 
     def _owned_rows(self, source: jax.Array) -> slice | np.ndarray:
         """Select the expanded rows this process owns.
@@ -412,8 +432,9 @@ class GroupedRollout:
         """Collect one batch of samples and return this process's training rows.
 
         It expands each prompt into its group, generates on every process,
-        scores on process zero and broadcasts the rewards, then cuts the
-        generation into training rows (`_training_rows`). The processes agree
+        scores on process zero, which alone reads every sample, and broadcasts
+        the rewards, then cuts each process's own rows of the generation into
+        training rows (`_rows_placed`, `_training_rows`). The processes agree
         that each phase succeeded before the next collective runs.
         """
         own_objective(type(self).__name__, self.objective, objective)
@@ -435,21 +456,26 @@ class GroupedRollout:
                 and isinstance(placed.mesh, jax.sharding.Mesh) and not source.is_fully_addressable else None)
         rows = rows_of(host) if fields else 0
         origins = row_origins(mesh, rows) if fields and mesh is not None else None
-        (generation, images, spatial), context, origins = collective_host(
-            (generated, expanded, origins), phase="flow rollout")
+        generation, images, spatial = generated
+        # Which samples are real is every process's to read, for statistics over them all; the samples and
+        # their context are the reward's, which process zero alone calls.
+        valid, origins = collective_host((expanded.get(VALID_ROWS), origins), phase="flow rollout rows")
+        real = np.ones(count * self.groups, bool) if valid is None else np.asarray(valid) != 0
+        seen = collective_host((images, expanded), phase="flow rollout", held_by="first")
         # The reward reads the host fields beside the samples' context, each source row's repeated into its
         # group as the context's are; the training rows read neither.
-        scored = context
+        grouped = None
         if fields:
             held = (host if origins is None or mesh is None
                     else shared_host_fields(mesh, host, np.asarray(origins), rows))
             grouped = jax.tree.map(lambda column: self._grouped(np.asarray(column), np), held,
                                    is_leaf=lambda column: not isinstance(column, Mapping))
-            scored = with_host(context, grouped)
 
         def score() -> np.ndarray | None:
-            if jax.process_index() != 0:
+            if seen is None:
                 return None
+            images, context = seen
+            scored = context if grouped is None else with_host(context, grouped)
             rewards = np.asarray(self.reward(np.asarray(images), scored), np.float64)
             if rewards.shape != (count * self.groups,) or not np.isfinite(rewards).all():
                 raise ValueError("a flow reward must return one finite scalar per generated sample")
@@ -458,15 +484,19 @@ class GroupedRollout:
         rewards = agreed("flow rollout reward", score)
         rewards = np.asarray(broadcast_from_process_zero(
             None if rewards is None else rewards.tolist()), np.float64)
+
+        # Each condition the objective reads and the walk's spatial fields, every method's alike, beside the
+        # rows it trains on (`_training_rows`).
+        read = {condition.field: expanded[condition.field]
+                for condition in self.objective.inputs.conditions.values()}
+        laid = agreed("flow rollout rows", lambda: self._rows_placed(
+            {**read, **({"spatial": dict(spatial)} if spatial else {})}, generation, source))
+
         def training_batch() -> Batch:
-            # This process's rows (`owned`) of each condition the objective reads and of the walk's spatial
-            # fields, every method's alike, beside the rows it trains on (`_training_rows`).
-            held = {condition.field: jax.tree.map(lambda leaf: np.asarray(leaf)[owned],
-                                                  context[condition.field])
-                    for condition in self.objective.inputs.conditions.values()}
-            if spatial:
-                held["spatial"] = {name: np.asarray(value)[owned] for name, value in spatial.items()}
-            return {**held, **self._training_rows(generation, context, rewards, owned)}
+            # This process's rows, with its rewards and which of its samples are real.
+            held, trained = self._rows_held(laid)
+            return {**held, **self._training_rows(trained, rewards, real, owned),
+                    REWARDS_KEY: rewards[owned], VALID_ROWS: real[owned]}
 
         return agreed("flow rollout batching", training_batch)
 
@@ -546,7 +576,7 @@ class FlowRollout(GroupedRollout):
         """How many of the walk's transitions train: its first `train_steps`, every one where None."""
         return self.steps - 1 if self.train_steps is None else self.train_steps
 
-    def _training_rows(self, generated: FlowTrajectory, context: Batch, rewards: np.ndarray,
+    def _training_rows(self, generated: FlowTrajectory, rewards: np.ndarray, real: np.ndarray,
                        owned: slice | np.ndarray) -> Batch:
         """Cut the trajectory into this rank's training rows.
 
@@ -562,17 +592,13 @@ class FlowRollout(GroupedRollout):
             raise ValueError("flow group advantages must remain finite")
         selected = self._selected()
         local_advantages = advantages[owned]
-        # A sample of a source row a partly read share repeated trains nothing (`real_samples`).
-        held = real_samples(context)
-        real = np.ones(local_advantages.shape[0], bool) if held is None else held[owned]
         # This rank's rows of the walk's trained prefix (`_generate_impl`), laid out as every flow batch is
         # (`transition_rows`).
-        stochastic = np.asarray(generated.stochastic)[owned]
-        trains = stochastic & (local_advantages[:, None] != 0) & real[:, None]
-        return {**transition_rows(np.asarray(generated.states)[owned], np.asarray(generated.times),
-                                  np.asarray(generated.log_probs)[owned], stochastic, local_advantages,
-                                  selected=selected, trains=trains),
-                REWARDS_KEY: rewards[owned]}
+        stochastic = np.asarray(generated.stochastic)
+        # A sample of a source row a partly read share repeated trains nothing.
+        trains = stochastic & (local_advantages[:, None] != 0) & real[owned][:, None]
+        return transition_rows(generated.states, generated.times, generated.log_probs, stochastic,
+                               local_advantages, selected=selected, trains=trains)
 
 def transition_rows(states: ArrayLike, times: ArrayLike, log_probs: ArrayLike, stochastic: ArrayLike,
                     advantages: ArrayLike, *, selected: int | None = None, trains: ArrayLike | None = None

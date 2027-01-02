@@ -1,7 +1,8 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
 import functools
-from dataclasses import replace
+import json
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import jax
@@ -19,8 +20,8 @@ from dew.decision import Choice, Decide, Example
 from dew.decision.head import LabelReadout
 from dew.decision.layout import AnswerCue, Instructions, OptionLines, SegmentLayout, State, Text, Values
 from dew.decision.objective import DecisionObjective
-from dew.decision.task import Budget
-from dew.inference import ScoringServer
+from dew.decision.task import Budget, WireScoring
+from dew.inference import Engine, ScoringServer
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
@@ -28,6 +29,14 @@ from dew.training import Trainer
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "laya"
+REQUEST = json.loads((FIXTURES / "cases.json").read_text())["quickstart"]
+
+
+@pytest.fixture(scope="module")
+@attending("xla")
+def decide() -> Decide:
+    # Float32 masters, as a decision run trains (`DecisionObjective` keeps a task's weights as loaded).
+    return Decide.from_pretrained(FIXTURES / "tiny", param_dtype="float32")
 
 
 @attending("xla")
@@ -90,6 +99,91 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
     server = ScoringServer.from_task(*today.scoring(), ahead=True)
     assert server.programs and server.programs == today.pass_shapes
     assert not ScoringServer.from_task(*before.scoring(), ahead=True).programs
+
+
+@attending("xla")
+@pytest.mark.parametrize("waited", ["warmed", "run"])
+def test_a_compile_that_fails_behind_a_first_pass_is_raised_and_the_server_answers_on(decide, waited):
+    """A lazy server whose declared programs do not compile behind its first pass raises that to what waits
+    on them, its own run or an engine's close, after it answered the first request; a later one is answered
+    as the first was."""
+    @dataclass(frozen=True)
+    class Full(WireScoring):
+        """The task's serving on a device with room for a pass and none for what compiles behind it."""
+
+        def compile(self, variables):
+            raise MemoryError("no room for the programs behind the first pass")
+
+    name = next(iter(REQUEST["questions"]))
+    body = {"state": "Is the site down?", "questions": {name: REQUEST["questions"][name]}}
+    scored, variables = decide.scoring()
+    lazy = ScoringServer.from_task(
+        Full(**{each.name: getattr(scored, each.name) for each in fields(scored) if each.init}), variables)
+    first = lazy.submit(body)
+    if waited == "warmed":
+        # Stepped as an engine steps it: its first pass starts the rest compiling behind.
+        lazy.step()
+    with pytest.raises(MemoryError):
+        getattr(lazy, waited)()
+    later = lazy.submit(body)
+    lazy.step()
+    assert first.result() == later.result()
+
+
+@attending("xla")
+def test_a_data_url_of_no_payload_is_its_own_requests_refusal(decide):
+    """A request whose image is a `data:` URL with nothing past its header takes that refusal in its place,
+    and the request beside it is answered: it ended the whole batch."""
+    name = next(iter(REQUEST["questions"]))
+    body = {"state": "Is the site down?", "questions": {name: REQUEST["questions"][name]}}
+    refused, answered = decide.systemone([{**body, "images": ["data:image/png;base64"]}, body])
+    assert isinstance(refused, ValueError)
+    assert answered == decide.systemone(body)
+
+
+def test_a_laya_release_of_an_unknown_option_layout_is_refused(tmp_path):
+    """A Laya checkpoint whose config spells an option layout Laya has none of is refused as it loads, where
+    it was read as the default one."""
+    import shutil
+
+    from dew.decision.laya import CONFIG_FILE
+
+    release = tmp_path / "release"
+    shutil.copytree(FIXTURES / "tiny", release)
+    stated = json.loads((release / CONFIG_FILE).read_text())
+    (release / CONFIG_FILE).write_text(json.dumps({**stated, "option_layout": "diagonal"}))
+    with pytest.raises(ValueError):
+        Decide.from_pretrained(release)
+
+
+@attending("xla")
+def test_a_server_stepped_by_an_engine_compiles_its_declared_passes_behind_the_first(decide):
+    """A lazy server an engine steps, never run to its end, compiles the rest of its declared programs behind
+    its first pass. A request whose row is longer than its budget's tokens, though its layout's window holds
+    it, is refused as it is admitted, where its pass ran past the budget."""
+    from dew.decision import Question
+
+    task = replace(decide, budget=replace(decide.budget, options=4, lengths=2, counts=(1,), rows=2))
+    name = next(iter(REQUEST["questions"]))
+    body = {"state": "Is the site down?", "questions": {name: REQUEST["questions"][name]}}
+    whole = ScoringServer.from_task(*task.scoring(), ahead=True)
+    lazy = ScoringServer.from_task(*task.scoring())
+    engine = Engine(lazy)
+    engine.start()
+    first = lazy.submit(body)
+    assert first.result(timeout=300)
+    engine.close()
+    assert set(map(repr, lazy.programs)) >= set(map(repr, whole.programs))
+
+    question = {name: Question.from_wire(REQUEST["questions"][name])}
+    ((row,),) = task.rows([(body["state"], question)])
+    between = (len(row.tokens) + task.layout.max_len) // 2
+    server = ScoringServer(*replace(task, budget=replace(task.budget, tokens=between)).scoring())
+    with pytest.raises(ValueError):
+        server.submit({**body, "state": "the site is down " * task.layout.max_len})
+    held = server.submit(body)
+    server.run()
+    assert held.result() == first.result()
 
 
 # ------------------------------------------------- questions over one state, whoever asks them and when

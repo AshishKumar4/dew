@@ -1867,10 +1867,14 @@ class Objective(ABC, Generic[Loss, Effects]):
     def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
         """Move a head that keeps its whole logits for the backward pass to a bounded tile.
 
-        The tile is `tile`, or the objective's own when that is None. The return value describes the new
-        tile, or is None when there was nothing to move, as for an objective with no such head. This is the
-        first rung of the fit ladder (`dew.training.memory.recompute_more`,
-        `dew.training.planning.FitSearch.ladder`), and a resumed run moves to the same rung again."""
+        The tile is `tile`, or the objective's own when that is None. The return value describes it, or is
+        None where nothing moved, as with no such head. The fit ladder's first rung, which a resumed run moves
+        to again (`training.memory.recompute_more`, `training.planning.FitSearch.ladder`)."""
+        return None
+
+    def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool, itemsize: int, *,
+                     product: jax.lax.PrecisionLike | None) -> int | None:
+        """The bytes of logits its one head holds tiled (`HeadedObjective`), None with no head or two."""
         return None
 
     def tiles_first(self, templated: Callable[[], bool]) -> bool:
@@ -1881,9 +1885,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         """Move a tiled head that takes its gradient in the forward to the tiled head's backward.
 
         The fused head is the faster where it fits; its chunk holds the whole vocabulary's logits, which the
-        tiled head bounds to a tile, so this is the rung of the fit ladder after `tile_head`. The return
-        value describes the move, or is None where nothing moved, as for an objective whose step fuses no
-        head."""
+        tiled head bounds to a tile: the ladder's rung after `tile_head`. None where nothing moved."""
         return None
 
     def restore_head(self, tile: tuple[int, int] | None, *, fused: bool) -> None:

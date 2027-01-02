@@ -340,50 +340,36 @@ def _gemma4_rope_part() -> ConfigPart[CausalTransformer]:
 
 
 def _gemma4_geometry(*, k_eq_v: bool) -> ConfigPart[CausalTransformer]:
-    """The full layers' head width and key/value heads, both ways. Every layer reads its geometry from
-    per_layer_config (modeling_gemma4.py, Gemma4TextAttention reads layer_config), whose entries the sliding
-    layers leave at the model's head_dim and num_key_value_heads. Where the config carries no
-    per_layer_config key at all, configuration_gemma4.py builds the full layers' entries from
+    """Each kind of layer's head width and key/value heads, both ways. Every layer reads its geometry from
+    per_layer_config (modeling_gemma4.py, Gemma4TextAttention reads layer_config), its entry over the model's
+    head_dim and num_key_value_heads (`_kind_geometry`). Where the config carries no per_layer_config key at
+    all, configuration_gemma4.py builds the full layers' entries from
     global_head_dim (512 unless named) and, under attention_k_eq_v alone, num_global_key_value_heads; a
     config that carries the key, null or filled, leaves those two fields unread. The released E2B is one,
     its global q_proj 8 heads of 256 against the 512 it names. A family that always reads values off keys
     on full layers (`k_eq_v`, DiffusionGemma's) declares it rather than its config."""
     def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
         used.update(('attention_k_eq_v', 'per_layer_config', 'global_head_dim', 'num_global_key_value_heads'))
-        sliding_dim = _records.integer(record['head_dim'], 'head_dim')
-        key_heads = kv_heads(record)
+        own = _records.integer(record['head_dim'], 'head_dim'), kv_heads(record)
         tied = k_eq_v or config_flag(hf_config, 'attention_k_eq_v', default=False)
-        full_dim, full_kv = sliding_dim, key_heads
+        types = _records.strings(record['layer_types'], 'layer_types')
         if 'per_layer_config' in hf_config:
-            entries = hf_config['per_layer_config'] or {}
-            per_layer = (entries.values() if isinstance(entries, Mapping)
-                         else entries if isinstance(entries, (list, tuple))
-                         else refuse(f"per_layer_config={entries!r}",
-                                     "the per-layer overrides are records by layer"))
-            for entry in per_layer:
-                if not isinstance(entry, Mapping):
-                    continue
-                if entry.get('head_dim') is not None:
-                    full_dim = _records.integer(entry['head_dim'], 'per_layer_config head_dim')
-                if entry.get('num_key_value_heads') is not None:
-                    stated = _records.integer(entry['num_key_value_heads'],
-                                              'per_layer_config num_key_value_heads')
-                    if full_kv != key_heads and stated != full_kv:
-                        refuse("per_layer_config num_key_value_heads",
-                               f"the full layers name both {full_kv} and {stated}")
-                    full_kv = stated
+            sizes = _kind_geometry(hf_config['per_layer_config'], own, types)
         else:
-            full_dim = _records.integer(hf_config.get('global_head_dim', 512), 'global_head_dim')
-            global_kv = hf_config.get('num_global_key_value_heads')
-            if global_kv is not None and tied:
-                full_kv = _records.integer(global_kv, 'num_global_key_value_heads')
+            heads = hf_config.get('num_global_key_value_heads') if tied else None
+            sizes = {'full_attention': (
+                _records.integer(hf_config.get('global_head_dim', 512), 'global_head_dim'),
+                own[1] if heads is None else _records.integer(heads, 'num_global_key_value_heads'))}
+        # The model's own head width and key heads are its sliding layers', as `write` states them.
+        local = sizes.get('sliding_attention', own)
+        record['head_dim'], record['num_kv_heads'] = local
         kinds = kinds_of(record)
-        if 'full_attention' in _records.strings(record['layer_types'], 'layer_types'):
+        if 'full_attention' in types:
             full = kinds.setdefault('full_attention', native_fields(LayerKind)())
-            if full_dim != sliding_dim:
-                full['head_dim'] = full_dim
-            if full_kv != key_heads:
-                full['num_kv_heads'] = full_kv
+            for field, size, shared in zip(('head_dim', 'num_kv_heads'), sizes['full_attention'], local,
+                                           strict=True):
+                if size != shared:
+                    full[field] = size
         record['kinds'] = kinds
         record['attention_k_eq_v'] = tied
         return record
@@ -405,6 +391,31 @@ def _gemma4_geometry(*, k_eq_v: bool) -> ConfigPart[CausalTransformer]:
                                      for index, name in enumerate(types) if name == 'full_attention'},
                 **({} if k_eq_v else {'attention_k_eq_v': model.attention_k_eq_v})}
     return ConfigPart(read, write)
+
+
+def _kind_geometry(stated: object, own: tuple[int, int], types: tuple[str, ...]
+                   ) -> dict[str, tuple[int, int]]:
+    """The head width and key/value heads of each kind of layer in `types`: its layers' entries in a config's
+    per_layer_config (a record by layer, or a list of one a layer) over the model's `own`. A kind whose
+    layers differ is refused, as transformers refuses it: it turns each kind's heads by one table."""
+    if isinstance(stated, (list, tuple)):
+        stated = dict(enumerate(stated))
+    if stated is not None and not isinstance(stated, Mapping):
+        refuse(f"per_layer_config={stated!r}", "the per-layer overrides are records by layer")
+    entries = {str(name): entry for name, entry in (stated or {}).items() if entry is not None}
+
+    def size(index: int, field: str, default: int) -> int:
+        held = _records.record(entries.get(str(index), {}), f'per_layer_config.{index}').get(field)
+        return default if held is None else _records.integer(held, f'per_layer_config.{index}.{field}')
+
+    sizes: dict[str, tuple[int, int]] = {}
+    for index, kind in enumerate(types):
+        held = size(index, 'head_dim', own[0]), size(index, 'num_key_value_heads', own[1])
+        if sizes.setdefault(kind, held) != held:
+            refuse(f'per_layer_config.{index}',
+                   f'its heads {held} are not the other {kind} layers\' {sizes[kind]} (head_dim, '
+                   'num_key_value_heads), and each kind turns its heads by one rotary table')
+    return sizes
 
 
 def _per_layer_inputs() -> ConfigPart[CausalTransformer]:

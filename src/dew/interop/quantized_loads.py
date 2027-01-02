@@ -542,10 +542,14 @@ def _bind_stacked_bank(bank: PackedBank, stack: decoder_parts.Stacked,
         targets.setdefault(layout.paths[0][1:], []).append(part)
     columns: dict[tuple[str, ...], np.ndarray] = {}
     for path, parts in targets.items():
-        read = {tuple(np.asarray(rows[part]).reshape(-1).tolist()) for part in parts}
-        if len(read) != 1 or path not in params:
+        # Every expert's indices are one row's (`broadcast_to`), so the view of a part is the same memory for
+        # each: what is compared and read is a part a path, no expert's own.
+        views = {(held.__array_interface__["data"][0], held.strides, held.shape): held
+                 for held in (np.asarray(rows[part]) for part in parts)}
+        first, *others = views.values()
+        if path not in params or any(not np.array_equal(first, other) for other in others):
             return False
-        columns[path] = np.asarray(next(iter(read)), np.int64)
+        columns[path] = first.reshape(-1)
         if _stacked_target(parts, bound, experts, depth, len(columns[path])) != path:
             return False
     for path, picked in columns.items():

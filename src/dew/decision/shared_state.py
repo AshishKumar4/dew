@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from dew.data.forked_rows import over_prefix
 from dew.decision.layout import (
@@ -221,19 +220,6 @@ def joint(layout: Layout) -> bool:
     """Whether `layout`'s rows over one state read their documents together, as its siblings do
     (`SegmentLayout.siblings`, `Forks.joint`): one row, its dropout drawn once."""
     return per_question(layout) and layout.siblings and layout.shares
-
-
-def collated_forks(rows: Sequence[Encoded], documents: np.ndarray, count: int
-                   ) -> tuple[np.ndarray, np.ndarray, int, bool]:
-    """A collated batch of `rows` over one state, a window a row (`DecisionInputs.collate`): their tokens'
-    `documents`, each document's parent among a row's `count` questions' and its shared part's, its
-    shared part document 1 and each question's own part continuing it, or with siblings the question's
-    before it (`Encoded.forked_parents`), the depth of their chains, and whether each row's documents are
-    read together, as siblings are (`Forks.joint`)."""
-    chained = rows[0].forked_parents is not None
-    continued = np.arange(count + 1) if chained else np.arange(count + 1) > 0
-    parents = np.broadcast_to(continued, (len(rows), count + 1))
-    return documents.astype(np.int32), parents.astype(np.int32), count if chained else 1, chained
 
 
 def asked_over(documents: jax.Array, parents: jax.Array, depth: int) -> jax.Array:

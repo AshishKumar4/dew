@@ -35,7 +35,7 @@ import numpy as np
 import optax
 from flax import linen as nn
 
-from dew.batch import VALID_ROWS, Batch, Variables, dicts, merge
+from dew.batch import Batch, Variables, dicts, merge
 from dew.diffusion.presets import Preset
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import FlowMatchingScheduler
@@ -51,7 +51,7 @@ from dew.sampling.solvers import Solver
 from dew.sampling.solvers.dpm import DPMSolverMultistep
 from dew.sampling.walks import walk_and_decode
 
-from .flow import REWARDS_KEY, GroupedRollout, _source, real_samples
+from .flow import REWARDS_KEY, GroupedRollout, _source
 from .sessions import ADVANTAGES_KEY
 
 if TYPE_CHECKING:
@@ -210,7 +210,7 @@ class DiffusionNFTObjective(DiffusionObjective):
             metrics["velocity_kl"] = self.row_mean(drift_row, batch)
         if REWARDS_KEY in batch:
             metrics["reward"] = self.row_mean(jnp.asarray(batch[REWARDS_KEY], jnp.float32), batch)
-        # A sample of a repeated source row (`VALID_ROWS`, `real_samples`) weighs nothing in the mean.
+        # A sample of a repeated source row (`VALID_ROWS`) weighs nothing in the mean.
         return self.row_mean(per_row, batch), Aux(metrics)
 
     def _rows(self, batch: Batch) -> int:
@@ -269,23 +269,19 @@ class NFTRollout(GroupedRollout):
                                           final_denoise=objective.final_denoise)
         return (latents, jnp.asarray(times)), images, spatial
 
-    def _training_rows(self, generated, context: Batch, rewards: np.ndarray,
+    def _training_rows(self, generated, rewards: np.ndarray, real: np.ndarray,
                        owned: slice | np.ndarray) -> Batch:
         """This process's samples, their training times and their advantages."""
         latents, times = generated
         grouped = rewards.reshape(-1, self.groups)
         centred = grouped - grouped.mean(axis=1, keepdims=True)
-        # The rewards' spread is the real samples' (`real_samples`), whose rows alone train.
-        held = real_samples(context)
-        real = np.ones(rewards.shape[0], bool) if held is None else held
+        # The rewards' spread is the real samples', whose rows alone train.
         advantages = (centred / (rewards[real].std() + 1e-4)).reshape(-1).astype(np.float32)
         if not np.isfinite(advantages).all():
             raise ValueError("DiffusionNFT's advantages must remain finite")
-        local = np.asarray(latents)[owned]
-        return {"latents": local,
-                "timesteps": np.broadcast_to(np.asarray(times)[:self.train_steps],
-                                             (local.shape[0], self.train_steps)),
-                ADVANTAGES_KEY: advantages[owned], REWARDS_KEY: rewards[owned], VALID_ROWS: real[owned]}
+        return {"latents": latents,
+                "timesteps": np.broadcast_to(times[:self.train_steps], (len(latents), self.train_steps)),
+                ADVANTAGES_KEY: advantages[owned]}
 
 
 __all__ = ["DiffusionNFTObjective", "NFTRollout", "released_old_decay", "released_policy_loss"]

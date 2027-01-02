@@ -17,7 +17,7 @@ import pytest
 from arm_arithmetic import float64_held
 from map_judge import marked_seeds
 from model_support import attending, initialized, serving_task as task
-from reference_error import as_given, assert_as_exact
+from reference_error import as_given, assert_as_exact, assert_computes_the_oracle
 from serving_support import (
     BUDGETS,
     PROMPTS,
@@ -490,3 +490,28 @@ def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():
 
     assert_as_exact(ours, as_given(lambda seed: likelihoods(drawn(int(seed))[1])),
                     lambda seed: (np.int32(seed),), "a server on a mesh", seeds=16, truth_fn=truth)
+
+
+def test_a_float64_models_server_reports_raw_likelihoods_at_their_own_width():
+    """A float64 decoder's server gives each drawn token the raw likelihood its lone call gives it, to fp64's
+    roundings, and an empty answer's in the same dtype."""
+    with jax.enable_x64(new_val=True):
+        narrow = task(Sampling(temperature=0.0))
+        wide = dataclasses.replace(narrow, model=narrow.model.clone(dtype=jnp.float64),
+                                   variables=float64_held(narrow.variables))
+        lone = wide([[1, 2, 3]], 6, key=0).host()
+        drew, empty = (ticket.result().host() for ticket in served(
+            Server.from_task(wide, slots=2, capacity=64), [((1, 2, 3), 6), ((1, 2, 3), 0)]))
+    assert drew.raw_log_probs.dtype == empty.raw_log_probs.dtype == np.float64
+    np.testing.assert_array_equal(drew.tokens, lone.tokens)
+    assert_computes_the_oracle(drew.raw_log_probs, lone.raw_log_probs, "a float64 server's raw likelihoods",
+                               roundings=1024)
+
+
+def test_a_rollout_server_refuses_a_task_that_draws_several_continuations():
+    """A rollout's draw holds one continuation, so a task of two is refused as the server takes it."""
+    from dew.inference.rollouts import NativeRolloutServer
+
+    several = dataclasses.replace(task(Sampling(temperature=0.0)), n=2)
+    with pytest.raises(ValueError):
+        NativeRolloutServer(Server.from_task(several, slots=2, capacity=64))

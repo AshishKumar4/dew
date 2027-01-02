@@ -1133,14 +1133,10 @@ class DreamerRollout:
         env = self.env
         if not self.checkpointed_replay or isinstance(env, Simulator):
             return taken
-        key = jax.random.key(0)
-        count = jax.eval_shape(env.reset, key)[1].reward.shape[0]
-        carry = jax.eval_shape(lambda key: self._begin(key, self.objective.memory(count)), key)
-        example = self._step_example(carry.observation, count)
-        # The replay the rollout was given, or the one its prefill fills.
-        replay = (jax.eval_shape(lambda: self.replay) if self.replay is not None
-                  else jax.eval_shape(lambda example: ReplayBuffer.empty(example, self.capacity), example))
-        returns = jax.ShapeDtypeStruct((count,), jnp.float32)
+        # A start's own shapes, its replay the one the rollout was given or the one its prefill fills.
+        carry, returns, replay = jax.eval_shape(self._begun, jax.eval_shape(lambda: jax.random.key(0)))
+        if replay is None:
+            replay = jax.eval_shape(lambda: self.replay)
         return {**taken, "carry": carry, "replay": replay, "returns": returns}
 
     def restored(self, tree: Saved) -> None:
@@ -1238,9 +1234,9 @@ class DreamerRollout:
             static_argnames=("random",), donate_argnames=("live",))
         return rolled(variables, live, jnp.int32(steps), random=random)
 
-    def _started(self, variables: Variables, key: jax.Array) -> _Live:
-        """Every environment's first episode begun, and the replay: the one given, or a fresh one the
-        prefill fills. Over a JAX environment the reset and memory start run as one compiled program."""
+    def _begun(self, key: jax.Array) -> tuple[Carry, jax.Array, ReplayBuffer | None]:
+        """Every environment's first episode, its zeroed running returns, and an empty replay where the
+        rollout was given none: a start's state, and the one description of it a resume reads."""
         # The live state is donated to the steps that advance it, each buffer once, so each leaf gets a buffer
         # of its own: an environment's state may hold one array in two of its fields (Playground's do). Each
         # holds its dtype strongly, as a restored state's leaves do: a weakly typed one (a Python number a
@@ -1248,36 +1244,24 @@ class DreamerRollout:
         # run's, which compiles again (ledger 3451).
         count = self.env.count if isinstance(self.env, Simulator) else (
             jax.eval_shape(self.env.reset, key)[1].reward.shape[0])
+        carry = jax.tree.map(lambda leaf: jnp.array(leaf, dtype=leaf.dtype),
+                             self._begin(key, self.objective.memory(count)))
+        return carry, jnp.zeros(count), None if self.replay is not None else ReplayBuffer.empty(
+            self._step_example(carry.observation, count), self.capacity)
 
-        def owned_carry(start_key: jax.Array) -> Carry:
-            return jax.tree.map(lambda leaf: jnp.array(leaf, dtype=leaf.dtype),
-                                self._begin(start_key, self.objective.memory(count)))
-
-        if isinstance(self.env, Simulator):
-            carry, returns = owned_carry(key), jnp.zeros(count)
-            if self.replay is not None:
-                return _Live(carry, self.replay, returns)
-            self._prefilled += self.prefill * count
-            live = _Live(carry, ReplayBuffer.empty(self._step_example(carry.observation, count),
-                                                   self.capacity), returns)
-        else:
+    def _started(self, variables: Variables, key: jax.Array) -> _Live:
+        """Every environment's first episode begun (`_begun`), and the replay: the one given, or a fresh one
+        the prefill fills. Over a JAX environment the start runs as one compiled program."""
+        begin = self._begun
+        if not isinstance(self.env, Simulator):
             assert self._stepped_env is not None
-            given_replay = self.replay
-
-            def begin_env(start_key: jax.Array) -> tuple[Carry, jax.Array, ReplayBuffer | None]:
-                started = owned_carry(start_key)
-                fresh_replay = (None if given_replay is not None
-                                else ReplayBuffer.empty(self._step_example(started.observation, count),
-                                                        self.capacity))
-                return started, jnp.zeros(count), fresh_replay
-
-            carry, returns, empty_replay = self.objective.program(
-                "start", begin_env, holds=(self._stepped_env,))(key)
-            if given_replay is not None:
-                return _Live(carry, given_replay, returns)
-            assert empty_replay is not None
-            self._prefilled += self.prefill * count
-            live = _Live(carry, empty_replay, returns)
+            begin = self.objective.program("start", begin, holds=(self._stepped_env,))
+        carry, returns, fresh = begin(key)
+        if fresh is None:
+            assert self.replay is not None
+            return _Live(carry, self.replay, returns)
+        self._prefilled += self.prefill * returns.shape[0]
+        live = _Live(carry, fresh, returns)
         for flown in range(0, self.prefill, self.length):
             live = self._advanced(variables, live, min(self.length, self.prefill - flown), random=True)
         return live

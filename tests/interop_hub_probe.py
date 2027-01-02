@@ -4,9 +4,9 @@ loads the request's `repo` with `Pretrained.load(..., weights=False, **options)`
 `pipeline`; a published autoencoder's with its weights, `load_autoencoder(..., **options)`, where the
 request's `call` is "autoencoder"; or only fetches its snapshot with its weights, `sources.snapshot`, where
 it is "snapshot") and writes beside the request each variable's shape and dtype (`shapes`), a missing
-source's refusal (`refused`), and where it names a local directory and a sample (`encode`), the loaded
-autoencoder's latent of the sample under that directory's autoencoder parameters (`latent.npy`), which
-the load without weights holds none of."""
+source's refusal (`refused`). Where it names the same pipeline in a local directory and a sample
+(`encode`), it loads the repo bound to that directory's variables instead, as a saved run's are, and writes
+the sample's latent by the two autoencoders (`latent.npy`, the repo's and then the directory's)."""
 
 import json
 import sys
@@ -41,6 +41,9 @@ def main(request_path: Path) -> None:
 
 def _load(request: dict, request_path: Path, answer: dict[str, object]) -> None:
     """`Pretrained.load` (or the pipeline's) of the request's `repo` without its weights, into `answer`."""
+    if "encode" in request:
+        _bound(request, request_path, answer)
+        return
     loader = PretrainedPipeline if request.get("pipeline") else Pretrained
     try:
         loaded = loader.load(request["repo"], weights=False, **request.get("options", {}))
@@ -49,12 +52,23 @@ def _load(request: dict, request_path: Path, answer: dict[str, object]) -> None:
         answer["reason"] = str(missing)
     else:
         answer["shapes"] = shapes(loaded.variables)
-        if "encode" in request:
-            local = PretrainedPipeline.load(request["encode"]["directory"], on_host=True,
-                                            **request.get("options", {}))
-            sample = np.load(request["encode"]["sample"])
-            latent = loaded.autoencoder.encode_batch(local.variables["autoencoder"], sample)
-            np.save(request_path.with_name("latent.npy"), np.asarray(latent))
+
+
+def _bound(request: dict, request_path: Path, answer: dict[str, object]) -> None:
+    """The request's `repo` bound to its local copy's variables, and both autoencoders' latents."""
+    from dew.interop.pretrained import load_diffusion_source
+
+    options = request.get("options", {})
+    local = PretrainedPipeline.load(request["encode"]["directory"], on_host=True, **options)
+    bound = load_diffusion_source(request["repo"], variables=local.variables, **options)
+    assert isinstance(bound, PretrainedPipeline)
+    answer["shapes"] = shapes(bound.variables)
+    sample = np.load(request["encode"]["sample"])
+    latents = []
+    for source in (bound, local):
+        assert source.autoencoder is not None
+        latents.append(np.asarray(source.autoencoder.encode_batch(local.variables["autoencoder"], sample)))
+    np.save(request_path.with_name("latent.npy"), np.stack(latents))
 
 
 if __name__ == "__main__":

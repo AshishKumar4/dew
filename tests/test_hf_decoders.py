@@ -114,7 +114,9 @@ from interop_support import (
 from model_support import attending, compiled_apply, llada_draw, llada_fields, prediction_logits
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
+from dew import _records
 from dew.interop import Pretrained, PretrainedDecoder
+from dew.interop.hf_decoders import translate_config
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
@@ -396,6 +398,69 @@ def test_our_export_loads_in_transformers_with_the_same_logits(tmp_path):
     """The export is a real HF checkpoint: transformers reads it and agrees."""
     model, variables = fp32_decoder(FIXTURES / "qwen3-tiny")
     assert_transformers_reads_the_export(model, variables, tmp_path / "exported", "a qwen3 export read")
+
+
+@attending("reference")
+def test_a_gemma4_whose_sliding_layers_override_their_key_heads_reads_each_kind_at_its_own(tmp_path):
+    """A Gemma 4 decoder whose config gives its sliding layers fewer key/value heads and its full ones wider
+    heads: each kind is read at its own, the logits are transformers', and the export reads back in
+    transformers and as the same model. One whose layers of a kind differ is refused, as transformers refuses
+    it."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    fields = {**_without("model_type")(fixture_config("gemma4-e2b")), "num_kv_shared_layers": 0,
+              "per_layer_config": {str(index): {"head_dim": 32} if index % 2 else {"num_key_value_heads": 1}
+                                   for index in range(6)}}
+    reference = AutoModelForCausalLM.from_config(AutoConfig.for_model("gemma4_text", **fields)).float()
+    source, export = tmp_path / "source", tmp_path / "export"
+    reference.save_pretrained(source, safe_serialization=True)
+    reference.config.to_json_file(source / "config.json", use_diff=False)
+    model, variables = fp32_decoder(source)
+    PretrainedDecoder.from_model(model, variables).save(export)
+    for directory in (source, export):
+        theirs, truth = transformers_arms(transformers_model(directory), causal_logits)
+        assert_as_exact(lambda ids: model.apply(variables, ids), theirs, fixture_ids(FIXTURES / "gemma4-e2b"),
+                        "a gemma4 of two key head counts", seeds=EXPORT_READ_SEEDS, truth_fn=truth)
+    again, _ = fp32_decoder(export)
+    assert again == model
+    with pytest.raises(ValueError):
+        translate_config({"model_type": "gemma4_text", **fields, "per_layer_config": {
+            **fields["per_layer_config"], "3": {"head_dim": 16}}})
+
+
+UNREAD_SCHEDULE = {"layer_types": ["full_attention", "sliding_attention"] * 2, "max_window_layers": None}
+"""A schedule and a null cutoff stated to a class whose model masks every layer alike and reads neither."""
+
+
+@pytest.mark.parametrize("model_type, class_type, stated", [
+    ("qwen2", "qwen2", {}), ("qwen3", "qwen3", {}), ("qwen2_moe", "qwen2_moe", {}),
+    ("qwen3_moe", "qwen3_moe", {}), ("qwen3_moe", "qwen3_moe", {**UNREAD_SCHEDULE, "sliding_window": 16}),
+    # Its model builds the causal mask alone, whatever window its config holds.
+    ("qwen3_vl_moe_text", None, {"sliding_window": 16}),
+    ("qwen3_vl_moe_text", None, {**UNREAD_SCHEDULE, "sliding_window": 16}),
+    # Their remote config classes take Qwen2Config's rule and its defaults.
+    ("ouro", "qwen2", {}), ("Dream", "qwen2", {"mask_token_id": 63, "pad_token_id": 62})])
+def test_a_qwen_config_that_switches_its_window_on_slides_the_layers_its_class_does(
+        model_type, class_type, stated):
+    """A Qwen config under `use_sliding_window` slides the layers its transformers class does, by the window
+    the class takes where the config states none, which Dew refused or, of Qwen3-MoE, read as none; the
+    Qwen3-VL-MoE decoder slides none (`class_type` None), whatever window is stated. Neither of those two
+    models reads `layer_types`, which Dew let choose their layers."""
+    from transformers import AutoConfig
+
+    fields = {"hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 4, "num_attention_heads": 2,
+              "num_key_value_heads": 2, "vocab_size": 64, "max_window_layers": 1, "use_sliding_window": True,
+              **stated}
+    reference = None if class_type is None else AutoConfig.for_model(class_type, **fields)
+    window = None if reference is None else reference.sliding_window
+    every = ["full_attention" if window is None else "sliding_attention"] * 4
+    scheduled = None if class_type in (None, "qwen3_moe") else reference
+    read = translate_config({"model_type": model_type, **fields})
+    kinds = _records.record(read["kinds"], "kinds")
+    sliding = _records.record(kinds.get("sliding_attention", {}), "sliding_attention")
+    assert list(_records.strings(read["layer_types"], "layer_types")) == (
+        every if scheduled is None else scheduled.layer_types)
+    assert sliding.get("window") == window
 
 
 LLADA_MOE = ('llada-moe-tiny', 'llada-moe-v2-tiny', 'llada2-tiny', 'llada21-tiny', 'llada22-tiny')

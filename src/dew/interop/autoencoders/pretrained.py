@@ -105,7 +105,7 @@ def load_autoencoder(modelname: str, *, revision: str = "bf16", dtype: DTypeLike
     if entry is load_kl_vae:
         # A local pipeline's autoencoder is read from its `vae/` folder; a Hub repo's, where it is found.
         source = str(Path(modelname) / subfolder) if subfolder and os.path.isdir(modelname) else modelname
-        autoencoder = standalone_kl(source, dtype, revision=revision, params=params)
+        autoencoder = standalone_kl(source, dtype, revision=read_at, params=params)
     else:
         # It builds from the config read here, its weights fetched at the commit it was read at.
         autoencoder, *_ = entry(modelname, dtype, revision=read_at, subfolder=subfolder or "",

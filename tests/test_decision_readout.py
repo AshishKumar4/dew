@@ -20,10 +20,10 @@ from test_decision_objective import SPECIALS, TOKENIZER
 
 from dew.decision import Choice
 from dew.decision.head import LabelReadout, SlotReadout, answer_states
-from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import Labels, SegmentLayout
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
+from dew.decision.task import one_a_window
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.numerics import Dtypes, Numerics
 from dew.nn.protocols import EXIT_PASSES, EXITS
@@ -70,7 +70,7 @@ def test_a_parallel_labelled_rows_lines_read_none_of_each_other():
     assert [rows[0].slots[start] for start, _ in laid.options] == [1, 2, 3]
     assert rows[0].slots[-1] == 0
     decision = model(LabelReadout(32, ids()))
-    inputs = [DecisionInputs.collate([row], SPECIALS.pad) for row in rows]
+    inputs = [one_a_window([row]) for row in rows]
     variables = {"params": {"backbone": decision.backbone.init(jax.random.key(0), inputs[0].tokens)["params"],
                             "head": {}}}
     first, second = (np.asarray(decision.states(variables, one)) for one in inputs)
@@ -107,7 +107,7 @@ def test_a_decision_models_exit_logits_run_each_later_pass_over_its_rows_still_l
     params = {**drawn["params"], "backbone": {**drawn["params"]["backbone"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
     variables = {**drawn, "params": params}
-    batch = DecisionInputs.collate(rows_of(0, count=8), SPECIALS.pad)
+    batch = one_a_window(rows_of(0, count=8))
     # Each row's first pass's exit chance (its row gate's logit, one a row), the threshold between the
     # fourth and fifth largest: four rows exit at the first pass, four loop on.
     _, sown = objective.model.observed_logits(variables, batch, opened=(EXITS,))
@@ -166,10 +166,10 @@ def test_a_served_looped_readout_reports_the_pass_each_answer_cue_exited_at(head
 
     variables = {**drawn, "params": jax.tree_util.tree_map_with_path(gate_moved, drawn["params"])}
     # Each body laid out as its server lays it out (`Question.from_wire`, the layout's rows).
-    batch = DecisionInputs.collate(
+    batch = one_a_window(
         [LAYOUT.rows(TOKENIZER, SPECIALS, body["state"], {name: Question.from_wire(wire)
                                                          for name, wire in body["questions"].items()})[0]
-         for body in bodies], SPECIALS.pad)
+         for body in bodies])
     gates = objective.model.pass_logits(variables, batch).gates
     cues = np.stack([np.take_along_axis(np.asarray(gate)[..., 0], np.asarray(batch.readout), axis=1)[:, 0]
                      for gate in gates])

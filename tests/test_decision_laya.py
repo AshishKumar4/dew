@@ -15,6 +15,7 @@ from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact
 
 from dew.decision import Decide, DecisionInputs, Encoded, Question
 from dew.decision.model import DecisionModel
+from dew.decision.task import one_a_window
 
 FIXTURES = Path(__file__).parent / "fixtures" / "laya"
 TINY = FIXTURES / "tiny"
@@ -81,7 +82,7 @@ def laid(parallel: bool) -> tuple[DecisionInputs, ...]:
     traced `dew` reads them as constants."""
     checkpoint = tiny()
     with jax.ensure_compile_time_eval():
-        return tuple(jax.tree.map(np.asarray, DecisionInputs.collate([encoded], checkpoint.specials.pad))
+        return tuple(jax.tree.map(np.asarray, one_a_window([encoded]))
                      for _, _, encoded in sorted(rows(checkpoint, parallel=parallel), key=lambda row: row[0]))
 
 

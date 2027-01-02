@@ -85,10 +85,10 @@ _QWEN35_CONFIG = ConfigLayout(
 """A Qwen3_5VisionConfig's fields, both ways: the trunk's geometry under the reference's names."""
 
 
-def translate_qwen35_projector_config(hf_config: Mapping[str, object],
+def translate_qwen35_projector_config(hf_config: Mapping[str, object], tower: Record,
                                       text_width: int) -> Record:
     """A Qwen 3.5 wrapper's projector fields: trunk width, merge, output (`merger_projector`)."""
-    return merger_projector(hf_config, text_width, "qwen3_5")
+    return merger_projector(hf_config, tower, text_width, "qwen3_5")
 
 
 QWEN35_VISION = TowerLayout("visual.", _QWEN35_ROUTES, shapes=PATCH_SHAPES, config=_QWEN35_CONFIG,

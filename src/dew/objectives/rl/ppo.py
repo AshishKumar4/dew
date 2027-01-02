@@ -316,6 +316,11 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     def restore_head(self, tile: tuple[int, int] | None, *, fused: bool) -> None:
         self.actor.restore_head(tile, fused=fused)
 
+    def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool, itemsize: int, *,
+                     product: jax.lax.PrecisionLike | None) -> int | None:
+        """The bytes of logits the actor's head holds tiled (`HeadedObjective.tiled_logits`)."""
+        return self.actor.tiled_logits(whole, tile, fused, itemsize, product=product)
+
     def held_variables(self) -> Variables | None:
         """Return the actor's held variables, such as a loaded policy checkpoint, or None.
 

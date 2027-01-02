@@ -4,6 +4,56 @@ Dew's releases, newest first. The version is `dew.__version__`, and a
 release's tag is that version with a `v` in front (`v0.1.0`). A release's
 notes are frozen once it is cut: its section's sha256 is recorded in
 tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
+- A decision request longer than any pass its server declares is refused as it is submitted
+  (`dew.data.pipeline.Refused`). It failed its pass, and the requests beside it. A server's passes reach the
+  layout's `max_len` whatever `Budget.tokens` is above it.
+- A decision task whose head no release format holds, a loaded GLiDE among them, saves with `save_pretrained`
+  as Dew's own release, which `dew.pipeline` reads back whole. It was refused.
+- A request whose image is a `data:` URL with no payload is refused alone. It raised `IndexError`, and the
+  batch's other requests went unanswered.
+- A server an `Engine` steps compiles the programs its budget declares behind its first pass, and the engine's
+  close waits for them. It compiled them only under `run()`.
+- An image server refuses a request of more prompts than a pass holds (`TextToImage.scoring(images=...)`) as it
+  is submitted, and serves a request whose key is an RBG's in a pass of its own, since its draws mapped over
+  several keys are the first's alone.
+- A Philox or threefry4x32 key draws wherever a typed key does. With the compilation cache on, the program it
+  was handed to raised `KeyError`.
+- `Autoguidance` and `prepare(conditions={})` need no unconditional branch. The latter prepares as many samples
+  as its arrays hold, one for one sample's shape.
+- `NativeRolloutServer` refuses a task of `n` above 1, whose other continuations a rollout's one draw lost.
+- `EpisodeCollector` takes a sampling that names no EOS over a task that does, as it always drew. It was
+  refused.
+- `PromptSource.close` cancels the rollouts whose reward has not started and withdraws their draws. A draw that
+  landed later raised, and a waiter on its rollout never returned. A rollout its holder cancels is done at
+  once, whatever its draw does.
+- `FlowRollout` marks the samples of filler rows, as `NFTRollout` does, so the reward a step logs leaves them
+  out. Only process 0 copies every sample of a pool home, each process its own rows of the walks.
+- A PPO run's fit plan prices its actor's vocabulary head tiled, as a GRPO run's does. It priced none.
+- Raw likelihoods a server or an episode reports keep the width they were computed at, fp64 for an fp64 model.
+- Requests that name their own `loop_passes` keep a paged server's steps as narrow as its busy rows.
+- verl rows keep which of a session's calls recorded their expert routing. A call that recorded none read back
+  another's, or lost the others'.
+- A run validates on its own simulator where that rewinds (`dew.rl.simulator.Rewindable`), its rollout's
+  environments left where they stood. It was refused.
+- A `DreamerRollout(checkpointed_replay=True)` run in x64 resumes its running returns at fp64.
+- A generation run holds the files of its source's media processor, so it reloads once the source is moved or
+  gone. One saved with a user's subclass of `RunProcessor` reloads with that class, as `trust=` admits it, and
+  one saved with a subclass of a source's processor says, as it loads, that it reads the base in its place.
+- A masked-diffusion run over a model that names no mask token reloads, under its process's.
+- A Qwen2, Qwen3, Qwen3-MoE, Ouro or Dream config that sets `use_sliding_window` and states no window loads with
+  its class's, 4096. It was refused, or read with no window. A Qwen3-VL-MoE decoder slides no layer and a
+  Qwen3-MoE one all or none, as their models do, whatever `layer_types` states.
+- `Pretrained.load` reads a Gemma 4 config's `per_layer_config` by layer. An override of the sliding layers'
+  heads was read as the full layers'. Layers of one kind that differ are refused, as transformers refuses them.
+- A MiMo-V2.6 bundle's audio tokenizer loads without the key bias its release stores none of. A load drew a
+  trainable zero there that no export could write. A run saved with one keeps it. A release that lacks a bias
+  its audio encoder does store is refused.
+- `Pretrained.load(..., fallback="torchax", trust_remote_code=True)` runs the source's own modeling code, and
+  refuses a config that names a class in another repository before it runs any.
+- `PretrainedAutoencoder` reads an AutoencoderKL stored in shards, at the one commit its revision names.
+- A FLUX.2 pipeline bound to saved variables reads its latent statistics alone of its autoencoder's weights.
+- A pipeline refuses a height or width that is no whole number of its latent tokens. FLUX.2 at 520 by 520
+  decoded 512 by 512.
 
 ## Unreleased
 

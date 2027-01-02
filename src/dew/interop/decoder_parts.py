@@ -716,30 +716,32 @@ def config_flag(hf_config: Mapping[str, object], name: str, *, default: bool) ->
     return default if value is None else _records.boolean(value, name)
 
 
-QWEN_WINDOW_DEFAULTS = {'qwen2': (4096, 28), 'qwen3': (4096, 28)}
-"""The window and the first windowed layer (`max_window_layers`) Qwen2's and Qwen3's config classes take
-where a config states neither (configuration_qwen2.py:75-76, configuration_qwen3.py:78-79)."""
-
-
-def native_layer_types(hf_config: Mapping[str, object], used: set[str], convention: str) -> tuple[str, ...]:
-    """The config's `layer_types`, else the ones the `convention` the family reads it by derives from it,
-    as its transformers class builds them (Qwen2Config's and Qwen3Config's `__post_init__`): a window
-    from `max_window_layers` on under `use_sliding_window` and a window it states or the class's default
-    (`QWEN_WINDOW_DEFAULTS`), full attention elsewhere. Read here, with no transformers import: an export
-    of a Dew model reads its own config so (ledger 2746). A config of another type is read by that
-    convention's rule, which tier 2 then checks against the type's own class."""
-    if hf_config.get('layer_types') is not None:
-        return specified_layer_types(hf_config, used)
-    used.update(('use_sliding_window', 'sliding_window', 'max_window_layers'))
-    window, first = QWEN_WINDOW_DEFAULTS[convention]
-    windowed = config_flag(hf_config, 'use_sliding_window', default=False)
-    stated = hf_config.get('sliding_window', window)
-    if stated is not None:
-        stated = _records.integer(stated, 'sliding_window')
-    first = _records.integer(hf_config.get('max_window_layers', first), 'max_window_layers')
-    count = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-    return tuple('sliding_attention' if windowed and stated is not None and index >= first
-                 else 'full_attention' for index in range(count))
+def window_layers(covers: Callable[[int, int], bool] | None, *, switched: bool = False
+                  ) -> Callable[[Mapping[str, object], set[str], DecoderFields], DecoderFields]:
+    """How a Qwen class picks its windowed layers where it reads `use_sliding_window`, for a `ConfigPart`:
+    under the switch and a `sliding_window`, those its `covers` takes of an index and `max_window_layers`
+    (28 where unstated), full attention elsewhere, or a config's own `layer_types` where it states them. One
+    that slides with no window switched on is refused where the class then masks none (`switched`). With no
+    `covers` the class masks every layer alike, and reads neither a cutoff nor `layer_types`."""
+    def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
+        used.update(('use_sliding_window', 'max_window_layers'))
+        windowed = (config_flag(hf_config, 'use_sliding_window', default=False)
+                    and hf_config.get('sliding_window') is not None)
+        if covers is None:
+            used.add('layer_types')
+            record['layer_types'] = ('sliding_attention' if windowed else 'full_attention',)
+            return record
+        first = _records.integer(hf_config.get('max_window_layers', 28), 'max_window_layers')
+        layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
+        types = specified_layer_types(hf_config, used, tuple(
+            'sliding_attention' if windowed and covers(index, first) else 'full_attention'
+            for index in range(layers)))
+        if switched and not windowed and 'sliding_attention' in types:
+            refuse("layer_types with sliding attention",
+                   "use_sliding_window is off or no sliding_window is stated, so the reference masks none")
+        record['layer_types'] = types
+        return record
+    return read
 
 
 def decoder_kinds(layer_types: tuple[str, ...], window: int | None,

@@ -30,8 +30,9 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _records
 from dew.batch import Variables, unboxed
-from dew.collective import read_home
+from dew.interop.decoder_parts import layout_tensors
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
+from dew.interop.streaming import HostArray, WeightLayout
 from dew.interop.unread import Stored, Unread
 from dew.interop.weights import check_shapes, checkpoint_dtype
 from dew.nn.backbones.decoder_stack import Loop
@@ -316,27 +317,15 @@ def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
         return values, {}
     at = prefix(config)
     kept, params = held_apart(model, values)
-    names: dict[str, tuple[tuple[str, ...], bool]] = {}
-    for path in params:
-        if (layer := _routed_delta(path)) is not None:
-            names[f"{at}layers.{layer}.mlp.gate.{ROUTER_DELTA}"] = (path, True)
-        else:
-            names[at + ".".join(path)] = (path, False)
-
-    shapes = jax.tree.map(np.shape, {path: params[path] for path, _ in names.values()})
-
-    def spec(path: tuple[str, ...], swapped: bool) -> jax.ShapeDtypeStruct:
-        shape = shapes[path]
-        held = (shape[0], shape[2], shape[1], *shape[3:]) if swapped else shape
-        return jax.ShapeDtypeStruct(held, np.float32)
-
-    def build(name: str) -> np.ndarray:
-        path, swapped = names[name]
-        value = read_home(params[path]).astype(np.float32)
-        return np.ascontiguousarray(np.swapaxes(value, 1, 2)) if swapped else value
-
-    tensors = LazyTensors({name: spec(*held) for name, held in names.items()}, build)
-    return kept, tensors
+    layouts = {}
+    for path, value in params.items():
+        assert isinstance(value, (jax.Array, np.ndarray, HostArray)), "an exported leaf is an array"
+        layer, shape = _routed_delta(path), value.shape
+        name = at + (".".join(path) if layer is None else f"layers.{layer}.mlp.gate.{ROUTER_DELTA}")
+        order = None if layer is None else (0, 2, 1, *range(3, len(shape)))
+        stored = shape if order is None else tuple(shape[k] for k in order)
+        layouts[name] = WeightLayout(name, (path,), stored, order, dtype=np.dtype(np.float32))
+    return kept, layout_tensors(layouts, unflatten_dict(params))
 
 
 def loop_tensors(names, at: str) -> frozenset[str]:

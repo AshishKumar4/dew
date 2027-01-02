@@ -218,6 +218,153 @@ def make_block_run(directory, fixture="diffusion-gemma-workflow", scale=0.0, tok
     return objective, state
 
 
+def make_masked_run(directory, *, named=True, processor=RunProcessor):
+    """A masked-diffusion run directory: the committed llada-tiny weights under
+    a checkpoint that records the objective and its byte tokenizer."""
+    from pathlib import Path
+
+    from dew.diffusion.discrete import MDLM
+    from dew.interop import Pretrained
+    from dew.objectives.diffusion.masked import MaskedDiffusionObjective
+
+    fixture = Path(__file__).resolve().parent / "fixtures/hf/llada-tiny"
+    source = Pretrained.load(fixture, dtype="float32")
+    model = source.model if named else source.model.clone(mask_token_id=None)
+    objective = MaskedDiffusionObjective(model, MDLM(mask_id=120)(), 8,
+                                         variables=source.variables, ema_decay=None,
+                                         processor=processor(ByteTokenizer()))
+    state = Trainer(objective, optax.sgd(0.05), key=jax.random.PRNGKey(19)).initial_state()
+    checkpoints = Checkpoints(str(directory))
+    checkpoints.save(0, state, None, artifact=objective.inference_record())
+    checkpoints.wait()
+
+
+def test_a_masked_run_over_a_model_that_names_no_mask_token_reloads(tmp_path):
+    """A bidirectional decoder that names no mask token trains under its process's, and its run loads back
+    under it and draws."""
+    from dew.inference import tasks
+
+    make_masked_run(tmp_path, named=False)
+    task = dew.pipeline(str(tmp_path), ema=False)
+    assert type(task) is tasks.MaskedGeneration
+    assert all(isinstance(row, str) for row in task.decode(task("ab", key=5)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Shouting(RunProcessor):
+    """A user's processor: the run tokenizer's over each text in upper case, `mark` after it."""
+
+    mark: str = ""
+
+    def encode(self, text, *, specials):
+        return super().encode(text.upper() + self.mark, specials=specials)
+
+
+def test_a_run_whose_processor_extends_the_run_tokenizers_reloads_with_it(tmp_path):
+    """A run saved with a user's own subclass of the run tokenizer's processor loads with that class, its
+    fields and the run's tokenizer, under the package the load trusts; it loaded with the base one, which
+    encodes as the run never did."""
+    from dew.inference import tasks
+
+    processor = functools.partial(Shouting, mark="!")
+    make_masked_run(tmp_path, processor=processor)
+    task = tasks.MaskedGeneration.from_run(str(tmp_path), ema=False, trust=(__name__,))
+    assert type(task.processor) is Shouting
+    assert task.processor.encode("ab", specials=False) == processor(ByteTokenizer()).encode(
+        "ab", specials=False) != RunProcessor(ByteTokenizer()).encode("ab", specials=False)
+
+
+def test_a_task_of_no_conditions_prepares_as_many_samples_as_its_arrays_hold():
+    """A task that reads no condition takes its samples' count from the arrays beside them: one of one
+    sample's shape is one sample, whose height was read as so many, and a single one is shared by every
+    sample of another's; two that hold different counts are refused."""
+    from flax import linen as nn
+
+    from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
+    from dew.inputs import Field, InputSpec
+    from dew.sampling import Euler
+
+    class Scaled(nn.Module):
+        @nn.compact
+        def __call__(self, x, time, train=False):
+            return x * self.param("scale", nn.initializers.ones, ())
+
+    shape = (3, 2, 1)
+    task = TextToImage(Scaled(), Process(FlowMatchingScheduler(), DirectPredictionTransform()),
+                       InputSpec(Field("image", shape)), {"params": {"scale": jax.numpy.ones(())}}, steps=1,
+                       guidance=None, solver=Euler())
+
+    def held(count):
+        return np.linspace(-1, 1, count * 6, dtype=np.float32).reshape(count, *shape)
+
+    def noised(**arrays):
+        return np.asarray(task.prepare(conditions={}, key=0, **arrays).noise)
+
+    np.testing.assert_array_equal(noised(initial=held(1)[0]), held(1))
+    np.testing.assert_array_equal(noised(initial=held(4)), held(4))
+    shared = noised(image=held(1)[0], noise=held(4))
+    np.testing.assert_array_equal(shared, noised(image=np.broadcast_to(held(1), (4, *shape)), noise=held(4)))
+    with pytest.raises(ValueError):
+        noised(image=held(2), noise=held(3))
+
+
+@attending("reference")
+def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_served_beside(tmp_path):
+    """Two requests of one prompt and steps whose keys are of two PRNG implementations, or both RBG's, queued
+    together, each draw what their lone calls draw, where two of Philox's share one pass; one of more prompts
+    than a pass holds is refused as it is submitted, the queue served all the same; and a guide that is a
+    weaker model alone walks prepared conditions without an unconditional branch."""
+    from dew.inference import ScoringServer
+    from dew.inference.images import ImageRequest
+    from dew.sampling import DDIM
+    from dew.sampling.guidance import Autoguidance
+
+    saved_clip_run(tmp_path)
+    pipe = TextToImage.from_run(str(tmp_path), ema=False)
+    server = ScoringServer.from_task(*pipe.scoring(images=2))
+    keys = [jax.random.key(3), jax.random.key(3, impl="rbg")]
+    futures = [server.submit(ImageRequest("a bird", key, steps=2)) for key in keys]
+    with pytest.raises(ValueError):
+        server.submit(ImageRequest(["a bird", "a cat", "a dog"], keys[0], steps=2))
+    server.run()
+    for key, future in zip(keys, futures, strict=True):
+        alone = pipe(["a bird"], key=key, steps=2).host().images
+        np.testing.assert_array_equal(future.result().host().images, alone)
+    assert not np.array_equal(*(future.result().host().images for future in futures))
+
+    # An RBG's draws mapped over two keys are the first's alone. Over one noise, the draws between a
+    # stochastic walk's first step and its last, which draws none, are what parts two requests.
+    solver = DDIM(eta=1.0)
+    stochastic = ScoringServer.from_task(*pipe.scoring(images=2, solver=solver, steps=4))
+
+    def asked(keys):
+        return [stochastic.submit(ImageRequest("a bird", key, prepare_key=1)) for key in keys]
+
+    pair = [jax.random.key(seed, impl="rbg") for seed in (5, 6)]
+    noised = pipe.prepare(["a bird"], key=1, steps=4)
+    walked = [pipe(noised, key=key, steps=4, solver=solver).host().images for key in pair]
+    assert not np.array_equal(*walked)
+    for order in ([0, 1], [1, 0]):
+        futures = asked(pair[index] for index in order)
+        stochastic.run()
+        for index, future in zip(order, futures, strict=True):
+            np.testing.assert_array_equal(future.result().host().images, walked[index])
+
+    # Another implementation's draws map over its keys, so two requests of one share a pass, each its own.
+    futures = asked(jax.random.key(seed, impl="philox4x32") for seed in (5, 6))
+    stochastic.step()
+    assert all(future.done() for future in futures)
+    assert not np.array_equal(*(future.result().host().images for future in futures))
+
+    prepared = dataclasses.replace(pipe.prepare(["a bird"], key=1, steps=2), unconditional=None)
+    guided = dataclasses.replace(pipe, variables={**pipe.variables, "guide": {
+        name: tree for name, tree in pipe.variables.items() if name not in ("encoders", "autoencoder")}})
+    alone = pipe(prepared, key=2, steps=2, guidance=None).host().images
+    # The guide is the model itself, so nothing parts them to scale and the walk it guides is the model's own.
+    np.testing.assert_array_equal(
+        guided(prepared, key=2, steps=2, guidance=Autoguidance(2.0, pipe.model)).host().images, alone)
+
+
 def saved_clip_run(directory):
     """A text-to-image run with a bf16 CLIP, as the published hybrid DiT has, after one training step,
     saved in `directory` with its inference record: its config, objective and state."""

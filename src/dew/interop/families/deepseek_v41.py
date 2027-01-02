@@ -128,8 +128,9 @@ def _deepseek_v41_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wr
     bias, the ViT and the aligner (v41:1215-1222)."""
     text = _v41_decoder(hf_config, used, media_bias=True)
     width = record_int(text, 'emb_features')
-    return wrapper_record('deepseek_v41', text, translate_deepseek_v41_vision_config(hf_config),
-                          translate_deepseek_v41_projector_config(hf_config, width),
+    tower = translate_deepseek_v41_vision_config(hf_config)
+    return wrapper_record('deepseek_v41', text, tower,
+                          translate_deepseek_v41_projector_config(hf_config, tower, width),
                           record_int(hf_config, 'image_token_id'))
 
 

@@ -23,7 +23,8 @@ from dew.inputs.spec import Condition
 from dew.interop.composite import CompositeSource, HeadComponent, NativeComponent, SourceKind
 from dew.interop.layouts import parameter_at
 from dew.interop.pretrained import Pretrained
-from dew.interop.releases import ReleasePlan, writable
+from dew.interop.release_record import RELEASE_FILE
+from dew.interop.releases import ReleasePlan
 from dew.interop.saved_sources import another_kind, saved_source
 from dew.lora import FACTORS
 from dew.nn.cross_attention import ContextEncoder
@@ -147,7 +148,7 @@ class PretrainedDecision(Pretrained):
         """Its release in the format its head is released in (`dew.decision.formats.decision_plan`), with
         `variables` in place of the backbone's, which `save` writes."""
         bundle = self if variables is None else dataclasses.replace(self, variables=dict(variables))
-        return writable(decision_plan(bundle), "decision bundle")
+        return decision_plan(bundle)
 
     def pipeline(self) -> Decide:
         return Decide.of(self.packed())
@@ -179,8 +180,7 @@ class PretrainedDecision(Pretrained):
         A tokenizer with no files to write, a backbone no decoder family states and one carrying LoRA factors
         its model binds to no adapter are refused; a backbone with cross-attention is its source's family's,
         carrying it. A head no format holds (`dew.decision.formats`, a release's own readout of codes:
-        `CodeReadout`) bundles as itself, which a run of it reads back (`from_saved`), its release refused
-        where it is written (`release_plan`, `decision_plan`)."""
+        `CodeReadout`) bundles as itself, its release its task's native one (`decision_plan`)."""
         from dew.interop.pretrained import PretrainedDecoder
 
         if not isinstance(task.tokenizer, HFTokenizer):
@@ -267,6 +267,9 @@ class DecisionSource(SourceKind):
             # The layout and calibration the release states, over those Laya's own file derives.
             derived = layout
             layout, calibration = released_decision(directory, layout, calibration, joint=False)
+            if config.option_layout == RELEASE_FILE and layout is derived:
+                raise ValueError(f"{CONFIG_FILE} leaves its layout to {RELEASE_FILE}, which states none in "
+                                 f"{directory}")
             assumed = assumed if layout is derived else frozenset()
             tokenizer_folder, strict_specials, named = release.tokenizer_folder, True, config.encoder
         elif (directory / HEAD_CONFIG).is_file():

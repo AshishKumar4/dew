@@ -569,8 +569,8 @@ DREAM = DecoderFamily(
     preserve_source_layout=True,
     bidirectional=True,
     # DreamBaseModel's table pads config.pad_token_id (modeling_dream.py:602-605 at 6572adb), whose
-    # DreamConfig default is 151643.
-    defaults={'pad_token_id': 151643},
+    # DreamConfig default is 151643; its window's, under use_sliding_window, is 4096.
+    defaults={'pad_token_id': 151643, 'sliding_window': 4096},
     padding_idx=True,
     masked_walk=_dream_walk,
 )

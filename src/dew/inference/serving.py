@@ -149,7 +149,6 @@ from dew.inference.serving_moves import (
     by_group,
     call_bytes,
     call_shapes,
-    held_by_all,
     held_here,
     row_groups,
     without,
@@ -1510,9 +1509,7 @@ class Server:
             if retired:
                 self._stopped(retired)
             self._moved_down([tuple(pair) for held in said for pair in held["moves"]])
-            if not self.sizes.repeatable:
-                steps = held_by_all(held["decodes"] for held in said)
-                self.programs.narrowest = min((step.rows for step in steps), default=self.sizes.group)
+            self.programs.narrowed(said)
             if not any(held["busy"] for held in said):
                 # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows
                 # withdrawn are free for the next seating (row 17650: held until a step that ran, an empty
@@ -2447,7 +2444,7 @@ class Server:
         budget = row.budget
         drawn = np.full((1, budget), self.pad_id, np.int32)
         behavior = np.zeros((1, budget), np.float32)
-        raw = np.zeros((1, budget), np.float32)
+        raw = np.zeros((1, budget), self.programs.scored)
         count = len(row.tokens)
         drawn[0, :count] = row.tokens
         behavior[0, :count] = row.behavior

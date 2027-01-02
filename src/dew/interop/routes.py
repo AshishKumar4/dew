@@ -253,7 +253,7 @@ def routed_source(config: Mapping[str, object], *, remote: Path | None,
         # wrapper's module selection renamed with its tensors; the release's own kept for its lineage
         # (row 15675: a verified lineage's release names one, its language model's view none).
         released = original
-        config = decoders.decoder_config(config, inventory)
+        config = decoders.decoder_config(config, inventory, language)
         route = source_route(config, remote=remote, pinned=pinned)
     elif isinstance(route, WrapperRoute):
         # Before any weight downloads, as the routing of the wrapper's names would (`_wrapper_sources`).

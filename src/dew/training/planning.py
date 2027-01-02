@@ -35,7 +35,6 @@ from dew.nn.kernels import assembled, compiling, refusals
 from dew.nn.kernels.generation import device_target
 from dew.nn.kernels.options import compiler_options
 from dew.objectives.base import Objective
-from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.room import placeable, placed_beside
@@ -1719,8 +1718,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         took as it traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles
         no head, no step was lowered there, or its trace stated no one product (no table, two, or none
         observed)."""
-        if (not isinstance(self.objective, HeadedObjective) or candidate is None
-                or candidate.head_product is None):
+        if candidate is None or candidate.head_product is None:
             return None
         return functools.partial(self.objective.tiled_logits, product=candidate.head_product)
 
