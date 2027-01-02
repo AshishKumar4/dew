@@ -77,6 +77,12 @@ def encode(dataset: Dataset, *, trust: Sequence[str] = ()) -> dict[str, JSON] | 
         return Unrecorded(str(unrecordable))
 
 
+def recorded(value: JSON) -> TypeGuard[Mapping[str, JSON]]:
+    """Whether a JSON file's `value` is a chain's record (`encode`), one of another version or missing one of
+    its parts among them, where a store's own JSON file holds its rows."""
+    return isinstance(value, Mapping) and len({"version", "source", "stages"} & value.keys()) > 1
+
+
 def decode(written: Mapping[str, object], *, trust: Sequence[str] = ()) -> Pipeline:
     """The chain `encode` recorded, building the classes of a package outside Dew only where
     `trust` names it."""

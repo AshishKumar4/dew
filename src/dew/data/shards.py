@@ -16,7 +16,7 @@ import grain.python as grain
 from grain._src.python.dataset.transformations.shuffle import ShuffleMapDataset
 
 from dew import _position
-from dew._records import boolean, integer, integers, listed, record
+from dew._records import boolean, integer, record
 
 from .dataset import LONG_RUN, DataPartition, Loading, logged_run, restore_parent
 from .mixing import ADVANCING, READ, STOOD, Parts, frontier, opened, reached, stood
@@ -305,8 +305,7 @@ _ENDED = object()
 
 class _SequentialIterator(grain.DatasetIterator):
     """`_Sequential`'s reads: the place it reads (`place`) and its rows' position there, None before it
-    opens; a position an earlier Dew saved, its interleave's of one place at a time, read as the place it
-    read and its rows' position there (`_sequential_position`)."""
+    opens."""
 
     def __init__(self, places: grain.MapDataset, reader: Callable[..., grain.IterDataset], loading: Loading):
         super().__init__()
@@ -416,14 +415,16 @@ class _SequentialIterator(grain.DatasetIterator):
 
     def set_state(self, state: Mapping[str, object]) -> None:
         self._close_rows()
-        position = _sequential_position(state)
-        self.place = integer(position["place"], "sequential shard pass's place")
-        read = record(position.get(READ) or {}, "a sequential read's places read")
+        if not {"place", "rows"} <= state.keys():
+            raise _position.MalformedPosition("a sequential shard pass's saved position holds no place and "
+                                              f"its rows: {sorted(state)}")
+        self.place = integer(state["place"], "sequential shard pass's place")
+        read = record(state.get(READ) or {}, "a sequential read's places read")
         self._last = {place: record(passes, "a place's passes read") for place, passes in read.items()}
-        self._advancing = bool(position.get(ADVANCING, False))
-        held = record(position.get(STOOD) or {}, "a sequential read's parts stood")
+        self._advancing = bool(state.get(ADVANCING, False))
+        held = record(state.get(STOOD) or {}, "a sequential read's parts stood")
         self._stood = {place: record(part, "a place's position stood") for place, part in held.items()}
-        rows = position["rows"]
+        rows = state["rows"]
         if rows is not None:
             self.rows = iter(self.reader(self.places[self.place]))
             self.rows.set_state(record(rows, "sequential shard pass's rows"))
@@ -535,34 +536,6 @@ class Window:
         for step in self.steps:
             made = step(made)
         return made
-
-
-_INTERLEAVED = frozenset({"iterators_in_use_indices", "exhausted", "iterators_in_use_states",
-                          "next_index_in_datasets"})
-"""The fields of the position an earlier Dew's interleave of one place at a time saved
-(`_sequential_position`)."""
-
-
-def _sequential_position(state: Mapping[str, object]) -> Mapping[str, object]:
-    """`state`, a sequential pass's position (`_SequentialIterator`), or one an earlier Dew saved of the
-    same rows in the same order, Grain's interleave of one place at a time, read as the sequential one: the
-    place its iterator in use read and that iterator's position there (each place read by the same reader,
-    so its rows' position is the one the sequential reader keeps), or, its iterator exhausted or none open,
-    the next place it opens from its start. The one translation of it, at the restore, the run reading on
-    by the sequential reader (row 4079); deleted at 1.0. Either recognized by its own fields; any other
-    is a corrupt cursor (`MalformedPosition`), never taken for the other form."""
-    if {"place", "rows"} <= state.keys():
-        return state
-    if not state.keys() >= _INTERLEAVED:
-        raise _position.MalformedPosition(f"a sequential shard pass's saved position holds neither a place "
-                                          f"and its rows nor an interleave's places: {sorted(state)}")
-    (index,) = integers(state["iterators_in_use_indices"], "interleave's places in use")
-    (exhausted,) = integers(state["exhausted"], "interleave's exhausted places")
-    (rows,) = listed(state["iterators_in_use_states"], "interleave's places' positions",
-                     read=lambda value, key: value, what="a list of positions")
-    if rows is None or exhausted:
-        return {"place": state["next_index_in_datasets"], "rows": None}
-    return {"place": index, "rows": rows}
 
 
 NOTHING: Mapping[str, object] = {"rows": None}

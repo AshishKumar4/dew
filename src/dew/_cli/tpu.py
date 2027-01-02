@@ -98,24 +98,21 @@ def _project(gcloud: Gcloud, cfg: config.TpuConfig) -> str:
 
 
 def _zone(gcloud: Gcloud, cfg: config.TpuConfig, name: str, wanted: str | None) -> str:
-    """The zone a TPU lives in: the flag, or the first zone that answers for it.
-
-    The cache only orders the search. A TPU deleted and recreated elsewhere
-    would otherwise leave every command asking the old zone until the cache
-    file was edited by hand.
-    """
+    """The zone a TPU lives in: the flag, or the first configured zone that answers for it, the one the
+    project's TPU of this name was last found in asked first."""
     if wanted:
         # An unverified flag is not cached; it would send every later command astray.
         return wanted
-    cached = config.cached_zone(name)
+    known = f"{cfg.project}/{name}" if cfg.project else name
+    cached = config.cached_zone(known)
+    order = sorted(cfg.zones, key=lambda zone: zone != cached)
     if gcloud.dry_run:
-        return cached or cfg.zones[0]
-    order = cfg.zones if not cached else (cached, *(z for z in cfg.zones if z != cached))
+        return order[0]
     for zone in order:
         if any(node.name == name for node in gcloud.nodes(zone)):
-            config.cache_zone(name, zone)
+            config.cache_zone(known, zone)
             return zone
-    config.forget_zone(name)
+    config.forget_zone(known)
     raise SystemExit(f"{name} is in none of {', '.join(cfg.zones)}")
 
 

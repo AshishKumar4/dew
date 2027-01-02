@@ -26,7 +26,16 @@ from dew._devices import cuda_lowering, deviceless
 from dew._heap import held_objects
 from dew._interrupts import interrupts_held
 from dew._records import JSON, listed, record, scoped
-from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
+from dew.batch import (
+    CLOSES_WINDOW,
+    LOOP_PASSES,
+    TRAINING_FLOPS,
+    Batch,
+    Variables,
+    at_path,
+    loop_passes_given,
+    placed_at,
+)
 from dew.data.dataset import rows_of
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature, prefetched_bytes
 from dew.distributed.host import released
@@ -456,7 +465,7 @@ class HostRun:
         # Its glue between the transaction's phases, a program of its own as the transaction's is
         # (`Transaction.step`): a microbatch's reading of the batch, and its outcome.
         self.opened = owned_program(functools.partial(_opened, split=split))
-        self.ended = owned_program(functools.partial(outcome_of, split=split))
+        self.ended = owned_program(functools.partial(_ended, split=split))
         self.started: set[Hashable] = set()
         # Where its steps' misses are counted: the fit's interval (`StepCompiler.counting`).
         self.counted: Callable[[], Interval | None] = lambda: None
@@ -520,14 +529,14 @@ class HostRun:
         # (`HostExecution`), the step counted at its last.
         for part in range(split):
             at = np.int32(part)
-            micro, tokens, closes, consumed = _microbatch_of(self.opened, batch, part, split)
+            micro, tokens, closes, consumed, counts = _microbatch_of(self.opened, batch, part, split)
             host_micro = micro if (prepared_micros is None or not keeps_batches) else prepared_micros[part]
             dev_micro = None if (prepared_micros is None or keeps_batches) else prepared_micros[part]
             advanced, loss, aux, committed = body(
                 current, host_micro, at, tokens, closes, pooled, step_admitted, device_batch=dev_micro)
             count, clock, *output = self.ended(current.step, current.consumed, current.microstep,
                                                advanced.microstep, loss, aux, committed, batch,
-                                               np.int32(part == split - 1), consumed)
+                                               np.int32(part == split - 1), consumed, counts)
             current = dataclasses.replace(advanced, step=count, consumed=clock)
             outputs.append(tuple(output))
         # A leaf already where its placement says stays the array it
@@ -629,13 +638,23 @@ def _opened(batch: Batch, part: jax.Array, *, split: int) -> tuple:
 
 def _microbatch_of(opened: Callable, batch: Batch, part: int, split: int) -> tuple:
     """A host step's `part`th microbatch of `batch` (`_opened`, its program), the objective's batch of it,
-    its real tokens, whether it closes the window and the source examples it consumes. A field with no rows
+    its real tokens, whether it closes the window, the source examples it consumes, and where its rows hold
+    their drawn pass count, that count and their work at each (`_ended`). A field with no rows
     is the batch's own array, which every microbatch reads whole, and the whole batch is its one microbatch:
     those the program would hand back as given, which the arrays a call is keyed by keep as they are."""
     micro, tokens, consumed = opened(batch, np.int32(part))
     micro = batch if split == 1 else jax.tree.map(
         lambda sliced, given: sliced if np.ndim(given) else given, micro, batch)
-    return model_batch(micro), tokens, micro.get(CLOSES_WINDOW), consumed
+    counts = {name: micro[name] for name in (LOOP_PASSES, TRAINING_FLOPS) if name in micro}
+    return (model_batch(micro), tokens, micro.get(CLOSES_WINDOW), consumed,
+            counts if LOOP_PASSES in counts else {})
+
+
+def _ended(*fields, split: int) -> tuple:
+    """A host step's microbatch's `outcome_of` its `fields`, its work counted at the pass count its rows drew
+    (`_microbatch_of`'s counts, the last of them)."""
+    *given, counts = fields
+    return outcome_of(*given, split=split, part=counts, passes=loop_passes_given(counts))
 
 
 def planned_over(batch: Batch, shape: RunShape) -> Hashable:
@@ -1475,9 +1494,9 @@ class StepCompiler[L, E](Ladder[L, E]):
         their mean; statistics of a step's whole batch read each part at its own count, cut from the whole
         batch that carries them (`Transaction._step_attempt`'s `part_at`; row 12867, where both were refused,
         rows 7884 and 10770)."""
-        draw, planned = self.phase_passes.draw(words), cap.planned
-        assert draw is not None and planned is not None and cap.step is not None
-        return DrawingStep(planned.split, draw, cap.counted, run=cap.step, bound=bound)
+        draw = self.phase_passes.draw(words)
+        assert draw is not None and cap.step is not None
+        return DrawingStep(cap.split or 1, draw, cap.counted, run=cap.step, bound=bound)
 
     def whole_program(self) -> OuterProgram:
         """The program a split step's whole runs on its microbatches' outputs (`whole_step_program`), each
@@ -2394,7 +2413,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         if prepared.window is not None and state.window is None:
             empty = allocated_window(prepared.window, placement.window) if concrete else prepared.window
         run = HostRun(stepping, bodies, placement, prepared, split, window, empty,
-                      whole_step_program(self.objective), frozen, execution=execution)
+                      self.whole_program(), frozen, execution=execution)
         run.counted = lambda: self._counted
         win_size = (jax.device_put(np.int32(window)) if concrete
                     else jax.ShapeDtypeStruct((), np.dtype(np.int32),

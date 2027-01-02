@@ -84,6 +84,19 @@ def frozen_entries(step_directory: str) -> list[str]:
     return [f"{FROZEN_STORE}/{digest}" for digest in sorted(digests)]
 
 
+def score_entries(step_directory: str) -> list[str]:
+    """The scores published for the save at `step_directory` (`Checkpoints.scored`), relative to its run
+    directory, which `dew.io.publish` carries beside it; none where none are, or for another save of its
+    step."""
+    from dew.checkpoints._published import SCORES, published_for
+
+    path = epath.Path(step_directory)
+    custom = _step_custom(step_directory) if path.name.isdigit() else None
+    scores = None if custom is None else published_for(str(path.parent), int(path.name))
+    save = None if custom is None else custom.get("save")
+    return [f"{SCORES}/{path.name}.json"] if scores is not None and save == scores.get("save") else []
+
+
 def stored_memory_timing(step_directory: str, run_directory: str) -> str:
     """The timing a step's looped memory ran at, as the names its tables are stored under say
     (`dew.nn.pass_rules.ResidualReads.memory_timing`; row 17554): 'writer' where a leaf of a `loop_memory`

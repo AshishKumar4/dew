@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._records import JSON, boolean, integer, record, text
+from dew._records import ADDED, JSON, boolean, integer, record, text
 from dew.checkpoints._state_trees import _UNSIGNED
 from dew.mesh import spec_axes
 from dew.nn.kernels.options import owned_program
@@ -39,6 +39,9 @@ class Grid:
     shape: tuple[int, ...]
     devices: tuple[int, ...]
     split: Mapping[str, tuple[str, ...]]
+    platform: str | None = dataclasses.field(default=None, metadata={ADDED: True})
+    """The backend whose devices the ids name, where it is not the pool's default (a host-owned run's CPU
+    companion), whose ids its accelerators share."""
 
     @classmethod
     def each(cls, tree: Mapping[str, StateLeaf]) -> tuple[Grid, ...] | None:
@@ -53,35 +56,36 @@ class Grid:
             if not isinstance(leaf.sharding, jax.sharding.NamedSharding):
                 return None
             mesh = leaf.sharding.mesh
-            # A mesh of another backend's devices than the pool's default (a CPU-owned run's companion beside
-            # its accelerator's banks) is no grid a recovery resolves by device id.
-            if (not isinstance(mesh, jax.sharding.Mesh)
-                    or mesh.devices.flat[0].platform != jax.default_backend()):
+            if not isinstance(mesh, jax.sharding.Mesh):
                 return None
             meshes.setdefault(_placed_on(mesh), {})[jax.tree_util.keystr(path)] = tuple(
                 _split_axes(leaf.sharding.spec))
-        return tuple(cls(axes, shape, devices, split) for (axes, shape, devices), split in meshes.items())
+        return tuple(cls(axes, shape, devices, split, platform)
+                     for (axes, shape, devices, platform), split in meshes.items())
 
     def holds(self, mesh: jax.sharding.Mesh) -> bool:
         """Whether this grid is `mesh`'s: its axes, shape and devices."""
-        return (self.axes, self.shape, self.devices) == _placed_on(mesh)
+        return (self.axes, self.shape, self.devices, self.platform) == _placed_on(mesh)
 
 
-def _placed_on(mesh: jax.sharding.Mesh) -> tuple[tuple[str, ...], tuple[int, ...], tuple[int, ...]]:
-    """`mesh`'s axes, shape and devices' ids in grid order, as a `Grid` records them."""
+def _placed_on(mesh: jax.sharding.Mesh
+               ) -> tuple[tuple[str, ...], tuple[int, ...], tuple[int, ...], str | None]:
+    """`mesh`'s axes, shape, devices' ids in grid order and backend, as a `Grid` records them."""
     grid = mesh.devices
-    return tuple(mesh.axis_names), tuple(grid.shape), tuple(device.id for device in grid.flat)
+    platform = grid.flat[0].platform
+    return (tuple(mesh.axis_names), tuple(grid.shape), tuple(device.id for device in grid.flat),
+            None if platform == jax.default_backend() else platform)
 
 
 def _sources(grid: Grid, split: Sequence[str], holders: frozenset[int],
              process: Mapping[int, int] | None = None) -> np.ndarray | None:
     """Which device, in `grid`'s order, gives its shard of an array split over the axes `split` to the
     devices that share it (the same coordinates on those axes): the first, by grid order, on a process
-    of `holders`, each device's process by its id (`process`, the pool's own by default). None where
+    of `holders`, each device's process by its id (`process`, its backend's own by default). None where
     some shard has no copy on any holder."""
     shape, axes = grid.shape, grid.axes
     if process is None:
-        process = {device.id: device.process_index for device in jax.devices()}
+        process = {device.id: device.process_index for device in jax.devices(grid.platform)}
     held = np.asarray([process[device] in holders for device in grid.devices], bool).reshape(shape)
     # The axes a shard's copies differ along come first, then each group's devices along the rest.
     shared = [axis for axis, name in enumerate(axes) if name not in split]

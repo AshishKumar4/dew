@@ -91,11 +91,13 @@ from dew.data.sources.base import (
     _consumed,
     asked,
     beneath,
+    counted_field,
     materialized,
     memory_records,
 )
 from dew.data.sources.memory import Memory
 from dew.data.sources.provisioning import provisioner
+from dew.data.steps.text import weighed_field
 
 if TYPE_CHECKING:
     from dew.data.generation import Generation
@@ -1063,7 +1065,7 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
             break
         eager += held
     by_tokens = isinstance(source, Mixture) and source.tokens is not None
-    stated = by_tokens and all(_states_its_targets(child) for child in nested)
+    stated = by_tokens and all(_states_its_targets(child, weighed_field(source.tokens)) for child in nested)
     # A mixture or a concatenation is read by index only where each member is; a mixture by tokens only where
     # its draws are a fixed schedule, its members' targets stated or a memory read's to measure: one drawing
     # by its deficit as its members stream (`dew.data.lowering._Build.combined`, `TokenDeficit`) spans none.
@@ -1206,10 +1208,10 @@ def _order(source: Source | Combined, lowered: Sequence[_Lowering], stages: Sequ
     return {**read_of, "stages": [stage for stage in written if isinstance(stage, kept)]}
 
 
-def _states_its_targets(pipeline: Pipeline) -> bool:
-    """Whether a corpus a mixture weighs by tokens delivers the rows its source's stated rows and
-    valid targets count, so a weight from them holds its share of the targets (`token_weights`):
-    a source that states them, whose stages only order, repeat and place those rows
+def _states_its_targets(pipeline: Pipeline, field: str | None) -> bool:
+    """Whether a corpus a mixture weighs by the tokens of its `field` delivers the rows its source's stated
+    rows and valid targets count, so a weight from them holds its share of the targets (`token_weights`):
+    a source that states that field's (`counted_field`), whose stages only order, repeat and place those rows
     (`_KEEPS_TARGETS`), and after its repeat may take a window of the repeated rows, as a phase
     does. A step still to run over them, a random crop or a filter, before its repeat or after
     it, or a slice, limit or token split that takes a part of one epoch, delivers other rows than
@@ -1217,7 +1219,8 @@ def _states_its_targets(pipeline: Pipeline) -> bool:
     source, at = pipeline.source, _until(pipeline.stages, (Repeat,))
     return (not isinstance(source, Combined) and "valid_targets" in asked(source, ("valid_targets",))
             and all(isinstance(stage, _KEEPS_TARGETS) for stage in pipeline.stages[:at])
-            and all(isinstance(stage, (*_KEEPS_TARGETS, Slice, Limit)) for stage in pipeline.stages[at:]))
+            and all(isinstance(stage, (*_KEEPS_TARGETS, Slice, Limit)) for stage in pipeline.stages[at:])
+            and counted_field(source) == field)
 
 
 _KEEPS_TARGETS = (Shuffle, Repeat, Prefetch, Workers, Interleave, Artifact)
@@ -1346,8 +1349,9 @@ def _checked(
                 "before it, "
                 "which run inside each shard"
             )
-        layout = isinstance(stage, (Pack, Windows, BatchStage, TokenBudget))
-        combined = combined or (type(stage).__name__ if layout or isinstance(stage, Native) else None)
+        layout = isinstance(stage, (Pack, Windows, BatchStage, TokenBudget, Native)) or (
+            isinstance(stage, Batched) and not stage.same_rows)
+        combined = combined or (type(stage).__name__ if layout else None)
         finite = finite and not isinstance(stage, Repeat)
         if _random(stage):
             random = _identity(stage).name

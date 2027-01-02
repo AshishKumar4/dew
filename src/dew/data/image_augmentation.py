@@ -25,12 +25,13 @@ from jax.typing import ArrayLike
 
 
 class ImageParameters(NamedTuple):
-    """One example's crop, flip, brightness/contrast/saturation and order."""
+    """One example's crop, flip, brightness/contrast/saturation and order; no factors nor order where nothing
+    jitters its colour, which then runs no colour operation."""
 
     crop: ArrayLike
     flip: ArrayLike
-    factors: ArrayLike
-    order: ArrayLike
+    factors: ArrayLike | None = None
+    order: ArrayLike | None = None
 
 
 AUGMENTATION_KEYS = jax.extend.random.threefry_prng_impl
@@ -98,21 +99,15 @@ def draw_device(key: jax.Array, shape: tuple[int, ...], *, flip: bool, jitter: b
     sides = jnp.asarray(shape[:2], jnp.int32)
     extent = crop_extent(sides, fraction, jnp)
     start = jax.random.randint(origin, (2,), 0, sides - extent + 1, dtype=jnp.int32)
-    factors = (
-        jax.random.uniform(
-            colour,
-            (3,),
-            dtype=jnp.float32,
-            minval=jnp.asarray(_LOW, jnp.float32),
-            maxval=jnp.asarray(_HIGH, jnp.float32),
-        )
-        if jitter
-        else jnp.ones(3, jnp.float32)
-    )
-    return ImageParameters(jnp.concatenate([start, extent]),
-                           jax.random.bernoulli(mirror, p=jnp.float32(0.5)) if flip else jnp.asarray(a=False),
-                           factors, jax.random.permutation(order, jnp.arange(3, dtype=jnp.int32))
-                           if jitter else jnp.arange(3, dtype=jnp.int32))
+    mirrored = (jax.random.bernoulli(mirror, p=jnp.float32(0.5)) if flip
+                else jnp.asarray(a=False))
+    drawn = ImageParameters(jnp.concatenate([start, extent]), mirrored)
+    if not jitter:
+        return drawn
+    factors = jax.random.uniform(colour, (3,), dtype=jnp.float32, minval=jnp.asarray(_LOW, jnp.float32),
+                                 maxval=jnp.asarray(_HIGH, jnp.float32))
+    return drawn._replace(factors=factors,
+                          order=jax.random.permutation(order, jnp.arange(3, dtype=jnp.int32)))
 
 
 def draw_host(rng: np.random.Generator, shape: tuple[int, ...], *, flip: bool, jitter: bool,
@@ -123,8 +118,8 @@ def draw_host(rng: np.random.Generator, shape: tuple[int, ...], *, flip: bool, j
     start = rng.integers(0, np.asarray(shape[:2]) - extent + 1)
     return ImageParameters(np.concatenate([start, extent]),
                            np.asarray(flip and rng.random() < 0.5),
-                           rng.uniform(_LOW, _HIGH) if jitter else np.ones(3),
-                           rng.permutation(3) if jitter else np.arange(3))
+                           rng.uniform(_LOW, _HIGH) if jitter else None,
+                           rng.permutation(3) if jitter else None)
 
 
 def apply_device(image: ArrayLike, parameters: ImageParameters, size: int) -> jax.Array:
@@ -140,6 +135,8 @@ def apply_device(image: ArrayLike, parameters: ImageParameters, size: int) -> ja
         channel, [(top + row)[:, None], (left + col)[None, :]], order=1, mode="nearest"),
         in_axes=2, out_axes=2)(pixels)
     pixels = jnp.where(jnp.asarray(parameters.flip), pixels[:, ::-1], pixels)
+    if parameters.factors is None or parameters.order is None:
+        return pixels
     factors = jnp.asarray(parameters.factors, dtype=pixels.dtype)
     weights = jnp.asarray(_GREY, dtype=pixels.dtype)
 
@@ -188,6 +185,8 @@ def apply_host(image: np.ndarray, parameters: ImageParameters, size: int) -> np.
                         (size, size), interpolation=cv2.INTER_LINEAR)
     if parameters.flip:
         pixels = pixels[:, ::-1]
+    if parameters.factors is None or parameters.order is None:
+        return pixels
     return jitter_host(pixels, parameters.factors, parameters.order)
 
 

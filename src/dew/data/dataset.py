@@ -2160,8 +2160,7 @@ class StepPhases(Forwarding):
         if self._shared[phase]:
             if not isinstance(draws, Draws):
                 raise ValueError(f"phase {phase}'s batch holds no draws ({DRAWS!r}), which the phase "
-                                 "after it continues its shared corpora from: a host step that rebuilds "
-                                 "batches keeps the field")
+                                 "after it continues its shared corpora from")
             for node, member, pull, position in draws.draws:
                 frontier = self._trained.get((node, member))
                 if frontier is None:

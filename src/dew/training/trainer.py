@@ -587,10 +587,7 @@ class Trainer(Generic[Loss, Effects]):
         reads its batch whole where the layout, the run or its ramp asks (`read_whole`, `staged`), else in
         the split stated,
         which a phase planned afresh plans under (`_compiled_for`; None where the planner chooses), until a
-        pooling window or the first plan decides; what was derived of a layout before is derived again; a
-        host state beside per-microbatch pass counts refused, however the layout came (rows 8400, 8440)."""
-        if self.phase_passes.sampled is not None and "variables" in layout.host:
-            raise ValueError("sampled_passes runs each count at its cap's plan where devices hold the state")
+        pooling window or the first plan decides; what was derived of a layout before is derived again."""
         self.layout = self.objective.placement(layout)
         whole = read_whole(self.split, self.step, self.layout, self.rollout)
         self._given_split = 1 if whole is not None else self.split

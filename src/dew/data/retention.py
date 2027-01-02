@@ -46,8 +46,14 @@ def evictable(path: Path) -> Iterator[bool]:
 
 
 DISK_HEADROOM = 2 * 2**30
-"""The bytes a local cache leaves free on its disk whatever its budget, for what else a run writes there
-(its checkpoints, logs, compiled programs): a write that would leave less evicts, or is refused (row 4263)."""
+"""The most bytes a local cache leaves free on its disk whatever its budget (`headroom`)."""
+
+
+def headroom(disk_bytes: int) -> int:
+    """The bytes a local cache leaves free on a disk of `disk_bytes` whatever its budget, for what else a run
+    writes there (its checkpoints, logs, compiled programs): an eighth of it, at most `DISK_HEADROOM`. A write
+    that would leave less evicts, or is refused (row 4263)."""
+    return min(DISK_HEADROOM, disk_bytes // 8)
 
 
 class LocalRetention:
@@ -100,8 +106,9 @@ class LocalRetention:
                         shutil.rmtree(segments)
 
     def _spare(self, needed: int) -> bool:
-        """Whether the disk holding the root has `needed` bytes free beyond `DISK_HEADROOM` (row 4263)."""
-        return shutil.disk_usage(self.directory).free - needed >= DISK_HEADROOM
+        """Whether the disk holding the root has `needed` bytes free beyond its `headroom`."""
+        disk = shutil.disk_usage(self.directory)
+        return disk.free - needed >= headroom(disk.total)
 
     @contextlib.contextmanager
     def reserve(self, target: Path, byte_count: int) -> Iterator[None]:
@@ -148,10 +155,11 @@ class LocalRetention:
                     self._reclaim(key, sealed=True)
             held = self._size()
             if held + needed > self.max_bytes or not self._spare(needed):
+                disk = shutil.disk_usage(self.directory)
                 raise OSError(
                     f"local cache {self.directory} cannot admit {needed} bytes within "
                     f"keep_local_bytes={self.max_bytes} (holding {held}) and the disk's "
-                    f"{shutil.disk_usage(self.directory).free} free bytes less {DISK_HEADROOM} kept for "
+                    f"{disk.free} free bytes less {headroom(disk.total)} kept for "
                     "the run; what it could evict is gone or pinned"
                 )
             write_atomically(self._ledger, str(held + needed))
