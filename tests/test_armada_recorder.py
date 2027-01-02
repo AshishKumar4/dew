@@ -311,10 +311,11 @@ def test_an_annotation_or_a_table_no_other_run_reads_reruns_only_the_runs_that_r
              ("m.py", "-> int | None", "-> list[TABLE] | list[TABLE]", [False, False, False, True]),
              ("m.py", '("b", "c"), 2)', '("b", "c"), 1 // 0)', [False, False, False, True]),
              ("w.py", "Mapping[str, object]", "Mapping[str, int]", [True, True, True, False])]
-    for name, old, changed, rerun in edits:
+    # Each edit, and which files' rows are reused after it: test_keyed, test_other, test_reads, test_written.
+    for name, old, changed, kept in edits:
         text = (tmp_path / "src" / name).read_text()
         (tmp_path / "src" / name).write_text(text.replace(old, changed))
-        assert reused() == [not each for each in rerun], (name, changed)
+        assert reused() == kept, (name, changed)
         (tmp_path / "src" / name).write_text(text)
     assert reused() == [True] * 4
 
