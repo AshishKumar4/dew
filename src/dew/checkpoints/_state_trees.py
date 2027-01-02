@@ -296,7 +296,7 @@ def _refuse_reshaped(template, stored, where: str) -> None:
         return written.own_shape(names, saved) == rows.own_shape(names, shape)
 
     wrong = []
-    infer = not rows.entries and any(kept is None for _, _, _, kept in written.entries)
+    infer = not rows.entries and any(entry.held is None for entry in written.entries)
     requested = ocp.tree.to_flat_dict(template)
     for saved in table_groups(stored):
         group = [(path, requested[names]) for path, _ in saved if (names := rows.names(path)) in requested]
@@ -676,9 +676,8 @@ def _with_ema_deltas(state_tree: Mapping[str, object]
     return encoded, recorded, profile_recorded
 
 
-def _delta_encoding(metadata: _StepFacts) -> str:
-    """Delta encoding recorded for a step (`"zigzag"` on new steps, `"xor"` on legacy steps)."""
-    custom = metadata.custom_metadata or {}
+def _delta_encoding(custom: Mapping[str, object]) -> str:
+    """Delta encoding a step's `custom` metadata records (`"zigzag"`, or an earlier step's `"xor"`)."""
     return str(custom.get("delta_encoding") or "xor")
 
 
@@ -686,7 +685,7 @@ def _profile_deltas(
     metadata: _StepFacts,
 ) -> tuple[TreePath | None, TreePath | None, dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]]:
     """Chained delta-encoded leaves of `PowerProfilesState.averages[1:]`, keyed by profile index."""
-    custom = metadata.custom_metadata or {}
+    custom = metadata.custom_metadata
     recorded = custom.get("profile_deltas")
     if not recorded:
         return None, None, {}
@@ -719,7 +718,7 @@ def _decode_profile_averages_host(averages: Sequence, custom: Mapping[str, objec
     recorded = custom.get("profile_deltas")
     if not isinstance(recorded, Mapping) or not recorded or len(out) < 2:
         return tuple(out)
-    encoding = str(custom.get("delta_encoding") or "xor")
+    encoding = _delta_encoding(custom)
     for slot in range(1, len(out)):
         wanted = set(_records.strings(recorded.get(str(slot), ()), "profile delta paths"))
         if not wanted:
@@ -736,7 +735,7 @@ def _decode_profile_averages_host(averages: Sequence, custom: Mapping[str, objec
 def _decode_host_deltas(restored: Mapping[str, object], snapshot: _StepFacts) -> dict:
     """Decode both EMA byte-plane deltas and chained post-hoc profile deltas on a host-restored tree."""
     out = dict(restored)
-    encoding = _delta_encoding(snapshot)
+    encoding = _delta_encoding(snapshot.custom_metadata)
     for path, deltas in _ema_deltas(snapshot).items():
         if _at(out, path) is None:
             continue
@@ -865,7 +864,7 @@ def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPa
     the groups' averages were coded so records its EMA's alone (`ema_deltas`, carried to 1.0), and one
     written before the EMA was, none."""
     stored = dict(_item_metadata(metadata))
-    custom = metadata.custom_metadata or {}
+    custom = metadata.custom_metadata
     recorded = custom.get('deltas')
     if recorded is None:
         recorded = {'ema': custom.get('ema_deltas') or []}

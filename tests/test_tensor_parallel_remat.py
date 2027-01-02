@@ -10,7 +10,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.objectives.lm import LMObjective
-from dew.telemetry.instrumentation import collective_overlap
+from dew.telemetry.instrumentation import exchanged
 from dew.training import MeshSpec, Trainer
 from dew.training.ahead import compile_ahead
 
@@ -40,9 +40,11 @@ def test_a_tensor_parallel_step_at_its_rooms_edge_gathers_what_it_gathers_with_r
     ahead, executable = compiled(int(1.2 * (roomy.temp_bytes + roomy.argument_bytes)))
     assert ahead.plan["remat"] is None, ahead.plan["remat"]
     def transfers(step):
-        moving = collective_overlap(step)
+        read = exchanged(step, lambda number, element: None)
+        assert read is not None
+        moving = read.ops
         for kind in ("all-gather", "reduce-scatter"):
-            assert any(op.kind == kind and op.overlapped for op in moving), kind
+            assert any(op.kind == kind and op.hidden for op in moving), kind
         return sorted(op.bytes for op in moving if op.kind == "all-gather")
 
     gathered = transfers(executable)

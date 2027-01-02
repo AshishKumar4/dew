@@ -8,15 +8,15 @@ from functools import cached_property
 
 import numpy as np
 
-from dew._records import integer
+from dew._records import integer, record, text
 from dew.batch import Batch
 from dew.data.dataset import Ranges, Records
 from dew.data.declared import Declared
 from dew.data.pipeline import Dataset
-from dew.data.storage import Store, local
+from dew.data.storage import ExportManifest, Store, local
 
 from .base import Read, ShardManifest, _indexed_manifest, url_label
-from .files import Files, export_content
+from .files import Files
 from .index import END, LENGTH, LENGTH_INDEX_WIDTH, ArrayIndex
 
 _SPLIT = "train"
@@ -144,7 +144,7 @@ class TokenFiles(Dataset):
     field: str | None = None
 
     @cached_property
-    def committed(self) -> Mapping[str, object]:
+    def committed(self) -> ExportManifest:
         """The export's committed manifest, read through this store's own storage options."""
         committed = Files(self.url, storage_options=self.storage_options).committed
         if committed is None:
@@ -160,39 +160,36 @@ class TokenFiles(Dataset):
 
     @cached_property
     def meta(self) -> Mapping[str, object]:
-        metadata = self.committed.get("metadata", {})
-        if not isinstance(metadata, Mapping):
-            raise ValueError(f"token export metadata is not a mapping at {self.url}")
-        return metadata
+        return self.committed.metadata
 
     @cached_property
     def tokens(self) -> TokenRecords:
         raw_eos = self.meta.get("eos_id")
         eos = None if raw_eos is None else integer(raw_eos, "token metadata eos_id")
         committed = self.committed
-        if committed["format"] != "array_record":
-            raise ValueError("token exports must use ArrayRecord")
+        if not committed.encoded:
+            raise ValueError(f"{self.url} holds no token export: its records are not rows Dew encoded")
         root = Store(self.url, self.storage_options)
         indexes: list[ArrayIndex] = []
         paths = []
         declared = []
-        entries = committed["files"]
-        if not isinstance(entries, list):
-            raise ValueError("token export files must be a list")
         try:
-            for entry in entries:
-                if entry["lengths"] is None:
+            for entry in committed.files:
+                stated = entry.get("lengths")
+                if stated is None:
                     raise FileNotFoundError(
                         f"token export needs the producer's lengths; export with length_field="
                         f"{self.field or 'text'!r}"
                     )
-                lengths = root.child(entry["lengths"]["path"])
-                index = ArrayIndex(lengths.url, self.storage_options, Declared(lengths, entry["lengths"]))
+                held = record(stated, "export lengths")
+                lengths = root.child(text(held["path"], "export lengths path"))
+                index = ArrayIndex(lengths.url, self.storage_options, Declared(lengths, held))
                 indexes.append(index)
                 if index.values.ndim != 2 or index.values.shape[1] != LENGTH_INDEX_WIDTH:
                     raise ValueError("token export index needs length and cumulative end columns")
-                paths.append(root.child(entry["path"]).url)
-                declared.append(Declared(root.child(entry["path"]), entry))
+                shard = root.child(text(entry["path"], "export file path"))
+                paths.append(shard.url)
+                declared.append(Declared(shard, entry))
         except BaseException:
             for index in indexes:
                 index.close()
@@ -223,7 +220,7 @@ class TokenFiles(Dataset):
     @cached_property
     def _fingerprint(self) -> Mapping[str, object]:
         """Tokens and metadata, by the export's committed manifest and the files it names, each by its
-        content and place in the manifest, not the name its writer gave it (`export_content`), so two
+        content and place in the manifest, not the name its writer gave it (`ExportManifest.content`), so two
         exports of the same documents agree: the documents are the producer's records, which its length
         index states (`documents="records"`)."""
         store, _ = Store(self.url, self.storage_options).resolve()
@@ -240,7 +237,7 @@ class TokenFiles(Dataset):
             else [],
             "index": None,
             "shard_rows": None,
-            "producer": export_content(self.committed),
+            "producer": self.committed.content(),
             "documents": "records",
         }
 

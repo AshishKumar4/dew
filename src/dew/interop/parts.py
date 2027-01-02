@@ -1366,7 +1366,8 @@ class Assembly:
         return f'{path}.{parameters[parameter]}'
 
 
-_PER_EXPERT = {'gate_up_proj': ('gate_proj', 'up_proj'), 'down_proj': ('down_proj',)}
+_PER_EXPERT = {fused.name.rpartition('.')[2]: tuple(part.rpartition('.')[2] for part in fused.parts)
+               for fused in decoder_parts.FUSED_EXPERTS}
 """Each fused experts tensor (`_fused_experts`) by the canonical projections a checkpoint stored per expert
 holds it as, in the order the fused one concatenates them."""
 
@@ -1749,12 +1750,8 @@ def _fused_linear(module: str, linear: str, projections: tuple[str, ...]) -> dec
                                       for projection in projections), 0)
 
 
-_STACKED_EXPERTS: decoder_parts.Leaves = {
-    f'mlp.experts.{name}': ('mlp', 'experts', name, 'kernel') for name in decoder_parts.MOE_SHARED}
-"""The canonical experts, each projection one tensor over every expert (`decoder_parts.FUSED_EXPERTS`)."""
-
 _CANONICAL = decoder_parts.spelled((), layer_leaves={
-    **_STACKED_EXPERTS, **decoder_parts.SHORT_CONV_LEAVES, **decoder_parts.XIELU_LEAVES,
+    **decoder_parts.STACKED_EXPERTS, **decoder_parts.SHORT_CONV_LEAVES, **decoder_parts.XIELU_LEAVES,
     **decoder_parts.MAMBA_LEAVES, **decoder_parts.GATED_NORM_LEAVES, **decoder_parts.KDA_LEAVES})
 """The canonical names' routes, the shared decoder's and the parts' own leaves beside them."""
 

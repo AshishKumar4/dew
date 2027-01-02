@@ -51,6 +51,11 @@ def _scaled(value: Configured, key: str) -> float | None:
     return None if value is None or _records.boolean(value, key) else 1.0
 
 
+GPT2_ALIASES = {'hidden_size': 'n_embd', 'max_position_embeddings': 'n_positions',
+                'num_attention_heads': 'n_head', 'num_hidden_layers': 'n_layer'}
+"""GPT2Config's `attribute_map`, which GPT-1's, GPT-J's and GPTBigCode's repeat."""
+
+
 def gpt2_layout(activation: ConfigPart[CausalTransformer]) -> ConfigLayout[CausalTransformer]:
     """GPT-2's decoder, both ways, its MLP's activation `activation` (GPT-1 spells it its own way)."""
     return ConfigLayout(
@@ -122,10 +127,7 @@ GPT_NEO_CONFIG = ConfigLayout(
     Restated(GPT2_CONFIG, own={'n_embd': 'hidden_size', 'n_layer': 'num_layers', 'n_head': 'num_heads',
                                 'n_positions': 'max_position_embeddings', 'n_inner': 'intermediate_size',
                                 'resid_pdrop': 'resid_dropout', 'embd_pdrop': 'embed_dropout',
-                                'attn_pdrop': 'attention_dropout'},
-             defaults={'num_layers': 24, 'hidden_size': 2048, 'num_heads': 16,
-                       'max_position_embeddings': 2048, 'resid_dropout': 0.0, 'embed_dropout': 0.0,
-                       'attention_dropout': 0.0}),
+                                'attn_pdrop': 'attention_dropout'}),
     ConfigPart(_neo_pattern, _neo_pattern_written),
     constant('attention_bias', value=False), constant('o_proj_bias', value=True),
     constant('attention_scale', value=1.0), unread('classifier_dropout', 'gradient_checkpointing'))
@@ -246,6 +248,9 @@ GPT_NEO = DecoderFamily(
     'gpt_neo', 'GPTNeoForCausalLM',
     routes=spelled(_GPT_NEO_NAMES), preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    aliases={'num_attention_heads': 'num_heads', 'num_hidden_layers': 'num_layers'},
+    defaults={'num_layers': 24, 'hidden_size': 2048, 'num_heads': 16, 'max_position_embeddings': 2048,
+              'resid_dropout': 0.0, 'embed_dropout': 0.0, 'attention_dropout': 0.0},
 )
 
 GPTJ = DecoderFamily(
@@ -254,6 +259,10 @@ GPTJ = DecoderFamily(
     'gptj', 'GPTJForCausalLM',
     routes=_GPTJ_ROUTES, head_rows=_GPTJ_ROWS, prepare=_gptj_prepare, preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    aliases=GPT2_ALIASES,
+    # GPTJConfig's sizes and rates, its keys GPT-2's.
+    defaults={'vocab_size': 50400, 'n_positions': 2048, 'n_embd': 4096, 'n_layer': 28, 'n_head': 16,
+              'resid_pdrop': 0.0, 'embd_pdrop': 0.0, 'attn_pdrop': 0.0},
 )
 
 OPENAI_GPT_CONFIG = ConfigLayout(
@@ -262,8 +271,7 @@ OPENAI_GPT_CONFIG = ConfigLayout(
     Restated(gpt2_layout(ungated('afn', ('gelu_new', 'relu'), 'GPT-1',
                                             spelled={'gelu': 'gelu_new', 'relu': 'relu'}, default='gelu')),
              fixed={'n_inner': None, 'scale_attn_weights': True, 'scale_attn_by_inverse_layer_idx': False,
-                    'reorder_and_upcast_attn': False, 'add_cross_attention': False},
-             defaults={'vocab_size': 40478, 'n_positions': 512}),
+                    'reorder_and_upcast_attn': False, 'add_cross_attention': False}),
     constant('pre_norms', value=False), constant('post_residual_norms', value=True),
     constant('final_norm', value=False),
     # The original release's `n_special`, which transformers' OpenAI GPT reads nowhere: its vocabulary
@@ -310,6 +318,7 @@ OPENAI_GPT = DecoderFamily(
     packed=_GPT2_PACKED,
     preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.tokens_embed.weight'),
+    aliases=GPT2_ALIASES, defaults={'vocab_size': 40478, 'n_positions': 512},
 )
 
 GPT2 = DecoderFamily(
@@ -324,4 +333,5 @@ GPT2 = DecoderFamily(
     packed=_GPT2_PACKED,
     preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    aliases=GPT2_ALIASES,
 )

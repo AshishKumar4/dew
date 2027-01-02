@@ -257,8 +257,6 @@ class DecoderSpelling:
     None for a family with an ungated MLP, which declares its activation itself (`ungated`)."""
     fixed: Mapping[str, object] = dataclasses.field(default_factory=lambda: MappingProxyType({}))
     """Shared geometry the class fixes and states nowhere (`Restated`)."""
-    defaults: Mapping[str, object] = dataclasses.field(default_factory=lambda: MappingProxyType({}))
-    """The shared geometry's defaults where the class's differ from the shared reader's (`Restated`)."""
     undeclared: frozenset[str] = frozenset()
     """Shared keys the class declares none of, written as nothing (`Restated`)."""
     ramps: tuple[str, ...] | None = None
@@ -543,8 +541,8 @@ def decoder_layout(spelling: DecoderSpelling = PLAIN_DECODER, *,
     its reference fixes."""
     reads = spelling.reads
     fields = DECODER_FIELDS if width is WIDTH else ConfigLayout(*_GEOMETRY)
-    restated = spelling.keys or spelling.fixed or spelling.defaults or spelling.undeclared
-    geometry = (Restated(fields, spelling.keys, spelling.fixed, spelling.defaults, spelling.undeclared)
+    restated = spelling.keys or spelling.fixed or spelling.undeclared
+    geometry = (Restated(fields, spelling.keys, spelling.fixed, spelling.undeclared)
                 if restated else fields)
     return ConfigLayout(
         geometry, *(() if width is WIDTH else (width,)),

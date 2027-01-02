@@ -14,7 +14,7 @@ PHI_CONFIG = ConfigLayout(
     # PhiRotaryEmbedding builds any rope_type the rope utilities do over the rotated half, YaRN among them
     # (modeling_phi.py:42-45, `_compute_yarn_parameters`).
     decoder_layout(DecoderSpelling(reads=frozenset(), scale_after_cast=False, activation=None,
-                                   keys={'rms_norm_eps': 'layer_norm_eps'}, defaults={'layer_norm_eps': 1e-5},
+                                   keys={'rms_norm_eps': 'layer_norm_eps'},
                                    undeclared=frozenset({'head_dim'})),
                    rope=partial_rope_part(default_factor=.5)),
     ungated('hidden_act', ('gelu_new', 'gelu_pytorch_tanh', 'gelu', 'relu'), 'Phi'),
@@ -35,7 +35,8 @@ PHI = DecoderFamily(
     lambda fields: fields.shared_parallel_norm and fields.head_bias and fields.attention_bias,
     'phi', 'PhiForCausalLM',
     routes=spelled(_PHI_NAMES), preserve_source_layout=False,
-    # PhiConfig's context (configuration_phi.py:73), which a YaRN record's omitted lengths read.
-    defaults={'max_position_embeddings': 2048},
+    # PhiConfig's epsilon, and its context (configuration_phi.py:73), which a YaRN record's omitted
+    # lengths read.
+    defaults={'layer_norm_eps': 1e-5, 'max_position_embeddings': 2048},
     padding_idx=True,
 )

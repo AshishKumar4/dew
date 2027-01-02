@@ -42,7 +42,7 @@ family; transformers' GGUF loader names them alike (modeling_gguf_pytorch_utils.
 5.16.1). A `llama` file that states an expert count is Mixtral, which llama.cpp writes as Llama
 with experts (`MIXTRAL`). Each architecture's conversion is inverted below: Llama's Q/K row order
 (`unpermute`), Gemma 2's and 3's norm offset (`_NORM_SHIFT`) and the MoE files' stacked experts
-(`_EXPERTS`); one whose conversion rewrites anything else is refused."""
+(`_hf_names`); one whose conversion rewrites anything else is refused."""
 
 MIXTRAL = "mixtral"
 """The model_type of a `llama` file with experts (llama.cpp's `LlamaModel` stacks Mixtral's)."""
@@ -72,13 +72,6 @@ _NORM_SHIFT = frozenset({"gemma2", "gemma3"})
 `modify_tensors`), which Gemma's (1 + w) norm reads back as w: every `*norm.weight` loads one
 lower, as transformers' Gemma2TensorProcessor subtracts (modeling_gguf_pytorch_utils.py:380-389).
 Gemma 3n and 4 store w and are not read here."""
-
-_EXPERTS = {"qwen2moe": ("mlp.experts", ("gate_proj", "up_proj", "down_proj")),
-            "qwen3moe": ("mlp.experts", ("gate_proj", "up_proj", "down_proj")),
-            MIXTRAL: ("block_sparse_moe.experts", ("w1", "w3", "w2"))}
-"""Each MoE architecture's experts: llama.cpp stacks every expert's gate, up and down projection
-into one [experts, out, in] tensor (`ffn_{gate,up,down}_exps`); they load one tensor per expert
-under the HF names, `<module>.<expert>.<projection>`, in gate, up, down order."""
 
 _HEAD_WIDTHS = frozenset({"rope.dimension_count", "attention.key_length", "attention.value_length"})
 """Keys the table drops or maps to head_dim that are inert at the head width:
@@ -249,32 +242,34 @@ class File(NamedTuple):
                       self.header.architecture, self.header.config)
 
 
-def _hf_names(architecture: str, layers: int) -> dict[str, str]:
+def _hf_names(architecture: str, config: Mapping[str, object], layers: int) -> dict[str, str]:
     """Map each GGUF tensor stem this architecture can hold to its HF module name.
 
-    transformers resolves a GGUF name by asking gguf-py's table for each name in
-    the torch model's state dict; the dense decoder schema the safetensors codec
-    maps (`decoder_parts.dense_modules`) stands in for that state dict, with
-    Gemma's two feed-forward norms and each MoE architecture's routers, shared
-    expert and stacked experts (`_EXPERTS`, one module for every expert's projection)
-    beside it, and the same table answers."""
+    gguf-py's table lists every name a release gives a stem's module; the one here is the
+    family's own, the name its routes read and write its leaf back under (`DecoderFamily.routes`),
+    found in one layer, as every layer names its modules alike. llama.cpp stacks every expert's
+    projection into one [experts, out, in] tensor (`ffn_{gate,up,down}_exps`), whose name here holds
+    the place of each expert's index (`{expert}`)."""
     from gguf import MODEL_ARCH_NAMES, get_tensor_name_map
 
-    from dew.interop.decoder_parts import dense_modules
+    from dew.interop.hf_decoders import families, translate_config
 
     file_arch = "llama" if architecture == MIXTRAL else architecture
     arch = next(key for key, value in MODEL_ARCH_NAMES.items() if value == file_arch)
-    table = get_tensor_name_map(arch, layers)
-    block = ["pre_feedforward_layernorm", "post_feedforward_layernorm"] if architecture in _NORM_SHIFT else []
-    if architecture in _EXPERTS:
-        experts, projections = _EXPERTS[architecture]
-        block += [f"{experts}.{projection}" for projection in projections]
-        block += (["block_sparse_moe.gate"] if architecture == MIXTRAL else
-                  ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
-                   "mlp.shared_expert_gate"])
-    modules = (*dense_modules(layers),
-               *(f"model.layers.{layer}.{name}" for layer in range(layers) for name in block))
-    return {stem: name for name in modules if (stem := table.get_name(name)) is not None}
+    family, record = families()[_model_type(architecture)], translate_config(config)
+
+    def own(tensor: str) -> bool:
+        leaf = family.routes.read(tensor, record)
+        return leaf is not None and leaf.path is not None and family.tensor_name(leaf.path, record) == tensor
+
+    first: dict[str, str] = {}
+    for name, (_, stem) in get_tensor_name_map(arch, 1).mapping.items():
+        module, _, projection = name.rpartition(".")
+        place = f"{module}.{{expert}}.{projection}" if module.endswith(".experts") else name
+        if own(f"{place.format(expert=0)}.weight"):
+            first[stem] = place
+    return {stem.replace("blk.0.", f"blk.{layer}."): name.replace("model.layers.0.", f"model.layers.{layer}.")
+            for layer in range(layers) for stem, name in first.items()}
 
 
 def unpermute(weight: Stored, heads: int) -> Stored:
@@ -395,16 +390,15 @@ def _named(tensors: Iterable[tuple[str, Stored]], architecture: str,
     F32, F16 and BF16 tensors stay memory mapped in their stored dtype, but
     for Llama's reordered Q/K rows and Gemma's shifted norms; every block
     format is dequantized to float32 by gguf-py. A stacked expert tensor loads
-    as one view per expert (`_EXPERTS`). A tensor the name table does not
+    as one view per expert (`_hf_names`). A tensor the name table does not
     place (Llama 3's `rope_freqs`, which carries a frequency scaling the
     metadata does not state) is refused rather than dropped.
     """
     layers = config.get("num_hidden_layers")
     if not isinstance(layers, int):
         raise ValueError("this GGUF file states no block_count, so its layers are unknown")
-    stems = _hf_names(architecture, layers)
+    stems = _hf_names(architecture, config, layers)
     heads = {"attn_q": config.get("num_attention_heads"), "attn_k": config.get("num_key_value_heads")}
-    experts = _EXPERTS.get(architecture, ("", ()))[0]
     named: dict[str, Stored] = {}
     for stated, held in tensors:
         stem, _, suffix = stated.rpartition(".")
@@ -427,10 +421,9 @@ def _named(tensors: Iterable[tuple[str, Stored]], architecture: str,
             # row flat, the current one keeps the Linear's shape.
             held = held.reshape(1, -1)
         name = stems[stem]
-        prefix, stacked, module = name.rpartition(f".{experts}.")
-        if experts and stacked:
+        if "{expert}" in name:
             for expert, rows in enumerate(held):
-                named[f"{prefix}.{experts}.{expert}.{module}.{suffix}"] = rows
+                named[f"{name.format(expert=expert)}.{suffix}"] = rows
         else:
             named[f"{name}.{suffix}"] = held
     return named

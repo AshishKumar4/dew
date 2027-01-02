@@ -25,7 +25,7 @@ from dew._coordination import Produced, agreed, agreed_count, agreed_values, fro
 from dew._devices import cuda_lowering, deviceless
 from dew._heap import held_objects
 from dew._interrupts import interrupts_held
-from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
+from dew._records import JSON, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature, prefetched_bytes
@@ -98,9 +98,11 @@ from dew.training.distributed import (
     stated_gathers,
 )
 from dew.training.guided import Trials, guided_compile
+from dew.training.ladder import Ladder, Plan, Rung, plans_read, plans_record
 from dew.training.memory import (
     LiveSet,
     MemoryMiss,
+    RungOptions,
     admitted_or_missed,
     climb_to,
     code_bytes,
@@ -124,13 +126,11 @@ from dew.training.planning import (
     Companion,
     FitSearch,
     HeldExecutables,
-    Ladder,
     Planned,
     PlanRefused,
     Probe,
     Restoring,
     Room,
-    Rung,
     settled,
     splits,
 )
@@ -369,14 +369,6 @@ def placed_plan(compiled: Compiled, planned: Planned, probes: Sequence[Mapping[s
     memory = memory_record(planned.executable, local_devices(mesh), held_out, fits=True)
     plan = {**record(compiled.plan, "plan"), "probes": probes, "placed": {**placed, "held": held_out}}
     return dataclasses.replace(compiled, plan=plan, memory=memory)
-
-
-class Plan(NamedTuple):
-    """A checkpoint's rung alone, or the split and policy a local search measured beside its rung."""
-
-    rung: JSON
-    split: int | None = None
-    policy: tuple | None = None
 
 
 class HostStartup(NamedTuple):
@@ -964,22 +956,12 @@ class StepCompiler[L, E](Ladder[L, E]):
     def checkpoint_rung(self) -> dict[str, JSON]:
         """The rung a checkpoint records: the run's own, which every newly met
         shape starts from (`rung`'s fields as the first compile found them),
-        and under `shapes` the rung each shape compiled at, by its layout
-        (`batch_layout`), and under `programs` that of each whose step runs a program its phases tell apart
-        (`PhasePasses.program`), with its layout and program, so an A/B/A run resumes A at A's rung, not
-        the last-saved B's; under `splits` each plan's split by its layout and program (a contest's winner,
-        `dew.training.contest`), which a resume's search of it starts at, its first compile's the state's
-        (`window_size`); and its link figures by placement (`link_figures`), a resume's own there."""
+        each shape's plan (`plans_record`), whose split a resume's search of it starts at, its first
+        compile's the state's (`window_size`); and its link figures by placement (`link_figures`), a resume's
+        own there."""
         base = self.current() if self._base_rung is None else self._base_rung[1]
         links = link_figures(self._bandwidths)
-        shapes: dict[str, JSON] = {layout: plan.rung for (layout, program), plan in self._plans.items()
-                                   if program is None}
-        programs: list[JSON] = [[layout, json.loads(json.dumps(program)), plan.rung]
-                                for (layout, program), plan in self._plans.items() if program is not None]
-        splits: list[JSON] = [[layout, json.loads(json.dumps(program)), plan.split]
-                              for (layout, program), plan in self._plans.items() if plan.split is not None]
-        return {**base, 'shapes': shapes, **({'programs': programs} if programs else {}),
-                **({'splits': splits} if splits else {}), **({'links': links} if links else {})}
+        return {**base, **plans_record(self._plans), **({'links': links} if links else {})}
 
     def resume_rung(self, rung: JSON) -> None:
         """Take a checkpoint's rung (`checkpoint_rung`): the objective climbs
@@ -992,40 +974,16 @@ class StepCompiler[L, E](Ladder[L, E]):
             _log.warning("the checkpoint's rung recomputes otherwise than the run's remat %r asks; searching "
                          "its own", self.remat)
             rung = None
-        held = {} if rung is None else record(rung, 'rung')
-        # Each shape's rung by its layout, any program's, and those of programs its phases told apart.
-        shapes: dict[tuple[str, Hashable], JSON] = {
-            (name, None): json_value(shape, f'rung of {name}')
-            for name, shape in record(held.get('shapes', {}), 'rung shapes').items()}
-        programs = listed(held.get('programs', []), 'rung programs', read=json_value, what="a list of rungs")
-        for entry in programs:
-            match entry:
-                case [str(layout), list() as program, dict() as shape]:
-                    shapes[(layout, tuple(program))] = shape
-                case [str(layout), int() as passes, dict() as shape]:
-                    shapes[(layout, passes)] = shape
-                case _:
-                    raise ValueError(f"a program's rung is its layout, program and rung, got {entry!r}")
-        # Each plan's split by its key (`checkpoint_rung`); a checkpoint written before splits were saved
-        # states none, its shapes searched from their rungs as they were.
-        splits: dict[tuple[str, Hashable], int] = {}
-        for entry in listed(held.get('splits', []), 'rung splits', read=json_value, what="a list of splits"):
-            match entry:
-                case [str(layout), None | int() as program, int() as split]:
-                    splits[(layout, program)] = split
-                case [str(layout), list() as program, int() as split]:
-                    splits[(layout, tuple(program))] = split
-                case _:
-                    raise ValueError(f"a plan's split is its layout, program and split, got {entry!r}")
-        admitted = {key: shape for key, shape in shapes.items()
-                    if remat_admits(self.objective, record(shape, f'rung of {key[0]}'), self.remat)}
-        if len(admitted) < len(shapes):
-            refused = sorted({layout for layout, _ in set(shapes) - set(admitted)})
+        plans = {} if rung is None else plans_read(record(rung, 'rung'))
+        admitted = {key: plan for key, plan in plans.items()
+                    if remat_admits(self.objective, record(plan.rung, f'rung of {key[0]}'), self.remat)}
+        if len(admitted) < len(plans):
+            refused = sorted({layout for layout, _ in plans.keys() - admitted.keys()})
             _log.warning("the checkpoint's rungs of %s recompute otherwise than the run's remat %r asks; "
                          "those shapes search their own", refused, self.remat)
         self.climb_to(rung)
         self._resumed_links = {} if rung is None else resumed_link_figures(rung)
-        self._plans.update({key: Plan(shape, splits.get(key)) for key, shape in admitted.items()})
+        self._plans.update(admitted)
 
     def stated_gathering(self, stepping: Stepping, variables) -> bool:
         """Whether the step reads its looped block gathered once as the rung it stands on says
@@ -1060,16 +1018,14 @@ class StepCompiler[L, E](Ladder[L, E]):
             return
         fields = record(rung, 'rung')
         climb_to(self.objective, fields)
-        self.xla_defaults = self.xla_defaults or boolean(
-            fields.get("xla_defaults", False), "rung xla_defaults")
-        self.narrow = self.narrow and boolean(fields.get("narrow", True), "rung narrow")
-        # A record before efforts compiled at XLA's default effort (`Rung.pipelined`).
-        self.pipelined = self.pipelined and boolean(fields.get("pipelined", False), "rung pipelined")
-        if (group := fields.get("ns_group")) is not None:
-            self.ns_group = integer(group, "rung ns_group")
+        options = RungOptions.recorded(fields)
+        self.xla_defaults = self.xla_defaults or options.xla_defaults
+        self.narrow = self.narrow and options.narrow
+        self.pipelined = self.pipelined and options.pipelined
+        if options.ns_group is not None:
+            self.ns_group = options.ns_group
         # The plan chooses the gathered views independently of the remat ladder.
-        self.gathered = boolean(fields.get("gathered", False), "rung gathered")
-        self.loop_gathered = boolean(fields.get("loop_gathered", False), "rung loop_gathered")
+        self.gathered, self.loop_gathered = options.gathered, options.loop_gathered
         self._resumed_rung = self.current()
 
     @property
@@ -1925,8 +1881,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
         # checkpoint or a saved plan climbed to.
-        origin = Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group,
-                         pipelined=self.pipelined)
+        origin = dataclasses.replace(self.rung_now(), gathered=False, loop_gathered=False)
         stated = self.remat_stated
         recorded = self._replayable(recorded, str(source), stepping, state.variables)
         self.climb_to(recorded)
@@ -2263,7 +2218,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             _log.warning("the saved plan, from %s, recomputes otherwise than the run's remat %r asks; "
                          "searching its own", source, self.remat)
             return None
-        if plan.get('loop_gathered') is True and not self._may_gather(stepping, variables):
+        if RungOptions.recorded(plan).loop_gathered and not self._may_gather(stepping, variables):
             if self.ahead is not None and recorded is self.ahead.plan:
                 # An executable given ahead, which no search of this run can take in its place.
                 raise ValueError("the step compiled ahead gathers its looped block, which this run's "

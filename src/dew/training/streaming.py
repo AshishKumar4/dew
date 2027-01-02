@@ -43,6 +43,7 @@ from dew.training.diloco import DILOCO_ON_HOST
 from dew.training.distributed import marked, microbatch_shapes
 from dew.training.execution import PLAIN_LOOP, HostExecution, HostPlan, frozen_trees, stack_sites, unscanned
 from dew.training.memory import (
+    RungOptions,
     StepPrice,
     Unpriced,
     device_price,
@@ -420,7 +421,7 @@ def laid_start(trainer, run, dataset, known) -> Start:
     # its ladder: the streamed layout starts from it where it is taken, both plans priced at that count and
     # that phase's device steps (`PhasePasses.at`).
     active = trainer.phase_passes.objective_for(trainer.phase_passes.at(first))
-    rung = Rung.of(active, xla_defaults=False, narrow=True)
+    rung = Rung.standing(active, RungOptions())
     refused_given: LayoutRefused | None = None
     try:
         made: Start | None = trainer._started(known=known)
@@ -509,7 +510,7 @@ def _spilled_taken(trainer, run, known, given: Layout, active, rung: Rung, batch
                    for names in itertools.combinations(spilled, count) if moved(names) >= short), key=moved)
     # Every process tries the sets in the first's order, as each takes the plan its devices hold.
     sets = [tuple(names) for names in broadcast_from_process_zero([list(names) for names in sets])]
-    devices_compiler, devices_rung = trainer._compiler, Rung.of(active, xla_defaults=False, narrow=True)
+    devices_compiler, devices_rung = trainer._compiler, Rung.standing(active, RungOptions())
     # The given start's program, compiling beside its plan, which the run takes back where no set holds.
     compiling = run.start_compiling
     tried: list[tuple[str, ...]] = []
@@ -578,7 +579,7 @@ def _streamed_taken(trainer, run, known, start: Start | None, active, rung: Rung
         # The device plan's climb and plans undone: the streamed step is priced at the rung its host step
         # starts at, the objective's own or the one its remat policy states (`StepCompiler.unsearched_rung`),
         # as it compiles there.
-        devices_rung = Rung.of(active, xla_defaults=False, narrow=True)
+        devices_rung = Rung.standing(active, RungOptions())
         rung.put(active)
         trainer._compiler = devices_compiler.anew()
         trainer._compiler.unsearched_rung(active)

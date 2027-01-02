@@ -19,14 +19,13 @@ from dew.batch import Settled, Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf, table_groups
 from dew.distributed.regions import moved
 from dew.inference.pages import Transfers
-from dew.inference.prefix_store import Entry, Kind, PrefixStore
+from dew.inference.prefix_store import Entry, EntryLayout, Kind, PrefixStore
 from dew.inference.serving_kernel import Held
-from dew.mesh import batch_axes, mesh_axes
+from dew.mesh import batch_axes
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
 from dew.nn.kernels import generation
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import parameter_path, spec_partitions
 
 
 def keyed_on(admitted: NamedSharding | None) -> Sharding:
@@ -117,7 +116,7 @@ def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = NO_TABLES) -> V
     placed, shapes = [], []
     for group in table_groups(variables):
         placed.extend(leaf for _, leaf in group)
-        shapes.extend(_held_on(tables, group, there))
+        shapes.extend(tables.spread(group, there))
     kept = [index for index, (leaf, shape) in enumerate(zip(placed, shapes, strict=True))
             if shape == leaf.shape]
     for index, leaf in zip(kept, moved([placed[index] for index in kept], there,
@@ -128,19 +127,6 @@ def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = NO_TABLES) -> V
     for index in sorted(set(range(len(placed))) - set(kept)):
         placed[index] = padded_leaf(placed[index], shapes[index], there(placed[index]), present=True)
     return jax.tree.unflatten(jax.tree.structure(variables), placed)
-
-
-def _held_on(tables: HeldRows, group, there):
-    """All the planes of one lookup use a row count divisible by each plane's shard count."""
-    path, leaf = group[0]
-    shapes = [list(value.shape) for _, value in group]
-    for axis, rows, _ in tables.axes(tuple(parameter_path(path)), leaf.ndim):
-        targets = (there(value) for _, value in group)
-        devices = math.lcm(*(math.prod(target.mesh.shape[name] for name in mesh_axes(
-            spec_partitions(target.spec, leaf.ndim)[axis])) for target in targets))
-        for shape in shapes:
-            shape[axis] = -(-rows // devices) * devices
-    return map(tuple, shapes)
 
 
 def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:
@@ -183,8 +169,7 @@ def call_shapes(place: Variables, most: int, moved: int) -> Variables:
     places as `moved` bytes hold, at least one, and no more than the `most` a step may owe. A page of a few
     layers' keys goes several a call, a recurrent row's state alone: a call of as many places as a row's
     table names moved a state for every page of the longest context a server takes."""
-    size = sum(math.prod(leaf.shape) * leaf.dtype.itemsize for leaf in jax.tree.leaves(place))
-    share = max(1, min(most, moved // size))
+    share = max(1, min(most, moved // sum(EntryLayout.of(place).sizes)))
     return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct((share, *leaf.shape[1:]), leaf.dtype), place)
 
 

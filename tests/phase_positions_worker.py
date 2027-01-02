@@ -1,9 +1,9 @@
 """A rank of a pool reading phases each on its own stream (`dew.data.dataset.StepPhases`): a first phase
 read per share and a third that continues the corpus it shares with it from each share's own draws, around
 a second read in one global order. Each rank reads the schedule through, and again to a step inside the
-second phase, its position saved and read back as a checkpoint saves and reads one (`gather_positions`,
-`read_position`), on the rank's own share and on a share of one process; the steps each read reports by
-their ids, to be compared with the read nobody stopped.
+second phase, its position saved and read back as a checkpoint saves and reads one (`PositionTable`), on
+the rank's own share and on a share of one process; the steps each read reports by their ids, to be compared
+with the read nobody stopped.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ def boundary_positions(args, *, elastic: bool) -> dict:
     and second phases' tokens at its fourth step, its position saved and read back as a checkpoint reads one:
     whether its own share reads back its own, and the phases of the first two steps a share of one process
     reads from it, or what refused it."""
-    from dew.checkpoints._step_records import gather_positions, read_position
+    from dew.checkpoints._step_records import PositionTable
 
     share = DataPartition(jax.process_index(), jax.process_count())
     loader = compile(committed_phases(elastic=elastic), read="indexed", loading=READ)
@@ -37,11 +37,11 @@ def boundary_positions(args, *, elastic: bool) -> dict:
         place = stream.get_state()
     with own_streams(loader, share) as ending:
         boundary = ending.ending(ending.ending(place))
-    table = gather_positions(boundary, share)
-    report: dict = {"own": read_position(table, f"step {STOP}", share) == boundary}
+    table = PositionTable.gathered(boundary, share)
+    report: dict = {"own": table.position(f"step {STOP}", share) == boundary}
     one = DataPartition(0, 1)
     try:
-        saved = read_position(table, f"step {STOP}", one)
+        saved = table.position(f"step {STOP}", one)
     except _position.PlanChanged as changed:
         report["one process"] = list(changed.differs)
         return report

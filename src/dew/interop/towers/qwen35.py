@@ -6,6 +6,7 @@ from collections.abc import Mapping
 
 from dew import _records
 from dew._model_types import WRAPPERS
+from dew.interop.config_records import declared_section
 from dew.interop.layouts import ConfigLayout, Table, block_routes, config_fields, tensor_routes, unplaced
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
 from dew.nn.vision.qwen35 import Qwen35Vision
@@ -42,11 +43,10 @@ rotary table is a buffer the checkpoint leaves out."""
 
 @functools.cache
 def _declared_vision_types() -> frozenset[str]:
-    """Each Qwen 3.5 wrapper's vision config's model_type, as its config class declares it (`sub_configs`)."""
-    from transformers import CONFIG_MAPPING
-
-    return frozenset(CONFIG_MAPPING[name].sub_configs["vision_config"].model_type
-                     for name, kind in WRAPPERS.items() if kind.qwen35)
+    """Each Qwen 3.5 wrapper's vision config's model_type, as its config class declares it
+    (`declared_section`)."""
+    return frozenset(filter(None, (declared_section(name, "vision_config")
+                                   for name, kind in WRAPPERS.items() if kind.qwen35)))
 
 
 def _qwen35_tower(model_type: str) -> bool:

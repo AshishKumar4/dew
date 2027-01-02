@@ -12,8 +12,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 STARCODER2_CONFIG = ConfigLayout(
     # Starcoder2Model masks every layer by the window when one is set.
     decoder_layout(DecoderSpelling(reads=frozenset({'sliding_window'}), windowed=True, tie_embeddings=True,
-                                   activation=None, keys={'rms_norm_eps': 'norm_epsilon'},
-                                   defaults={'norm_epsilon': 1e-5})),
+                                   activation=None, keys={'rms_norm_eps': 'norm_epsilon'})),
     ungated('hidden_act', ('gelu_pytorch_tanh', 'gelu_new', 'gelu', 'relu'), 'Starcoder2',
             default='gelu_pytorch_tanh', tanh='gelu_pytorch_tanh'),
     biases('use_bias', default=True),
@@ -49,5 +48,5 @@ STARCODER2 = DecoderFamily(
     routes=spelled(GPT_MLP),
     preserve_source_layout=False,
     padding_idx=True,
-    defaults={'max_position_embeddings': 4096},
+    defaults={'norm_epsilon': 1e-5, 'num_key_value_heads': 2, 'max_position_embeddings': 4096},
 )

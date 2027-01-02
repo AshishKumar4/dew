@@ -44,7 +44,7 @@ from dew._computing import computing_differences, computing_fields
 from dew._files import write_atomically
 from dew._model_types import WRAPPERS, config_wrapper, wrapper
 from dew.batch import Variables
-from dew.interop.config_records import NativeFields, native_fields
+from dew.interop.config_records import NativeFields, declared_section, native_fields
 from dew.interop.decoder_families import ENTRIES
 from dew.interop.decoder_parts import (
     NO_AUDIO,
@@ -144,20 +144,16 @@ and those keys, which join its text_config (`_text_config`): SenseNova-Loop's lo
 (`families.sensenova`)."""
 
 
-_TEXT_TYPES = {"lfm3_vl": "lfm3"}
-"""A wrapper's text model type where its config class builds another than `<wrapper>_text`: Lfm3VlConfig
-defaults its text_config to Lfm3Config (configuration_lfm3_vl.py, `__post_init__`)."""
-
-
 def typed_part(hf_config: Mapping[str, object], nested: Mapping[str, object],
                part: str) -> Mapping[str, object]:
     """A wrapper's nested `part` config (text, vision or audio), typed as its wrapper declares it where it
-    names no type: `<wrapper model_type>_<part>` (a text config `_TEXT_TYPES`' type), the class the
-    wrapper config builds from a raw dict (its `sub_configs`), so a checkpoint's copy need not repeat the
-    tag. A stated type stays."""
+    names no type (`declared_section`, else its family's text type, `_text_kind`, or
+    `<wrapper model_type>_<part>`), so a checkpoint's copy need not repeat the tag. A stated type stays."""
+    if "model_type" in nested:
+        return nested
     wrapper = _records.text(hf_config['model_type'], 'model_type')
-    default = _TEXT_TYPES.get(wrapper, f"{wrapper}_text") if part == "text" else f"{wrapper}_{part}"
-    return {"model_type": default, **nested}
+    return {"model_type": declared_section(wrapper, f"{part}_config")
+            or (_text_kind(wrapper) if part == "text" else f"{wrapper}_{part}"), **nested}
 
 
 @functools.cache
@@ -656,6 +652,9 @@ class WrapperFamily:
 
     read: Callable[[Mapping[str, object], set[str]], WrapperFields]
     layout: WrapperLayout | None = None
+    text_type: str | None = None
+    """The type its text config has where it names none and transformers has no class of the wrapper:
+    `<wrapper>_text` where None."""
 
 
 WRAPPER_FAMILIES: Mapping[str, WrapperFamily] = {
@@ -672,11 +671,19 @@ WRAPPER_FAMILIES: Mapping[str, WrapperFamily] = {
                                     _states_vision),))),
     **{family: _qwen35_family(family) for family, kind in WRAPPERS.items() if kind.qwen35},
     "gemma3n": WrapperFamily(_gemma3n_wrapper), "sensenova_loop": WrapperFamily(_sensenova_loop_wrapper),
-    "muse_glimmer": WrapperFamily(_muse_glimmer_wrapper), "lfm3_vl": WrapperFamily(_lfm3_vl_wrapper),
+    "muse_glimmer": WrapperFamily(_muse_glimmer_wrapper),
+    # Lfm3VlConfig defaults its text_config to Lfm3Config (configuration_lfm3_vl.py, `__post_init__`).
+    "lfm3_vl": WrapperFamily(_lfm3_vl_wrapper, text_type="lfm3"),
     **dict.fromkeys(_TEXT_VLMS, WrapperFamily(_text_vlm_wrapper)),
 }
 """Every multimodal wrapper family Dew reads, by its model_type (`WrapperFamily`): one declaration its
 reader (`translate_wrapper_config`) and, where it has a layout, its writer read."""
+
+
+def _text_kind(family: str) -> str:
+    """The type a `family` wrapper's text config is of (`WrapperFamily.text_type`)."""
+    found = WRAPPER_FAMILIES.get(family)
+    return found.text_type if found is not None and found.text_type else f"{family}_text"
 
 
 def written_layout(family: str) -> WrapperLayout | None:
@@ -733,8 +740,7 @@ def structural_candidates(hf_config: Mapping[str, object]) -> list[tuple[str, st
                                if family.wrapper is not None}}
     found = []
     for kind, read in readers.items():
-        layout = written_layout(kind)
-        text_kind = layout.text_type if layout is not None and layout.text_type else f"{kind}_text"
+        text_kind = _text_kind(kind)
         text = hf_config.get("text_config")
         unread: set[str] = set()
         renamed = {**hf_config, "model_type": kind,
@@ -762,18 +768,12 @@ def structural_candidates(hf_config: Mapping[str, object]) -> list[tuple[str, st
 def section_types(hf_config: Mapping[str, object], kind: str) -> dict[str, str]:
     """Each section of a release's wrapper config but its text config (`vision_config`) whose own type the
     release states otherwise than the wrapper `kind`'s config class declares that section's
-    (`sub_configs`: Qwen4-MoE's `qwen4_moe_vision` where Qwen4-Exp's is `qwen4_exp_vision`), by the
+    (`declared_section`: Qwen4-MoE's `qwen4_moe_vision` where Qwen4-Exp's is `qwen4_exp_vision`), by the
     declared type: the type a candidate reads it under (`structural_candidates`, `dew._lineage.read_as`)."""
-    from transformers import CONFIG_MAPPING, PretrainedConfig
-
-    if kind not in CONFIG_MAPPING:
-        return {}
-    # A section declared by `AutoConfig` (any type, no config class) has no type of its own to read it under.
-    declared = {key: sub.model_type for key, sub in CONFIG_MAPPING[kind].sub_configs.items()
-                if isinstance(sub, type) and issubclass(sub, PretrainedConfig)}
-    return {key: model_type for key, model_type in declared.items()
-            if model_type and key != "text_config" and isinstance(section := hf_config.get(key), Mapping)
-            and section.get("model_type") not in (None, model_type)}
+    return {key: model_type for key, section in hf_config.items()
+            if key != "text_config" and isinstance(section, Mapping)
+            and section.get("model_type") is not None
+            and (model_type := declared_section(kind, key)) not in (None, section["model_type"])}
 
 
 def release_view(config: Mapping[str, object]) -> Mapping[str, object]:
@@ -1572,8 +1572,8 @@ def export_decoder_weights(model: CausalTransformer, variables: Mapping[str, obj
         raise ValueError(f'no decoder tensor encoder for model_type {model_type!r}')
     family = families()[model_type]
     tied = (bool(config['tie_word_embeddings']) if 'tie_word_embeddings' in config
-            else _records.boolean(family.translate_config(config, set()).get('tie_embeddings'),
-                       'tie_embeddings'))
+            else _records.boolean(family.translate_config({**family.defaults, **config}, set())
+                                  .get('tie_embeddings'), 'tie_embeddings'))
     if tied != model.tie_embeddings:
         raise ValueError('tie_word_embeddings disagrees with the native model')
     return decoder_tensors(family, model, variables, {**config, 'tie_word_embeddings': tied})

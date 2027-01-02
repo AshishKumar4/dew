@@ -35,7 +35,7 @@ from fsspec.spec import AbstractFileSystem
 from fsspec.utils import infer_compression
 
 from dew import _records
-from dew._records import integer, record, text
+from dew._records import integer, text
 from dew.batch import Batch
 from dew.data.dataset import Ranges, Records, closed
 from dew.data.declared import Declared, HeldFile, mirrored
@@ -43,11 +43,12 @@ from dew.data.once import locked_cached_property
 from dew.data.pipeline import Dataset
 from dew.data.storage import (
     EXPORT_MANIFEST,
+    ExportManifest,
     Readable,
     Store,
     commit_export,
     content_version,
-    encoded_records,
+    export_place,
     in_memory,
     is_filesystem,
     local,
@@ -176,33 +177,6 @@ def _native_gcs(fs: GCSFileSystem) -> bool:
             and not (fs.requester_pays or fs.session_kwargs or fs.version_aware)
             and fs.consistency in (None, "none")
             and fs.requests_timeout is None and fs.timeout is None)
-
-
-def export_place(path: str) -> str:
-    """Where a committed export holds a file, its path without the directory its writer named by a
-    nonce of its own (`dew.data.sinks.export`: `shards/<writer>/...`, `_dew_indexes/<writer>/...`):
-    its partitions and its name stay, so two exports of the same rows place their files alike."""
-    head, _, rest = path.partition("/")
-    if head in ("shards", "_dew_indexes") and "/" in rest:
-        return f"{head}/{rest.partition('/')[2]}"
-    return path
-
-
-def export_content(committed: Mapping[str, object]) -> Mapping[str, object]:
-    """A committed export's manifest with each file where it is placed (`export_place`), not where
-    its writer put it, so two exports of the same rows hold the same content, which the manifest's
-    order, places, sizes and hashes say alike."""
-    files = committed.get("files")
-    if not isinstance(files, list) or not all(isinstance(entry, Mapping) for entry in files):
-        raise ValueError("export manifest files must be a list of file entries")
-
-    def placed(entry: Mapping[str, object]) -> Mapping[str, object]:
-        """`entry` with its path, and its length index's, where the export places them."""
-        return {key: (export_place(fact) if key == "path" and isinstance(fact, str)
-                      else placed(fact) if key == "lengths" and isinstance(fact, Mapping) else fact)
-                for key, fact in entry.items()}
-
-    return {**committed, "files": [placed(entry) for entry in files]}
 
 
 def _mount_root(paths: Sequence[str]) -> str:
@@ -430,10 +404,8 @@ class Files(Dataset):
         committed = self.committed
         if committed is None:
             return {}
-        entries = committed["files"]
-        if not isinstance(entries, list):
-            raise ValueError("export manifest files must be a list")
-        return {self._root.child(entry["path"]).url: entry for entry in entries}
+        return {self._root.child(text(entry["path"], "export file path")).url: entry
+                for entry in committed.files}
 
     @cached_property
     def _declared_objects(self) -> Mapping[str, Declared]:
@@ -471,8 +443,7 @@ class Files(Dataset):
     @cached_property
     def kind(self) -> Format:
         if self.committed is not None:
-            declared = declared_format(text(self.committed["format"], "export format"),
-                                       f"committed export {self.url!r}")
+            declared = declared_format(self.committed.format, f"committed export {self.url!r}")
             if self.format is not None and self.format != declared:
                 raise ValueError(f"source {self.url!r} declares format={declared}, not {self.format}")
             return declared
@@ -490,19 +461,13 @@ class Files(Dataset):
         return named.pinned() if fs.exists(path) else named
 
     @cached_property
-    def committed(self) -> Mapping[str, object] | None:
+    def committed(self) -> ExportManifest | None:
+        """The manifest of the export this store is, None for other files."""
         if self.file_info is not None or not isinstance(self.url, str):
             return None
-        store = self._root.child(EXPORT_MANIFEST)
-        fs, path = store.resolve()
-        if not fs.exists(path):
+        manifest = ExportManifest.of(self._root)
+        if manifest is None:
             return None
-        try:
-            manifest = json.loads(fs.cat_file(path))
-        except ValueError as error:
-            raise ValueError(f"committed export manifest is corrupt: {store.url}") from error
-        if not isinstance(manifest, dict) or manifest.get("schema") != 1:
-            raise ValueError(f"committed export manifest has an unknown schema: {store.url}")
         # The manifest is written before its success marker (`commit_export`): a Spark reader takes it
         # only once the marker is there (row 9015).
         marker, at = self._root.child("_SUCCESS").resolve()
@@ -539,10 +504,7 @@ class Files(Dataset):
             return urls
         if self.committed is not None:
             root = self._root
-            entries = self.committed["files"]
-            if not isinstance(entries, list):
-                raise ValueError(f"export manifest has invalid files at {self.url}")
-            return tuple(root.child(str(entry["path"])).url for entry in entries)
+            return tuple(root.child(str(entry["path"])).url for entry in self.committed.files)
         urls = (self.url,) if isinstance(self.url, str) else self.url
         found = []
         for url in urls:
@@ -666,7 +628,7 @@ class Files(Dataset):
             "manifest": None
             if self.committed is None
             else hashlib.sha256(
-                json.dumps(export_content(self.committed), sort_keys=True, separators=(",", ":")).encode()
+                json.dumps(self.committed.content(), sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest(),
             # How an export is reached is its root's; its files are under its writer's own names.
             "transport": Store(str(self.url) if self.committed is not None else self.paths[0],
@@ -680,11 +642,8 @@ class Files(Dataset):
         if self.committed is None:
             return {}
         root = self._root
-        entries = self.committed["files"]
-        if not isinstance(entries, list):
-            raise ValueError(f"export manifest has invalid files at {self.url}")
-        named = [entry for entry in entries if isinstance(entry, Mapping)]
-        lengths = [entry["lengths"] for entry in named if isinstance(entry.get("lengths"), Mapping)]
+        named = self.committed.files
+        lengths = [lengths for entry in named if isinstance(lengths := entry.get("lengths"), Mapping)]
         return {root.child(str(entry["path"])).url: export_place(str(entry["path"]))
                 for entry in (*named, *lengths)}
 
@@ -853,7 +812,7 @@ class Files(Dataset):
             rows = ArrayRecords(
                 self.paths,
                 self.storage_options,
-                record_codec=encoded_records(committed),
+                record_codec=committed is not None and committed.encoded,
                 counts=counts,
                 declared=tuple(self._declared_objects.get(url) for url in self.paths),
             )
@@ -1187,7 +1146,7 @@ class Files(Dataset):
                 ArrayRecords(
                     (shard.uri,),
                     self.storage_options,
-                    record_codec=encoded_records(self.committed),
+                    record_codec=self.committed is not None and self.committed.encoded,
                     declared=(self._declared_objects.get(shard.uri),),
                 )
             ).to_iter_dataset(options)
@@ -1220,12 +1179,7 @@ class Files(Dataset):
         return (), remote
 
     def _declared_rows(self) -> tuple[int, ...] | None:
-        if self.committed is None:
-            return None
-        entries = self.committed["files"]
-        if not isinstance(entries, list):
-            raise ValueError("export manifest files must be a list")
-        return tuple(integer(record(entry, "export file")["rows"], "export shard rows") for entry in entries)
+        return None if self.committed is None else self.committed.file_rows
 
     def order_fingerprints(self) -> Mapping[str, str]:
         if self.kind not in ("jsonl", "text", "csv"):
@@ -1295,11 +1249,7 @@ class Files(Dataset):
     @cached_property
     def _metadata(self) -> Mapping[str, object]:
         if self.committed is not None:
-            metadata = self.committed.get("metadata", {})
-            if not isinstance(metadata, Mapping):
-                raise ValueError("export metadata must be a mapping")
-            rules = {"count_rules": self.committed["count_rules"]} if "count_rules" in self.committed else {}
-            return {**metadata, **rules, "rows": self.committed["rows"], "format": self.committed["format"]}
+            return self.committed.facts
         facts = {key: read() for key, read in self._raw_facts().items()}
         return {key: value for key, value in facts.items() if value is not None}
 

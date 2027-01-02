@@ -968,7 +968,8 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
     a state inside an update starts reading on or, at its cap already, saves its
     stream's start (row 19780), or as a cooldown branch opens it again (row 19842), or where its listing has
     not yet seen the
-    newest checkpoint a resume reads, every process refuses with the cause,
+    newest checkpoint a resume reads, or its profiled step's exchanges fail to read, every process refuses
+    with the cause,
     rather than one raising alone while its peers enter a step or a restore
     it never joins. Streams that run out at the same step on every process
     end the run there."""
@@ -1002,6 +1003,10 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
         assert report["eof"]["refused"] == {"type": "StreamsEnded", "phase": "training read", "named": 1}
         # A share holding none, which borrowed a peer's first batch to declare its input, ends there alike.
         assert report["inferred"]["refused"] == report["eof"]["refused"], report
+        # A profile window whose first process cannot read its step's exchanges reports nothing on any.
+        unread = ({"type": "OSError", "phase": None, "named": None} if rank == 0 else
+                  {"type": "PeerFailure", "phase": "profile exchanges", "named": 0})
+        assert report["profiled"] == {"refused": unread, "reported": []}, report
         newest = {"type": "PoolDiffers", "phase": "newest checkpoint", "named": 1}
         assert report["stale"] == {"refused": newest, "restored": None}, report
 

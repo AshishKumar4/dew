@@ -26,6 +26,7 @@ from typing import (
     Literal,
     NamedTuple,
     Protocol,
+    Self,
     TypedDict,
     overload,
     runtime_checkable,
@@ -169,15 +170,100 @@ ENCODED = 1
 names it; an export of payloads kept as they are names none."""
 
 
-def encoded_records(manifest: Mapping[str, object] | None) -> bool:
-    """Whether the records of the export `manifest` commits are Dew's encoding of rows (`ENCODED`), or their
-    payloads as they are: existing shards, whose manifest names no codec, or a directory of no manifest. A
-    codec this Dew has no reader for is refused, its bytes no payload of the records they encode."""
-    codec = None if manifest is None else manifest.get("codec")
-    if codec not in (None, ENCODED):
-        raise ValueError(f"the export's records are in codec {codec!r}, which this Dew does not read (it "
-                         f"reads {ENCODED}, or payloads as they are); read it with the Dew that wrote it")
-    return codec == ENCODED
+def export_place(path: str) -> str:
+    """Where a committed export holds a file, its path without the directory its writer named by a
+    nonce of its own (`dew.data.sinks.export`: `shards/<writer>/...`, `_dew_indexes/<writer>/...`):
+    its partitions and its name stay, so two exports of the same rows place their files alike."""
+    head, _, rest = path.partition("/")
+    if head in ("shards", "_dew_indexes") and "/" in rest:
+        return f"{head}/{rest.partition('/')[2]}"
+    return path
+
+
+@dataclass(frozen=True, eq=False)
+class ExportManifest(Mapping[str, JSON]):
+    """An export's committed manifest (`EXPORT_MANIFEST`), the mapping `commit_export` wrote, its `fields`
+    read by name by every reader of an export: its files', their records' and their metadata's."""
+
+    fields: Mapping[str, JSON]
+
+    def __getitem__(self, key: str) -> JSON:
+        return self.fields[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.fields)
+
+    def __len__(self) -> int:
+        return len(self.fields)
+
+    @classmethod
+    def of(cls, root: Store) -> Self | None:
+        """The manifest committed at `root`, None where there is none."""
+        store = root.child(EXPORT_MANIFEST)
+        fs, path = store.resolve()
+        if not fs.exists(path):
+            return None
+        try:
+            fields = json.loads(fs.cat_file(path))
+        except ValueError as error:
+            raise ValueError(f"committed export manifest is corrupt: {store.url}") from error
+        if not isinstance(fields, dict) or fields.get("schema") != 1:
+            raise ValueError(f"committed export manifest has an unknown schema: {store.url}")
+        return cls(fields)
+
+    @property
+    def format(self) -> str:
+        """The record format its files are in."""
+        return _records.text(self.fields["format"], "export format")
+
+    @property
+    def encoded(self) -> bool:
+        """Whether its records are Dew's encoding of rows (`ENCODED`), or their payloads as they are:
+        existing shards, whose manifest names no codec. A codec this Dew has no reader for is refused, its
+        bytes no payload of the records they encode."""
+        codec = self.fields.get("codec")
+        if codec not in (None, ENCODED):
+            raise ValueError(f"the export's records are in codec {codec!r}, which this Dew does not read (it "
+                             f"reads {ENCODED}, or payloads as they are); read it with the Dew that wrote it")
+        return codec == ENCODED
+
+    @functools.cached_property
+    def files(self) -> tuple[Mapping[str, object], ...]:
+        """Each file's entry, in the order its records are read: its `path` under the export, its bytes and
+        digest, and, where its writer counted them, its `rows` and its `lengths` index's own entry."""
+        return _records.listed(self.fields["files"], "export files", read=_records.record,
+                               what="a list of file entries")
+
+    @property
+    def file_rows(self) -> tuple[int, ...] | None:
+        """Each file's rows; None where a native writer counted none (`dew.data.sinks.Writer`)."""
+        if any("rows" not in entry for entry in self.files):
+            return None
+        return tuple(_records.integer(entry["rows"], "export shard rows") for entry in self.files)
+
+    @property
+    def metadata(self) -> Mapping[str, object]:
+        """What its producer said of its rows."""
+        return _records.record(self.fields.get("metadata", {}), "export metadata")
+
+    @property
+    def facts(self) -> Mapping[str, object]:
+        """What it states of its records, none of them read: its producer's metadata, the rules its rows were
+        counted by where it kept them, its rows and its format."""
+        rules = {"count_rules": self.fields["count_rules"]} if "count_rules" in self.fields else {}
+        return {**self.metadata, **rules, "rows": self.fields["rows"], "format": self.format}
+
+    def content(self) -> Mapping[str, object]:
+        """Its fields with each file where it is placed (`export_place`), not where its writer put it, so two
+        exports of the same rows hold the same content, which the manifest's order, places, sizes and hashes
+        say alike."""
+        def placed(entry: Mapping[str, object]) -> Mapping[str, object]:
+            """`entry` with its path, and its length index's, where the export places them."""
+            return {key: (export_place(fact) if key == "path" and isinstance(fact, str)
+                          else placed(fact) if key == "lengths" and isinstance(fact, Mapping) else fact)
+                    for key, fact in entry.items()}
+
+        return {**self.fields, "files": [placed(entry) for entry in self.files]}
 
 
 def commit_export(
@@ -188,7 +274,8 @@ def commit_export(
     format, record codec, rows, files and metadata, and what its producer `certified` of its rows (an
     export its count rules and partitioning; a directory of existing ArrayRecord shards nothing);
     then the success marker its digest names. An export (`dew.data.sinks.export`) and existing
-    shards provisioned in place (`Files.provision`) both commit through it."""
+    shards provisioned in place (`Files.provision`) both commit through it, and every reader reads it back
+    as an `ExportManifest`."""
     manifest = {"schema": 1, "format": format, "codec": codec, "rows": rows, **(certified or {}),
                 "files": files, "metadata": dict(metadata or {})}
     encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()

@@ -154,7 +154,7 @@ MINIMAX_M2_CONFIG = ConfigLayout(
     # MTP tensor instead of dropping a prediction block.
     unread('use_mtp', 'num_mtp_modules', 'mtp_transformer_layers', 'mlp_intermediate_size',
            'shared_moe_mode'),
-    decoder_layout(DecoderSpelling(reads=frozenset(), qk_norm=True, defaults={'head_dim': 128}),
+    decoder_layout(DecoderSpelling(reads=frozenset(), qk_norm=True),
                    rope=ConfigPart(_minimax_rope, _minimax_rope_written)),
     constant('qk_norm_scope', value='projection'),
     # The selection-only bias and normalized sigmoid weights reuse DeepSeek's router without groups,
@@ -1191,7 +1191,7 @@ MINIMAX_M2 = DecoderFamily(
     routes=spelled(_MINIMAX_M2_NAMES),
     preserve_source_layout=True,
     padding_idx=True,
-    defaults={'max_position_embeddings': 196608},
+    defaults={'head_dim': 128, 'num_key_value_heads': 8, 'max_position_embeddings': 196608},
 )
 
 
@@ -1223,6 +1223,7 @@ DEEPSEEK_V4 = DecoderFamily(
     tied_head_names=('head.weight', 'embed.weight'),
     padding_idx=True,
     prediction_counts=('num_nextn_predict_layers', 'n_mtp_layers'), whole_drafter=dspark_kept,
+    defaults={'max_position_embeddings': 1048576},
 )
 
 DEEPSEEK_V32 = DecoderFamily(
@@ -1236,7 +1237,9 @@ DEEPSEEK_V32 = DecoderFamily(
     # A query without its LoRA states its rank null, which the config class's default would fill.
     export_nulls=('q_lora_rank',),
     padding_idx=True,
-    defaults={'max_position_embeddings': 163840},
+    # DeepseekV32Config's defaults for the fields its decoder and routing read.
+    defaults={'max_position_embeddings': 163840, 'n_shared_experts': 1, 'routed_scaling_factor': 2.5,
+              'n_group': 8, 'topk_group': 4, 'q_lora_rank': 1536, 'num_key_value_heads': 128},
 )
 
 DEEPSEEK_V2 = DecoderFamily(
@@ -1253,7 +1256,7 @@ DEEPSEEK_V2 = DecoderFamily(
     preserve_source_layout=True,
     # A query without its LoRA states its rank null, which the config class's default would fill.
     export_nulls=('q_lora_rank',),
-    aliases={'num_experts': 'n_routed_experts'},
+    aliases={'num_experts': 'n_routed_experts', 'num_local_experts': 'n_routed_experts'},
     # DeepseekV2Config's defaults for the fields its decoder and routing read.
     defaults={'n_shared_experts': 2, 'n_routed_experts': 64, 'routed_scaling_factor': 1.0,
               'topk_method': 'greedy', 'norm_topk_prob': False, 'first_k_dense_replace': 0,

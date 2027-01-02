@@ -41,7 +41,7 @@ def _embedding_dropout(hf_config: Mapping[str, object], used: set[str], record: 
 
 GPT_NEOX_CONFIG = ConfigLayout(
     decoder_layout(DecoderSpelling(reads=frozenset(), scale_after_cast=False, activation=None,
-                                   keys={'rms_norm_eps': 'layer_norm_eps'}, defaults={'layer_norm_eps': 1e-5},
+                                   keys={'rms_norm_eps': 'layer_norm_eps'},
                                    undeclared=frozenset({'num_key_value_heads', 'head_dim'})),
                    # GPTNeoXRotaryEmbedding builds any rope_type over the rotated quarter, YaRN among them;
                    # its releases spell the base and the fraction flat (rotary_emb_base, rotary_pct).
@@ -116,5 +116,5 @@ GPT_NEOX = DecoderFamily(
     packed=grouped_qkv('.attention.query_key_value'),
     preserve_source_layout=False,
     tied_head_names=('embed_out.weight', 'gpt_neox.embed_in.weight'),
-    defaults={'max_position_embeddings': 2048},
+    defaults={'layer_norm_eps': 1e-5, 'max_position_embeddings': 2048},
 )

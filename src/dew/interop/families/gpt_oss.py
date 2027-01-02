@@ -67,6 +67,7 @@ GPT_OSS = DecoderFamily(
     'GptOssForCausalLM',
     routes=spelled((), layer_leaves=_GPT_OSS_LEAVES),
     preserve_source_layout=False,
+    aliases={'num_experts': 'num_local_experts'},
     # GptOssConfig's defaults: biased attention, its own norm epsilon and expert geometry, a window,
     # and its YaRN record where a config states none.
     defaults={'attention_bias': True, 'rms_norm_eps': 1e-5, 'num_experts_per_tok': 4,

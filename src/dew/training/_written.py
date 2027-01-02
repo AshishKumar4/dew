@@ -15,6 +15,7 @@ import jax
 
 from dew import _position
 from dew._coordination import agree_process_phase, agreed, by_rank, from_every_process
+from dew._records import JSON
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
 from dew.checkpoints._laid import stored_form
 from dew.checkpoints._published import generation
@@ -230,6 +231,25 @@ def written[L, E](trainer: Trainer[L, E], run: FitRun, taken: Taken,
         trainer.tracker.log(scalars, taken.step)
 
 
+def _window_exchanges[L, E](trainer: Trainer[L, E], run: FitRun) -> JSON:
+    """What the step the profile window last ran exchanges (`LaunchedStep.exchanges`), for a window that
+    exports its reports over several devices: a large step's module takes seconds to read, which no other
+    run's end waits for. Process zero reads it, whose tracker records it, and every process agrees on that
+    read before any reports the window."""
+    if trainer.profile is None or not trainer.profile.reports or trainer.device_mesh.size == 1:
+        return None
+    assert run.profiled is not None, "a window reported is one that stopped"
+    program = run.profiled[3]
+
+    def read() -> JSON:
+        if jax.process_index() != 0:
+            return None
+        return next((launched.exchanges(trainer.device_mesh) for key, launched in run.launched.items()
+                     if run.signatures.get(key) == program), None)
+
+    return agreed("profile exchanges", read)
+
+
 def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, run: FitRun,
                            best: Callable[[], None] | None) -> BaseException | None:
     """Agree the run's cleanup, read the `best` model it returns where it asks for one, report its goodput
@@ -255,7 +275,8 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, 
         # review of row 16180: a failure on another rank was reported as a profile written whole).
         unexported = next((f"process {rank}: {why}" for rank, why in by_rank(from_every_process(
             unexported)).items() if why is not None), None)
-    error = reported_window(trainer._report, trainer._display.note, run.profiled, error, unexported)
+    error = reported_window(trainer._report, trainer._display.note, run.profiled, error, unexported,
+                            exchanges=lambda: _window_exchanges(trainer, run))
     if error is None:
         def report_goodput() -> None:
             if jax.process_index() == 0:

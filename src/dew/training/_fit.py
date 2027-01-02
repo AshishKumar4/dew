@@ -108,8 +108,8 @@ if TYPE_CHECKING:
 
     from dew.nn.kernels.begun import Compiling
     from dew.training._candidates import RunShape, StepSettings
-    from dew.training.compiler import Plan
     from dew.training.distributed import StartBuild
+    from dew.training.ladder import Plan
     from dew.training.phase_passes import PhasePasses
     from dew.training.planning import Planned
     from dew.training.reading import Timing

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dew import _records
 from dew.interop.decoder_config import ungated
 from dew.interop.decoder_parts import DecoderFamily, DecoderFields, grouped_qkv, refuse, spelled
-from dew.interop.families.gpt2 import GPT2_NAMES, gpt2_layout
+from dew.interop.families.gpt2 import GPT2_ALIASES, GPT2_NAMES, gpt2_layout
 from dew.interop.layouts import ConfigLayout, ConfigPart, unread
 
 
@@ -41,4 +41,5 @@ GPT_BIGCODE = DecoderFamily(
     routes=spelled(GPT2_NAMES),
     packed=grouped_qkv('.attn.c_attn'), preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.wte.weight'),
+    aliases=GPT2_ALIASES,
 )

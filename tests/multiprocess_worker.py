@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -469,6 +470,28 @@ def cooled_refusal(fail: bool) -> dict:
         return {"refused": refusal(error)}
 
 
+def profiled_unread() -> dict:
+    """A profile window's end whose first process cannot read what its step exchanges: what each process
+    refuses with, and the steps the window reported."""
+    from dew import _coordination
+    from dew.training import ProfileWindow
+    from dew.training._written import _window_exchanges
+    from dew.training.profiling import reported_window
+
+    def unreadable(mesh):
+        raise OSError("the step's module is unreadable")
+
+    run = SimpleNamespace(profiled=(1, 2, "capture", "step"), signatures={"key": "step"},
+                          launched={"key": SimpleNamespace(exchanges=unreadable)})
+    trainer = SimpleNamespace(profile=ProfileWindow("capture", 1, 1),
+                              device_mesh=jax.make_mesh((jax.device_count(),), ("data",)))
+    reported = []
+    error = reported_window(
+        lambda value, step: _coordination.agreed(type(value).__name__, lambda: reported.append(step)),
+        lambda note: None, run.profiled, None, exchanges=lambda: _window_exchanges(trainer, run))
+    return {"refused": None if error is None else refusal(error), "reported": reported}
+
+
 def mode_pool_refusals(args) -> dict:
     """Report inconsistent data shards on every process before training starts."""
     from affine_run import FEATURES, Regression
@@ -566,6 +589,7 @@ def mode_pool_refusals(args) -> dict:
         "handed_on": handed(fail=other, steps=4),
         "inferred": inferred(),
         "cooled": cooled_refusal(fail=other),
+        "profiled": profiled_unread(),
     }
     outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
     _coordination.agreed("the saved run's listing", lambda: True)

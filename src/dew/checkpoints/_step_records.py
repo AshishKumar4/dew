@@ -1,5 +1,5 @@
 """What a checkpoint's step records beside its state: the table of every process's data position
-(`gather_positions`, `read_position`) and the step's record of its EMA deltas, control state, rung,
+(`PositionTable`) and the step's record of its EMA deltas, control state, rung,
 inference artifact, boxed axes and keys' implementations (`step_record`), which a persistent and a local
 save share."""
 
@@ -14,7 +14,7 @@ import logging
 import re
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
@@ -35,7 +35,7 @@ from dew._coordination import (
 )
 from dew._files import is_uri
 from dew._interrupts import interrupts_held_but
-from dew._records import JSON, json_value, record
+from dew._records import JSON, json_value, listed, record, strings, text
 from dew.checkpoints._state_trees import _item_metadata
 from dew.mesh import LogicalAxes
 
@@ -358,80 +358,92 @@ def key_record(tree: Mapping[str, object] | None) -> dict[str, str]:
 
 
 def boxed_record(boxed: Mapping[tuple[str, ...], LogicalAxes] | None) -> list[dict[str, list[str | None]]]:
-    """The boxed axes as a step's metadata holds them, one path and its names each."""
+    """The boxed axes as a step's metadata holds them, one path and its names each (`boxed_read`)."""
     return [{"path": list(path), "names": list(names)} for path, names in (boxed or {}).items()]
+
+
+def boxed_read(recorded: JSON) -> dict[tuple[str, ...], LogicalAxes]:
+    """The axes `boxed_record` wrote, by path: none of a step that recorded none."""
+    def named(entry: JSON, key: str) -> tuple[tuple[str, ...], LogicalAxes]:
+        fields = record(entry, key)
+        return strings(fields["path"], "boxed path"), listed(
+            fields["names"], "boxed names", what="a list of axes' names",
+            read=lambda name, at: None if name is None else text(name, at))
+
+    return dict(listed(recorded or (), "boxed axes", read=named, what="a list of paths and their names"))
 
 
 def counted_processes(count: int) -> str:
     return f"{count} process" + ("es" if count != 1 else "")
 
 
-def gather_positions(saved: bytes, share: DataPartition) -> dict:
-    """Gather a position table on every rank. Each row is a padded byte string with its unpadded
-    length and the data shard it read. For a global cursor, read_position checks the rows agree
-    before a different partition uses them."""
-    told = from_every_process([saved.hex(), share.index, share.count])
-    every = [bytes.fromhex(hexed) for hexed, _, _ in told]
-    # The integer width a jax array of int64 takes, as the table's always had.
-    integer = jax.dtypes.canonicalize_dtype(np.int64)
-    lengths = np.asarray([len(entry) for entry in every], integer)
-    rows = np.zeros((len(every), int(lengths.max())), np.uint8)
-    for row, entry in zip(rows, every, strict=True):
-        row[:len(entry)] = np.frombuffer(entry, np.uint8)
-    return {'rows': rows, 'lengths': lengths,
-            'shares': np.asarray([[index, count] for _, index, count in told], integer)}
+class PositionTable(NamedTuple):
+    """Every process's data position as a step's tree holds it (`_asdict`): `rows`, a byte string a process,
+    padded to one length; their unpadded `lengths`; and `shares`, the (index, count) of the data shard each
+    read, which the earliest steps hold none of."""
 
+    rows: np.ndarray
+    lengths: np.ndarray
+    shares: np.ndarray | tuple[()] = ()
 
-def _row(table: dict, index: int) -> bytes:
-    """Return one row of a `gather_positions` table, without its padding."""
-    row = np.asarray(table['rows'][index], np.uint8)
-    return row[:int(table['lengths'][index])].tobytes()
+    @classmethod
+    def gathered(cls, saved: bytes, share: DataPartition) -> Self:
+        """Every process's `saved` position and the share it read, the same table on every rank."""
+        told = from_every_process([saved.hex(), share.index, share.count])
+        every = [bytes.fromhex(hexed) for hexed, _, _ in told]
+        # The integer width a jax array of int64 takes, as the table's always had.
+        integer = jax.dtypes.canonicalize_dtype(np.int64)
+        lengths = np.asarray([len(entry) for entry in every], integer)
+        rows = np.zeros((len(every), int(lengths.max())), np.uint8)
+        for row, entry in zip(rows, every, strict=True):
+            row[:len(entry)] = np.frombuffer(entry, np.uint8)
+        return cls(rows, lengths, np.asarray([[index, count] for _, index, count in told], integer))
+
+    def position(self, where: str, share: DataPartition) -> bytes:
+        """Translate a global cursor by record count, ignoring mount paths. A share-local cursor
+        belongs only to readers of that same share. In both cases replicas must agree."""
+        written = len(self.lengths)
+        # Row order, not set order: bytes hash differently per interpreter, and
+        # which of the refusals below a broken checkpoint gets is a diagnostic.
+        rows = [np.asarray(row[:int(length)], np.uint8).tobytes()
+                for row, length in zip(self.rows, self.lengths, strict=True)]
+        if _position.translates(rows[0]):
+            first = _position.place(rows[0])
+            if any(_position.place(row) != first for row in rows[1:]):
+                raise ValueError(
+                    f"The checkpoint at {where} holds a global data position that "
+                    f"differs between the {counted_processes(written)} that wrote it. A global "
+                    f"position is one place in one order, so those processes read "
+                    f"different orders and no single one of their positions is this "
+                    f"run's.")
+            return rows[0]
+        held = [(int(index), int(count)) for index, count in np.asarray(self.shares)]
+        mine = [row for row, written_share in zip(rows, held, strict=bool(held))
+                if written_share == (share.index, share.count)]
+        if not mine:
+            raise _position.PlanChanged(
+                ("topology",),
+                f"The checkpoint at {where} holds data positions for the shares "
+                f"{sorted(set(held))} (index, count), and this reader reads share "
+                f"{share.index} of {share.count}. A position is where one share of "
+                f"the data stopped and cannot be translated to another share, so "
+                f"resume it on a mesh whose processes read those shares: {_position.PER_SHARE}.")
+        if any(row != mine[0] for row in mine[1:]):
+            raise ValueError(
+                f"The checkpoint at {where} holds positions for share {share.index} "
+                f"of {share.count} that differ between the processes that read it; "
+                f"a share's readers read the same records, so no one of them is "
+                f"where the share stopped.")
+        return mine[0]
 
 
 def position_table(facts: _StepFacts, restored: Callable[[dict], dict]) -> dict[str, np.ndarray] | None:
     """A step's saved data position table as host arrays (`Checkpoints.position`), read by `restored`; None
     where it saved none, or saved its position in its tree."""
     metadata = _item_metadata(facts)
-    if "position" not in metadata or (facts.custom_metadata or {}).get("tree"):
+    if "position" not in metadata or facts.mapping:
         return None
     return jax.tree.map(np.asarray, dict(restored({"position": dict(metadata["position"])})["position"]))
-
-
-def read_position(table: dict, where: str, share: DataPartition) -> bytes:
-    """Translate a global cursor by record count, ignoring mount paths. A share-local cursor
-    belongs only to readers of that same share. In both cases replicas must agree."""
-    written = len(table['lengths'])
-    # Row order, not set order: bytes hash differently per interpreter, and
-    # which of the refusals below a broken checkpoint gets is a diagnostic.
-    rows = [_row(table, index) for index in range(written)]
-    if _position.translates(rows[0]):
-        first = _position.place(rows[0])
-        if any(_position.place(row) != first for row in rows[1:]):
-            raise ValueError(
-                f"The checkpoint at {where} holds a global data position that "
-                f"differs between the {counted_processes(written)} that wrote it. A global "
-                f"position is one place in one order, so those processes read "
-                f"different orders and no single one of their positions is this "
-                f"run's.")
-        return rows[0]
-    held = [(int(index), int(count)) for index, count in np.asarray(table['shares'])]
-    mine = [row for row, written_share in zip(rows, held, strict=True)
-            if written_share == (share.index, share.count)]
-    if not mine:
-        raise _position.PlanChanged(
-            ("topology",),
-            f"The checkpoint at {where} holds data positions for the shares "
-            f"{sorted(set(held))} (index, count), and this reader reads share "
-            f"{share.index} of {share.count}. A position is where one share of "
-            f"the data stopped and cannot be translated to another share, so "
-            f"resume it on a mesh whose processes read those shares: {_position.PER_SHARE}.")
-    if any(row != mine[0] for row in mine[1:]):
-        raise ValueError(
-            f"The checkpoint at {where} holds positions for share {share.index} "
-            f"of {share.count} that differ between the processes that read it; "
-            f"a share's readers read the same records, so no one of them is "
-            f"where the share stopped.")
-    return mine[0]
 
 
 class UnsharedDirectory(OSError):

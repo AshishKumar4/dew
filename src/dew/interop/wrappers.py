@@ -54,8 +54,8 @@ class TextCorrection:
 class WrapperLayout:
     """A wrapper family's release layout (`wrapper_layout`): its causal-LM class (`architecture`), the
     prefix every component sits under (`root`: v5's `model.`, Llama 4's none), its language model's
-    under it (`language`), the head beside them under `head`, the types its text and vision configs
-    state (`text_type`, `vision_type`: `<wrapper>_text` and the tower's own where None), the keys it
+    under it (`language`), the head beside them under `head`, the type its vision config
+    states (`vision_type`, the tower's own where None; its text's is `<wrapper>_text`), the keys it
     states at its own scope (`keys`, the placeholder ids and the projector's geometry), and what it
     adds to its text decoder (`corrections`)."""
 
@@ -66,7 +66,6 @@ class WrapperLayout:
     nests_head: bool = False
     """Whether the language model holds its own head under `language` (Llama 4's causal LM), not the
     wrapper's at the top."""
-    text_type: str | None = None
     vision_type: str | None = None
     corrections: tuple[TextCorrection, ...] = ()
     vision_keys: ConfigLayout[MultimodalTransformer] | None = None
@@ -193,7 +192,7 @@ def _text(layout: WrapperLayout, wrapper: MultimodalTransformer) -> tuple[Causal
     # The wrapper's own scope states the head's tying, but where its language model holds its own head.
     dropped = ("architectures",) if layout.nests_head else ("architectures", "tie_word_embeddings")
     text = {key: value for key, value in text.items() if key not in dropped}
-    return plain, {**text, "model_type": layout.text_type or f"{wrapper.family}_text"}
+    return plain, {**text, "model_type": f"{wrapper.family}_text"}
 
 
 def refuse_lossy_wrapper(wrapper: nn.Module, config: Mapping[str, object]) -> None:

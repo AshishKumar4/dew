@@ -1123,17 +1123,6 @@ _TRUNK: Mapping[str, tuple[str, ...]] = {
     'model.per_layer_model_projection.weight': ('per_layer_model_projection', 'kernel'),
     'model.per_layer_projection_norm.weight': ('per_layer_projection_norm', 'scale'),
 }
-
-
-def dense_modules(layers: int) -> tuple[str, ...]:
-    """The modules of the HF dense decoder schema this codec maps, by name: the
-    trunk's (`_TRUNK`), the head, and in each of `layers` layers the attention and
-    MLP projections, the head norms and the block's norms. A dense HF decoder's
-    state dict holds these modules' tensors."""
-    block = (*(f'{module}.{part}' for module, parts in _PROJECTIONS.items() for part in parts),
-             *(f'self_attn.{norm}' for norm in _HEAD_NORMS), *_PRE_NORMS)
-    return (*dict.fromkeys(name.rsplit('.', 1)[0] for name in _TRUNK), 'lm_head',
-            *(f'model.layers.{layer}.{name}' for layer in range(layers) for name in block))
 # Gemma 4's per-layer residual. Gate and projection are kernels, the post
 # norm is a scale. The values norm carries no weight, so it maps nothing.
 _PER_LAYER_INPUTS = {'per_layer_input_gate': 'kernel', 'per_layer_projection': 'kernel',
@@ -1913,6 +1902,10 @@ def grouped_qkv(name: str, owner: Callable[[str, Mapping[str, object]], Mapping[
 # rows and `down_proj` `[E, hidden, expert]`, where dew stacks `[E, in, out]`.
 FUSED_EXPERTS = (Packed('.experts.gate_up_proj', ('.experts.gate_proj', '.experts.up_proj'), -1, (0, 2, 1)),
                   Packed('.experts.down_proj', ('.experts.down_proj',), -1, (0, 2, 1)))
+STACKED_EXPERTS: Leaves = {f'mlp{part}': ('mlp', 'experts', part.rpartition('.')[2], 'kernel')
+                           for fused in FUSED_EXPERTS for part in fused.parts}
+"""The experts `FUSED_EXPERTS` splits, each projection one tensor over every expert with no `.weight`."""
+
 
 
 type Step = Transposed | Reversed | Split | Inverted

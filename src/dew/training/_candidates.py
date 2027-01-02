@@ -72,6 +72,7 @@ from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import (
+    RungOptions,
     at_effort,
     layer_gathers,
     local_devices,
@@ -517,7 +518,7 @@ _log = logging.getLogger(__name__)
 
 def objective_rung(objective) -> str:
     """The head and rematerialization a search put the objective at, independent of compile options."""
-    return json.dumps(rung_record(objective, xla_defaults=False, narrow=True), sort_keys=True)
+    return json.dumps(rung_record(objective, RungOptions()), sort_keys=True)
 
 
 def forward_loss_key(objective) -> Hashable:
