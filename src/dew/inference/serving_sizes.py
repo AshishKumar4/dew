@@ -634,23 +634,14 @@ class StepSizes:
             return min(self.capacity, rows.count * rows.pages[0].size)
         return prompt
 
-    def uncovered(self, held: Iterable[AdmittedSize], reached: Iterable[AdmittedSize], *, splits: bool
-                  ) -> set[tuple]:
-        """What the admissions `reached` must compile for (`AdmittedSize` past its rows) so none of their
-        prompts waits beside the programs `held`: the fewest sizes, the widest first, that neither those nor
-        each other take, padded to a program's width or, where the server `splits` a prompt, cut to it
-        (`stand_in`)."""
-        ready, lacking = list(held), set[tuple]()
-        for size in sorted({size[1:]: size for size in reached}.values(), reverse=True, key=lambda size: (
-                size.piece.width, size.piece.slots, size.piece.continues, not size.alone)):
-            width = size.piece.width
-            waiting = Waiting(
-                width, min(width, self.rows.least(after_pages=True)) if splits else width,
-                size.piece._replace(continues=self.apart or not self.continuing), ending=True)
-            if stand_in(size, waiting, ready) is None:
-                ready.append(size)
-                lacking.add(size[1:])
-        return lacking
+    def taken(self, size: AdmittedSize, ready: Iterable[AdmittedSize], *, splits: bool) -> bool:
+        """Whether one of the programs `ready` prefills the prompts of an admission of `size` (`stand_in`),
+        padded to its width or, where the server `splits` a prompt, cut to it."""
+        width = size.piece.width
+        waiting = Waiting(
+            width, min(width, self.rows.least(after_pages=True)) if splits else width,
+            size.piece._replace(continues=self.apart or not self.continuing), ending=True)
+        return stand_in(size, waiting, ready) is not None
 
     def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, int]]], *, replays: bool
                  ) -> dict[AdmittedSize, Iterable[Held]]:
