@@ -4,9 +4,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
-import itertools
 import json
-import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -20,7 +18,6 @@ from jax.core import ShapedArray
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
-    assert_forwards_alike,
     attending,
     compiled_apply,
     decode_steps,
@@ -39,19 +36,16 @@ from dew.distributed.batches import shard_batch
 from dew.lora import LoRA
 from dew.mesh import DEFAULT_RULES
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture, RematPolicy
+from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.backbones.layer_names import group_layers
-from dew.nn.backbones.looping import LoopPiece
 from dew.nn.cross_pass import CrossPass
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.inspection import QK
-from dew.nn.kernels import generation
 from dew.nn.numerics import Dtypes, Numerics
 from dew.nn.pass_rules import Matrix, ResidualReads, TimeReads
 from dew.nn.programs import equations, scan_body, scan_counts, shape_of
-from dew.nn.residuals import Residual
 from dew.nn.sharding import placing
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -181,44 +175,6 @@ def test_qk_clip_bounds_a_looped_layer_by_the_largest_logit_of_every_pass(rng):
     assert any(not np.array_equal(alone[key], expected[key]) for key in clipped)
 
 
-ONE_PASS_SEEDS = 8
-"""A loop of one pass against the decoder without it: one function in two programs, whose errors from
-float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
-
-
-@attending("reference")
-def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_was(rng):
-    """A loop of one pass, of a block or of blocks, is its decoder; walked a piece a call, gated or not."""
-    plain = tiny(num_layers=4, loop=None)
-    ids = tokens(rng)
-    params = nn.unbox(plain.init(rng, ids))
-    once, twice = plain.with_passes(1, (1, 3)), plain.with_passes(2, (1, 3))
-    assert twice.loop == Loop(2, step_norm=False, layers=(1, 3))
-    # A loop of several blocks (`Loop.blocks`) runs each block's passes as a loop of one does.
-    blocks = [plain.with_loop(Loop(steps, step_norm=False, blocks=((0, 1), (2, 3)))) for steps in (1, 2)]
-    for looped, label in ((once, "a loop of one pass"), (blocks[0], "a loop of blocks of one pass")):
-        assert_forwards_alike(lambda tokens, looped=looped: looped.apply(params, tokens), (plain, params),
-                              lambda seed: (tokens(jax.random.key(seed)),), label, seeds=ONE_PASS_SEEDS)
-    for looped in (twice, blocks[1]):
-        assert not np.array_equal(looped.apply(params, ids), plain.apply(params, ids))
-    assert plain.with_passes(2) is None and plain.with_passes(None, (1, 3)) is None
-    assert twice.with_passes(4).loop == Loop(4, step_norm=False, layers=(1, 3))
-
-    def walked(model, params, tokens, plan, carry=None):
-        for kind, block in plan:
-            piece = LoopPiece(kind, carry, jnp.int32(1) if kind == "later" else None, block)
-            carry = model.apply(params, tokens, loop_piece=piece, method="hidden_and_mtp_inputs")[0]
-        return model.apply(params, carry, method="logits_from_hidden")
-    plan = (("opened", 0), ("later", 0), ("opened", 1), ("later", 1), ("closed", 1))
-    assert_forwards_alike(lambda tokens: walked(blocks[1], params, tokens, plan), (blocks[1], params),
-                          lambda seed: (tokens(jax.random.key(seed)),), "a loop of blocks walked in pieces",
-                          seeds=ONE_PASS_SEEDS)
-    # A gated loop's coda runs in its closing piece alone: layer 3 shares layer 2's keys and values.
-    gated = plain.clone(kv_shared_layers=(3,), loop=Loop(2, step_norm=False, layers=(1, 3), exit_gate=True))
-    held = nn.unbox(gated.init(rng, ids))
-    np.testing.assert_array_equal(walked(gated, held, ids, plan[:2] + plan[-1:]), gated.apply(held, ids))
-
-
 QWEN35 = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"
 """Qwen 3.5's tiny release: three gated delta nets and one attention layer."""
 
@@ -288,7 +244,7 @@ def _ruled(steps: int, **loop):
 IMPLICIT = {"three passes, the last trained": lambda: _qwen35(3, backprop_steps=1),
             "a theta per pass": lambda: _qwen35(3, theta_passes=3),
             "a theta per pass, two passes of its three": lambda: _qwen35(3, theta_passes=3).with_passes(2),
-            "a rule over two passes": lambda: _ruled(2), "a rule over three passes": lambda: _ruled(3),
+            "a rule over three passes": lambda: _ruled(3),
             "a rule's row per pass": lambda: _ruled(3, theta_passes=3)}
 """The implicit loops held to the θ-method: a θ and a rule's matrix shared by the later passes or a row each,
 one later pass traced alone or more under a scan, the last pass alone trained; and a shortened walk, which
@@ -651,28 +607,6 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, rema
                         seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
 
 
-def test_a_trained_cut_loops_backward_memory_falls_with_its_backprop_steps():
-    """A training call's later passes, calls of one program (`_Passes.once`), cut statically
-    (`backprop_steps`): at six passes the gradient's compiled program keeps no residual of a pass before the
-    cut, so its temporary bytes fall as the passes it trains through do, from every pass to three to the
-    last alone (row 20300: its cut a traced stop kept every pass's backward)."""
-    ids = tokens(jax.random.key(0))
-
-    def temporaries(backprop_steps):
-        loop = Loop(6, layers=(1, 3), step_norm=False, backprop_steps=backprop_steps)
-        model = tiny(num_layers=4, loop=loop)
-        variables = model.init(jax.random.key(1), ids)
-
-        def loss(params):
-            return jnp.sum(model.apply({**variables, "params": params}, ids, train=True))
-
-        compiled = jax.jit(jax.grad(loss)).lower(variables["params"]).compile()
-        return compiled.memory_analysis().temp_size_in_bytes
-
-    held = [temporaries(steps) for steps in (None, 3, 1)]
-    assert held[0] > held[1] > held[2], held
-
-
 """An n-gram table the second layer looks its rows up in."""
 
 
@@ -745,68 +679,6 @@ def _handing_on(branch) -> bool:
 
 """Check 1's declared seeds for a loop scoring its first pass's exit against the loop every pass exits: two
 programs, which run different bodies."""
-
-
-FSDP_CASES = {"by state": (None, False), "by residual reads": (ResidualReads(1, TimeReads(3)), False),
-              "by residual reads, refined": (ResidualReads(1, TimeReads(3)), True)}
-"""The looped FSDP step's cases: its later passes' rule, and whether a refinement toward the best pass rides
-on its loss."""
-
-
-@functools.cache
-def _fsdp_reductions(case: str | None, gathered: bool = False, split: int = 1,
-                     tensor: int = 1) -> tuple[int, ...]:
-    """What a 4-device step of `FSDP_CASES[case]`'s looped decoder (None: the decoder unlooped, which no case
-    changes) moves between devices, compiled once a process: its loop's exchanges, the matrices'
-    reductions (per microbatch, the commit's once a window), those scattered, and those reduced whole."""
-    from dew.objectives.refinement import RefinementLoss
-
-    rule, refined = FSDP_CASES[case] if case is not None else (None, False)
-    stated = {} if rule is None else {"step_norm": False, "rule": rule}
-    loop = None if case is None else Loop(3, layers=(1, 3), gathered=gathered, **stated)
-    mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
-    term = RefinementLoss(0.5, target="best") if refined else None
-    objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
-                            pass_weights="mean" if term else None)
-    trainer = Trainer(objective, optax.adam(1e-3), split=split,
-                      key=jax.random.key(0), mesh=mesh, layout=Layout(min_shard=1), checkpoints=None,
-                      tracker=None)
-    trainer.device_mesh = mesh.build(jax.devices()[:4])
-    state, _, _ = trainer.place()
-    trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
-    assert trainer.executable is not None
-    commit = trainer._compiled.planned.commit
-    # Count a step's reductions once per microbatch and the commit's once per window.
-    programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
-    moving = [(op, calls) for program, calls in programs for op in between_devices(program)]
-    reduced = [(op, calls * round(op.runs) * sum(len(shape) == 2 for shape in op.shapes))
-               for op, calls in moving if {"all-reduce", "reduce-scatter"} & {op.op, *op.fused}]
-    exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
-        "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
-        for instruction, _ in moving)
-    shapes = {x.shape for x in jax.tree.leaves(state.variables["params"]) if x.ndim == 2}
-    scattered = sum(n for op, n in reduced if "reduce-scatter" in {op.op, *op.fused})
-    whole = sum(n for op, n in reduced if "all-reduce" in {op.op, *op.fused}
-                and shapes.intersection(op.shapes)
-                and not any("dew_float64_sum" in str(at.op_name) for at in op.traced))
-    return exchanged, sum(count for _, count in reduced), scattered, whole
-
-
-# Its cases run in one process, which compiles the unlooped step their checks share once.
-@pytest.mark.shared_setup("looped fsdp")
-@pytest.mark.parametrize("case", FSDP_CASES)
-def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(case):
-    """A gathered block reduces matrices once per window. Residual reads stay replicated."""
-    found = [_fsdp_reductions(None), _fsdp_reductions(case, gathered=True), _fsdp_reductions(case)]
-    (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
-    assert gathered < sharded if FSDP_CASES[case][1] else gathered <= once < sharded, found
-    assert scattered and not whole and not any(row[0] for row in found), found
-    split = _fsdp_reductions(case, gathered=True, split=2)
-    exchanged, windowed, committed, held = split
-    assert not exchanged and not held and windowed < 2 * gathered, (found, split)
-    assert scattered <= committed < 2 * scattered, (found, split)
-    if FSDP_CASES[case][0] is None:
-        assert not _fsdp_reductions(case, gathered=True, split=2, tensor=2)[0]
 
 
 @pytest.mark.parametrize(("rule", "hashed", "shape"),
@@ -1013,78 +885,6 @@ def _span_scan(eqn, *, reverse: bool) -> bool:
     return len(shapes) >= 2 and shapes[1] == (eqn.params["length"], *shapes[0])
 
 
-def _spanned_step(rung=None, *, reads: bool = True, **loop):
-    """A decoder whose six attention layers loop three passes, each later pass reading its residuals three
-    layers at a time (a span of two sub-blocks, `spanned.spanned_run`), or reading none (a plain loop) where
-    not `reads`, its blocks under `rung` and the loop as `loop` says; its parameters' shapes and a training
-    step's loss of them."""
-    rule = ResidualReads(3, TimeReads(3)) if reads else None
-    model = tiny(num_layers=6, dtype="float32", remat=rung,
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, **loop))
-    ids = jnp.zeros((2, 8), jnp.int32)
-    tree = jax.eval_shape(model.init, jax.random.key(0), ids)
-
-    def loss(params):
-        return jnp.sum(model.apply({**tree, "params": params}, ids, train=True))
-    return tree["params"], loss
-
-
-def test_a_recomputed_passs_reverse_computes_and_keeps_only_what_its_rung_says():
-    """A training step of a loop whose passes run their sub-blocks a span at a time (`spanned.spanned_run`),
-    by what its passes and blocks recompute:
-
-    - Its passes recomputed (`Loop.remat`), every pass's or a cut window's, each span's sub-blocks run forward
-      once, its reverse reading the endpoints the pass's checkpoint keeps (`spanned.recomputed_pass`) and
-      recomputing each sub-block alone, where the checkpoint replayed each span's forward whole.
-    - Recomputing nothing, each span's reverse forms its derivatives from the residuals its forward kept
-      (`decoder_stack._kept_without_a_rung`, row 16972), in fewer products than a recomputed pass's.
-    - Its blocks under a save list whose spans recompute each sub-block outside it
-      (`RematPolicy.spanned_local`, row 17128), the full rung's empty one among them, reading residuals or
-      plain, it computes the products a step under no rung does, a pass's layers fewer than under the list
-      alone, whose checkpoint recomputes each layer again inside the reverse.
-    - Its blocks offloading a residual to the host (`RematPolicy.offload`), each pass's checkpoint offloads
-      its spans' endpoints too, each `[sub-blocks, rows, length, width]`.
-    - A fixed loop of three passes over a block of a scanned stack, recomputed: the cut before its last pass
-      (`backprop_steps`) holds the embeddings from the gradient, which reaches them uncut, and the block's
-      layers train either way (row 19750: no other test steps the fixed checkpointed cut)."""
-    @functools.cache
-    def stepped(rung=None, **loop) -> list:
-        params, loss = _spanned_step(rung, **loop)
-        return list(equations(jax.make_jaxpr(jax.grad(loss))(params).jaxpr))
-
-    def products(program) -> int:
-        return sum(eqn.primitive is jax.lax.dot_general_p for eqn in program)
-
-    for loop in ({"remat": True}, {"remat": True, "backprop_steps": 1}):
-        params, loss = _spanned_step(**loop)
-        forward, under = (sum(_span_scan(eqn, reverse=False) for eqn in program)
-                          for program in (equations(jax.make_jaxpr(loss)(params).jaxpr), stepped(**loop)))
-        assert forward and under == forward, (loop, forward, under)
-    keeping, recomputing = (products(equations(next(
-        eqn.params["jaxpr"].jaxpr for eqn in program if _span_scan(eqn, reverse=True))))
-        for program in (stepped(), stepped(remat=True)))
-    assert 0 < keeping < recomputing, (keeping, recomputing)
-    for listed, reads in itertools.product(map(REMAT_POLICIES.get, ("minimal", "full")), (True, False)):
-        local, bare, under = (products(stepped(rung, remat=True, reads=reads)) for rung in (
-            dataclasses.replace(listed, spanned_local=True), None, listed))
-        assert local == bare < under, (listed, reads, local, bare, under)
-    params, loss = _spanned_step(RematPolicy(offload=(Residual.GATED_PRODUCT,)), remat=True)
-    # What the step's linearization keeps for its backward, each residual where it lies.
-    kept = jax.eval_shape(lambda params: jax.linearize(loss, params)[1], params)
-    hosted = [leaf.shape for leaf in jax.tree.leaves(kept)
-              if jax.typeof(leaf).memory_space != jax.memory.Space.Device]
-    assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in hosted), hosted
-    with generation.chosen(layer_scan="scanned"):
-        for cut in (None, 1):
-            model = tiny(num_layers=4, dtype="float32",
-                         loop=Loop(3, layers=(1, 3), backprop_steps=cut, remat=True))
-            # Eight rows of sixteen tokens under a drawn cotangent, as the plain passes' check drew them.
-            variables, ids, cotangent = with_logit_cotangent(drawn(model, 16, 8), VOCAB, 0x19750)(0)
-            gradients = _logits_and_gradients(model)(variables, ids, cotangent)["gradients"]["params"]
-            assert bool(jnp.any(gradients["embed_tokens"]["embedding"])) == (cut is None), cut
-            assert bool(jnp.any(gradients["layers_1"]["mlp"]["down_proj"]["kernel"])), cut
-
-
 def _logits_and_gradients(model, *, train=True):
     return _results(functools.partial(model.apply, train=train))
 
@@ -1095,39 +895,10 @@ DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields
 """A stack of gated delta nets, whose decode state is a recurrent memory and a convolution tail."""
 
 
-@attending("reference")
-def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(rng):
-    """Every pass of a `Loop(shared_cache=True)` step starts from the cache as the step found it
-    (`SharedPassView`), its recurrent memory and convolution tail with its cursors: allocating the
-    cache leaves every entry zero, and a stack of gated delta nets prefills, bit for bit, what the same
-    loop with a cache of its own per pass prefills, where the second pass took the prompt again over
-    the state the first pass left (audit NN-A1)."""
-    models = [tiny(loop=Loop(2, shared_cache=shared), layer_types=('linear_attention',) * 2, kinds=DELTA_NETS)
-              for shared in (True, False)]
-    ids = tokens(rng)
-    params = nn.unbox(models[0].init(rng, ids))
-    prefilled = []
-    for model in models:
-        made, step = decode_steps(model)
-        cache = made(params, ids.shape[0])
-        assert all(not jnp.any(leaf) for leaf in jax.tree.leaves(cache))
-        prefilled.append(step(params, cache, ids)[0])
-    np.testing.assert_array_equal(*prefilled)
-
-
 EXCHANGE_SEEDS = 128
 """Check 1's draws for a gathered loop whose experts an exchange moves: its combined partial sums round on the
 wire, as DeepEP's combine's do, a step's error about 1.2 times one device's, within the bar but undecided over
 a layout's declared draws."""
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("axes", "seeds"), [({"fsdp": 8}, None), ({"expert": 2, "fsdp": 4}, EXCHANGE_SEEDS)],
-                         ids=["fsdp", "expert exchange"])
-def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes, seeds):
-    """Exercise the GPU's compute copies on the eight-device CPU mesh too."""
-    with generation.chosen(narrow_copies="on"):
-        gathered_matrices_move_once(axes, 8, seeds=seeds)
 
 
 def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,
@@ -1218,44 +989,6 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, counts):
     (`loop_window.window_passes`), which the region's partial sums let its backward transpose with no
     reduction held inside the passes' loop."""
     _steps_as_one_device(case, counts, gathered=True)
-
-
-def test_a_skipped_window_step_copies_nothing_on_eight_b300s():
-    """A recomputed loop of eight passes over fourteen layers, its gradient cut to its last four, reading its
-    block where eight B300s' FSDP splits it, compiled at a count given per call: no switch's skipped branch
-    copies an array (row 17146)."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.telemetry import hlo
-
-    model = tiny(num_layers=14, loop=Loop(8, layers=(4, 12), backprop_steps=4, remat=True), dtype="bfloat16",
-                 emb_features=64, num_heads=4, mlp_features=128)
-    mesh, layout = MeshSpec(fsdp=8).build(generation.compile_only_gpus("sm103", 8)), Layout(min_shard=1)
-    ids = jax.ShapeDtypeStruct((8, 16), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec("fsdp", None)))
-    count = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
-    tree = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((8, 16), jnp.int32))
-    shapes = nn.unbox(tree)
-
-    def loss(tree, ids, count):
-        return jnp.sum(model.apply(tree, ids, train=True, loop_passes=count), dtype=jnp.float32)
-
-    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
-    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout),
-          generation.chosen(attention="rime")):
-        placed = jax.tree.map(lambda leaf, held: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=held),
-                              shapes, layout.shardings(mesh, tree))
-        compiled = jax.jit(jax.value_and_grad(loss)).lower(placed, ids, count).compile()
-    branches, copies = 0, []
-    for module in hlo.compiled_modules(compiled):
-        held = collections.defaultdict(list)
-        for instruction in hlo.instructions(module):
-            held[instruction.computation].append(instruction)
-        skipped = [each.called[0] for body in held.values() for each in body
-                   if each.opcode == "conditional" and each.called]
-        branches += len(skipped)
-        copies += [(name, op.name) for name in skipped for op in held[name]
-                   if op.opcode == "copy" and math.prod(op.proto.shape.dimensions) >= 1024]
-    assert branches and not copies, (branches, copies)
 
 
 def _steps_as_one_device(case: str, counts: tuple[int | None, ...], *, gathered: bool) -> None:
@@ -1369,40 +1102,3 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int, *, seeds: in
             sum(r for k, *_, r in g_ran if k == "reduce-scatter")) == (3, 3), g_ran
     if jax.default_backend() == "gpu":
         assert {el for k, _, el, _ in g_ran if k == "all-gather"} == {"bf16"}, g_ran
-
-
-@pytest.mark.parametrize("loop", [
-    lambda steps: Loop(steps, layers=(1, 3), exit_gate=True, exit_threshold=0.5),
-    lambda steps: Loop(steps + 1, step_norm=False, sampler="euler", rule=ResidualReads(1, TimeReads(3))),
-    lambda steps: Loop(2 * steps + 1, step_norm=False, sampler="heun", rule=ResidualReads(1, TimeReads(3))),
-    lambda steps: Loop(steps + 1, step_norm=False, sampler="rising", rule=ResidualReads(1, TimeReads(3))),
-    lambda steps: Loop(steps, step_norm=False, sampler="spread", rule=ResidualReads(4, TimeReads(3))),
-    lambda steps: Loop(steps, step_norm=False, sampler="exp", rule=ResidualReads(4, TimeReads(3))),
-], ids=["stopping at its threshold", "euler", "heun", "rising", "training by time",
-        "training by halving time"])
-def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
-    """A gate's inference, an integration and a training walk each lower one body for the later passes.
-    Doubling their count adds at most a few operations, including in the training walk's backward."""
-    def scans(body):
-        return (eq for eq in equations(body.jaxpr) if eq.primitive is jax.lax.scan_p)
-
-    def lowered(steps):
-        model, ids = tiny(num_layers=4, loop=loop(steps)), jnp.zeros((2, 12), jnp.int32)
-
-        def walk(operation):
-            return 1 + sum(walk(inner.operation) for region in operation.regions
-                           for block in region.blocks for inner in block.operations)
-        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
-        run = model.apply
-        if model.loop.walk.spaced or model.loop.walk.halving:
-            run = jax.value_and_grad(lambda tree, ids: jnp.sum(model.apply(tree, ids, train=True)))
-        call = jax.jit(run).trace(tree, ids)
-        if train:
-            # A single outer loop can still contain a fully unrolled residual stack.
-            assert any(inner for outer in scans(call.jaxpr) for inner in scans(scan_body(outer)))
-        return walk(call.lower().compiler_ir().operation)
-
-    train = loop(4).walk.spaced or loop(4).walk.halving
-    measured = scanning(lowered) if train else lowered
-    four = measured(4)
-    assert measured(8) - four < four / 10

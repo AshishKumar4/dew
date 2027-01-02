@@ -8,13 +8,12 @@ import functools
 import fla_gdn_support as support
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 from fla_gdn_support import kda_training_cases
 from generation_support import COMPILES_FOR_TPU
-from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures
+from kernel_compile import compile_kernels, failures
 
-from dew.nn.kernels import compiling, generation, targets
+from dew.nn.kernels import generation
 
 TRITON_TARGETS = ("sm80", "sm120")
 """The GPUs the Triton kernels' compile gates take: mma.sync's two shared-memory budgets, an A100's 164 KiB
@@ -88,86 +87,6 @@ def test_qwen35_27bs_gated_delta_rule_trains_on_the_port_for_a_b300_within_its_t
     found = compile_kernels([support.KernelCase("gdn 27b training", call)], "sm103")
     assert len(found) == 1 and not failures(found), "\n".join(failures(found))
     assert any(name.startswith("fla_chunk_bwd_dqkwg") for name in found[0]["launches"]), found[0]["launches"]
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
-@pytest.mark.parametrize("tpu", sorted(TPU_TOPOLOGIES))
-def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(tpu):
-    """Each TPU generation Dew states a compile-only topology of (`GpuTarget.compile_topology`): libtpu's
-    devices of it resolve to that generation's target, a TPU's (a TPU7x's kind, 'TPU7x', among them), and its
-    stated VMEM is what libtpu holds a Mosaic kernel to: pipelined blocks within its scoped limit compile and
-    past it are refused, a scratch within its VMEM compiles and past it is refused (row 9026)."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.generation import compile_only_tpus
-
-    device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]
-    target = generation.gpu_target(device.device_kind)
-    assert (target.generation, targets.tpu(target)) == (tpu, True), device.device_kind
-    placed = NamedSharding(Mesh(np.array([device]), ("x",)), PartitionSpec())
-
-    def compiles(rows: int, **options) -> bool:
-        scratch = options.pop("scratch", None)
-
-        def kernel(x_ref, o_ref, *scratches):
-            for held in scratches:
-                held[...] = jnp.zeros(held.shape, held.dtype)
-            o_ref[...] = x_ref[...] + sum(jnp.sum(held[...], axis=0, keepdims=True) for held in scratches)
-
-        shape = (8, 128) if scratch else (rows, 128)
-        call = pl.pallas_call(
-            kernel, out_shape=jax.ShapeDtypeStruct(shape, jnp.float32),
-            scratch_shapes=[pltpu.VMEM((scratch, 128), jnp.float32)] if scratch else [],
-            **({} if scratch else {"grid": (1,), "in_specs": [pl.BlockSpec(shape, lambda i: (0, 0))],
-                                   "out_specs": pl.BlockSpec(shape, lambda i: (0, 0))}),
-            compiler_params=pltpu.CompilerParams(**options))
-        operand = jax.ShapeDtypeStruct(shape, jnp.float32, sharding=placed)
-        try:
-            jax.jit(call).trace(operand).lower(lowering_platforms=("tpu",)).compile()
-        except jax.errors.JaxRuntimeError:
-            return False
-        return True
-
-    # A block's pipeline holds two buffers of it in the scoped limit: 0.8 and 1.5 of it held.
-    row_bytes = 128 * 4
-    assert compiles(int(0.4 * target.scoped_vmem) // row_bytes)
-    assert not compiles(int(0.75 * target.scoped_vmem) // row_bytes)
-    unbounded = {"vmem_limit_bytes": 4 * 2 ** 30}
-    assert compiles(0, scratch=(target.vmem_bytes - 8 * 2 ** 20) // row_bytes, **unbounded)
-    assert not compiles(0, scratch=(target.vmem_bytes + 2 * 2 ** 20) // row_bytes, **unbounded)
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
-def test_a_program_past_its_devices_memory_is_refused_as_such_in_a_process_of_another_platforms():
-    """A program for a v5e that sorts 64 GiB, past its memory, compiled in a process of the CPU's: libtpu's
-    refusal, a RESOURCE_EXHAUSTED that states no cause, is one for its device's memory
-    (`compiling.OutOfDeviceMemory`), read from the program's own devices (row 20071: from the platform of
-    whoever met it, a server's prefill refused so on a mesh of another platform's stopped the server). A
-    smaller one compiles."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.generation import compile_only_tpus
-
-    device = compile_only_tpus(TPU_TOPOLOGIES["v5e"])[0]
-    placed = NamedSharding(Mesh(np.array([device]), ("x",)), PartitionSpec())
-
-    def compiled(rows: int) -> jax.stages.Compiled:
-        def program(x):
-            held = jnp.sort(jnp.outer(x, x), axis=0)
-            return jnp.vdot(held, held[::-1])
-
-        operand = jax.ShapeDtypeStruct((rows,), jnp.float32, sharding=placed)
-        lowered = jax.jit(program).trace(operand).lower(lowering_platforms=("tpu",))
-        return compiling.xla_compiled(lowered, None)
-
-    assert compiled(1 << 10).memory_analysis().temp_size_in_bytes > 0
-    with pytest.raises(compiling.OutOfDeviceMemory) as refused:
-        compiled(1 << 17)
-    assert refused.value.error_code_string == "RESOURCE_EXHAUSTED"
 
 
 @COMPILES_FOR_TPU

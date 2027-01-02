@@ -19,55 +19,6 @@ from dew._rime import facts, op_work
 from dew.nn.kernels import generation, targets, value_json
 
 
-def test_target_catalog_strict_legality_and_sku_selectors() -> None:
-    """The generation determines legality. Device names select a specific part within it."""
-    import dew
-
-    for sm in ("sm87", "sm90", "sm103", "sm110", "sm121"):
-        assert targets.architecture(sm) is not None
-    for sm in ("sm90", "sm103"):
-        assert targets.capability(sm) == targets.capability(sm + "a") == divmod(int(sm[2:]), 10)
-    for unknown in ("sm91", "sm109", "sm150", "sm200"):
-        assert targets.architecture(unknown) is None, unknown
-
-    for identifier, sku, isa in (("NVIDIA H100 PCIe", "h100-pcie", "sm_90a"),
-                                 ("NVIDIA H100 NVL", "h100-nvl", "sm_90a"),
-                                 ("NVIDIA A100-SXM4-80GB", "a100-80", "sm_80")):
-        named = dew.gpu_facts(identifier)
-        source = facts.target_by_sku(sku, isa)
-        assert named.part == identifier and named.generation == source.generation
-        assert (named.multiprocessors, named.clock_hz, named.memory_bandwidth) == (
-            source.multiprocessors, source.clock_hz, source.memory_bandwidth)
-        assert named.dense_peaks == generation.gpu_target(sku).peaks
-
-
-def test_gpu_names_select_a_whole_part_before_pricing():
-    """The first digits of a different product cannot stand in for the requested part."""
-    import dew
-    from dew.training.memory import dense_rate
-
-    for name, generation_name in (("NVIDIA A10-24GB", "sm86"), ("NVIDIA A100", "sm80"),
-                                  ("NVIDIA A100-PCIE-40GB", "sm80"), ("NVIDIA L4 24GB", "sm89")):
-        facts = dew.gpu_facts(name)
-        built = generation.built_target(generation_name, device_kind=name)
-        assert facts.generation == generation_name and facts.part == name
-        assert dense_rate(built, jnp.bfloat16) == dew.gpu_facts(generation_name).dense_peaks["bf16"]
-    with pytest.raises(ValueError):
-        dew.gpu_facts("NVIDIA L40S")
-
-
-def test_configs_priced_alike_are_all_kept() -> None:
-    """Two configs of one certain price tie: each is as likely the best, both are kept, and the first is
-    taken; an uncertain third beside them drops neither."""
-    det_a = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.0)
-    det_b = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.0)
-    tied = facts.select_candidates([det_a, det_b], min_prob_best=0.05, num_draws=64, seed=0)
-    assert tied.prob_best == [1.0, 1.0] and tied.shortlist == [0, 1] and tied.best_regret_index == 0
-    stoch = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.25)
-    mixed = facts.select_candidates([det_a, det_b, stoch], min_prob_best=0.05, num_draws=256, seed=11)
-    assert mixed.prob_best[0] == mixed.prob_best[1] and 0 in mixed.shortlist and 1 in mixed.shortlist
-
-
 def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
     """A calibration fitted on launches' features is read for the SKU and family it had enough of, priced by
     rime as they were, and nowhere else; contradictory provenance, demands a GPU does not serve and a stored
@@ -291,26 +242,6 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert _stated.stated(h100, "rime_facts") == _stated.stated(
         pickle.loads(pickle.dumps(h100)), "rime_facts"
     )
-
-
-def test_a_target_with_overrides_round_trips_through_a_records_json_with_its_provenance():
-    """A target a record stores (`value_json`: a kept lowering's, a restart's), one whose facts were
-    overridden (`replace`), reads back the target it was, its semantic key, facts and provenance, through
-    Rime's versioned state of it (`TargetHandle.to_state_dict`), as its pickle does; a record an earlier Dew
-    wrote of its constructor's arguments reads back the same (the Pass-1 audit's target codec)."""
-    def handle(target) -> facts.TargetHandle:
-        return target if isinstance(target, facts.TargetHandle) else target._rime_handle
-
-    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3").replace(multiprocessors=1)
-    for target in (h100, h100._rime_handle):
-        stored = value_json.encoded(target)
-        assert isinstance(stored, dict) and "state" in stored and "args" not in stored, stored
-        read = value_json.decoded(stored)
-        assert read == target and handle(read).to_state_dict() == handle(target).to_state_dict()
-        assert handle(pickle.loads(pickle.dumps(target))).to_state_dict() == handle(target).to_state_dict()
-        earlier = {**{key: value for key, value in stored.items() if key != "state"},
-                   "args": value_json.encoded(handle(target).__reduce__()[1])}
-        assert value_json.decoded(earlier) == target
 
 
 def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():

@@ -103,7 +103,7 @@ const rewardPoints = reward.map((row) => `${40 + (row.step - 1) / Math.max(1, re
 		<section class="band run" data-reveal>
 			<h2 class="band-title">Training</h2>
 			<p class="band-lede">A small decoder trains on Tiny Shakespeare on {capture.meta.where}, then writes one sample from each of the prompts <code>ROMEO:</code> and <code>JULIET:</code>.</p>
-			<LandingCell code={heroCell} title="train.py" cell="hero" file="train.py" recording={capture} side playbackSeconds={terminalReplay.duration} />
+			<LandingCell code={heroCell} title="train.py" cell="hero" file="train.py" recording={capture} side />
 			<p class="framework-note"><a href="https://github.com/AshishKumar4/dew/blob/main/site/src/data/hero.py">Full script</a></p>
 		</section>
 
@@ -124,7 +124,6 @@ const rewardPoints = reward.map((row) => `${40 + (row.step - 1) / Math.max(1, re
 			<h2 class="band-title">Fine-tuning</h2>
 			<p class="band-lede">Load a Hugging Face checkpoint as a Flax model, fine-tune it with the same trainer, and save it back in the Hugging Face layout with its original tensor names. The first cell fine-tunes SmolLM2-135M on Tiny Shakespeare and compares its text before and after.</p>
 			<LandingCell {...cell('finetune')} title="Fine-tune SmolLM2-135M" />
-			<p class="framework-note">A larger model: Qwen3-0.6B, one step, then saved in its original layout.</p>
 			<LandingCell {...cell('pretrained')} title="Fine-tune Qwen3-0.6B" />
 			<p class="framework-note"><a href="/reference/models/">Supported families</a>: Qwen, Llama, Gemma, Mistral, DeepSeek, Mamba and multimodal decoders.</p>
 		</section>
@@ -133,9 +132,8 @@ const rewardPoints = reward.map((row) => `${40 + (row.step - 1) / Math.max(1, re
 			<h2 class="band-title">Inference</h2>
 			<p class="band-lede">A <code>TextGeneration</code> task holds the model, its weights and the sampling settings. Run the cell to generate on a shared CPU host.</p>
 			<LiveText cell={programs.text} recording={textRecording()} />
-			<p class="framework-note"><code>Server</code> runs many requests through one task in shared batches, and each request keeps its own random key and KV cache:</p>
+			<p class="framework-note"><code>Server</code> runs many requests through one task in shared batches, and each request keeps its own random key and KV cache.</p>
 			<LandingCell {...cell('serving')} title="Batched decoding" />
-			<p class="framework-note">Store weights in int8 or fp8:</p>
 			<LandingCell {...cell('formats')} title="Weight-only int8 and fp8" />
 			<p class="framework-note">The <a href="/guides/inference/">serving guide</a> covers the paged KV cache, prefix sharing, constrained decoding, and the error each quantized format adds.</p>
 		</section>
@@ -160,7 +158,7 @@ const rewardPoints = reward.map((row) => `${40 + (row.step - 1) / Math.max(1, re
 				</div><figcaption>“{entry.prompt}”</figcaption>
 			</figure>)}</div>
 			<h3>A style LoRA</h3>
-			<p class="framework-note">Stable Diffusion 1.5 with a rank-{lora.rank} LoRA on its attention projections, trained with Dew for {lora.training_steps} steps on 20 public-domain Hiroshige prints from the Library of Congress, on one A100. Each pair shares its prompt and seed; drag the slider to compare. <a href="/examples/sd15-lora/manifest.json">Prompts, seeds and settings</a>.</p>
+			<p class="framework-note">Stable Diffusion 1.5 with a rank-{lora.rank} LoRA on its attention projections, trained with Dew for {lora.training_steps} steps on 20 public-domain Hiroshige prints from the Library of Congress, on one A100. Each pair shares its prompt and seed. <a href="/examples/sd15-lora/manifest.json">Prompts, seeds and settings</a>.</p>
 			<LoraPairs pairs={lora.pairs} />
 		</section>
 
@@ -171,7 +169,7 @@ const rewardPoints = reward.map((row) => `${40 + (row.step - 1) / Math.max(1, re
 			<LandingCell {...cell('mesh')} title="Four simulated CPU devices" />
 			<p class="framework-note"><a href="/concepts/distributed/">Placement and sharding</a> · <a href="/guides/multi-node/">Several hosts</a> · <a href="/guides/tpu/">Cloud TPU</a></p>
 			<h3>Expert routing</h3>
-			<p class="framework-note">With the experts split over devices, each MoE layer's router sends tokens to experts on other devices through all-to-all exchanges. This is the routing <a href="https://github.com/AshishKumar4/dew/blob/main/examples/moe_mesh.py">examples/moe_mesh.py</a> recorded over {moe.steps.length} training steps.</p>
+			<p class="framework-note">With the experts split over devices, each MoE layer's router sends tokens to experts on other devices through all-to-all exchanges. Recorded over {moe.steps.length} training steps of <a href="https://github.com/AshishKumar4/dew/blob/main/examples/moe_mesh.py">examples/moe_mesh.py</a>.</p>
 			<MoeRouting data={moe} />
 		</section>
 
@@ -187,17 +185,18 @@ const rewardPoints = reward.map((row) => `${40 + (row.step - 1) / Math.max(1, re
 						<polyline points={rewardPoints} />
 						{reward.map((row) => <circle cx={40 + (row.step - 1) / Math.max(1, reward.at(-1)!.step - 1) * 300} cy={140 - row.reward * 100} r="2.5" />)}
 					</svg>
-					<figcaption>Mean reward of the sampled completions at each of the recorded run's {reward.length} updates (<a href="/examples/framework/grpo/tracking/scalars.jsonl">raw log</a>). <a href="/guides/post-training/">SFT, DPO, PPO and Flow-GRPO</a> train with the same <code>Trainer</code>.</figcaption>
+					<figcaption>Mean reward per update · <a href="/examples/framework/grpo/tracking/scalars.jsonl">Raw log</a></figcaption>
 				</figure>
 			</LandingCell>
+			<p class="framework-note"><a href="/guides/post-training/">SFT, DPO, PPO and Flow-GRPO</a> train with the same <code>Trainer</code>.</p>
 		</section>
 
 		<section class="band landing-videos" data-reveal>
 			<h2 class="band-title">Reinforcement learning from pixels</h2>
-			<p class="band-lede">A racing drone learns to fly through gates from a 64-pixel camera image and what its sensors read, with no demonstrations and no privileged state: a Dreamer world model learns from its own flights, and the policy learns inside the model's imagination. The film shows four drones of the trained policy, each through its own camera.</p>
+			<p class="band-lede">A racing drone learns to fly through gates from a 64-pixel camera image and what its sensors read, with no demonstrations and no privileged state: a Dreamer world model learns from its own flights, and the policy learns inside the model's imagination.</p>
 			<div class="landing-image-grid landing-film"><figure>
 				<video data-lazy-video data-src={`/gallery/flydreamer/${flight.video}`} poster={`/gallery/flydreamer/${flight.poster}`} width={flight.width} height={flight.height} preload="none" muted loop playsinline controls aria-label={`Four drones of the trained policy flying through gates, each through its own camera, ${flight.seconds} seconds`} />
-				<figcaption>Averaged over the drones of one race from the same starts, the trained policy passes {flown.trained.gates} gates in a {flown.trained.episode}-step episode{flown.trained.steps === flown.trained.episode ? ' without a crash' : ` and flies ${flown.trained.steps} steps`}; the untrained one passes {flown.untrained.gates} and crashes after {flown.untrained.steps} steps. From held-out training starts the trained policy passes {flown.held.gates}.</figcaption>
+				<figcaption>The trained policy averages {flown.trained.gates} gates in a {flown.trained.episode}-step episode{flown.trained.steps === flown.trained.episode ? ' without a crash' : ` and flies ${flown.trained.steps} steps`}; the untrained one averages {flown.untrained.gates} and crashes after {flown.untrained.steps} steps. From held-out starts the trained policy averages {flown.held.gates}.</figcaption>
 			</figure></div>
 			<p class="framework-note"><a href={`/${flightTutorial.slug}/`}>{flightTutorial.title}</a> · <a href="/gallery/flydreamer/manifest.json">Recording and scores</a></p>
 		</section>
@@ -219,15 +218,7 @@ const rewardPoints = reward.map((row) => `${40 + (row.step - 1) / Math.max(1, re
 			<h2 class="band-title">Tutorials</h2>
 			<ol class="tutorial-list">{tutorials.map((entry) => <li><a class="tutorial-link" href={`/${entry.slug}/`}><span class="tutorial-number">{entry.number}</span><span class="tutorial-name">{entry.label}</span><span class="tutorial-device">{entry.accelerator}</span></a></li>)}</ol>
 		</section>
-		<details class="band framework-note">
-			<summary>How each example above was recorded</summary>
-			<ul>{names.map((name) => {
-				const entry = records[name];
-				return <li><a href={`/examples/framework/${name}/capture.json`}>{name}</a>: {entry.meta.where}, JAX {entry.meta.jax}, Dew{' '}
-					<a href={`https://github.com/AshishKumar4/dew/commit/${entry.meta.dew}`}><code>{entry.meta.dew.slice(0, 7)}</code></a>, {entry.meta.date}, {entry.hero.seconds} s.</li>;
-			})}</ul>
-		</details>
-		<footer class="landing-footer"><span>MIT license. Research software before 1.0.</span><a href={fullScript}>All examples as one script</a><a href="https://github.com/AshishKumar4/dew">GitHub</a></footer>
+		<footer class="landing-footer"><span>MIT license</span><a href={fullScript}>All examples as one script</a><a href="https://github.com/AshishKumar4/dew">GitHub</a></footer>
 	</div>
 </StarlightPage>
 

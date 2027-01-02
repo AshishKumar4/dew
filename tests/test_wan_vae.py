@@ -74,5 +74,3 @@ def test_the_autoencoder_walks_in_chunks_and_holds_one_chunk(loaded):
     np.testing.assert_array_equal(np.asarray(autoencoder.decode_video(params, latents)),
                                   np.asarray(jax.jit(lambda p, z: chunked_decode(model, {"params": p}, z))(
                                       params, latents)))
-
-

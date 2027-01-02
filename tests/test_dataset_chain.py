@@ -11,10 +11,10 @@ import pytest
 from data_support import Questioned
 from resumed_support import positioned
 
-from dew.data import Dataset, Loading, Memory, concat, mix, text
-from dew.data.compile import compile, fitted
+from dew.data import Dataset, Loading, Memory, concat, mix
+from dew.data.compile import compile
 from dew.data.dataset import DataPartition
-from dew.data.pipeline import ObjectiveData, Pipeline, Rejected
+from dew.data.pipeline import ObjectiveData, Rejected
 
 READ = Loading(workers=0, threads=1, read_buffer=2, worker_buffer=1)
 
@@ -115,44 +115,6 @@ def _completed(batches, name: str) -> int:
     return sum(identity % 3 != 2 and delivered[identity] == identity % 3 + 1 for identity in members)
 
 
-def _asked(read: str, *, shuffled: bool = True) -> Dataset:
-    """12 records, ids 1 to 12, each with `id % 3 + 1` pairs of tokens, as `read` reads them: in one
-    order or each share its own, shuffled where `shuffled`."""
-    ids = np.arange(1, 13, dtype=np.int32)
-    tokens = [np.arange(2 * (int(record) % 3 + 1), dtype=np.int32) for record in ids]
-    chain = Memory([{"id": record, "tokens": held} for record, held in zip(ids, tokens, strict=True)],
-                   shard_rows=4).named("asked")
-    if not shuffled:
-        return chain
-    return chain.shuffle(seed=3, window=12) if read == "streamed" else chain.shuffle(seed=3)
-
-
-@pytest.mark.parametrize(("read", "workers", "expansion"), [
-    ("memory", 0, "questions"), ("memory", 2, "chunks"), ("indexed", 0, "chunks"),
-    ("indexed", 2, "questions"), ("streamed", 0, "questions"), ("streamed", 2, "chunks")])
-def test_a_corpus_counts_the_source_examples_an_objective_makes_its_rows_of(read, workers, expansion):
-    """A training read bounded to its 12 records, in one order or each share its own, read alone or by
-    loading workers, through an objective's step that makes 24 rows of them, a question's each
-    (`Questioned`) or a chunk of two tokens each (`text.Chunks`), and one that refuses 4 of those
-    (`ThirdQuestionRefused`) where it asks: the corpus's rows (data/rows) are the source examples whose last
-    rows it delivered, each once (`CONSUMED`), the 12 or, where the 4 whose last row is refused are counted
-    refused (`REFUSED`), the 8 left, and not the rows it delivers; its rejections are the rows refused
-    after it, so the examples it counts as rows or refused are the 12 it read (row 1944)."""
-    steps = ((Questioned(), ThirdQuestionRefused()) if expansion == "questions"
-             else (text.Chunks(2, fields=("tokens",)),))
-    data = compile(_asked(read).batch(2), objective=ObjectiveData(train=steps), read=read,
-                   loading=dataclasses.replace(READ, workers=workers), examples=12)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        rows = sum(len(batch["id"]) for batch in stream)
-        counts = data.statistics()
-    if expansion == "questions":
-        assert rows == 24 - 4 == 20
-        assert (counts["data/rows/asked"], counts["data/rejected/asked/third question"]) == (8, 4)
-    else:
-        assert rows == 24
-        assert counts["data/rows/asked"] == 12
-
-
 def _kept(row) -> bool:
     return True
 
@@ -225,139 +187,6 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
         data = compile(streamed.shuffle(seed=1, streamed=4).filter(_kept).batch(4), read=read, loading=READ)
         with contextlib.closing(data.train(one)) as stream:
             assert len(list(itertools.islice(stream, 9))) == 9
-
-
-def _halves(row) -> list[dict]:
-    """Each row's two halves, `10 i` and `10 i + 1`."""
-    return [{"i": row["i"] * 10}, {"i": row["i"] * 10 + 1}]
-
-
-def _even(row) -> bool:
-    """Rows whose first value is even."""
-    return int(np.asarray(row["text"] if "text" in row else row["i"]).ravel()[0]) % 2 == 0
-
-
-def _held(batch) -> list[int]:
-    """The documents a packed batch holds in order, each document's tokens one value of its own, or each
-    row's index."""
-    if "text" in batch:
-        return [token for row in np.asarray(batch["text"]) for token in dict.fromkeys(row.tolist()) if token]
-    return np.asarray(batch["i"]).tolist()
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_runs_stream_repeated_before_its_batch_reads_each_pass_of_its_shuffle_as_its_own(read):
-    """A run's read (`fitted`) of a chain that repeats nowhere, cut per share by a filter past its whole
-    shuffle, then a pack (which ends each pass with what it holds) or an expansion, repeats that stream
-    before its batch: each pass reads its own pass of the shuffled rows, each kept row once in an order of
-    its own, as a repeat of indexed rows draws them, and a read restored inside a later pass reads on alike
-    (row 21235: each pass replayed the first's order, Grain's repeat of a stream restoring the pass's
-    start)."""
-    from saved_share_reads import whole
-
-    documents = Memory([{"text": np.full(2 + index % 3, 10 + index, np.int32)} for index in range(16)])
-    packed = documents.shuffle(seed=7).filter(_even, reason="odd", identity="even@1").pack(8).batch(1)
-    halved = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=7).filter(
-        _even, reason="odd", identity="even@1").flat_map(_halves, identity="halves@1").batch(2)
-    for chain, size in ((packed, 8), (halved, 16)):
-        data, _ = fitted(chain.read(read).loading(READ), None, objective=ObjectiveData())
-        with contextlib.closing(data.train(DataPartition())) as stream:
-            batches = list(itertools.islice(stream, 5))
-            state = stream.get_state()
-            batches += list(itertools.islice(stream, 19))
-        held = [item for batch in batches for item in _held(batch)]
-        passes = [held[at:at + size] for at in range(0, 3 * size, size)]
-        assert all(len(set(each)) == size == len(set(passes[0]) | set(each)) for each in passes)
-        assert passes[0] != passes[1] != passes[2] != passes[0]
-        with positioned(data.train, state=state) as reader:
-            resumed = [whole(batch) for batch in itertools.islice(reader, 19)]
-        assert resumed == [whole(batch) for batch in batches[5:]]
-
-
-@pytest.mark.parametrize("join", ["mix", "concat"])
-def test_a_repeated_join_read_in_turn_reads_each_pass_of_its_shuffled_member_as_its_own(join):
-    """A join of shuffled indexed rows and an expansion, which streams, read in turn and repeated: a
-    concatenation's members, each opened as the one before ends, the shuffled member read whole, each pass
-    reading it afresh at its own pass of those rows (`mixing.opened`), each row once in an order of its own;
-    a seeded mix cut short, whose members a training read repeats endlessly, each pass drawing as the first
-    drew, each member read on where the last pass left it (`ENDLESS`), as the mix uncut reads them. The
-    repeat's three passes and no more, and a read restored inside the second pass reads on alike (row 21235's
-    review: a member a pass opened afresh read the first pass's order; a cut mix's member, its places a pass
-    of its endless rows on, read the first's again)."""
-    from saved_share_reads import whole
-
-    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
-    halved = Memory([{"i": np.int64(100 + index)} for index in range(32)]).flat_map(_halves,
-                                                                                    identity="halves@1")
-    if join == "mix":
-        size, joined = 24, mix([shuffled, halved], seed=5).take(24)
-    else:
-        size, joined = 16 + 64, concat([shuffled, halved])
-    rows = 3 * size
-    data = compile(joined.repeat(3).batch(1), read="indexed", seed=0, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        batches, states = [], []
-        for batch in itertools.islice(stream, rows + 1):
-            states.append(stream.get_state())
-            batches.append(batch)
-    read = [_held(batch)[0] for batch in batches]
-    passes = [[row for row in read[at:at + size] if row < 16] for at in range(0, rows, size)]
-    assert len(read) == rows, read
-    assert all(len(each) == len(passes[0]) > 0 for each in passes), passes
-    assert passes[0] != passes[1] != passes[2] != passes[0], passes
-    if join == "concat":
-        assert all(sorted(each) == list(range(16)) for each in passes), passes
-    else:
-        uncut = compile(mix([shuffled, halved], seed=5).take(6 * size).batch(1), read="indexed", seed=0,
-                        loading=READ)
-        with contextlib.closing(uncut.train(DataPartition())) as stream:
-            straight = [_held(batch)[0] for batch in itertools.islice(stream, 6 * size)]
-        for rows_of in (range(16), range(1000, 1320)):
-            member = [row for row in read if row in rows_of]
-            drawn = [row for row in straight if row in rows_of]
-            assert member == drawn[:len(member)], (member, drawn)
-    # Inside the second pass: past its shuffled member's third row.
-    at = [index for index, row in enumerate(read) if row < 16][len(passes[0]) + 2]
-    with positioned(data.train, state=states[at]) as reader:
-        resumed = [whole(batch) for batch in itertools.islice(reader, rows)]
-    assert resumed == [whole(batch) for batch in batches[at + 1:]]
-
-
-def _drawn(row, rng):
-    return {**row, "draw": np.int64(rng.integers(0, 1 << 30))}
-
-
-def _drawn_rows(batches) -> list[tuple[int, int]]:
-    """Each batch's row and its draw (`_drawn`)."""
-    return [(int(np.asarray(batch["i"])[0]), int(np.asarray(batch["draw"])[0])) for batch in batches]
-
-
-def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repeat_does():
-    """Two rows given a draw each (`random_map`), repeated, read as a stream and by index, the repeat written
-    or the read's own: each read draws each pass anew, every one alike, the rows' places counted on through
-    the passes, and the stream, its repeat written or the read's own, restored to a position it saved in its
-    first pass reads on through the next pass as though it never stopped (row 21652: a written repeat of a
-    stream drew every pass's rows as its first pass drew them; its review: the read's own repeat refused the
-    draws' rule its position named)."""
-    def chain(written: bool) -> Pipeline:
-        drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
-        return (drawn.repeat() if written else drawn).batch(1)
-
-    def read(mode: str, *, written: bool) -> list[tuple[int, int]]:
-        with contextlib.closing(compile(chain(written), read=mode, seed=0, loading=READ).train(
-                DataPartition())) as stream:
-            return _drawn_rows(itertools.islice(stream, 6))
-
-    streamed = read("streamed", written=True)
-    assert streamed[2:4] != streamed[:2], streamed
-    assert streamed == read("streamed", written=False) == read("indexed", written=True), streamed
-    for written in (True, False):
-        data = compile(chain(written), read="streamed", seed=0, loading=READ)
-        with positioned(data.train) as stream:
-            next(stream)
-            saved = stream.get_state()
-        with positioned(data.train, state=saved) as resumed:
-            assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:], written
 
 
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",

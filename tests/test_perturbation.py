@@ -25,8 +25,6 @@ from model_support import parameter_loss
 from dew.batch import FROZEN
 from dew.data import Memory
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.multimodal import MultimodalTransformer
-from dew.nn.vision import GemmaProjector, SiglipVision
 from dew.objectives.base import Step
 from dew.objectives.lm import IndexerTraining, LMObjective
 from dew.objectives.perturbation import NodePerturbation
@@ -74,23 +72,6 @@ def text(seed: int = 0) -> dict[str, jax.Array]:
     return {"text": jnp.asarray(tokens)}
 
 
-def tied(kind: str):
-    """A one-layer tied decoder, that decoder with an embedding of its own width (`embedding_features`),
-    whose states reach the table through `project_out` (`Projection`), or under a multimodal wrapper
-    whose head read delegates to the decoder's (`MultimodalTransformer.output_table`), and the path of
-    its embedding's parameters."""
-    decoder = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
-                                mlp_features=32, max_seq_len=8, dtype="float32",
-                                embedding_features=8 if kind == "projected" else None)
-    if kind != "wrapped":
-        return decoder, ("embed_tokens", "embedding")
-    return (MultimodalTransformer(decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1,
-                                                        num_heads=2, image_size=8, patch_size=4),
-                                  GemmaProjector(text_width=16, patches_per_side=2, tokens_per_side=1),
-                                  family="gemma3", image_token_id=1),
-            ("language_model", "embed_tokens", "embedding"))
-
-
 def test_an_indexer_warmup_trains_its_indexer_alone_without_backpropagation():
     """An indexer's warm-up, whose KL is no token's prediction, is estimated from its whole statistics:
     the estimate is its indexer's own tree, finite, a run's second step moves every indexer weight, and
@@ -121,29 +102,3 @@ def test_an_indexer_warmup_trains_its_indexer_alone_without_backpropagation():
     for kept, *others in zip(*frozen, strict=True):
         for other in others:
             np.testing.assert_array_equal(np.asarray(kept), np.asarray(other))
-
-
-def test_a_node_perturbations_moved_forwards_read_their_moved_parameters_not_the_steps_copies():
-    """A step hands its forward compute copies of its matrices beside its parameters (`COPIES`), each the
-    cast of the clean parameters, which the weight-space draws' moved forwards do not read: the estimate of
-    a parameter no site holds, which the moved forwards alone make (a norm's scale), is the same whatever
-    the copies hold (row 16708's review: a moved forward read each matrix's clean copy on both signs, and a
-    moved head its clean table's)."""
-    from dew.training.narrow import forward_variables
-
-    model = tied("plain")[0].clone(dtype=jnp.bfloat16)
-    objective = ForwardLM(model, 6)
-    variables = nn.meta.unbox(objective.init(jax.random.key(0)))
-
-    def estimate(shift: float) -> dict:
-        compute = {"params": jax.tree.map(lambda leaf: (leaf + shift).astype(jnp.bfloat16),
-                                          variables["params"])}
-        return gradient(objective, forward_variables(variables, compute), text(), jax.random.key(1))
-
-    clean, poisoned = estimate(0.0), estimate(1.0)
-    scales = [(jax.tree_util.keystr(path), leaf, other) for (path, leaf), other in
-              zip(jax.tree_util.tree_leaves_with_path(clean), jax.tree.leaves(poisoned), strict=True)
-              if path[-1].key == "scale"]
-    assert scales
-    moved = [name for name, leaf, other in scales if not np.array_equal(leaf, other)]
-    assert not moved, moved

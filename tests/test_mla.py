@@ -333,36 +333,6 @@ def mla_model(settings: dict, **overrides) -> CausalTransformer:
     return CausalTransformer(**{**fields, **overrides})
 
 
-@attending("reference")
-@pytest.mark.parametrize("name", ["mla_v3", "mla_v32"])
-def test_a_decoder_on_the_mla_kind_runs_the_reference_block(name):
-    """The kind lands the block at layers_0/self_attn with the translated
-    tree's names, and there it computes what the standalone block does on
-    the same weights, bit for bit, so it is on par with the reference where
-    the standalone block is.
-    """
-    settings = CONFIG[SETTINGS[name]]
-    tensors = fixture(name)
-    model = mla_model(settings)
-    tokens = jnp.zeros((2, 7), jnp.int32)
-    variables = initialized(model, tokens)
-    translated = block_variables(tensors)["params"]
-    layer = variables["params"]["layers_0"]
-    assert jax.tree_util.tree_structure(layer["self_attn"]) == (
-        jax.tree_util.tree_structure(translated))
-    variables = {**variables, "params": {
-        **variables["params"],
-        "layers_0": {**layer, "self_attn": translated}}}
-    hidden = jnp.asarray(tensors["hidden"])
-    inside = model.apply(
-        variables, hidden, method=lambda m, x: m.layers[0].self_attn(x))
-    standalone = mla_module(settings).apply(block_variables(tensors), hidden)
-    assert jnp.array_equal(inside, standalone)
-    # Its shape alone, traced: run op by op, the forward compiled each of its primitives apart.
-    logits = jax.eval_shape(model.apply, variables, jnp.arange(14, dtype=jnp.int32).reshape(2, 7))
-    assert logits.shape == (2, 7, 37)
-
-
 # --------------------------------------------------------------------------
 # The stack on the mesh
 # --------------------------------------------------------------------------

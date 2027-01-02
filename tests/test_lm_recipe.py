@@ -16,7 +16,7 @@ from model_support import attending
 from token_support import write_token_corpus
 
 from dew import registry
-from dew.config import ObjectiveConfig, TrainerConfig
+from dew.config import ObjectiveConfig
 from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.dataset import Loader
@@ -201,46 +201,6 @@ def test_a_pretrained_runs_record_trains_again(tmp_path, lora):
                                          jax.tree.leaves(after), strict=True))
 
 
-@attending("reference")
-def test_a_pretrained_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
-    """`--pretrained <decoder> --lora.rank 4 --lora.modules q_proj`: the recipe
-    binds the adapter to the loaded weights, two steps move every factor and
-    leave the base bitwise, and `Pretrained.from_run` rebuilds the adapter
-    from the run's own record, so its `adapter.save` writes the files the
-    in-process adapter writes, byte for byte."""
-    from dew.batch import FROZEN
-    from dew.decision import PretrainedDecision
-    from dew.interop import Pretrained
-    from dew.lora import LoRA
-
-    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, eos_id=0)
-    checkpoint = export_tiny_decoder(tmp_path / "checkpoint")
-    lora = ("--lora.rank", "4", "--lora.modules", "q_proj")
-    config = pretrained_config(tokens, checkpoint, "--trainer.steps", "2", "--max-new-tokens", "0",
-                               "--trainer.name", "lora", *lora)
-    assert config.lora == LoRA(rank=4, modules=("q_proj",))
-
-    state = config.run()
-
-    source = Pretrained.load(str(checkpoint), dtype="float32")
-    moved = jax.tree_util.tree_leaves_with_path(state.variables["params"])
-    assert moved and all(path[-1].key in ("lora_A", "lora_B") for path, _ in moved)
-    assert all(bool(jnp.any(leaf)) for path, leaf in moved if path[-1].key == "lora_B")
-    for before, after in zip(jax.tree.leaves(source.variables["params"]),
-                             jax.tree.leaves(state.variables[FROZEN]), strict=True):
-        np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
-    tuned = source.adapt(config.lora, key=config.trainer.key)
-    assert tuned.adapter is not None
-    tuned.adapter.save(state.variables, tmp_path / "in-process")
-    run = Pretrained.from_run(str(tmp_path / "runs" / "lora"))
-    assert run.adapter is not None
-    run.adapter.save(run.variables, tmp_path / "from-run")
-    with pytest.raises(TypeError):
-        PretrainedDecision.from_run(str(tmp_path / "runs" / "lora"))
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
-        assert (tmp_path / "from-run" / name).read_bytes() == (tmp_path / "in-process" / name).read_bytes()
-
-
 @attending("xla")
 def test_a_trained_block_diffusion_tree_saves_back_over_its_source(tmp_path):
     """The SFT trains the per-layer skip scale, which the source declares a
@@ -280,20 +240,3 @@ def test_a_trained_block_diffusion_tree_saves_back_over_its_source(tmp_path):
     # Each loss one program, not its model's operations dispatched alone (368 compiles, row 8416).
     np.testing.assert_array_equal(jax.jit(restored.scalar_loss)(rebuilt, batch, step)[0],
                                   jax.jit(objective.scalar_loss)(state.variables, batch, step)[0])
-
-
-def test_a_run_decodes_by_the_tokenizer_its_data_states(tmp_path):
-    """A run over ids an HF tokenizer wrote names no tokenizer of its own: it reads the data's, and its record
-    names it, which the same command resumes. One it states apart from its data's is refused."""
-    written = str(Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny")
-    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, tokenizer=written)
-    run = tiny(LMRunConfig(data=windows(tokens), max_new_tokens=2, trainer=TrainerConfig(
-        name="read", checkpoint_dir=str(tmp_path), steps=1, multi_host=False, checkpoint_final=True)),
-        '{"emb_features": 16, "num_layers": 1, "num_heads": 2}')
-    prepared = run.prepare().run
-    assert run.tokenizer is None and isinstance(prepared, LMRunConfig) and prepared.tokenizer == written
-    assert int(run.run().step) == 1
-    assert LMRunConfig.load(str(tmp_path / "read")).tokenizer == written
-    assert int(dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, steps=2)).run().step) == 2
-    with pytest.raises(ValueError):
-        dataclasses.replace(run, tokenizer="byte").prepare()

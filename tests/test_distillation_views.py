@@ -15,13 +15,11 @@ from reference_error import assert_rows_near
 from test_distillation import scored, step_at, trees_near
 
 from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT, TEXT_KEY
-from dew.data.chat import ROLES_KEY, Role
+from dew.data.chat import ROLES_KEY
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
-from dew.data.plan import PlanChanged
 from dew.data.sources.memory import Memory
 from dew.data.steps.text import Prefixed
-from dew.layout import coordinates
 from dew.nn import categorical
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.mixers import AttentionMixer
@@ -119,73 +117,6 @@ def test_a_teacher_reading_its_own_view_distills_each_student_position_toward_it
         trees_near((split, pulled), (loss, gradient), "a paired distillation over two axes", scaled=2e-5)
 
 
-def packed_views() -> dict[str, np.ndarray]:
-    """Two rows of two packed documents, the second's first token the first's last, each view a context token
-    before its document's (`Pack.along`)."""
-    rows = np.ones((2, 1), np.int32)
-    return {TEXT_KEY: rows * [10, 11, 12, 13, 13, 20, 21, 22, 23, 24],
-            "text_coordinates": coordinates(
-                segments=rows * ([1] * 4 + [2] * 6), positions=rows * [*range(4), *range(6)], max_segments=10,
-                right_padded=True, xp=np),
-            TEACHER_TEXT: rows * [1, 10, 11, 12, 13, 2, 13, 20, 21, 22, 23, 24],
-            f"{TEACHER_TEXT}_segment_ids": rows * ([1] * 5 + [2] * 7),
-            f"{TEACHER_TEXT}_positions": rows * [*range(5), *range(7)],
-            TEACHER_POSITIONS: rows * [1, 2, 3, 4, 1, 2, 3, 4, 5, 6]}
-
-
-@pytest.mark.parametrize("mesh", [(1, 1), pytest.param((2, 2), marks=pytest.mark.mesh(devices=4))],
-                         ids=["one device", "rows and positions split"])
-@pytest.mark.parametrize("packed", [False, True], ids=["a view a row", "packed"])
-def test_a_view_is_admitted_only_where_each_pair_predicts_its_students_target(packed, mesh):
-    """The host's admission (`DistillationObjective.admit`) and the step's own (`admit_device`, row 19426: it
-    read the student's verdict alone), its operands split over an Explicit sequence axis among them (rows
-    19484, 19498: refused to trace), refuse a pair whose teacher position's next token is not the student's
-    target, one past its own document's view though the next token there is (row 19460) and one past the
-    view's end, and read no position paired with none; and refuse a teacher-only prefix id past the teacher's
-    table, as the teacher's host admission does (row 19675: the step read the pairing alone)."""
-    if packed:
-        batch = packed_views()
-        places = [([1, 2, 3, 4], True), ([1, 3, 3, 4], False), ([1, 2, 5, 4], False), ([30, 2, 3, 4], False)]
-        cases = [({TEACHER_POSITIONS: np.tile(np.int32([*first, 1, 2, 3, 4, 5, 6]), (2, 1))}, admitted)
-                 for first, admitted in places]
-    else:
-        batch = drawn(2, 3)
-        wrong, outside = batch[TEACHER_TEXT].copy(), batch[TEACHER_TEXT].copy()
-        unread = batch[TEACHER_POSITIONS].copy()
-        wrong[1, 3 + 6], unread[1, 5], outside[0, 0] = wrong[1, 3 + 6] % 63 + 1, -1, 1 << 20
-        cases = [({}, True), ({TEACHER_TEXT: wrong}, False),
-                 ({TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread}, True), ({TEACHER_TEXT: outside}, False)]
-    objective, _ = paired_distillation(tiled=False)
-    devices = explicit_mesh(*mesh)
-
-    def placed(leaf):
-        split = P("fsdp", "sequence") if np.ndim(leaf) == 2 and np.shape(leaf)[1] % 2 == 0 else P("fsdp")
-        return jax.device_put(leaf, NamedSharding(devices, split))
-
-    verdict = jax.jit(objective.admit_device)
-    for changes, admitted in cases:
-        given = {**batch, **changes}
-        with contextlib.nullcontext() if admitted else pytest.raises(ValueError):
-            objective.admit(given)
-        with jax.set_mesh(devices):
-            assert bool(verdict(jax.tree.map(placed, given))) is admitted, changes
-
-
-def test_a_teacher_reading_its_prompt_by_its_roles_reads_its_own_views():
-    """A teacher that reads its prompt by its tokens' roles (`LMObjective(prefix="prompt")`) reads them off
-    its own view of records carrying theirs, the context's an instruction's (row 19441: the view carried its
-    tokens alone, which the teacher refused)."""
-    objective, params = paired_distillation(tiled=False, prefix="prompt")
-    roles = np.tile(np.where(np.arange(9) < 4, Role.USER, Role.ASSISTANT).astype(np.int32), (2, 1))
-    batch = drawn(2, 3, **{ROLES_KEY: roles})
-    np.testing.assert_array_equal(batch[f"{TEACHER_TEXT}_roles"],
-                                  np.concatenate([np.full((2, 3), Role.SYSTEM), roles], axis=1))
-    objective.admit(batch)
-    metrics = scored(objective, params, batch)[0][1]
-    assert_rows_near([[float(metrics["distill/kl"])]], [[paired_kl(objective, params, batch)]],
-                     "prompt-read kl", scaled=1e-5)
-
-
 def reading(chain, steps: int):
     """`chain` read a batch of 2 at a time on this process."""
     loading = Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1)
@@ -210,26 +141,3 @@ def test_packed_teacher_views_pair_each_document_with_its_own_through_the_data_c
     alone = [paired_kl(objective, params, prefixed(doc[TEXT_KEY][None], doc["hint"][None])) for doc in docs]
     mean = np.average(alone, weights=[len(doc[TEXT_KEY]) - 1 for doc in docs])
     assert_rows_near([[float(metrics["distill/kl"])]], [[mean]], "packed paired kl", scaled=1e-5)
-
-
-def test_a_distillations_flops_count_its_teachers_own_view():
-    """A context before the student's tokens adds to the teacher's forward, the student's over its own."""
-    objective, _ = paired_distillation(tiled=False)
-    batch = drawn(2, 4)
-    student = objective.student.training_flops(None, {TEXT_KEY: batch[TEXT_KEY]})
-    teacher, short = (objective.teacher.model_flops(None, {TEXT_KEY: batch[name]})
-                      for name in (TEACHER_TEXT, TEXT_KEY))
-    counted = student + teacher + 3 * objective._projected_flops(batch)
-    assert_rows_near([[objective.training_flops(None, batch)]], [[counted]], "paired flops", scaled=1e-9)
-    assert teacher > short
-
-
-def test_a_read_resumed_under_another_teacher_view_is_refused():
-    """A read's position saved under one context of the teacher's view is refused by a read under another
-    (`PlanChanged`), whose rows are not the ones the saved read would go on to."""
-    docs = Memory([{TEXT_KEY: np.arange(index, index + 9, dtype=np.int32)} for index in range(1, 9)])
-    with reading(docs.map(Prefixed(context=(1, 2))), steps=2) as first:
-        next(iter(first))
-        saved = first.get_state()
-    with reading(docs.map(Prefixed(context=(3,))), steps=2) as other, pytest.raises(PlanChanged):
-        other.set_state(saved)

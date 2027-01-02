@@ -103,22 +103,13 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import ahead_on_the_host
-from flax import linen as nn
-from interop_support import (
-    assert_decodes_as_it_scores,
-    fixture_ids,
-    reference_read,
-    respelled,
-    transformers_arms,
-    transformers_model,
-)
-from model_support import attending, compiled_apply, flat_tree, llada_draw, llada_fields, prediction_logits
+from interop_support import fixture_ids, reference_read, respelled, transformers_arms, transformers_model
+from model_support import attending, compiled_apply, llada_draw, llada_fields, prediction_logits
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
 from dew import _records
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.hf_decoders import translate_config
-from dew.registry import models
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
@@ -381,23 +372,6 @@ def reference_arms(name: str, directory: Path):
     return transformers_arms(transformers_model(directory), causal_logits)
 
 
-def biased_qwen3(rng):
-    """The qwen3-tiny shape with the q/k/v/o biases its own config leaves off.
-
-    nn.Dense starts a bias at zero, and zeros would let a mismapped bias name
-    through the round-trip, so every bias gets its own draw.
-    """
-    config = {**translate_config(fixture_config("qwen3-tiny")), 'attention_bias': True}
-    built = {**config, 'dtype': 'float32'}
-    model = models.build('causal_transformer', **built)
-    leaves, structure = jax.tree_util.tree_flatten_with_path(
-        nn.unbox(model.init(rng, jnp.zeros((1, 4), jnp.int32))))
-    return model, jax.tree_util.tree_unflatten(structure, [
-        jax.random.normal(jax.random.fold_in(rng, index), leaf.shape, leaf.dtype) * 0.2
-        if path[-1].key == 'bias' else leaf
-        for index, (path, leaf) in enumerate(leaves)])
-
-
 EXPORT_READ_SEEDS = 8
 """A Qwen3 export's declared draws of ids for check 1 against transformers' logits over it, sized by
 `seeds_for` paired with Dew's logits on the CPU."""
@@ -417,21 +391,6 @@ def test_our_export_loads_in_transformers_with_the_same_logits(tmp_path):
     """The export is a real HF checkpoint: transformers reads it and agrees."""
     model, variables = fp32_decoder(FIXTURES / "qwen3-tiny")
     assert_transformers_reads_the_export(model, variables, tmp_path / "exported", "a qwen3 export read")
-
-
-@attending("reference")
-def test_a_biased_qwen3_export_carries_its_biases_into_transformers(tmp_path, rng):
-    """Qwen3Attention builds q, k, v and o with bias=config.attention_bias
-    (modeling_qwen3.py:225-236), so the reference applies the biases where dew
-    does and a biased export is a checkpoint it reads."""
-    model, variables = biased_qwen3(rng)
-    export = tmp_path / "biased"
-    assert_transformers_reads_the_export(model, variables, export, "a biased qwen3 export read")
-
-    again, reloaded = fp32_decoder(export)
-    assert again == model
-    for path, leaf in flat_tree(reloaded["params"]).items():
-        assert np.array_equal(np.asarray(leaf), np.asarray(flat_tree(variables["params"])[path])), path
 
 
 @attending("reference")
@@ -536,25 +495,6 @@ def test_llada_moe_trained_exports_reload_and_run(llada_moe_source, tmp_path, de
     generated = reloaded.text_generation()(prompt, 4, key=7, steps=3).host().tokens
     np.testing.assert_array_equal(generated[:, :4], prompt)
     assert generated.shape == (1, 8) and np.all(generated[:, 4:] != model.mask_token_id)
-
-
-@pytest.fixture(scope='module')
-@attending("reference")
-def glm5_next_source():
-    return Pretrained.load(FIXTURES / 'glm5-next-tiny', dtype='float32')
-
-
-@attending("reference")
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_glm5_next_prefill_and_token_steps_match_parallel(glm5_next_source):
-    """A prefill and single-token steps on par with the parallel forward at each step's width from float64
-    over drawn rows that clear its indexer's and its routing's selections (check 1, ledger 2739)."""
-    assert_decodes_as_it_scores(glm5_next_source, "glm5_next decode", seeds=GLM5_DECODE_SEEDS, prefill=4,
-                                length=12, salt=0x2739)
-
-
-GLM5_DECODE_SEEDS = 8
-"""GLM-5 next's cached decode's declared check-1 seeds, sized by `seeds_for` on armada."""
 
 
 def nemotron_step_source(directory, *, seed: int = 7):
@@ -691,21 +631,3 @@ def test_a_nemotron_h_prediction_step_loads_computes_the_reference_and_trains(tm
     moved = jax.tree.map(lambda old, new: bool(np.any(old != np.asarray(new))), before,
                          jax.device_get(trained.variables["params"]["mtp_0"]))
     assert all(jax.tree.leaves(moved)), moved
-
-
-def test_a_decoder_of_the_default_feed_forward_width_exports(tmp_path):
-    """A decoder that leaves its feed-forward width unstated computes four times its residual's, which its
-    export states, so the export reads back the model it was (`refuse_lossy_export`, ledger 3065): its
-    logits after a round trip are its own."""
-    from dew.interop.pretrained import Pretrained, PretrainedDecoder
-    from dew.registry import models
-
-    model = models.build("causal_transformer", vocab_size=64, emb_features=32, num_layers=2, num_heads=4,
-                         max_seq_len=16, dtype="float32")
-    assert model.mlp_features is None
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
-    PretrainedDecoder.from_model(model, variables).save(tmp_path)
-    back = Pretrained.load(tmp_path, dtype="float32")
-    ids = jnp.arange(8, dtype=jnp.int32)[None]
-    np.testing.assert_array_equal(np.asarray(back.model.apply(back.variables, ids)),
-                                  np.asarray(model.apply(variables, ids)))

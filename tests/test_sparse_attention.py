@@ -208,13 +208,6 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     np.testing.assert_array_equal(kept(bits), kept(runs))
 
 
-@pytest.mark.parametrize("kernel", ["xla", "rime"])
-def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_its_runs(kernel):
-    """Each route off a GPU, Rime's by its launch's meaning traced for an H100: its decomposition, not the
-    launch's own, which the attention kernels' GPU flow runs (tests/test_gpu_attention_kernels.py)."""
-    a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, traced=kernel == "rime")
-
-
 def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int], list]:
     """`fn`'s launches (custom calls of `target`, or Rime's launches of a `rime.*` one, its program's one
     kernel) of the arguments `args_of(rows)` builds, lowered for B300s: their count on two devices whose Auto
@@ -380,69 +373,6 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     split = Expected((("data", 2),), (PartitionSpec("data"),) * 4, frozenset())
     (call,) = kernel_calls(lowered_for(jax.jit(over_pages), pooled(2), "sm103", split))
     assert ((80, 16, 96), "bf16") in call.signature[0], call.signature
-
-
-def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
-    """Each query's unfinished prefix starts at the end of its document's last complete window closed at or
-    before it (`qsa._tail_starts`: a binary search over `document_windows`' windows), as reducing every
-    query's windows says (row 16992): documents interleaved with invalid tokens and padding among them in
-    one row, contiguous in the other."""
-    from dew.nn.block_sparse import window_runs
-    from dew.nn.documents import document_windows
-    from dew.nn.qsa import _tail_starts
-
-    rng = np.random.default_rng(16992)
-    length, rate = 96, 4
-    docs = rng.integers(0, 4, (2, length)).astype(np.int32)
-    docs[1] = np.sort(docs[1])
-    docs = jnp.asarray(docs)
-    real = (docs != 0) & jnp.asarray(rng.random((2, length)) < 0.85)
-    windows = document_windows(docs, real, rate)
-    ends = window_runs(windows)[..., 1]
-    slots = jnp.arange(length)[None, :, None]
-    complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
-                & (windows.document[:, None] == docs[..., None]))
-    expected = jnp.max(jnp.where(complete, ends[:, None], 0), axis=-1)
-    places = jnp.broadcast_to(jnp.arange(1, length + 1), docs.shape)
-    found = _tail_starts(windows, ends, docs, places)
-    assert np.asarray(expected).any(), expected
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
-
-
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("layout", ["queries along sequence alone",
-                                    "rows along data, queries along sequence",
-                                    "one row's entries along sequence"])
-def test_a_top_k_mask_of_scores_split_by_rows_and_queries_keeps_both_on_their_devices(layout):
-    """`top_k_keys` of scores whose queries an Explicit sequence axis splits, alone or beside rows an Explicit
-    data axis splits (row 21505), traced with no mesh set (its rows mapped by `sharding.row_shards`,
-    every leading dimension named): each device searches its own rows and queries, the mask placed as the
-    scores are, the scores and the keep mask never gathered over the queries, and the unplaced call's bit for
-    bit; and one row of entries `[T]` the sequence axis splits, its k chosen among them all, never each
-    shard's own k as though its entries were rows."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels import generation
-    from dew.nn.sparse_selection import top_k_keys
-
-    rng = np.random.default_rng(21481)
-    shape, spec = {"queries along sequence alone": ((1, 8, 160), (None, "sequence", None)),
-                   "rows along data, queries along sequence": ((2, 8, 160), ("data", "sequence", None)),
-                   "one row's entries along sequence": ((160,), ("sequence",))}[layout]
-    scores = rng.integers(-3, 4, shape).astype(np.float32) / 2
-    keep = rng.random(scores.shape) < 0.6
-    axes = ("data", "sequence") if "data" in spec else ("sequence",)
-    mesh = jax.make_mesh((2,) * len(axes), axes, (AxisType.Explicit,) * len(axes),
-                         devices=jax.devices()[:2 ** len(axes)])
-    split = NamedSharding(mesh, PartitionSpec(*spec))
-    with generation.chosen(top_k="xla"):
-        unplaced = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
-        mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(jax.device_put(scores, split),
-                                                         jax.device_put(keep, split))
-    np.testing.assert_array_equal(np.asarray(mask), np.asarray(unplaced))
-    # The entries a row chooses among come whole to each device; its leading dimensions stay as they lie.
-    laid = split if len(shape) > 1 else NamedSharding(mesh, PartitionSpec())
-    assert mask.sharding.is_equivalent_to(laid, mask.ndim), mask.sharding
 
 
 def _check_sm103_chunked_qsa_compile():

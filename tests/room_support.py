@@ -78,10 +78,6 @@ def nospace(step: int) -> BaseException:
     return OSError(errno.ENOSPC, f"No space left on device writing step {step}")
 
 
-def quota(step: int) -> BaseException:
-    return OSError(errno.EDQUOT, f"Disk quota exceeded writing step {step}")
-
-
 def wrapped(step: int) -> BaseException:
     """A store's write failure as TensorStore raises one through Orbax: no errno, no cause."""
     return ValueError(f"tensorstore: Error writing local file for step {step}: write failed")
@@ -129,38 +125,6 @@ class Landing(Roomed):
         return manager
 
 
-class LocalFull(Roomed):
-    """Checkpoints whose local copy of step `full` fails as it lands, once: the write its manager began ends
-    with no step committed and its wait raises `failure(step)`, no space by default. `held_beside` holds, for
-    each local step, the committed steps on the disk as it was written."""
-
-    def __init__(self, directory: str, full: int, failure: Callable[[int], BaseException] = nospace,
-                 **options):
-        super().__init__(directory, **options)
-        self.full, self.failure, self._patched, self.held_beside = full, failure, None, {}
-
-    def _open_local(self):
-        manager = super()._open_local()
-        if manager is not self._patched:
-            save, waited, filled = manager.save, manager.wait_until_finished, []
-
-            def written(step, *args, **kwargs):
-                self.held_beside[step] = sorted(manager.all_steps())
-                if step == self.full:
-                    self.full = -1
-                    filled.append(step)
-                    return True
-                return save(step, *args, **kwargs)
-
-            def wait_until_finished() -> None:
-                waited()
-                if filled:
-                    raise self.failure(filled.pop())
-
-            manager.save, manager.wait_until_finished, self._patched = written, wait_until_finished, manager
-        return manager
-
-
 class Quoted(Roomed):
     """Checkpoints whose saves a full filesystem refuses (`refuses(step, size)`, `size` the bytes the save
     still writes, `Checkpoints._writing`) where it would refuse a write, at the save's storage boundary
@@ -194,25 +158,6 @@ class Quoted(Roomed):
             self.refused.append(self._saving)
             raise self.failure(self._saving)
         super()._submit(persistent, step, payloads, scores, custom, held_apart)
-
-
-class Unreachable(Quoted):
-    """`Quoted` checkpoints whose store, let go by a save its storage refused, does not open the first time
-    it is opened again: a storage still down past the skip, failing as `reopening` says, else as the save
-    did. Each step whose refusal it failed past is kept in `unopened`."""
-
-    def __init__(self, directory: str, refuses: Callable[[int, int], bool],
-                 failure: Callable[[int], BaseException], *,
-                 reopening: Callable[[int], BaseException] | None = None, **options):
-        super().__init__(directory, refuses, failure, **options)
-        self.unopened: list[int] = []
-        self.reopening = failure if reopening is None else reopening
-
-    def _opened(self):
-        if self.refused and self.unopened[-1:] != self.refused[-1:]:
-            self.unopened.append(self.refused[-1])
-            raise self.reopening(self.refused[-1])
-        return super()._opened()
 
 
 @contextlib.contextmanager

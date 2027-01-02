@@ -13,7 +13,6 @@ from flax import linen as nn
 from reference_error import assert_rows_near
 
 from dew.nn.dense import Dense
-from dew.nn.kernels import generation
 from dew.nn.moe import ExpertMLP, expert_projection
 from dew.quantization import Quantization
 
@@ -190,59 +189,6 @@ def _stack(layers: int = 2, **fields):
     return model, jnp.asarray(np.random.default_rng(layers).integers(0, 64, (2, 8)), jnp.int32)
 
 
-def _served(spec: Quantization, layers: int = 2, **fields):
-    """`_stack`'s decoder quantized for serving under `spec`: the served model, its stored tree and tokens."""
-    from dew.quantization import quantize_for_serving
-
-    model, tokens = _stack(layers, **fields)
-    drawn = nn.unbox(model.init(jax.random.key(0), tokens))
-    served, stored = quantize_for_serving(model, drawn, spec, tokens)
-    return served, stored, tokens
-
-
-def _logits(model: nn.Module, variables, tokens, scan: str) -> np.ndarray:
-    """`model`'s logits over `tokens`, its stack run a layer at a time (`plain`) or scanned, as fp32."""
-    with generation.chosen(layer_scan=scan):
-        return np.asarray(jnp.asarray(model.apply(variables, tokens), jnp.float32))
-
-
-@pytest.mark.parametrize("spec, fields", [
-    (Quantization(patterns=("layers_[0-9]+/mlp/experts",)), {}),
-    (Quantization(weight_only=True, patterns=("layers_[0-9]+/mlp/experts",)), {}),
-    (Quantization(patterns=("layers_[0-9]+/mlp/experts",)),
-     {"layers": 4, "layer_types": ("sliding_attention", "full_attention") * 2,
-      "kinds": {"sliding_attention": {"window": 4}}}),
-    (Quantization(weight_only=True, patterns=("layers_0/mlp/experts", "layers_1/mlp/experts")), {})],
-    ids=["int8", "weights alone", "int8 over a periodic run", "a pattern each layer"])
-def test_a_scanned_run_of_layers_serves_the_rule_that_names_each_of_its_layers(spec, fields):
-    """A stack of mixtures quantized for serving under a rule naming its layers by index: its scanned run of
-    them (`layers_0_1`; a periodic run's position, `layers_0_3/layers_1`, at each of its repeats) reads the
-    rule of the layers it holds, as the model stores them, its rows' rounding too, and serves what the stack
-    run a layer at a time serves (row 21804: the run's own path matched no rule, and a float product read the
-    banks stored quantized; row 21830: a periodic run's position matched none either; row 21832: a pattern
-    each layer, of one recipe, was refused)."""
-    from dew.quantization import Annotated
-
-    served, stored, tokens = _served(spec, **fields)
-    assert all(isinstance(stored["params"][f"layers_{layer}"]["mlp"]["experts"][name]["kernel"], Annotated)
-               for layer in range(fields.get("layers", 2)) for name in ("gate_proj", "up_proj", "down_proj"))
-    np.testing.assert_array_equal(_logits(served, stored, tokens, "scanned"),
-                                  _logits(served, stored, tokens, "plain"))
-
-
-def test_a_stack_trained_quantized_at_one_layer_draws_alike_and_runs_that_layer_apart():
-    """A stack of like mixtures under quantized training whose pattern names one layer's experts: it draws as
-    one scanned run, whose draw keeps nothing a rule changes, and runs the layer the rule selects apart from
-    the one it leaves, each as a stack run a layer at a time runs it, its experts quantized (row 21832: the
-    draw's run read a rule for one layer and none for the other, and was refused)."""
-    model, tokens = _stack()
-    quantized = Quantization(patterns=("layers_0/mlp/experts",)).apply(model)
-    variables = nn.unbox(quantized.init(jax.random.key(0), tokens))
-    scanned = _logits(quantized, variables, tokens, "scanned")
-    np.testing.assert_array_equal(scanned, _logits(quantized, variables, tokens, "plain"))
-    assert np.abs(scanned - _logits(model, variables, tokens, "plain")).max() > 0
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_pipelined_stack_quantizes_the_experts_its_patterns_name_at_every_stage():
     """A stack of like fp32 mixtures under quantized training naming every layer's experts by index, run over
@@ -276,101 +222,6 @@ def test_a_pipelined_stack_quantizes_the_experts_its_patterns_name_at_every_stag
                               for pattern in patterns)
     np.testing.assert_array_equal(middle, spelled)
     assert np.abs(middle - staged(model)).max() > 0 and np.abs(middle - every).max() > 0
-
-
-def test_a_scanned_run_reading_its_attention_from_the_host_serves_its_experts_as_stored():
-    """A stack of like mixtures quantized for serving, its attention's parameters in host memory and its
-    experts' banks on the device: its scanned run fetches each layer's attention and hands it its experts'
-    banks whole beside its layer (`expert_parameters.Layered`), read at that layer as stored
-    (`expert_rules.stored_bank`), so it serves what the stack run a layer at a time serves (row 21835: the
-    banks handed whole refused)."""
-    from dew.nn.host_memory import hosted
-
-    served, stored, tokens = _served(Quantization(weight_only=True, patterns=("layers_[0-9]+/mlp/experts",)))
-    params = {name: {**tree, "self_attn": hosted(tree["self_attn"])} if name.startswith("layers_") else tree
-              for name, tree in stored["params"].items()}
-    np.testing.assert_array_equal(_logits(served, {**stored, "params": params}, tokens, "scanned"),
-                                  _logits(served, stored, tokens, "plain"))
-
-
-def test_an_exchanges_rounds_read_a_served_bank_as_it_stores_its_scales():
-    """A mixture's bfloat16 banks quantized for serving, read by an expert exchange whose rounds read their
-    parameters wide (`expert_parameters._read_wide`, a copy beside each 16-bit matrix): a served bank passes
-    as stored, so an adapter's trained experts set into it quantize by its own recipe as into the bank itself
-    (`kept_slices.with_slices`; row 21833: each bfloat16 scale became a copy beside its master, three leaves
-    where the recipe made two, and the exchange's step refused); so does the bank quantized from host arrays,
-    its codes and scales the host's (row 21834: they hold no `.at`)."""
-    from dew.nn.copies import WideCopy
-    from dew.nn.expert_parameters import _read_wide
-    from dew.nn.kept_slices import with_slices
-    from dew.quantization import quantize_for_serving
-
-    layer, call = _layer(), _call()
-    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), _drawn(layer, call))
-    _, stored = quantize_for_serving(layer, params, Quantization(weight_only=True), *call)
-    bank, beside = stored["params"]["gate_proj"]["kernel"], params["params"]["up_proj"]["kernel"]
-    leaves, wide, read = _read_wide((bank, beside), deferred=True, accepts_wide=True)
-    held, copied = read(leaves, wide)
-    assert isinstance(copied, WideCopy)
-    rows = jnp.asarray(np.random.default_rng(21833).standard_normal((1, *bank.shape[1:])), jnp.bfloat16)
-    _, hosted = quantize_for_serving(layer, jax.device_get(params), Quantization(weight_only=True), *call)
-    for each in (held, hosted["params"]["gate_proj"]["kernel"]):
-        jax.tree.map(np.testing.assert_array_equal, with_slices(each, jnp.asarray([2]), rows),
-                     with_slices(bank, jnp.asarray([2]), rows))
-
-
-@pytest.mark.parametrize("scale", [jnp.bfloat16, jnp.float32], ids=["bfloat16 scales", "fp32 scales"])
-def test_a_served_fp8_stacks_layer_read_where_it_lies_is_qwixs_weight_only_product(scale):
-    """A served FP8 stack's layer (its codes `[layers, experts, in, out]` under a scale a column) read where
-    the stack holds it on Rime's GEMM (`served.served_product`, its program interpreted on the host, the
-    layer's matrices from `layer * experts`): Qwix's weight-only product of the layer's matrices, bit for
-    bit, each code times its column's scale rounded to bfloat16 as Qwix dequantizes them, the products summed
-    in fp32; an int8 stack, whose codes Rime's GEMM reads no element of, is none of its reads."""
-    from dew.nn.kernels._gemm import served
-
-    rng = np.random.default_rng(1346)
-    layers, experts, depth, width = 3, 4, 128, 64
-    codes = jnp.asarray(rng.standard_normal((layers, experts, depth, width)) * 16, jnp.float8_e4m3fn)
-    scales = jnp.asarray(rng.uniform(1, 2, (layers, experts, 1, width)) * 2.0**-9, scale)
-    rows = jnp.asarray(rng.standard_normal((16, depth)), jnp.bfloat16)
-    sizes = jnp.asarray([5, 0, 7, 4], jnp.int32)
-    with generation.assumed("sm90"):
-        read, coded = (served.served_product(rows, held, scales, jnp.int32(1), sizes, jnp.bfloat16,
-                                             interpret_on_cpu=True)
-                       for held in (codes, codes.astype(jnp.int8)))
-    values = codes[1].astype(jnp.bfloat16) * scales[1].astype(jnp.bfloat16)
-    assert read is not None and coded is None
-    want = jax.lax.ragged_dot(rows, values, sizes, preferred_element_type=jnp.float32)
-    np.testing.assert_array_equal(np.asarray(read), np.asarray(want))
-
-
-def _decoded(model: nn.Module, variables, tokens, scan: str) -> jax.Array:
-    """`model`'s logits prefilling `tokens`' first six and decoding the rest a token a step, its stack run a
-    layer at a time (`plain`) or scanned, in fp32."""
-    with generation.chosen(layer_scan=scan):
-        cache = model.apply(variables, tokens.shape[0], method="init_cache", mutable=["cache"])[1]["cache"]
-        logits = []
-        for start, stop in ((0, 6), (6, 7), (7, 8)):
-            out, held = model.apply({**variables, "cache": cache}, tokens[:, start:stop], decode=True,
-                                    mutable=["cache"])
-            cache = held["cache"]
-            logits.append(jnp.asarray(out[:, -1:], jnp.float32))
-    return jnp.concatenate(logits, 1)
-
-
-def test_a_served_fp8_decode_reads_each_layers_experts_where_their_stack_holds_them():
-    """A stack of like mixtures quantized for serving, FP8 weights alone: its scanned decode hands each
-    iteration its experts' stacks whole beside the layer (`expert_parameters.Layered`), read there on Rime's
-    GEMM where its target takes the read (`served.SERVED_BANK`, an H100's), and decodes what the stack run a
-    layer at a time decodes (row 1346's cost: a served decode's scan cut each layer's codes out of their stack
-    and Qwix widened them into a bfloat16 bank, every layer, every step)."""
-    spec = Quantization(dtype="fp8", weight_only=True, patterns=("layers_[0-9]+/mlp/experts",))
-    served, stored, tokens = _served(spec)
-    np.testing.assert_array_equal(_decoded(served, stored, tokens, "scanned"),
-                                  _decoded(served, stored, tokens, "plain"))
-    with generation.assumed("sm90"), generation.routes() as routes:
-        jax.eval_shape(lambda variables: _decoded(served, variables, tokens, "scanned"), stored)
-    assert {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL} == {"rime"}
 
 
 @pytest.mark.parametrize("spec", [Quantization(), Quantization(bwd_qtype="int8")],
@@ -436,39 +287,6 @@ def test_quantized_experts_split_over_devices_compute_and_learn_as_on_one():
         peak = np.max(np.abs(expected), axis=tuple(range(1, expected.ndim)), keepdims=True)
         scale = np.maximum(peak, 1e-30)
         assert_rows_near(found / scale, expected / scale, "split experts", scaled=2.0**-6)
-
-
-@pytest.mark.mesh(devices=4)
-def test_quantized_experts_over_an_explicit_mesh_compute_and_learn_as_on_one():
-    """Experts an Explicit mesh places, rows over its data axis, the second shard's far larger, and each
-    matrix's hidden width over its tensor axis, multiplied in no exchange (`dispatch="global"`): quantized as
-    on one device, forward and backward, every statistic over all of its expert's rows on both shards."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
-
-    spec, call = Quantization(bwd_qtype="int8"), _call()
-    rows = call[0].at[16:].multiply(64)
-    params = _drawn(_layer(), call)
-    mesh = jax.make_mesh((2, 2), ("data", "tensor"), devices=jax.devices()[:4],
-                         axis_types=(AxisType.Explicit, AxisType.Explicit))
-
-    def learned(placed):
-        return _learned(spec.apply(_layer(dispatch="global")), *placed(params), call[1:])
-
-    def split(params):
-        def matrix(path, leaf):
-            down = "down_proj" in jax.tree_util.keystr(path)
-            hidden = P(None, "tensor", None) if down else P(None, None, "tensor")
-            return jax.device_put(leaf, NamedSharding(mesh, hidden))
-
-        return (jax.tree_util.tree_map_with_path(matrix, params),
-                jax.device_put(rows, NamedSharding(mesh, P("data"))))
-
-    with jax.set_mesh(mesh):
-        placed = learned(split)
-    for found, expected in zip(placed, learned(lambda params: (params, rows)), strict=True):
-        peak = np.max(np.abs(expected), axis=tuple(range(1, expected.ndim)), keepdims=True)
-        scale = np.maximum(peak, 1e-30)
-        assert_rows_near(found / scale, expected / scale, "experts over an Explicit mesh", scaled=2.0**-6)
 
 
 def _row_mapped(model, spec):

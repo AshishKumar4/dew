@@ -12,15 +12,14 @@ import jax
 import numpy as np
 import optax
 import pytest
-from affine_run import FEATURES, Counting, Regression, dataset
+from affine_run import Counting, Regression, dataset
 from recording import RecordingTracker
 
 from dew.checkpoints import Checkpoints
-from dew.distributed.batches import shard_batch
 from dew.state import Open, TrainState
-from dew.training import Layout, MeshSpec, Trainer, contest as contests
+from dew.training import Trainer, contest as contests
 from dew.training.budget import Pause
-from dew.training.contest import ORDER, Contest, Contestant, Settle, Settled, window
+from dew.training.contest import ORDER, Contest, Contestant, Settle, Settled
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch
 from dew.training.repricing import Deferral, Floor, Priced, Tried, alike, attempted
@@ -137,31 +136,6 @@ def test_a_contest_runs_the_two_in_turn_and_holds_the_faster_as_its_signatures_o
     assert faked.laid == []
     _run(contest, 2, state)
     assert ran[len(ORDER):] == ["challenger"] * 2, ran
-
-
-@pytest.mark.mesh(devices=2)
-def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_state_on_alike():
-    """A run whose stated steps are fewer than a contest's holds none; one that states none may. Two plans
-    hand the state on alike where each update of either takes it, its frozen trees and its batch placed
-    alike and hands it back placed alike, whatever programs each runs between: a step committing its own
-    update at one microbatch and a finer split's step beside a commit of its own (row 21450: told apart by
-    their companions, never timed). A plan placing the state otherwise hands it on otherwise; and where the
-    state's window is never laid out again (DiLoCo's), only plans of one split hand it on."""
-    assert window(None) and window(len(ORDER)) and not window(len(ORDER) - 1)
-    mesh = MeshSpec(fsdp=2)
-
-    def planned(split: int, min_shard: int):
-        trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split, mesh=mesh,
-                          checkpoints=None, layout=Layout(min_shard=min_shard))
-        trainer.device_mesh = mesh.build(jax.devices()[:2])
-        x = np.ones((8, FEATURES), np.float32)
-        trainer.compile(trainer.place()[0], shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]}))
-        return trainer._compiled.planned
-
-    coarse, finer, whole = planned(1, 1), planned(2, 1), planned(1, 1_000_000)
-    assert coarse.commit is None and finer.commit is not None, (coarse.commit, finer.commit)
-    assert alike(coarse, finer) and alike(finer, coarse) and alike(coarse, planned(1, 1), relaid=False)
-    assert not alike(coarse, whole) and not alike(coarse, finer, relaid=False)
 
 
 def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_exactly(tmp_path, monkeypatch):

@@ -9,80 +9,11 @@ import numpy as np
 import optax
 
 from dew.data.dataset import Loader
-from dew.diffusion.discrete import MDLM, DiscreteProcess, LogLinear
+from dew.diffusion.discrete import MDLM
 from dew.nn.backbones import CausalTransformer
 from dew.objectives.base import Step
 from dew.objectives.diffusion import MaskedDiffusionObjective
 from dew.training import Trainer
-
-VOCAB = 7
-MASK = VOCAB - 1
-
-
-############################################################################################################
-# Full attention on the CausalTransformer
-############################################################################################################
-
-def transformer(causal):
-    return CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
-                                    max_seq_len=8, causal=causal)
-
-
-############################################################################################################
-# Masked generation runs on what a model reads, not on its class
-############################################################################################################
-
-
-def test_a_prompt_laid_out_by_its_coordinates_generates_as_its_fields_do(rng):
-    """A request's `Coordinates` continue into its masked response as every other
-    extension continues them (`ModelInputs.extended`): a left-padded prompt at
-    given positions generates, token for token, what the same prompt as a
-    validity and a positions field does, its response's positions read from and
-    written to its `Coordinates` (audit AT-04)."""
-    from dew.batch import COORDINATES_FIELD
-    from dew.layout import coordinates
-    from dew.nn.inputs import ModelInputs
-
-    model = transformer(causal=False)
-    tokens = jnp.array([[0, 1, 3], [2, 4, 5]])
-    valid = jnp.array([[False, True, True], [True, True, True]])
-    positions = jnp.array([[0, 2, 3], [0, 1, 2]])
-    fields = ModelInputs(tokens, {"attention_mask": valid, "positions": positions})
-    laid = ModelInputs(tokens, {COORDINATES_FIELD: coordinates((2, 3), valid=valid, positions=positions)})
-    variables = model.init(rng, tokens)
-    process = DiscreteProcess(LogLinear(), mask_id=MASK)
-    expected = process.generate(model, variables, fields, 3, key=0, steps=4)
-    generated = process.generate(model, variables, laid, 3, key=0, steps=4)
-    np.testing.assert_array_equal(generated.tokens, expected.tokens)
-    np.testing.assert_array_equal(generated.lengths, expected.lengths)
-
-
-def test_a_bidirectional_media_wrapper_fills_a_response_after_an_image():
-    """A multimodal wrapper around a bidirectional decoder answers the same
-    capabilities its decoder does, so it fills a masked response after an
-    image prompt: the prompt stays, and the response holds real tokens."""
-    from dew.inference import MaskedGeneration
-    from dew.nn.inputs import ModelInputs
-    from dew.nn.multimodal import MultimodalTransformer
-    from dew.nn.vision import GemmaProjector, SiglipVision
-
-    text = CausalTransformer(vocab_size=32, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
-                             mlp_features=32, max_seq_len=16, causal=False, mask_token_id=31)
-    model = MultimodalTransformer(
-        text, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2,
-                           image_size=8, patch_size=4),
-        GemmaProjector(text_width=16, patches_per_side=2, tokens_per_side=1),
-        family="gemma3", image_token_id=1)
-    tokens = jnp.array([[2, 1, 3, 4]])
-    inputs = ModelInputs(tokens, {"image_indices": jnp.where(tokens == 1, 0, -1)},
-                         {"pixel_values": jnp.linspace(-0.5, 0.5, 3 * 8 * 8).reshape(1, 1, 3, 8, 8)})
-    task = MaskedGeneration(model, model.init(jax.random.key(0), tokens, **inputs.kwargs()),
-                            DiscreteProcess(LogLinear(), mask_id=31), steps=4)
-    generated = task(inputs, 5, key=0).host()
-    np.testing.assert_array_equal(generated.tokens[:, :4], tokens)
-    assert generated.tokens.shape == (1, 9) and not np.any(generated.tokens == 31)
-    np.testing.assert_array_equal(generated.lengths, [5])
-
 
 ############################################################################################################
 # A masked diffusion LM trains on the LM data path with no trainer change

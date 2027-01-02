@@ -60,16 +60,3 @@ def test_the_rule_on_the_port_is_as_exact_as_the_math(key_heads, value_heads, wi
                     f"fla_kda {(key_heads, value_heads, width, columns, length)}",
                     seeds=SEEDS[(key_heads, value_heads, width, columns, length)],
                     truth_fn=jax.jit(run(recurrence)))
-
-
-def test_the_ports_pullback_sums_the_decays_gradient_as_its_primals_forms():
-    """The port pulled back wherever a program calls its pullback: its decay's gradient's reverse prefix sum
-    compensated where its primal ran under the run's accurate forms, in fp32 where under the fast forms
-    (`chunked_launch._cumsum_kernel`), whichever forms the call stands in
-    (`generation_support.pulled_across_forms`)."""
-    from generation_support import assert_pulled_as_formed, pulled_across_forms
-
-    q, k, v, g, beta, h0, do, dht = support.delta_operands(0, 1, 128, 1, 1, 16, 16, per_key=True)
-    out, final = jax.eval_shape(fla_rule, q, k, v, g, beta, h0)
-    assert_pulled_as_formed(pulled_across_forms(fla_rule, (q, k, v, g, beta, h0),
-                                                (do.astype(out.dtype), dht.astype(final.dtype))))

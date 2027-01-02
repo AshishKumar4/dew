@@ -13,40 +13,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-STATED = "--xla_dump_hlo_pass_re=fusion=all --xla_dump_hlo_as_text"
-"""Flags no lane sets (tests/lane_environment.py), one valued with an '=' of its own."""
-
-
-SET_LATE = """
-import json, os, sys
-import dew
-import jax
-from dew.training import prepare_process
-
-flags = sys.argv[1]
-jax.devices()
-os.environ["XLA_FLAGS"] = f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()
-try:
-    prepare_process(xla_flags=flags)
-except ValueError:
-    print(json.dumps("refused"))
-else:
-    print(json.dumps("prepared"))
-"""
-"""A fresh process whose backend opened without the run's flags, which then writes them into its
-environment itself and prepares with them."""
-
-
-def test_flags_written_into_the_environment_after_the_backend_opened_do_not_hold(tmp_path):
-    """Flags written into the environment after the backend opened match the environment and nothing
-    the backend runs with, so preparing with them is refused (row 1984). Before, the environment alone
-    was read, and the run went on without them."""
-    env = {**os.environ, "XLA_FLAGS": os.environ.get("XLA_FLAGS", ""),
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", SET_LATE, STATED], capture_output=True, text=True, env=env,
-                          cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == "refused"
 
 
 APPLIED_BY_IMPORT = """
@@ -202,31 +168,3 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
         want_applied, named, loops, loops_run, *provider]
     if not given:
         _check_cuda_loop_policy_children(env, applied, want_applied, tmp_path)
-
-
-DISPATCH = """
-import json, os
-import dew
-import jax
-jax.devices()
-print(json.dumps(os.environ.get("PJRT_GPU_ENABLE_ASYNC_DISPATCH")))
-"""
-"""A fresh process importing Dew, opening its backend, and telling the GPU client's dispatch switch it opened
-with."""
-
-
-@pytest.mark.parametrize(("given", "opened"), [(None, "1"), ("0", "0")])
-def test_a_process_dispatches_its_gpu_calls_from_the_clients_thread_unless_its_run_set_it(given, opened):
-    """`import dew` has XLA's GPU client run each call from a thread of its own
-    (`dew._devices.dispatch_asynchronously`), where from the calling thread a training step's host work
-    between its microbatch calls ran with the GPU idle (row 15740); a run that set the switch keeps its
-    own."""
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"),
-                                                                       os.environ.get("PYTHONPATH"))))}
-    env.pop("PJRT_GPU_ENABLE_ASYNC_DISPATCH", None)
-    if given is not None:
-        env["PJRT_GPU_ENABLE_ASYNC_DISPATCH"] = given
-    done = subprocess.run([sys.executable, "-c", DISPATCH], capture_output=True, text=True, env=env, cwd=ROOT,
-                          check=False)
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == opened

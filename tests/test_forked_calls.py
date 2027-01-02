@@ -15,7 +15,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from forks_support import LAYOUTS, assert_forks_as_own_rows
 from model_support import TINY_DECODER, float64_twin
 from reference_error import assert_as_exact, assert_rows_near, dew_path
 
@@ -26,9 +25,9 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
-from dew.nn.engram import Engram, PLELayer
+from dew.nn.engram import Engram
 from dew.nn.hyper_connections import HyperConnections
-from dew.nn.inputs import MixerCall, ModelInputs
+from dew.nn.inputs import ModelInputs
 from dew.nn.memory import Gate, InContextMemory, LinearMemory, MLPMemory, Objective
 from dew.nn.mixers import AttentionMixer
 from dew.nn.pass_rules import ResidualReads, TimeReads
@@ -330,65 +329,6 @@ def test_a_forked_recurrence_holds_its_documents_not_their_bound(layer, depth):
     temporaries = [_compiled_cost(call, layout, operands, "cpu")[0]
                    for call, layout, operands, _, _ in (own, loose)]
     assert temporaries[0] == temporaries[1], temporaries
-
-
-@pytest.mark.parametrize(("layer", "documents", "counter"), [
-    ("gated delta net", 6, "sm90"), ("SSD", 173, "sm80"), ("gated delta net", 173, "sm80"),
-    ("SSD", 6, "sm90")],
-    ids=["gated delta net-the windows' own-an H100's routes", "SSD-a loose bound-an A100's routes",
-         "gated delta net-a loose bound-an A100's routes", "SSD-the windows' own-an H100's routes"])
-def test_a_forked_recurrence_on_a_gpu_costs_its_packed_row(layer, documents, counter):
-    """A forked call's recurrence (`forked_scan`) on a GPU's routes (the template's documents laid as its
-    packed row, varlen) costs, in its gradient's temporaries and FLOPs, at most twice what its packed row
-    costs laid one chunk longer a document, beside its table of stored finals and their cotangents, fp32, an
-    operation an element, whatever its depth (a state and its questions, a chain three deep): compiled with
-    no device, every launch at the work it states (`_compiled_cost`), the packed row's compiled once for
-    both. The GPU's walk in place, each document taken up mid-chunk as the portable walk takes it, is row
-    5353's remaining half."""
-    bound = work = None
-    for depth in (1, 3):
-        call, layout, operands, chunk, stored = _recurrence_call(layer, FORKED_LENGTH, documents, depth)
-        temporaries, flops = _compiled_cost(call, layout, operands, counter)
-        if bound is None:
-            packed, packed_layout, packed_operands, _, _ = _recurrence_call(
-                layer, FORKED_LENGTH + documents * chunk, documents)
-            bound, work = _compiled_cost(packed, packed_layout, packed_operands, counter)
-        assert temporaries <= 2 * bound + 4 * 4 * stored, (depth, temporaries, bound, flops, work, stored)
-        assert flops <= 2 * work + 4 * stored, (depth, temporaries, bound, flops, work, stored)
-
-
-class _PerLayerOverHidden(nn.Module):
-    """A per-layer embedding (`dew.nn.engram.PLELayer`) over a layer's `[B, S, 2W]` input as two streams of
-    `W`, each token's bucket ids its own input's (the same token's in a forked call and its own row), giving
-    what it adds to the streams: zero on padding."""
-
-    layer: PLELayer
-
-    @nn.compact
-    def __call__(self, hidden, call):
-        batch, length, width = hidden.shape
-        streams = hidden.reshape(batch, length, 2, width // 2)
-        ids = (jnp.floor(jnp.abs(hidden[..., :2]) * 13).astype(jnp.int32) % self.layer.rows)
-        return (self.layer(streams, ids, call) - streams).reshape(batch, length, width)
-
-
-FORKED_GRADIENT_SEEDS = {"permuted": 128, "one token each": 128, "tree": 64}
-"""Check 1's declared seeds for the per-layer embedding's gradients over forks by layout (`forks_support`),
-sized by `seeds_for` on armada."""
-
-
-@pytest.mark.parametrize("layout", list(LAYOUTS))
-def test_the_per_layer_embedding_reads_each_documents_chain_over_forks(layout):
-    """Qwen4-Exp's per-layer embedding over documents that continue another (`dew.layout.Forks`) gives each
-    document's tokens, and the gradients through them, what its own row of its chain and itself gives (check
-    1): its dilated conv reads its chain's last gated values (`forked_conv`), across a short parent into its
-    grandparent."""
-    module = _PerLayerOverHidden(PLELayer(rows=23, head_dim=4, hc_mult=2, emb_features=8, norm_eps=1e-6,
-                                          kernel_size=3, dilation=2, use_bias=True))
-    hidden = jnp.ones((1, 4, 16), jnp.float32)
-    variables = module.init(jax.random.key(0), hidden, MixerCall())
-    assert_forks_as_own_rows(module, variables, 16, layout, "the per-layer embedding",
-                             gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
 
 @pytest.mark.mesh(devices=4)

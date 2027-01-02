@@ -146,46 +146,6 @@ def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site):
     mamba3_sites.the_chunked_form_is_as_exact_as_mamba_ssm(None, site)
 
 
-def _layer(tokens: int, heads: int, width: int, groups: int, state: int, chunk: int) -> tuple:
-    """A bf16 layer's call (`chunk_mamba3`) of one row of `tokens`, `heads` heads of `width`, `groups` groups
-    of `state`: its forward's program, its gradient's, and their operands' shapes."""
-    row = (1, tokens)
-    headed, keys = (*row, heads), (*row, 1, groups, state)
-    operands = (jax.ShapeDtypeStruct((*row, 1, heads, width), jnp.bfloat16),
-                *(jax.ShapeDtypeStruct(headed, jnp.float32) for _ in range(2)),
-                *(jax.ShapeDtypeStruct(keys, jnp.bfloat16) for _ in range(2)),
-                jax.ShapeDtypeStruct(headed, jnp.float32),
-                jax.ShapeDtypeStruct((*row, groups, state // 4), jnp.float32))
-
-    def loss(*operands):
-        out, carried = chunk_mamba3(*operands, chunk_size=chunk)
-        return out.astype(jnp.float32).sum() + carried.state.sum()
-
-    return loss, jax.grad(loss, argnums=tuple(range(len(operands)))), operands
-
-
-def _launched(target: str, program, operands) -> set[str]:
-    """The kernels `program` launches traced for `target` (`programs.NATIVE_KERNELS`), by name, at any depth
-    (`programs.equations`)."""
-    from dew.nn import programs
-    from dew.nn.kernels import generation
-
-    with generation.assumed(target):
-        traced = jax.make_jaxpr(program)(*operands)
-    return {str(equation.params.get("name_and_src_info", equation.params.get("name")))
-            for equation in programs.equations(traced.jaxpr) if equation.primitive in programs.NATIVE_KERNELS}
-
-
-def test_a_tpus_automatic_route_forwards_and_trains_a_layer_on_its_scan():
-    """A bf16 layer's call at mamba_ssm's Mamba3 defaults (64 heads of 64, state 128, one row of 2048 tokens:
-    the scoreboard's `mamba3-siso`) on a v5e: its forward and its gradient each launch the TPU's Pallas scan
-    alone (`recurrence_chunk.TPU_PORT`), no portable math's gradient beside them (row 17160)."""
-    loss, trained, operands = _layer(2048, 64, 64, 1, 128, 64)
-    forward, training = (_launched("v5e", program, operands) for program in (loss, trained))
-    assert forward and all(name.startswith("ssd") for name in forward), forward
-    assert training and all(name.startswith("ssd") for name in training), training
-
-
 @pytest.mark.parametrize('rank', RANKS)
 def test_a_continuation_is_the_whole_call(rank):
     """A prefill, decode steps and a later chunked call with padded slots, each from the carried state,

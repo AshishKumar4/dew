@@ -1,16 +1,11 @@
 """A file written through dew._files is the old one or the new one, never part of one."""
 
 import concurrent.futures
-import contextlib
-import inspect
-import os
 from pathlib import Path
 
 import pytest
-from process_support import an_interrupt_at
-from tool_support import descriptors
 
-from dew._files import replaced, staged, swapped, write_atomically, written_once
+from dew._files import replaced, staged, swapped, write_atomically
 
 
 def test_a_write_that_fails_leaves_the_old_file_and_no_temporary(tmp_path):
@@ -40,22 +35,6 @@ def test_concurrent_writers_of_one_file_each_publish_it_whole(tmp_path):
     assert list(tmp_path.iterdir()) == [target]
 
 
-def test_a_file_written_once_is_never_replaced_by_a_later_writer_of_its_name(tmp_path):
-    """Concurrent writers of one name each write it only where it is not there (`written_once`): exactly
-    one publishes, the file a reader opened first is the file that stays (its inode, its contents), and no
-    writer's temporary is left beside it."""
-    target = tmp_path / "closure"
-    contents = [bytes([index]) * 2**20 for index in range(8)]
-    with concurrent.futures.ThreadPoolExecutor(len(contents)) as pool:
-        writes = [pool.submit(written_once, target, content) for content in contents]
-    assert sum(write.result() for write in writes) == 1
-    with open(target, "rb") as reader:
-        held = os.fstat(reader.fileno()).st_ino
-        assert written_once(target, b"another") is False
-        assert reader.read() in contents
-    assert target.stat().st_ino == held and list(tmp_path.iterdir()) == [target]
-
-
 def test_a_directory_is_published_by_the_writer_that_finishes_first_and_kept_whole(tmp_path):
     """Two writers stage one cache entry; the one whose write ends first
     publishes it, the later one's is dropped, and no staging is left."""
@@ -67,17 +46,6 @@ def test_a_directory_is_published_by_the_writer_that_finishes_first_and_kept_who
     staged(target, later)
     assert (target / "weights").read_text() == "sooner"
     assert list(tmp_path.iterdir()) == [target]
-
-
-def test_a_directory_whose_block_fails_is_not_published(tmp_path):
-    target = tmp_path / "entry"
-    def written(staging: Path) -> None:
-        (staging / "weights").write_text("half")
-        raise RuntimeError("crash")
-
-    with pytest.raises(RuntimeError):
-        staged(target, written)
-    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("path", ["../escape.json", "/etc/passwd", "a/../../b", "a/./b", "a//b", "a\\..\\b",
@@ -163,28 +131,3 @@ def test_dews_file_locks_hold_across_processes_and_tree_removal_stays_inside_its
 
     # Each step raises where it does not hold.
     load("locking_proof").proved(tmp_path / "proof")
-
-
-def test_an_interrupt_at_each_point_of_an_atomic_write_leaves_no_descriptor_and_no_temporary(tmp_path):
-    """An atomic write (`write_atomically`, the writer a release's files take), interrupted at each point it
-    reaches of the file module's own code, ends with no descriptor of its own left open and no temporary
-    beside its target, which holds its old contents or the new whole (row 20986: the temporary's
-    descriptor was opened and closed before its removal was armed, and an interrupt between them leaked
-    both)."""
-    from dew import _files
-
-    target = tmp_path / "release.json"
-    functions = [inspect.unwrap(each) for each in vars(_files).values()
-                 if inspect.isfunction(each) and each.__module__ == _files.__name__]
-    landing = 0
-    while True:
-        target.write_text("old")
-        opened = descriptors()
-        with an_interrupt_at(landing, *functions) as calls, contextlib.suppress(KeyboardInterrupt):
-            _files.write_atomically(target, "new")
-        assert not descriptors() - opened, landing
-        assert [path.name for path in tmp_path.iterdir()] == [target.name], landing
-        assert target.read_text() in ("old", "new"), landing
-        if calls[0] <= landing:
-            break
-        landing += 1

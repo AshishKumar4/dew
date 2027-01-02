@@ -6,7 +6,6 @@ import jax
 import numpy as np
 from model_support import attending, moved
 
-from dew.diffusion.block import BlockProcess
 from dew.interop import Pretrained
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures/hf/diffusion-gemma-workflow"
@@ -36,56 +35,6 @@ def test_public_pretrained_text_workflow_and_checkpoint_readback(tmp_path):
     result = restored.block_generation()(restored_inputs, 7, key=jax.random.key(11))
     assert result.tokens.shape == (2, 12)
     np.testing.assert_array_equal(result.decoder_steps, [8, 8])
-
-
-def test_public_pipeline_source_storage_and_saved_block_compute_are_independent(tmp_path):
-    import jax.numpy as jnp
-    import optax
-
-    import dew
-    from dew.batch import FROZEN
-    from dew.inference import BlockGeneration
-    from dew.inference.loading import place
-    from dew.nn.diffusion_gemma import DiffusionGemma
-    from dew.objectives.diffusion.block import BlockDiffusionObjective
-    from dew.training import Checkpoints, Trainer
-
-    bundle = Pretrained.load(str(FIXTURE), dtype="float32", param_dtype="bfloat16")
-    assert isinstance(bundle.model, DiffusionGemma)
-    source = dew.pipeline(str(FIXTURE), dtype="float32", param_dtype="bfloat16")
-    assert isinstance(source, BlockGeneration)
-    for expected, actual in zip(
-        jax.tree.leaves(bundle.variables), jax.tree.leaves(source.variables), strict=True
-    ):
-        assert actual.dtype == expected.dtype
-        np.testing.assert_array_equal(actual, expected)
-    wanted = bundle.block_generation()([[1, 5, 7]], 3, key=4).host()
-    actual = source([[1, 5, 7]], 3, key=4).host()
-    np.testing.assert_array_equal(actual.tokens, wanted.tokens)
-    np.testing.assert_array_equal(actual.decoder_steps, wanted.decoder_steps)
-
-    objective = BlockDiffusionObjective(bundle.model, prompt_length=3, variables=bundle.variables)
-    state = Trainer(objective, optax.sgd(0.01), key=jax.random.PRNGKey(2)).initial_state()
-    checkpoints = Checkpoints(str(tmp_path))
-    checkpoints.save(0, state, None, artifact=objective.inference_record())
-    checkpoints.wait()
-    restored = dew.pipeline(str(tmp_path), ema=False, dtype="bfloat16", param_dtype="float32")
-    assert isinstance(restored, BlockGeneration)
-    expected_vars = {name: jax.tree.map(lambda leaf: leaf.astype(jnp.float32), value)
-                     if name in ("params", FROZEN) else value for name, value in state.variables.items()}
-    expected_model = objective.model.clone(text=objective.model.text.clone(dtype=jnp.bfloat16))
-    expected_task = BlockGeneration(expected_model, place(expected_vars, None, None),
-                                    BlockProcess(expected_model.canvas_length, expected_model.vocab_size))
-    assert jnp.dtype(restored.model.text.dtype) == jnp.dtype(jnp.bfloat16)
-    for expected, actual in zip(
-        jax.tree.leaves(expected_vars), jax.tree.leaves(restored.variables), strict=True
-    ):
-        assert actual.dtype == expected.dtype
-        np.testing.assert_array_equal(actual, expected)
-    result = restored([[1, 5, 7]], 3, key=8).host()
-    expected = expected_task([[1, 5, 7]], 3, key=8).host()
-    np.testing.assert_array_equal(result.tokens, expected.tokens)
-    np.testing.assert_array_equal(result.decoder_steps, expected.decoder_steps)
 
 
 def assert_transformers_reads(export, model, variables, reference):

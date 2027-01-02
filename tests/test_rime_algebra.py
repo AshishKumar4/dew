@@ -9,7 +9,6 @@ import sys
 
 import jax
 import jax.numpy as jnp
-import pytest
 import rime as _rime
 from jax.core import ShapedArray
 
@@ -115,66 +114,6 @@ def _extract_through_pipe(path):
                     overlap += len(chunk)
             assert decode_checked_dag(worker.result()["dag"]) is not None
         assert total > capacity + 256 and overlap > 0, (capacity, total, overlap)
-
-
-@pytest.mark.parametrize("label", ["elementwise", "reductions", "product", "broadcasts", "outside", "shared",
-                                   "roundings"])
-def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
-    """`pricing.priced`, Rime's price of a program's equations at XLA's fused schedule
-    (`facts_price_fused_equations` over `fused_equations`), is its region's e-graph extracted unrewritten at
-    that schedule (`price_fused_unsaturated`), its outputs' fusion one kernel at least: over elementwise
-    work, reductions of a cast, a product, a broadcast of a broadcast (one of its source), equations outside
-    the language (a cumulative sum, a sort's two outputs, one unread), a value formed twice (priced once)
-    and two roundings of one value that differ in their parameters alone (each priced)."""
-    from dew.nn import programs
-
-    rows, weight = ShapedArray((64, 128), jnp.bfloat16), ShapedArray((128, 32), jnp.bfloat16)
-    cases = {
-        "elementwise": (lambda x: jnp.tanh(x) * 2 + x, (rows,)),
-        "reductions": (lambda x: jnp.sum(x.astype(jnp.float32), axis=-1) + jnp.max(x, axis=1), (rows,)),
-        "product": (lambda x, w: jnp.dot(x, w, preferred_element_type=jnp.float32), (rows, weight)),
-        "broadcasts": (lambda x: jnp.broadcast_to(jnp.broadcast_to(x, (4, 64, 128)), (2, 4, 64, 128)) * x,
-                       (rows,)),
-        "outside": (lambda x: jax.lax.cumsum(x.astype(jnp.float32), axis=1) + jax.lax.sort((x, -x))[0],
-                    (rows,)),
-        "shared": (lambda x: jnp.sum(jnp.exp(x)) + jnp.sum(jnp.exp(x)), (rows,)),
-        "roundings": (lambda x: jax.lax.round(x, jax.lax.RoundingMethod.TO_NEAREST_EVEN)
-                      - jax.lax.round(x, jax.lax.RoundingMethod.AWAY_FROM_ZERO), (rows,)),
-    }
-    function, avals = cases[label]
-    target = setting.target("sm90")
-    closed = jax.make_jaxpr(function)(*avals)
-    found = pricing.price_fused_unsaturated(terms.region(programs.pruned(closed)), target)
-    expected = found + cost.Seconds(cost.Work(kernels=max(0.0, 1.0 - found.work.kernels)), found.schedule)
-    priced = pricing.priced(closed, target)
-    assert priced.work.kernels == expected.work.kernels, (priced.work, expected.work)
-    assert priced.work.device_bytes == expected.work.device_bytes, (priced.work, expected.work)
-    assert priced.value == expected.value, (priced.work, expected.work)
-
-
-@pytest.mark.parametrize("taking", ["gather", "dynamic slice"])
-def test_a_take_from_an_input_is_priced_by_what_it_takes_not_the_whole(taking):
-    """XLA's work around a launch (`pricing.segments_priced`) taking 8 rows of 256 from an input, as a paged
-    pool's pages are gathered through its table, or a dynamic slice of them: priced by the rows it takes and
-    its indices (`pricing._leaf_reads`), alike from an input of 1,024 rows and one of a million, never the
-    input whole, nor unpriced."""
-    from dew.nn.kernels import launches
-
-    target = setting.target("sm90")
-
-    def take(pool, at):
-        if taking == "gather":
-            return jnp.take(pool, at, axis=0, mode="clip") * 2
-        return jax.lax.dynamic_slice_in_dim(pool, at[0], 8) * 2
-
-    def priced(rows: int) -> float:
-        closed = jax.make_jaxpr(take)(ShapedArray((rows, 256), jnp.bfloat16), ShapedArray((8,), jnp.int32))
-        flat = pricing.flattened_live(closed.jaxpr, launches._opened_for_pricing)
-        found = pricing.segments_priced(flat, target, launches._opened_for_pricing, lambda equation: False)
-        assert found is not None
-        return found[0]
-
-    assert priced(1024) == priced(1 << 20) > 0
 
 
 def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):

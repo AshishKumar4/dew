@@ -94,5 +94,3 @@ def test_a_hub_export_read_by_its_branch_reads_every_file_at_the_commit_it_named
     branch["main"] = "1" * 40
     manifest = source.manifest()
     assert [row["id"] for part in manifest.shards for row in manifest.reader(part)] == [0, 1]
-
-

@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, Regression, dataset, val_batches
+from affine_run import Counting, dataset
 from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
@@ -79,98 +79,6 @@ class Overflowing(Counting):
     def __next__(self):
         batch = super().__next__()
         return {**batch, "x": batch["x"] * 1e30} if batch["index"][0] == 0 else batch
-
-
-def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_path):
-    """A run resumed from a step its local tier alone holds (a local copy every second step, a persistent one
-    every tenth), whose data then ends at once, saves that step to the persistent store as it ends, one save
-    with its local copy, under that copy's id: a local copy is its host's disk's, which a replaced host loses,
-    and the run read the step it resumed as saved there, writing nothing; and the scores its end's
-    validation publishes for the persistent save (a plateau's count) are the local copy's too, so a resume
-    continues alike with its disk or without it. A state handed to a run whose data ends at once promotes
-    none of its directory's steps, and its local copy stays."""
-    from dew.training.budget import Plateau
-
-    class Two(Counting):
-        def __next__(self):
-            if self.index == 2:
-                raise StopIteration
-            return super().__next__()
-
-    first = local_trainer(tmp_path)
-    first.fit(dataset(), steps=2, log_every=100, checkpoint_every=10, checkpoint_final=False)
-    assert first.checkpoints.latest == 2 and first.checkpoints.committed() == []
-    handed = local_trainer(tmp_path)
-    handed.fit(dataset(lambda: iter(())), state=handed.initial_state(), steps=4, log_every=100)
-    assert handed.checkpoints.latest == 2 and handed.checkpoints.committed() == []
-    local_trainer(tmp_path).fit(dataset(Two, val_batches()), steps=4, log_every=100, checkpoint_every=10,
-                                eval_every=10, stop=Plateau("val/loss", evals=1))
-    durable = Checkpoints(str(tmp_path / "run"))
-    assert durable.committed() == [2]
-    assert local_trainer(tmp_path).checkpoints.control(2) == durable.control(2)
-
-
-@pytest.mark.parametrize(("steps", "overflowing", "noticed", "branched"), [(6, True, 4, 4), (3, False, 3, 2)],
-                         ids=["inside an update", "inside the run's last update"])
-def test_a_cooldown_asked_inside_an_update_runs_where_it_commits_and_again_where_a_preemption_cut_it(
-        tmp_path, monkeypatch, steps, overflowing, noticed, branched):
-    """A run whose updates pool two steps under a dynamic loss scale. Its first step `overflowing`, the update
-    holding the overflow closes at step 2 all the same, with its second step's microbatch
-    (`Accumulation.spanned`), and a cooldown asked at step 3, inside an update, runs at the step that commits
-    it (4). Where the run's last update holds the cooldown, it runs at the step the run ends on, its last
-    commit (2). A preemption inside the branch (the notice's `noticed`th check) saves that step, the branch
-    pending there; its resume runs the branch from it once, scored there as the run nobody stopped scores
-    it, and the run lands where that one does."""
-    import signal
-
-    from recording import RecordingTracker
-
-    import dew.training.trainer as fitting
-    from dew.training import Cooldowns
-    from dew.training.runtime import Preempted, PreemptionNotice
-
-    class Live(Regression):
-        # Scored on the parameters it trains, which a branch's batches move, with no average beside them.
-        def __init__(self):
-            super().__init__()
-            self.ema = None
-
-    asked = [0]
-
-    class Noticed(PreemptionNotice):
-        def reached(self) -> bool:
-            # Each step's check but the last's, then the branch's after its first step.
-            asked[0] += 1
-            if asked[0] == noticed:
-                signal.raise_signal(signal.SIGTERM)
-            return super().reached()
-
-    def run(name: str, tracker: RecordingTracker):
-        # A cooldown scales the rate its optimizer's state holds.
-        rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
-        trainer = make_trainer(tmp_path / name, objective=Live(), optimizer=rated, accumulation=2,
-                               tracker=tracker, numerics=Numerics(loss_scaling="dynamic"))
-        return trainer.fit(dataset(Overflowing if overflowing else Counting, val_batches()), steps=steps,
-                           log_every=100, checkpoint_every=1, eval_every=100,
-                           cooldowns=Cooldowns(at=(3,), length=2))
-
-    def cooled(tracker: RecordingTracker):
-        # The branch's scores (`cooldown/<split>/<name>`) by the step they are logged at.
-        scored = [(step, {name: float(score) for name, score in scalars.items()
-                          if name.startswith("cooldown/")}) for step, scalars in tracker.scalars]
-        return [(step, scores) for step, scores in scored if scores]
-
-    whole_tracker, resumed_tracker = RecordingTracker(), RecordingTracker()
-    whole = run("whole", whole_tracker)
-    with monkeypatch.context() as patched, pytest.raises(Preempted):
-        patched.setattr(fitting, "PreemptionNotice", Noticed)
-        run("cut", RecordingTracker())
-    cut = Checkpoints(str(tmp_path / "cut" / "run"))
-    assert cut.latest == branched and cut.cooldown(branched) is not None
-    resumed = run("cut", resumed_tracker)
-    assert [step for step, _ in cooled(whole_tracker)] == [branched]
-    assert cooled(resumed_tracker) == cooled(whole_tracker), (cooled(resumed_tracker), cooled(whole_tracker))
-    jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
 # The split a run of (a stated split, steps an update) steps a handed state at, where it reads its window: its

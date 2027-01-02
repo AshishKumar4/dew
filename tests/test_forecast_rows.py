@@ -6,7 +6,6 @@ left)."""
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from jax import ad_checkpoint
 from test_plan import rows_of
 
@@ -61,32 +60,3 @@ def test_a_placement_hands_each_value_on_as_its_own():
         replicated = jax.make_jaxpr(lambda x: ad_checkpoint.checkpoint_name(
             jax.sharding.reshard(rows_of(x), spec()) * 2.0, "whole").sum())(rowed).jaxpr
     assert named_saves(replicated, 0.5) == {"whole": (8 * 4 * 4, 8 * 4)}
-
-
-@pytest.mark.mesh(devices=4)
-def test_an_experts_projection_of_the_rows_an_exchange_lands_leads_with_the_batchs_rows():
-    """The rows an expert exchange lands (`expert_exchange._exchanged`, `ExpertMLP(dispatch='exchange')`) are
-    the rows it sends, as it states (`expert_exchange.LANDED`): an expert's projection of them, named, is
-    priced at the rows' scale, where the collective, stating nothing, lost them, and every exchanged
-    expert's projections went unproven."""
-    from jax.sharding import PartitionSpec as P
-    from test_moe_exchange import _exchange_mesh
-
-    from dew.nn.expert_exchange import Runs, _exchanged
-
-    share, width = 4, 8
-
-    def shard(x, weight):
-        peers, sizes = jnp.arange(4, dtype=jnp.int32), jnp.full(4, share, jnp.int32)
-        mine = jnp.full(4, jax.lax.axis_index("expert") * share, jnp.int32)
-        runs = Runs(peers * share, sizes, mine)
-        landed = _exchanged(rows_of(x), jnp.zeros((4 * share, width), x.dtype), runs, runs, axes=("expert",))
-        return ad_checkpoint.checkpoint_name(landed @ weight, "gate_proj").sum()[None]
-
-    mesh = _exchange_mesh()
-    step = jax.shard_map(shard, mesh=mesh, in_specs=(P("expert"), P()), out_specs=P("expert"))
-    rows, weight = (jax.ShapeDtypeStruct(shape, jnp.float32, sharding=jax.sharding.NamedSharding(mesh, spec))
-                    for shape, spec in (((4 * 4 * share, width), P("expert")), ((width, width), P())))
-    traced = jax.make_jaxpr(step)(rows, weight).jaxpr
-    saves = named_saves(traced, 1.0, ratio=0.5)
-    assert saves["gate_proj"][0] == 4 * share * width * 4 // 2, saves

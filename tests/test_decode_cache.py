@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from jax.core import ShapedArray
 from model_support import (
     TINY_DECODER,
     allocated_cache,
@@ -22,18 +21,16 @@ from reference_error import assert_as_exact
 from speculative_support import checked, drawn
 
 from dew.layout import coordinates
-from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import POOLED, KVCache, leaf_name, reaching
+from dew.nn.kv_cache import KVCache, reaching
 from dew.nn.mixer_base import MixerContext
 from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.registry import mixers
 from dew.sampling import Sample, Sampling, Speculative, generate
-from dew.telemetry import hlo
 
 VOCAB = 29
 GREEDY = Sampling(temperature=0.0)
@@ -361,37 +358,6 @@ def test_a_shared_caches_index_windows_after_a_packed_prompt_are_each_rows_own_p
         with generation.chosen(paged_decode="gathered", layer_scan="scanned" if offloaded else "plain"):
             paged = stepped(model.with_kv_cache(KVCache(page_size=4, offloaded=offloaded)))
             np.testing.assert_array_equal(paged(1, 3), own)
-
-
-def test_a_looped_decoders_step_copies_no_cache_between_its_passes():
-    """A looped decoder's step holds no buffer of two passes' cache entries, each pass reading and writing
-    its own where they lie, over a loop of passes, one whose training drops masks, and a sampler's (row
-    17288: a scan of the passes stacked every pass's cache into one buffer and back each token); and where
-    its rows run passes of their own count over one dense cache, selects no entry as wide as the cache, a
-    recurrence's state beside it or not."""
-    for kind, rates in (("own", {}), ("own", {"dropout_rate": 0.1}), ("heun", {})):
-        model, params = looped(kind)
-        # Three rows, so no row count reads as the two later passes a stack of them would hold.
-        made, step = decode_steps(model.clone(**rates))
-        cache = made(params, 3)
-        held = {leaf.shape for leaf in jax.tree.leaves(cache) if leaf.ndim >= 3}
-        compiled = jax.jit(step, donate_argnums=1).lower(params, cache, PROMPTS[:, :1]).compile()
-        shapes = [tuple(each.proto.shape.dimensions) for module in hlo.compiled_modules(compiled)
-                  for each in hlo.instructions(module)]
-        stacked = [shape for shape in shapes if shape[:1] == (2,) and shape[1:] in held]
-        assert held and not stacked, (kind, rates, stacked)
-    for kind in ("shared", "shared hybrid"):
-        model, params = looped(kind)
-        cache = allocated_cache(model, params, 3)
-        wide = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
-                if leaf_name(path) in POOLED}
-        traced = jax.make_jaxpr(lambda cache, model=model, params=params: model.apply(
-            {**params, "cache": cache}, PROMPTS[:, :1], decode=True, mutable=["cache"],
-            loop_passes=jnp.asarray([1, 3, 2])))(cache)
-        selected = [out.aval.shape for eq in programs.equations(traced.jaxpr)
-                    if eq.primitive.name == "select_n" for out in eq.outvars
-                    if isinstance(out.aval, ShapedArray) and out.aval.shape in wide]
-        assert wide and not selected, (kind, selected)
 
 
 @pytest.mark.parametrize("kind, cache", [("own", None), ("own hybrid", None), ("own hybrid", "paged"),

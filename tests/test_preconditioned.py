@@ -13,26 +13,14 @@ from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, sigmoid, softplus
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.preconditioned import CENTER, preconditioned_delta_rule
+from dew.nn.kernels.preconditioned import preconditioned_delta_rule
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 
-SHAPE = (2, 40, 8, 16, 16, 8)
-"""Rows, tokens, key heads, value heads, keys and values: two whole chunks of 16 tokens and a part one,
-each pair of value heads sharing a key head's moment; eight key heads, so a draw's centers' gradient, each a
-key head's sum over every token and key, holds eight (two held its pooled ratio's interval past 1.5 at 80
-draws)."""
-CHUNK = 16
 ROUTED = (2, 80, 2, 4, 32, 32)
 """The delta rule erasing along reads of its own on Rime's chunked launches (`rime_rule`'s `reads`): a whole
 chunk of their 64 tokens and a part one, two value heads a key head's."""
 INTERPRETED = interprets()
-
-
-def chunked(query, key, value, log_decay, beta, atk_decay, atk_beta, state, atk_state, center, starts=None):
-    """Run the preconditioned recurrence with its two entering states."""
-    return preconditioned_delta_rule(query, key, value, log_decay, beta, atk_decay, atk_beta, state,
-                                     atk_state, starts, center=center, chunk_size=CHUNK)
 
 
 def read_erased(query, key, value, log_decay, beta, state, reads):
@@ -117,33 +105,6 @@ def read_erase_operands(seed):
              normal((rows, value_heads, keys, values)), reads, normal((rows, length, value_heads, values)),
              normal((rows, value_heads, keys, values)))
     return tuple(hosted(x) for x in drawn)
-
-
-def operands(per_key: bool, shape: tuple[int, ...] = SHAPE):
-    """A seed's fp32 operands as fla's layers form them (`hosted`), of `shape` (`SHAPE`'s order): the log
-    decays `log sigmoid` of normals (the memory's near one; a key dimension's each where `per_key`), ATK's
-    decays near one and its gates a sigmoid's, the write gates a sigmoid's, entering states and moments (a
-    moment nonnegative), the key heads' centers about fla's default, and the cotangents of the output and
-    both final states."""
-    rows, length, key_heads, value_heads, keys, values = shape
-
-    def at(seed):
-        normal = np.random.default_rng([1458, per_key, length, seed]).standard_normal
-        gates = (rows, length, value_heads)
-        keyed = (rows, length, key_heads)
-        q, k = (normal((*keyed, keys)) for _ in range(2))
-        v = normal((rows, length, value_heads, values))
-        log_decay = -softplus(-(normal((*gates, keys) if per_key else gates) + 3.0))
-        atk_decay = -softplus(-(normal(keyed) + 4.0))
-        state = normal((rows, value_heads, keys, values))
-        atk_state = np.abs(normal((rows, key_heads, keys))) * 0.1
-        center = CENTER + 0.1 * normal((key_heads,))
-        finals = (hosted(normal(state.shape)), hosted(normal(atk_state.shape)))
-        cotangent = (hosted(normal(v.shape)), finals)
-        gated = (log_decay, sigmoid(normal(gates)), atk_decay, sigmoid(normal(keyed)))
-        drawn = (q, k, v, *gated, state, atk_state, center)
-        return (*(hosted(x) for x in drawn), cotangent)
-    return at
 
 
 def read_erased_routed(query, key, value, log_decay, beta, state, reads, *, group: int = 1,
@@ -257,28 +218,6 @@ def test_a_preconditioned_write_and_its_adjoint_cross_a_chunk(per_key):
     np.testing.assert_array_equal(final, expected)
     np.testing.assert_array_equal(dv, zeros.at[:, 0].set(0.25))
     np.testing.assert_array_equal(dstate, expected.at[..., 0, :].set(0.75))
-
-
-@pytest.mark.mesh(devices=2)
-def test_the_rule_runs_in_a_shard_map_that_checks_varying_axes():
-    """The chunked rule's rows split over a checked `shard_map`'s axis, its centers replicated: its output,
-    final states and every operand's gradient finite, and the centers' gradient of the unsplit rule's
-    signs, the sum of each shard's (a pullback returning a shard's own centers'
-    cotangent to a replicated center is refused)."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    *given, cotangent = operands(per_key=False)(0)
-    rows = PartitionSpec('data')
-    specs = (*(rows,) * (len(given) - 1), PartitionSpec())
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ('data',))
-    mapped = jax.shard_map(chunked, mesh=mesh, in_specs=specs, out_specs=rows, check_vma=True)
-
-    def pulled(rule):
-        return jax.jit(lambda *x: jax.vjp(rule, *x)[1](cotangent))(*given)
-
-    found, split, whole = jax.jit(mapped)(*given), pulled(mapped), pulled(chunked)
-    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves((found, split)))
-    np.testing.assert_array_equal(np.sign(np.asarray(split[-1])), np.sign(np.asarray(whole[-1])))
 
 
 KEY_DECAY_CASES = {

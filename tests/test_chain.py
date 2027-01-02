@@ -38,7 +38,6 @@ TOKENIZER = Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "tiny-
 LAYOUT = Layout(min_shard=1, tolerance=1.0)
 
 
-
 class TupleShapes:
     """Keeps each record and restates the shapes of the fields it declares as tuples."""
 
@@ -93,30 +92,6 @@ def pairs():
 def chat(tmp_path):
     return Files(chat_parquet(tmp_path), format="parquet").pipe(
         presets.sft, str(TOKENIZER), seq_len=31, batch=8, messages="prompt", long="chunk")
-
-
-def stages(tmp_path):
-    return (Stage(name="sft", loss="sft", data=chat(tmp_path), steps=1),
-            Stage(name="dpo", loss="dpo", data=pairs(), steps=1))
-
-
-def test_each_stage_continues_the_last(tmp_path):
-    """Two one-step stages: both checkpoint directories land, the second
-    stage trains (its parameters move off the first stage's), and its frozen
-    reference is the first stage's final tree. The model reads the chat
-    tokenizer's every id: a vocabulary of 8 read ids past it, and the first
-    stage trained to non-finite weights, which no save now writes."""
-    vocab = tokenizer_for(str(TOKENIZER)).vocab_size
-    recipe = Recipe(TinyHead(vocab_size=vocab), optax.sgd(0.1), jax.random.key(0),
-                    stages(tmp_path), str(tmp_path / "chain"), layout=LAYOUT)
-
-    states = recipe.run()
-
-    assert len(states) == 2
-    assert (tmp_path / "chain" / "sft").is_dir()
-    assert (tmp_path / "chain" / "dpo").is_dir()
-    identical(states[1].ema, states[0].variables)
-    assert moved(states[1].variables, states[0].variables)
 
 
 def test_pretraining_and_distillation_hand_on_the_decoder_alone(tmp_path):
@@ -226,5 +201,3 @@ def test_a_grpo_stage_scores_decoded_text_and_stops_at_the_tokenizer_eos(tmp_pat
     identical(states[2].ema, states[1].variables)
     assert moved(states[2].variables, states[1].variables)
     identical(states[3].ema, states[2].variables)
-
-

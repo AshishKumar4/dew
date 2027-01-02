@@ -14,5 +14,3 @@ def test_label_scores_refuse_a_prompt_with_no_token_to_score_a_label_from():
     every label unscored and a one-token label scored 0 (row 3941)."""
     with pytest.raises(ValueError):
         label_scores(lambda tokens, _: jnp.zeros(tokens.shape, jnp.float32), [[]], [[1], [2, 3]], share=True)
-
-

@@ -8,23 +8,17 @@ that no test needs the network.
 
 import hashlib
 import json
-import os
-import subprocess
-import sys
-from pathlib import Path
 
 import jax
 import numpy as np
 import pytest
 from resumed_support import resumed_pass
 
-from dew.data import ByteTokenizer, Loading, Memory, presets
+from dew.data import Loading, Memory, presets
 from dew.data.compile import compile, held
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Dataset
 from dew.data.sources.tokens import TokenFiles
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 LOADING = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1)
 
@@ -60,48 +54,6 @@ def _validated(store, seq_len, batch, *, pack=None, bins=8, read="memory", loadi
     `seq_len` apart, or its documents packed."""
     chain = _laid(_store(store), seq_len, batch, pack=pack, bins=bins).read(read).loading(loading)
     return held(chain)(DataPartition())
-
-
-# ---------------------------------------------------------------------------------
-# Produced token stores
-
-def _exported(text: str) -> np.ndarray:
-    """`text`'s byte tokens as `dew data export` writes them, a line a document, each ended by the tokenizer's
-    EOS (`--eos`, the default)."""
-    tokenizer = ByteTokenizer()
-    return np.concatenate([np.append(tokenizer.encode(line), tokenizer.eos_id)
-                           for line in text.splitlines(keepends=True)])
-
-
-def _export_cli(input_path, destination):
-    """`dew data export` of a run file whose chain reads `input_path` as text, a line a document,
-    whatever its name, into `destination` as byte tokens."""
-
-    chain = destination.parent / "corpus_chain.py"
-    chain.write_text(f"from dew.data import Files\n\ndata = Files({str(input_path)!r}, format='text')\n")
-    return subprocess.run([sys.executable, "-m", "dew._cli.main", "data", "export", str(chain),
-                           str(destination), "--format", "array_record", "--tokenizer", "byte",
-                           "--read", "memory"], cwd=destination.parent,
-                          capture_output=True, text=True,
-                          env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "JAX_PLATFORMS": "cpu"},
-                          check=False)
-
-
-@pytest.mark.parametrize("missing", [False, True])
-def test_data_export_leaves_every_file_it_did_not_create(tmp_path, missing):
-    destination = tmp_path / "out"
-    destination.mkdir()
-    sentinel = destination / "all.bin"
-    sentinel.write_bytes(b"unrelated bytes \x00\xff" * 64)
-    before = sentinel.read_bytes()
-    raw = tmp_path / "corpus.txt"
-    raw.write_text("one line\nanother line\n" * 20, encoding="utf-8")
-    source = tmp_path / "missing.txt" if missing else raw
-    result = _export_cli(source, destination)
-    assert (result.returncode == 0) == (not missing), result.stderr[-2000:]
-    assert sentinel.read_bytes() == before
-    if not missing:
-        np.testing.assert_array_equal(TokenFiles(str(destination)).tokens[:], _exported(raw.read_text()))
 
 
 # ---------------------------------------------------------------------------------

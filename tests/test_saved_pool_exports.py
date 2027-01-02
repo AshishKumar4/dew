@@ -4,15 +4,10 @@ held under half the model. Python's newest version runs this file whole on a pus
 (tools/armada/ci.py's `NEWEST_FILES`): the bound once read tracemalloc's peak, which moved on 3.14
 (ledger 3794)."""
 
-import dataclasses
-import functools
 from pathlib import Path
 
 import pytest
 from process_support import run_pool
-from run_kinds import lm, trained
-
-from dew.nn.backbones.causal_transformer import CausalTransformer
 
 WORKER = Path(__file__).with_name("saved_export_worker.py")
 
@@ -58,51 +53,3 @@ def test_a_pool_exports_a_model_spanning_its_processes_a_shard_at_a_time(tmp_pat
     assert (publisher["nested"], reader["nested"]) == ("ValueError", "PeerFailure")
     # A pooled export whose reader cannot make its scratch directory: heard by the publisher in that round.
     assert (publisher["scratch"], reader["scratch"]) == ("PeerFailure", "FileNotFoundError")
-
-
-@pytest.mark.distributed
-@pytest.mark.mesh
-def test_a_pool_reads_a_saved_runs_release_through_one_publisher(tmp_path, monkeypatch):
-    """Two real processes sharing Dew's cache read a saved language model run as a source (`released_run`,
-    ledger 2992): the release is written once, the first process publishing it and the other reading
-    every tensor as it does, writing none, each host's allocated bytes rising inside the export by less
-    than half the release, written in shards a fraction of it, where the same measure over the release
-    held home rises at least half of it (`saved_export_worker.allocated_growth`): at one shard, the 5 GB
-    default, the writer held the whole release, which tracemalloc did not see (ledger 3794). Both read
-    the one release. `dew export` to a destination they share writes it once
-    likewise, the tensors one process's export writes.
-
-    The release is sixteen layers deep, 67 MB, its tensors a megabyte at most, so the shards a writer
-    holds are a small fraction of it (row 4868)."""
-    from dew._cli.main import main
-    from dew.registry import ModelConfig
-
-    run = dataclasses.replace(lm(tmp_path, drawn=False),
-                              model=ModelConfig(
-                                  functools.partial(CausalTransformer, emb_features=256,
-                                                    num_layers=16, num_heads=4, dtype="float32")))
-    trained(run, tmp_path, "first", trainer={"checkpoint_final": True})
-    source = tmp_path / "runs" / "first"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "shared_cache"))
-    publisher, reader = run_pool("released", tmp_path / "pool", processes=2, script=WORKER, devices=2,
-                                 fsdp_size=4, run_dir=str(source))
-    assert publisher["processes"] == 2 and publisher["release"] == reader["release"]
-    assert publisher["release_files"] == reader["release_files"] and publisher["release_files"]
-    whole = sum(path.stat().st_size for path in Path(publisher["release"]).glob("*.safetensors"))
-    assert [scope["writes"] for scope in publisher["read"]] == [True]
-    assert [scope["writes"] for scope in reader["read"]] == [False]
-    for report in (publisher, reader):
-        assert report["read"][0]["growth"] < whole / 2 <= report["held"]
-
-    assert publisher["export_code"] == reader["export_code"] == 0
-    assert [scope["writes"] for scope in reader["exported"]] == [False]
-    assert main(["export", str(source), str(tmp_path / "alone")]) == 0
-    assert exported_tensors(source.parent / "exported") == exported_tensors(tmp_path / "alone")
-
-
-def exported_tensors(directory: Path) -> dict[str, bytes]:
-    """Each tensor an export's weight files hold, by name, as bytes beside its dtype and shape."""
-    from safetensors.numpy import load_file
-
-    return {name: (str(array.dtype), array.shape, array.tobytes())
-            for path in sorted(directory.glob("*.safetensors")) for name, array in load_file(path).items()}

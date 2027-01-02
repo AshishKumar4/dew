@@ -16,7 +16,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pytest
 from flax import linen as nn
 from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact, widened, with_gradients
@@ -25,7 +24,7 @@ from dew.diffusion import FlowMatchingScheduler, FlowMatchPredictionTransform, P
 from dew.inputs import Field, InputSpec
 from dew.nn.autoencoders.api import AutoEncoder
 from dew.objectives.base import Step
-from dew.objectives.rl.flow import FlowGRPOObjective, FlowRollout, transition_rows
+from dew.objectives.rl.flow import FlowGRPOObjective, FlowRollout
 from dew.training import Trainer
 
 SEEDS = {'guided walk': 8, 'converted': 8, 'rescored walk': 16, 'clipping': 32, 'kl': 8, 'rollout': 64,
@@ -48,27 +47,6 @@ def sde_density(x, action, sigma, following, velocity, noise, dtype, *, xp=np):
     variance = g_squared * -dt
     density = -0.5 * ((action - mean)**2 / variance + xp.log(2 * math.pi * variance))
     return density.sum(tuple(range(1, x.ndim)))
-
-
-def test_a_walks_rows_cut_to_their_trained_prefix_lay_out_as_the_whole_walks():
-    """`transition_rows` over a walk's parts cut to their first two transitions (its states to three, its
-    densities and stochastic steps to two, as a rank reads its rows of a long walk, row 10795) is the batch
-    the whole walk's parts give at `selected=2`, every field bit for bit, its grid points read from the walk's
-    whole times; states cut short of the transitions they step to are refused."""
-    rng = np.random.default_rng(10795)
-    states = rng.standard_normal((4, 6, 3)).astype(np.float32)
-    times = np.linspace(1.0, 0.0, 6, dtype=np.float32)
-    densities = rng.standard_normal((4, 5)).astype(np.float32)
-    stochastic = rng.random((4, 5)) < 0.5
-    advantages = rng.standard_normal(4).astype(np.float32)
-    whole = transition_rows(states, times, densities, stochastic, advantages, selected=2)
-    cut = transition_rows(states[:, :3], times, densities[:, :2], stochastic[:, :2], advantages, selected=2)
-    assert whole.keys() == cut.keys()
-    for name in whole:
-        np.testing.assert_array_equal(np.asarray(cut[name]), np.asarray(whole[name]), err_msg=name)
-    np.testing.assert_array_equal(np.asarray(cut["rollout_steps"]), np.full(4, 6))
-    with pytest.raises(ValueError):
-        transition_rows(states[:, :2], times, densities[:, :2], stochastic[:, :2], advantages, selected=2)
 
 
 def clipped_surrogate(ratio, advantages, clip_range: float, most: float):

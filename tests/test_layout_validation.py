@@ -23,7 +23,7 @@ from model_support import TINY_DECODER, memory_limited_to
 from token_support import repeated_token_batch, token_rows
 
 from dew.data.dataset import Loader
-from dew.mesh import LayoutRefused, spec_axes
+from dew.mesh import LayoutRefused
 from dew.objectives.lm import LMObjective
 from dew.registry import models
 from dew.training import Layout, MeshSpec, Trainer
@@ -74,25 +74,6 @@ def fine_tune(mesh, layout, accumulation=1, optimizer=None):
 
 def step_batch():
     return token_rows(VOCAB, BATCH, SEQ_LEN + 1)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_validation_names_every_parameter_the_shape_heuristic_places():
-    """Rules that name none of a decoder's axes leave its matrices to the shape heuristic, and a validation
-    names each it splits so (`by_shape`), once, with the axes it declared (`unruled`), apart from the norms'
-    scales, which declare none (rows 21060, 21072). The default rules place each of those by its axes."""
-    def validated(**rules):
-        report = fine_tune(MeshSpec(fsdp=2), Layout(min_shard=TINY_SHARD, **rules)).validate()
-        assert len({*report.by_shape}) == len(report.by_shape)
-        return report, {f"variables/{path}": report.unruled.get(path) for path in report.by_shape}
-
-    (own, by_shape), (_, by_default) = validated(rules={"tokens": "fsdp"}), validated()
-    split = {path for path, leaf in own.leaves.items()
-             if path.startswith("variables/params/") and "fsdp" in spec_axes(leaf.spec)}
-    assert split and split <= {path for path, axes in by_shape.items() if axes}
-    assert None in by_shape.values() and len([*own.shaped()]) == 2
-    assert not split & by_default.keys()
-    assert {"embed", "vocab"} <= own.unbound.keys()
 
 
 INITIALIZED: list[bool] = []

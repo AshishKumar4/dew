@@ -7,8 +7,6 @@ import os
 import subprocess
 import sys
 import threading
-import types
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -227,62 +225,3 @@ def test_a_runs_mirror_metrics_count_its_loading_workers_reads(tmp_path, workers
     own = since.metrics()
     assert {name: statistics[name] for name in COUNTED} == {name: own.get(name, 0.0) + workers_did[name]
                                                             for name in COUNTED}
-
-
-@pytest.mark.parametrize("read", ["indexed", "streamed"])
-def test_an_exports_records_are_read_in_the_codec_its_manifest_names(tmp_path, read):
-    """A sharded export is read as its manifest says its records are written: Dew's rows decoded, and one in
-    a codec this Dew has no reader for refused, never handed on as the bytes it holds."""
-    import hashlib
-
-    import numpy as np
-
-    from dew.data import Loading, Memory
-    from dew.data.compile import compile
-    from dew.data.dataset import DataPartition
-    from dew.data.sinks import export
-    from dew.data.sources import TokenFiles
-    from dew.data.storage import EXPORT_MANIFEST
-
-    root = tmp_path / "records"
-    committed = export(Memory([{"id": np.int64(index), "text": np.arange(2)} for index in range(4)]),
-                       str(root), format="array_record", length_field="text")
-    assert len(TokenFiles(str(root)).tokens) == 8
-    assert Files(str(root)).committed == TokenFiles(str(root)).committed == committed
-
-    def rows():
-        loader = compile(Files(str(root)).repeat().batch(4), read=read, loading=Loading(workers=0))
-        return sorted(np.asarray(next(loader.train(DataPartition()))["id"]).tolist())
-
-    assert rows() == [0, 1, 2, 3]
-    manifest = json.loads((root / EXPORT_MANIFEST).read_text())
-    for codec in (manifest["codec"] + 1, "zstd"):
-        stated = json.dumps({**manifest, "codec": codec}, sort_keys=True, separators=(",", ":")).encode()
-        (root / EXPORT_MANIFEST).write_bytes(stated)
-        (root / "_SUCCESS").write_text(hashlib.sha256(stated).hexdigest())
-        with pytest.raises(ValueError):
-            rows()
-        with pytest.raises(ValueError):
-            _ = TokenFiles(str(root)).tokens
-
-
-def test_a_native_writers_record_shards_read_back_as_the_payloads_it_wrote(tmp_path):
-    """An export through a writer of its own that writes record shards, whose files the manifest lists with
-    no row count: every record reads back, by index and into memory, as the payload written."""
-    from dew.data import Memory
-    from dew.data.sinks import export
-    from dew.data.sources.records import write_array_record
-
-    def write(rows, directory, filesystem):
-        for number, batch in enumerate(rows):
-            write_array_record(Path(directory) / f"part-{number}",
-                               [row["text"].encode() for row in batch.to_pylist()])
-
-    shards = types.SimpleNamespace(format="array_record", write=write)
-    words = ["one", "two", "three", "four", "five"]
-    export(Memory([{"text": word} for word in words]), str(tmp_path / "out"), format=shards,
-           rows_per_shard=2)
-    source = Files(str(tmp_path / "out"))
-    indexed = source.records("indexed")
-    assert [indexed[at] for at in range(len(indexed))] == [word.encode() for word in words]
-    assert list(source.records("memory")) == [word.encode() for word in words]

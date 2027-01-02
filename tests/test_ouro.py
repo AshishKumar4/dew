@@ -26,5 +26,3 @@ def test_a_saved_checkpoint_reloads_bit_for_bit(tmp_path):
     rebound.save(saved)
     assert_same_stored_tensors(load_shards(saved), load_shards(TINY))
     assert_reloads(rebound, saved)
-
-

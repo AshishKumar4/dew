@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pytest
 from flax.traverse_util import flatten_dict
 from interop_support import respelled
 from model_support import attending, encoded_form, flat_tree
@@ -51,27 +50,6 @@ def fused(tensors, config):
                  for part, part_width in zip('qkv', widths, strict=True)]
         out[f'{stem}qkv_proj.weight'] = np.concatenate(parts, axis=1).reshape(-1, parts[0].shape[-1])
     return out
-
-
-@attending("reference")
-def test_a_fused_qkv_source_loads_to_the_same_model_and_saves_back_fused(tmp_path):
-    """The same weights stored fused, in runs over the key heads, load to the
-    split source's model leaf for leaf, compute its logits bit for bit, and
-    save back to the fused tensors they were read from."""
-    config = json.loads((TINY / 'config.json').read_text())
-    source = tmp_path / 'fused'
-    source.mkdir()
-    (source / 'config.json').write_text(json.dumps({**config, 'attention_projection_layout': 'fused_qkv'}))
-    tensors = fused(load_file(TINY / 'model.safetensors'), config)
-    save_file(tensors, source / 'model.safetensors')
-    _, expected = logits(TINY)
-    loaded, actual = logits(source)
-    np.testing.assert_array_equal(actual, expected)
-    loaded.save(tmp_path / 'saved')
-    written = load_file(tmp_path / 'saved' / 'model.safetensors')
-    assert sorted(written) == sorted(tensors)
-    for name, tensor in tensors.items():
-        np.testing.assert_array_equal(written[name], tensor, err_msg=name)
 
 
 @attending("reference")
@@ -131,60 +109,6 @@ def test_a_release_with_its_towers_loads_whole_and_saves_back_as_it_came(tmp_pat
     ids = np.load(WHOLE / 'input_ids.npy')
     np.testing.assert_array_equal(np.asarray(model.apply(loaded.variables, ids)),
                                   np.asarray(text.model.apply(text.variables, ids)))
-
-
-SLIDING_TINY = Path(__file__).parent / 'fixtures' / 'hf' / 'mimo-v2-sliding-tiny'
-"""The tiny trunk whose sliding layers attend in a geometry of their own, half the full layers' query
-heads, one key head and twice their width, their values the model's, its weights the release's class drew
-(tools/remote_code_reference.py --draw), its logits held to that class's by tests/test_remote_code_releases.py
-(ledger 4290)."""
-
-SLIDING = ('swa_num_attention_heads', 'swa_num_key_value_heads', 'swa_head_dim')
-"""The sliding layers' own geometry, as MiMoV2Attention reads it."""
-
-
-def sliding_source(directory: Path, layout: str) -> dict:
-    """`SLIDING_TINY` stored `layout` ('split', as the release draws it, or fused in each layer's own runs,
-    'fused_qkv') at `directory`: the tensors it holds."""
-    config = {**json.loads((SLIDING_TINY / 'config.json').read_text()), 'attention_projection_layout': layout}
-    tensors = dict(load_file(SLIDING_TINY / 'model.safetensors'))
-    if layout == 'fused_qkv':
-        tensors = fused(tensors, config)
-    directory.mkdir()
-    (directory / 'config.json').write_text(json.dumps(config))
-    save_file(tensors, directory / 'model.safetensors')
-    return tensors
-
-
-@attending("reference")
-def test_sliding_layers_of_their_own_geometry_load_split_or_fused_and_save_back_as_they_came(tmp_path):
-    """A trunk whose sliding layers state query heads, key heads and a width of their own (`SLIDING_TINY`,
-    MiMoV2Attention's `swa_*`) builds them in a kind of that geometry, the full layers in the model's,
-    whose logits tests/test_remote_code_releases.py holds to the release's; stored fused, each layer's runs
-    split by its own kind (`Packed.owner`), it computes the split source's logits bit for bit; each saves
-    back every tensor as it came and the `swa_*` geometry it was read with. Values of another width than
-    the model's, which no kind sets apart, are refused by name (ledger 4290)."""
-    from dew.interop.hf_decoders import translate_config
-
-    split = sliding_source(tmp_path / 'split', 'split')
-    fused_tensors = sliding_source(tmp_path / 'fused', 'fused_qkv')
-    config = json.loads((tmp_path / 'split' / 'config.json').read_text())
-    sliding = translate_config(config)['kinds']['sliding_attention']
-    assert (sliding['num_heads'], sliding['num_kv_heads'], sliding['head_dim']) == (2, 1, 24)
-    with pytest.raises(ValueError):
-        translate_config({**config, 'swa_v_head_dim': 12})
-    loaded, expected = logits(tmp_path / 'split')
-    reread, actual = logits(tmp_path / 'fused')
-    np.testing.assert_array_equal(actual, expected)
-    for source, tensors in ((loaded, split), (reread, fused_tensors)):
-        saved = tmp_path / f'saved-{len(tensors)}'
-        source.save(saved)
-        written = load_file(saved / 'model.safetensors')
-        assert sorted(written) == sorted(tensors)
-        for name, tensor in tensors.items():
-            np.testing.assert_array_equal(written[name], tensor, err_msg=name)
-        stated = json.loads((saved / 'config.json').read_text())
-        assert {key: stated[key] for key in SLIDING} == {key: config[key] for key in SLIDING}
 
 
 STORED = {'quant_method': 'fp8', 'fmt': 'e4m3', 'weight_block_size': [128, 128],

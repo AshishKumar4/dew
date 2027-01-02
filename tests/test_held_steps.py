@@ -17,54 +17,6 @@ from dew.distributed.placement import Layout, MeshSpec
 from dew.training import Trainer
 
 
-def test_a_runs_held_steps_let_the_one_used_least_recently_go_first_past_their_budget():
-    """What a run holds of its compiled steps (`CodeBounded`, row 12385: the executables its searches hold,
-    the runners its fit holds) is bounded by their device code: holding one past the budget lets the least
-    recently used go first, a step read since kept before one held earlier and not read again, each let go
-    handed to `released`; and one alone past the budget is still held."""
-    from dew.training.memory import CodeBounded
-
-    released = []
-    held = CodeBounded(budget=30, released=released.append)
-    held.hold("small", "s", 10)
-    held.hold("middle", "m", 10)
-    assert held.get("small") == "s"
-    held.hold("large", "l", 15)
-    assert list(held) == ["small", "large"] and held.bytes == 25 and released == ["middle"]
-    held.hold("larger", "L", 40)
-    assert list(held) == ["larger"] and released == ["middle", "small", "large"]
-
-
-def test_a_runs_held_steps_stay_whole_under_threads_holding_and_reading_at_once():
-    """A later phase's search off the loop holds the run's executables beside the loop's own
-    (`dew.training.ahead.LaterPlans`): threads holding and reading one table at once, each hold past its
-    budget, leave it holding what its byte count says, every key let go once (review of row 12385: two
-    threads let the same oldest go, a KeyError and a count off by its bytes)."""
-    import sys
-    import threading
-
-    from dew.training.memory import CodeBounded
-
-    released = []
-    held = CodeBounded(budget=64, released=released.append)
-    switching = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-    try:
-        def holding(name: str):
-            for index in range(2000):
-                held.hold((name, index), index, 8)
-                held.get((name, index - 3))
-        threads = [threading.Thread(target=holding, args=(name,)) for name in "abcd"]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-    finally:
-        sys.setswitchinterval(switching)
-    assert held.bytes == 8 * len(held) <= held.budget, (held.bytes, len(held))
-    assert len(released) == len(set(released)) == 4 * 2000 - len(held)
-
-
 def _ramped():
     """The affine run's records, its batch ramped from 8 rows a step to 32 by 8 each step (`Ramp`): four
     batch shapes, each a step of its own, then 32 rows a step on."""

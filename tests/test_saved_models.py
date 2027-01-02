@@ -55,5 +55,3 @@ def test_a_dreamer_run_exports_its_world_model_and_agent_whole(tmp_path):
     assert ({leaf.dtype for leaf in jax.tree.leaves(half.variables["returns"])}
             == {leaf.dtype for leaf in jax.tree.leaves(direct.variables["returns"])}
             == {leaf.dtype for leaf in jax.tree.leaves(loaded.variables["returns"])})
-
-

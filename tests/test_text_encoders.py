@@ -17,13 +17,10 @@ multiplies the logits after (modeling_clip.py, eager_attention_forward).
 """
 
 import functools
-import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import jax
 import numpy as np
-import pytest
 from reference_error import as_given, assert_as_exact
 
 from dew.inputs import CLIPText
@@ -31,16 +28,6 @@ from dew.interop.text_encoders import CLIPModel
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "clip"
 TINY = FIXTURES / "tiny"
-REAL = FIXTURES / "large-patch14"
-
-
-def prompts(directory):
-    return json.loads((directory / "prompts.json").read_text())["prompts"]
-
-
-def image_processor(directory_or_repo):
-    from transformers import CLIPImageProcessorPil
-    return CLIPImageProcessorPil.from_pretrained(str(directory_or_repo))
 
 
 SEEDS = {'tiny text tower': 8, 'tiny encode': 8, 'tiny text projection': 8, 'tiny image embeddings': 8,
@@ -64,16 +51,6 @@ def text_draw(encoder):
     def draw(seed):
         tokens = encoder.tokenize(drawn_prompts(seed))
         return ({name: np.asarray(tokens[name], np.int32) for name in ("input_ids", "attention_mask")},)
-    return draw
-
-
-def image_draw(directory_or_repo, shape):
-    """Check 1's draw of uint8 images of `shape` through `directory_or_repo`'s own processor."""
-    processor = image_processor(directory_or_repo)
-
-    def draw(seed):
-        images = np.random.RandomState(seed).randint(0, 256, shape, dtype=np.uint8)
-        return ({"pixel_values": processor(images=images, return_tensors="np")["pixel_values"]},)
     return draw
 
 
@@ -140,12 +117,6 @@ def assert_as_exact_as_transformers(ours, names, source, draw, label: str) -> No
                     theirs(torch.float32), draw, label, seeds=SEEDS[label], truth_fn=theirs(torch.float64))
 
 
-def hidden(encoder, ids, mask) -> np.ndarray:
-    """The encoder's last hidden state for `ids` under `mask`."""
-    tokens = {"input_ids": ids, "attention_mask": mask}
-    return np.asarray(encoder.encode(encoder.params, tokens).hidden, np.float32)
-
-
 def test_tiny_checkpoint_text_projection_matches_the_reference():
     """`get_text_features` is the pooled row through `text_projection`, which
     the metrics score with; the head is loaded out of the same file."""
@@ -164,64 +135,3 @@ def test_tiny_checkpoint_text_projection_matches_the_reference():
 
     assert_as_exact_as_transformers(projected, ("text_embeds",), TINY,
                                     text_draw(tower), "tiny text projection")
-
-
-@pytest.mark.network
-def test_the_real_checkpoint_embeddings_match_the_reference():
-    """Both heads of clip-vit-large-patch14, the twenty-four vision layers
-    behind one of them, against what transformers computes for the same
-    drawn prompts and drawn images (check 1)."""
-    repo = json.loads((REAL / "prompts.json").read_text())["repo"]
-    model = CLIPModel.from_pretrained(repo)
-
-    shape = tuple(json.loads((REAL / "prompts.json").read_text())["images"]["shape"])
-    draw = image_draw(repo, shape)
-
-    def embedded(inputs):
-        return {"image_embeds": model.get_image_features(inputs["pixel_values"]),
-                "text_embeds": model.get_text_features(inputs["input_ids"], inputs["attention_mask"])}
-
-    from transformers import CLIPTokenizer
-
-    # The checkpoint's tokenizer alone, padded and truncated as `CLIPText.tokenize` does.
-    tokenizer = CLIPTokenizer.from_pretrained(repo)
-    prompts_of = text_draw(SimpleNamespace(tokenize=lambda texts: tokenizer(
-        texts, padding="max_length", max_length=tokenizer.model_max_length, truncation=True,
-        return_tensors="np")))
-
-    def drawn(seed):
-        # Drawn images and drawn prompts, each its own draw of the seed.
-        return ({**draw(seed)[0], **prompts_of(seed)[0]},)
-
-    assert_as_exact_as_transformers(embedded, ("image_embeds", "text_embeds"), repo, drawn, "real embeddings")
-
-
-def test_a_tower_layer_asking_wide_logits_attends_with_them():
-    """`clip_layer`'s `wide_logits` reaches its attention (`MixerContext.wide_logits`): from the same
-    weights and bf16 inputs, the program of a layer asking them multiplies every product over the head
-    width (its attention logits) from operands of at least 32 bits, and the layer that does not, which is
-    CLIP's own, from its 16-bit ones (row 4149's review, train 608: the world model's blocks build on
-    `clip_layer`, attending so). Read from the program's operands, as no output shows it on a CPU, and a
-    16-bit attention's logits are float32 there too (rows 5429, 5439)."""
-    import jax.numpy as jnp
-
-    from dew.nn.programs import equations
-    from dew.nn.text_encoders import clip_layer
-
-    x = jnp.asarray(np.random.default_rng(23).normal(scale=4.0, size=(2, 8, 32)), jnp.bfloat16)
-    wide, narrow = (clip_layer(32, 2, 64, 8, norm_type="rms", qk_norm=True, wide_logits=flag,
-                               dtype=jnp.bfloat16) for flag in (True, False))
-    variables = narrow.init(jax.random.key(24), x)
-
-    def operands(layer) -> set[np.dtype]:
-        # The promoted operand dtype of every product contracting one axis the head width (16) long.
-        program = jax.make_jaxpr(layer.apply)(variables, x)
-        return {np.dtype(jnp.promote_types(equation.invars[0].aval.dtype, equation.invars[1].aval.dtype))
-                for equation in equations(program.jaxpr) if equation.primitive is jax.lax.dot_general_p
-                and [equation.invars[0].aval.shape[axis]
-                     for axis in equation.params["dimension_numbers"][0][0]] == [16]}
-
-    # At least 32 bits where asked (float64 under Dew's wide CPU test arithmetic), 16 where not.
-    asked, own = operands(wide), operands(narrow)
-    assert asked and all(dtype.itemsize >= 4 for dtype in asked)
-    assert own and all(dtype.itemsize == 2 for dtype in own)

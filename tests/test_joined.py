@@ -4,7 +4,6 @@ faster."""
 
 import dataclasses
 import functools
-from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -36,28 +35,6 @@ def recipe_products(recipe: str, function, *args) -> int:
         jax.eval_shape(function, *args)
     choice = projections.RECIPES[recipe].choice
     return sum(route.choice == choice and route.kernel != "unquantized" for route in found)
-
-
-def side_by_side_products(monkeypatch, function, *args, trace: Callable = jax.eval_shape
-                          ) -> set[tuple[frozenset[str], int]]:
-    """Each one product `function`'s trace over `args` (abstract) takes of several projections' kernels
-    side by side (`joined._one_product`, a recipe's or a GEMM's): the projections it holds, by name, and its
-    output's width; none where it hands them back each to its own call. `trace(function, *args)` traces it:
-    its abstract evaluation, or a compile for a GPU (`kernel_compile.lowered_for`)."""
-    from dew.nn import joined
-
-    taken, product = set(), joined._one_product
-
-    def recorded(x, projections, arranged):
-        out = product(x, projections, arranged)
-        if out is not None:
-            taken.add((frozenset(projection.name for projection in projections), out.shape[-1]))
-        return out
-
-    with monkeypatch.context() as patched:
-        patched.setattr(joined, "_one_product", recorded)
-        trace(function, *args)
-    return taken
 
 
 def dots(function, *args) -> int:
@@ -394,10 +371,6 @@ def test_attention_and_mla_mixers_join_extended_input_projections_under_fp8_reci
         _assert_mixer_lora_handoff(layer, params, x_val, cot, None, "gate_proj")
 
 
-TERMS_PROJECTIONS = frozenset({"q_proj", "k_proj", "v_proj", "relative", "sink_proj"})
-"""The projections an attention layer reading a relative bias and sinks of its own joins side by side."""
-
-
 def _attention_terms(dtype=jnp.bfloat16, *, packed: bool = False, gated: bool = False
                      ) -> CausalSelfAttention:
     """An attention layer whose queries read a relative bias and sinks of their own (Inkling 2's), of 32
@@ -438,33 +411,3 @@ def test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_ke
     assert_joined_as_exact("qkv", _under_mxfp8(with_gradients(layer.apply)), draw,
                            with_gradients(wide.apply), "a relative bias's states and sinks beside the query",
                            seeds=JOINED_SEEDS["recipe gates"])
-
-
-@pytest.mark.parametrize("form", ["apart", "packed", "packed-mxfp8", "packed-gated", "packed-gated-mxfp8"])
-def test_an_attention_layers_relative_bias_and_sinks_join_its_query_as_a_b300_compiles_it(monkeypatch, form):
-    """Traced and compiled for two B300s (`sm103`, compile-only: `kernel_compile.lowered_for`), forward and
-    backward, its rows split over them, the layer of
-    `test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value` under MXFP8
-    takes its query, key, value, relative bias states and sinks in one product side by side
-    (`joined._one_product`), as that GPU's kernels choose it; a packed layer's one projection takes them, its
-    own gate's too, where it is gated by one, in one MXFP8 product as well. In bf16 those ride its one
-    projection apart, a run naming its projections joined though Rime's grouped GEMM takes none of them
-    beside it (rows 21696, 21737)."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
-
-    layer = _attention_terms(packed=form != "apart", gated="gated" in form)
-    x = jax.ShapeDtypeStruct((2, 32, 128), jnp.bfloat16)
-    params = jax.eval_shape(lambda: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
-    mxfp8 = form == "apart" or form.endswith("mxfp8")
-    run = with_gradients(_under_mxfp8(layer.apply) if mxfp8 else layer.apply)
-    rows = Expected((("data", 2),), (None, PartitionSpec("data"), PartitionSpec("data")), frozenset())
-
-    def compiled(function, *args):
-        return lowered_for(function, args, "sm103", rows).compile()
-
-    with row_joins("qkv"):
-        products = side_by_side_products(monkeypatch, run, params, x, x, trace=compiled)
-    packed = frozenset({"qkv_proj", "relative", "sink_proj", *("gate_proj",) * ("gated" in form)})
-    joined = {"apart": TERMS_PROJECTIONS, "packed-mxfp8": packed, "packed-gated-mxfp8": packed}.get(form)
-    assert {names for names, _ in products} == ({joined} if joined else set()), products

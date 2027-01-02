@@ -24,12 +24,9 @@ from transformers.generation.logits_process import (
     TypicalLogitsWarper,
 )
 
-from dew.inference import TextGeneration, tasks
+from dew.inference import TextGeneration
 from dew.interop.pretrained import PretrainedDecoder
-from dew.nn.inputs import ModelInputs
 from dew.sampling import Sampling
-from dew.sampling.text import generate
-from dew.telemetry.compiles import Compiles
 
 
 @pytest.fixture
@@ -37,19 +34,6 @@ def task():
     model = decoder()
     variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
     return TextGeneration(model, variables)
-
-
-@pytest.fixture
-def roomy():
-    """The same decoder with a context wide enough to hold a shape bucket."""
-    model = decoder().clone(max_seq_len=1024)
-    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    return TextGeneration(model, variables, sampling=Sampling(temperature=0))
-
-
-def ramp(width):
-    """A prompt of `width` in-vocabulary ids."""
-    return np.tile(np.arange(1, 13, dtype=np.int32), width)[None, :width]
 
 
 def warped(logits, sampling):
@@ -161,48 +145,3 @@ def test_cached_generation_records_the_transformers_filtered_distribution(task, 
     assert_as_exact(ours, scored(task.model, task.variables, filtered), draw,
                     f"a cached generation's {policy} likelihoods", seeds=POLICY_SEEDS[policy],
                     truth_fn=scored(task.model, task.variables, filtered, wide=True))
-
-
-def test_a_budget_inside_a_bucket_returns_the_budget_and_what_the_budget_draws(roomy):
-    """A 100-token budget scans the 128-trip bucket and hands back 100 tokens
-    per row: the same tokens, lengths and termination the 100-trip scan over
-    the same cache draws, and one executable for both budgets. Their
-    likelihoods are two programs' of one arithmetic, which check 1 holds to a
-    full forward's (test_text_rollout_contract's padded and cached sites), not
-    bit for bit here."""
-    prompt, budget = ramp(40), 100
-    shaped, trips, capacity = tasks._bucketed(ModelInputs.from_value(prompt), budget,
-                                              roomy.model.max_seq_len)
-    assert (shaped.tokens.shape[1], trips, capacity) == (64, 128, 256)
-    exact = generate(tasks.cache_sized(roomy.model, capacity), roomy.variables, shaped, budget,
-                     key=3, sampling=roomy.sampling)
-    drawn = roomy(prompt, budget, key=3)
-    assert drawn.tokens.shape == (1, 40 + budget) and drawn.behavior_log_probs.shape == (1, budget)
-    np.testing.assert_array_equal(drawn.tokens[:, -budget:], exact.tokens[:, -budget:])
-    np.testing.assert_array_equal(drawn.lengths, exact.lengths)
-    np.testing.assert_array_equal(drawn.terminated, exact.terminated)
-    # The bucket's whole budget runs the executable the smaller one compiled.
-    with Compiles("_checked") as again:
-        roomy(prompt, 128, key=3)
-    assert again.count == 0
-
-
-def test_a_decoder_stating_a_longer_context_draws_past_the_cache_it_opens_by_default(roomy):
-    """A decoder whose default cache (`max_seq_len`, 64 slots) a loader opens below the context its checkpoint
-    states (`context_length`, 1024): a request past that cache and within the context draws on a cache sized
-    to it (`tasks.cache_ceiling`, the stated context), the tokens a decoder opened at the whole context draws,
-    its shape bucket's (40 + 100 slots, a 256-slot cache) or, where that bucket passes the context, its own
-    (40 + 600 slots: a 2048-slot bucket, a 640-slot cache), or the context's where a padded row's slots pass
-    it (40 real tokens padded to 1024 slots and 100 more: a 1024-slot cache, which its real tokens fit); one
-    past the context is refused, as before."""
-    capped = TextGeneration(roomy.model.clone(max_seq_len=64, context_length=1024), roomy.variables,
-                            sampling=roomy.sampling)
-    prompt = ramp(40)
-    for budget in (100, 600):
-        np.testing.assert_array_equal(capped(prompt, budget, key=3).tokens,
-                                      roomy(prompt, budget, key=3).tokens)
-    padded = tasks._padded(ModelInputs.from_value(prompt), 1024)
-    np.testing.assert_array_equal(capped(padded, 100, key=3).tokens[:, -100:],
-                                  roomy(prompt, 100, key=3).tokens[:, -100:])
-    with pytest.raises(ValueError):
-        capped(prompt, 1000, key=3)

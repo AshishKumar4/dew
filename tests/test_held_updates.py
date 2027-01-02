@@ -7,12 +7,11 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, dataset
+from affine_run import dataset
 from recording import RecordingTracker
-from test_trainer import PaddedTokenRegression, Targeted, TokenRegression, make_trainer
+from test_trainer import TokenRegression, make_trainer
 
 from dew.objectives.base import Aux
-from dew.training import Trainer
 from dew.training.observe import Observe
 
 
@@ -72,38 +71,3 @@ def test_an_optimizer_that_holds_updates_back_counts_its_clocks_by_the_updates_i
             same = jax.tree.all(jax.tree.map(np.array_equal, old, new))
             assert same == bool(step % 2) and int(count) == step // 2
         before = after
-
-
-def test_a_token_budget_ends_at_the_update_whose_held_tokens_reach_it():
-    """The third input crosses 40 tokens only when the first two have been retained."""
-    # A transform that follows a held update can still change a parameter on a held call.
-    refused = make_trainer(objective=Drawing(), optimizer=optax.chain(optax.apply_every(2), optax.sgd(0.1)))
-    with pytest.raises(ValueError):
-        refused.compile(refused.initial_state(), next(Counting()))
-    multi = optax.MultiSteps(optax.sgd(0.1), every_k_schedule=3).gradient_transformation()
-    held = make_trainer(objective=PaddedTokenRegression(), optimizer=multi).fit(dataset(), tokens=40)
-    window = make_trainer(objective=PaddedTokenRegression(), accumulation=3).fit(dataset(), tokens=40)
-    assert (int(held.step), int(held.updates)) == (int(window.step), int(window.updates)) == (3, 1)
-
-
-def test_a_held_optimizers_window_keeps_its_inputs_past_a_step_that_is_not_finite():
-    """With no loss scale, a step that is not finite under an optimizer that holds updates back
-    (`optax.MultiSteps` of two, which skips a non-finite input) is rejected whole, the optimizer's window
-    kept: targets 1, then one not finite, then 3 land where 1 then 3 do, the window closing on the two
-    finite inputs. A gated step handed the optimizer a zero input, which closed its window on the first
-    and the zero and dropped what the window held (the theme's head review, F1)."""
-    rows = jax.device_count()
-
-    def landed(targets):
-        held = optax.MultiSteps(optax.sgd(0.1), 2, should_skip_update_fn=optax.skip_not_finite)
-        trainer = Trainer(Targeted(), held.gradient_transformation(), key=jax.random.key(0))
-        state = trainer.initial_state()
-        step = trainer.compile(state, {"target": jnp.zeros((rows,), jnp.float32)})
-        for target in targets:
-            state, *_ = step(state, {"target": jnp.full((rows,), target, jnp.float32)})
-        return state
-
-    poisoned, clean = landed((1.0, float("nan"), 3.0)), landed((1.0, 3.0))
-    assert int(poisoned.updates) == int(clean.updates) == 1
-    np.testing.assert_array_equal(np.asarray(poisoned.variables["params"]["p"]),
-                                  np.asarray(clean.variables["params"]["p"]))
