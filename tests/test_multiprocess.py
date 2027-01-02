@@ -55,6 +55,8 @@ STEPS = 9
 SAVE_EVERY = 3
 BLOCK_AFTER = 5
 RECORDS = worker.BATCH * 16
+AVERAGING = Path(__file__).with_name("averaging_worker.py")
+"""The worker of the pools that average runs."""
 
 
 def dumped_params(out: Path, suffix: str = ".npz") -> dict:
@@ -130,6 +132,24 @@ def test_a_pool_stops_at_one_step_on_an_interrupt_one_process_takes(tmp_path, se
                       **({"preempted": ("Preempted", "Preempted")} if service == "true" else {}),
                       "whole": (None, None)}, raised
     assert (first["handled"]["handled"], second["handled"]["handled"]) == (0, 1)
+
+
+def document_corpus(directory: Path, documents: int, length) -> Corpus:
+    """A corpus whose documents each say which document they are.
+
+    Document i is the token value i + 1 repeated `length` times (one length
+    for all, or one per document), closed by the eos id 0, so the values in a
+    packed window name the documents packed into it and padding, which is
+    also 0, names none.
+    """
+    lengths = [length] * documents if isinstance(length, int) else list(length)
+    # The dtype has to stay uint16 through the join, or the file holds twice
+    # the bytes and reads back as a different corpus entirely.
+    stream = np.concatenate([
+        np.array([index + 1] * lengths[index] + [0], np.uint16)
+        for index in range(documents)])
+    assert stream.dtype == np.uint16
+    return write_token_corpus(directory, stream, stream, vocab_size=documents + 1, eos_id=0)
 
 
 @pytest.mark.distributed
@@ -281,6 +301,37 @@ def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_proc
             output(process, 120)
     assert [process.returncode for process in group.running] == [0] * 4
     assert {row["layout"]: row["status"] for row in judged} == dict.fromkeys(POOLED_LAYOUTS, "works"), judged
+
+
+@pytest.mark.distributed
+def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
+    """A two-stage pipeline over a pool of two processes, each holding half
+    of every stage's devices, against this process running the same twenty
+    steps on the eight devices itself, pipelined and whole: the pipelined
+    losses the pool's bit for bit, the same program over the same mesh; the
+    whole run's within PARITY. Largest observed difference on CPU from the
+    whole run: 4.8e-07 for the losses and 2.9e-06 for the parameters,
+    against a tolerance of rtol 2e-4 and atol 2e-5.
+    """
+    steps = 20
+    pool = run_pool("pipeline", tmp_path / "pool", 2, fsdp_size=2, stage_size=2,
+                    microbatches=2, steps=steps)
+
+    piped, _piped_state = worker.pipeline_losses(
+        worker.pipeline_trainer(2, 2, 2), worker.token_batch(), steps)
+    whole, whole_state = worker.pipeline_losses(
+        worker.pipeline_trainer(1, None, 4), worker.token_batch(), steps)
+
+    assert len(pool[0]["losses"]) == steps
+    assert np.isfinite(pool[0]["losses"]).all(), "the pool diverged"
+    assert pool[0]["losses"] == pool[1]["losses"], "the processes disagreed with each other"
+    assert pool[0]["mesh_shape"]["stage"] == 2
+    # The pool runs the program this process runs over the same mesh: the same losses, bit for bit.
+    assert pool[0]["losses"] == piped
+    assert_same_parameters({"losses": np.asarray(pool[0]["losses"])}, {"losses": np.asarray(whole)})
+    assert pool[0]["sharding"]["fully_addressable"] == [False]
+    assert_same_parameters(dumped_params(tmp_path / "pool" / "process0.json"),
+                           worker.params_dict(whole_state.variables))
 
 
 @pytest.mark.distributed
@@ -629,6 +680,113 @@ def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_
 # Validation and artifacts in a pool
 # --------------------------------------------------------------------------
 
+@pytest.mark.distributed
+def test_a_pool_scores_a_diffusion_validation_pass(tmp_path):
+    """The default diffusion validation on two ranks.
+
+    Every rank holds one shard of the sampled grid and of the batch the metric
+    reads, and numpy cannot read a shard at all: `evaluate` decoding captions
+    off the batch's tokens with np.asarray, or the clip metric reading the
+    artifact the same way, raises on every rank at once. The artifacts and the
+    batch come home through one collective every rank makes, so the score is
+    over the whole global batch and both ranks agree on it.
+    """
+    reports = run_pool("validate", tmp_path, 2, fsdp_size=2, steps=1)
+
+    assert [report["process_count"] for report in reports] == [2, 2]
+    assert [report["step"] for report in reports] == [1, 1]
+    # The run went on past no failed evaluation (a preview's failure leaves its grid undrawn).
+    assert reports[0]["failed"] == [], reports[0]["failed"]
+    # The tracker draws on process zero only, and what it drew is the whole
+    # grid, not this rank's quarter of it.
+    drawn, rest = reports[0]["drawn"], reports[1]["drawn"]
+    assert rest == []
+    assert [entry["type"] for entry in drawn] == ["ImageGrid"]
+    assert drawn[0]["shape"][0] == 4
+    assert drawn[0]["captions"] == worker.PROMPTS[:4]
+    score = reports[0]["scores"]["val/clip_similarity"]
+    assert np.isfinite(score)
+    # A metric that reads the whole field sees the global batch, not the rows
+    # this rank happens to hold.
+    # The field is integers, so its sum is exact and its mean one division: the same number either way.
+    assert reports[0]["scores"]["val/global_mean"] == float(worker.global_images().mean())
+
+    single = run_worker("validate", tmp_path / "single.json", steps=1)
+    assert_same_parameters({"val/clip_similarity": np.asarray(single["scores"]["val/clip_similarity"])},
+                           {"val/clip_similarity": np.asarray(score)})
+
+
+@pytest.mark.distributed
+def test_a_pool_samples_rollouts_with_different_lengths_and_eos(tmp_path):
+    """Two ranks own prompts of different lengths and stop at different steps.
+
+    A shared padded shape and fixed decode trip count keep collectives in
+    the same order despite different validity masks. Both ranks reach the
+    rendezvous after sampling and after a peer rejects invalid input or a
+    decoding component only it can describe, and over weights on no mesh
+    each rank's input is its own.
+    The sampled rows, lengths and likelihoods are a single process's over
+    the same prompts bit for bit, each row's arithmetic its own, and the
+    update that follows moves the same parameters.
+    """
+    reports = run_pool("rollout", tmp_path, 2, fsdp_size=2, timeout=90)
+    single = run_worker("rollout", tmp_path / "single.json", fsdp_size=1)
+
+    assert [report["arrivals"] for report in reports] == [[0, 1], [0, 1]]
+    # Every rank refuses each rank-local invalid input, both returning from it (the worker fails on one
+    # accepted), by its category whatever its words: rank 1, whose input it is, as invalid (a token past
+    # the model's table as `OutsideTable`), and rank 0 as its peer's failure.
+    faults = ("token", "length", "key", "component")
+    invalid = {**dict.fromkeys(faults, "ValueError"), "token": "OutsideTable"}
+    assert [report["invalid_errors"] for report in reports] == [dict.fromkeys(faults, "PeerFailure"), invalid]
+    # Over weights on no mesh, rank 1's zero prompt length is its own refusal
+    # and rank 0 samples its rows without hearing of it.
+    assert reports[0]["meshless"] == {"rows": 2 * len(reports[0]["prompt_lengths"])}
+    assert reports[1]["meshless"] == {"refused": "ValueError"}
+    assert all(report["sampled_seconds"] < 300 for report in reports)
+    for report in reports:
+        assert report["process_count"] == 2
+        assert report["sharding"]["fully_addressable"] == [False]
+        assert report["step"] == 1
+    def completions(report):
+        """Each completion's chain and columns, in rollout order: packing
+        places chains per rank, so rows are compared through their chains."""
+        index = np.asarray(report["session_index"])
+        return [{name: np.asarray(report[name])[index == number]
+                 for name in ("input_ids", "response_mask", "old_log_probs", "behavior_log_probs")}
+                for number in range(int(index.max()) + 1)]
+
+    pooled = completions(reports[0]) + completions(reports[1])
+    expected = completions(single["single"])
+    assert len(pooled) == len(expected)
+    for mine, theirs in zip(pooled, expected, strict=True):
+        np.testing.assert_array_equal(mine["input_ids"], theirs["input_ids"])
+        np.testing.assert_array_equal(mine["response_mask"], theirs["response_mask"])
+        for name in ("old_log_probs", "behavior_log_probs"):
+            np.testing.assert_array_equal(mine[name], theirs[name])
+    # The ranks stop at different steps and hold different prompt lengths.
+    drawn = [int(completion["response_mask"].sum()) for completion in pooled]
+    assert len(set(drawn)) > 1
+    assert reports[0]["response_mask"] != reports[1]["response_mask"]
+    assert sorted(set(reports[0]["prompt_lengths"])) != sorted(set(reports[1]["prompt_lengths"]))
+    # Stochastic draws: each rank's rows are drawn with their global row keys,
+    # so the pool reproduces the single process token for token.
+    for name in ("drawn_tokens", "drawn_lengths"):
+        assert reports[0][name] + reports[1][name] == single[name]
+    for name in ("drawn_behavior", "drawn_raw"):
+        assert reports[0][name] + reports[1][name] == single[name], name
+    assert any(value < 0 for row in single["drawn_behavior"] for value in row)
+    # A task takes a resident global array without fetching it to the host;
+    # each rank generates from its own rows exactly as the direct call does:
+    # one generation program over the same rows, moved, not computed (row 3177).
+    for report in reports:
+        assert report["resident_addressable"] is False
+        assert report["resident_tokens"] == report["direct_tokens"]
+        np.testing.assert_array_equal(report["resident_behavior"], report["direct_behavior"])
+    assert reports[0]["resident_tokens"] + reports[1]["resident_tokens"] == single["resident_tokens"]
+    assert_same_parameters(dumped_params(tmp_path / "process0.json"),
+                           dumped_params(tmp_path / "single.json"))
+
 
 @attending("reference")
 
@@ -667,3 +825,33 @@ def test_the_front_door_answers_the_same_rows_on_a_pool(tmp_path):
     )
     assert reports[0]["tokens"] + reports[1]["tokens"] == single["tokens"]
     assert reports[0]["text"] + reports[1]["text"] == single["text"]
+
+
+@pytest.mark.distributed
+def test_runs_average_across_a_pool_each_process_its_own_shards(tmp_path):
+    """Two runs a pool trained, averaged in the pool onto its mesh with their leaves split over its
+    fsdp axis, which no one process holds whole: every process's gathered mean is float64's mean of
+    the two runs' weights rounded to fp32, read from their checkpoints in one process."""
+    import jax
+
+    from dew.checkpoints import Checkpoints
+
+    corpus = document_corpus(tmp_path / "corpus", 24, length=7)
+    # The fsdp axis spans both processes' devices, so a split leaf is half on each.
+    reports = run_pool("averaged", tmp_path / "out", 2, script=AVERAGING, run_dir=tmp_path / "runs",
+                       fsdp_size=MESH_DEVICES, tokens=corpus.train, seq_len=7)
+    assert all(report["split"] for report in reports)
+    trees = []
+    for run in reports[0]["runs"]:
+        with Checkpoints(run) as checkpoints:
+            restored, _ = checkpoints.restore()
+        # The live weights, as the pool averages them (ema=False).
+        trees.append(restored["variables"])
+    flat = [{jax.tree_util.keystr(path): np.asarray(leaf) for path, leaf
+             in jax.tree_util.tree_leaves_with_path(tree)} for tree in trees]
+    for index in range(2):
+        dumped = dumped_params(tmp_path / "out" / f"process{index}.json")
+        assert set(dumped) == set(flat[0])
+        for name, got in dumped.items():
+            wide = (flat[0][name].astype(np.float64) + flat[1][name].astype(np.float64)) / 2
+            np.testing.assert_array_equal(got, wide.astype(np.float32), err_msg=name)

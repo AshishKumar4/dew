@@ -28,7 +28,7 @@ from reference_error import (
 )
 from residual_orders import model_axes, orders, permuted, residual_width
 
-from dew.interop import Pretrained
+from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.safetensors_io import save_hf_layout
 from dew.interop.sources import load_shards
 from tools import decoder_export_reference as tool
@@ -286,3 +286,117 @@ def test_a_quantized_source_exports_trained_weights_in_its_original_format(tmp_p
     without_provenance = dataclasses.replace(quantized, quantized={})
     with pytest.raises(ValueError):
         without_provenance.save(tmp_path / "refused", variables=state.variables)
+
+
+def glm5_native_export_case(variant):
+    import jax.numpy as jnp
+    from flax.core import unfreeze
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.dsa_kpool import KPoolSparseAttentionMixer
+    from dew.nn.kda import KimiDeltaAttentionMixer
+
+    source = Pretrained.load(FIXTURES / "glm5-next-tiny", dtype="float32")
+    model, variables = source.model, unfreeze(dict(source.variables))
+    assert isinstance(model, CausalTransformer)
+    params = variables["params"]
+    if variant == "native_geometry":
+        assert model.kinds is not None
+        kinds = dict(model.kinds)
+        linear, sparse = kinds["linear_attention"].mixer, kinds["full_attention"].mixer
+        assert isinstance(linear, KimiDeltaAttentionMixer) and isinstance(sparse, KPoolSparseAttentionMixer)
+        kinds["linear_attention"] = dataclasses.replace(
+            kinds["linear_attention"], mixer=dataclasses.replace(linear, linear_lower_bound=None))
+        kinds["full_attention"] = dataclasses.replace(
+            kinds["full_attention"], mixer=dataclasses.replace(
+                sparse, index_kpool=3, index_topk=6, index_kpool_always_select_tail=False))
+        assert model.mixture is not None
+        model = model.clone(
+            kinds=kinds,
+            tie_embeddings=True,
+            index_share_for_mtp_iteration=False,
+            mixture=dataclasses.replace(model.mixture, layers=(1, 3, 4), norm_topk_prob=False),
+        )
+        del params["lm_head"]
+        params["layers_1"]["mlp"] = jax.tree.map(lambda leaf: leaf, params["layers_4"]["mlp"])
+        variables["moe"]["layers_1"] = jax.tree.map(lambda leaf: leaf, variables["moe"]["layers_4"])
+        for block in (params["layers_3"], params["mtp_0"]["block"]):
+            indexer = block["self_attn"]["indexer"]
+            ape = indexer["index_kpool_compress_ape"]
+            indexer["index_kpool_compress_ape"] = jnp.concatenate([ape, ape[:1]], axis=0)
+    elif variant == "dense":
+        model = model.clone(mixture=None, num_nextn_predict_layers=0, index_share_for_mtp_iteration=False)
+        for index in (3, 4):
+            params[f"layers_{index}"]["mlp"] = jax.tree.map(lambda leaf: leaf, params["layers_0"]["mlp"])
+        del params["mtp_0"]
+        del variables["moe"]
+    params["norm"]["scale"] = params["norm"]["scale"] * jnp.float32(1.125)
+    for index in range(model.num_layers):
+        for site in ("attn_hc", "ffn_hc"):
+            params[f"layers_{index}"][site]["scale"] = (
+                params[f"layers_{index}"][site]["scale"] * jnp.float32(0.8) + jnp.float32(0.1))
+    if model.num_nextn_predict_layers:
+        params["mtp_0"]["final_norm"]["scale"] = params["mtp_0"]["final_norm"]["scale"] * jnp.float32(1.25)
+    if "moe" in variables:
+        variables["moe"] = jax.tree.map(
+            lambda leaf: leaf + jnp.linspace(-0.01, 0.01, leaf.size, dtype=leaf.dtype).reshape(leaf.shape),
+            variables["moe"])
+    ids = np.load(FIXTURES / "glm5-next-tiny" / "input_ids.npy")
+    return model, variables, ids
+
+
+def glm5_exported(variant: str, directory: Path):
+    """`variant`'s GLM-5 decoder (`glm5_native_export_case`), its variables and ids, written standalone to
+    `directory` with its caches' collections (`PretrainedDecoder.from_model`) and loaded back."""
+
+    model, variables, ids = glm5_native_export_case(variant)
+    cache = model.apply(variables, ids.shape[0], method="init_cache", mutable=["cache"])[1]
+    if model.num_nextn_predict_layers:
+        cache = model.apply({**variables, **cache}, ids.shape[0], method="init_mtp_cache",
+                            mutable=["cache"])[1]
+    PretrainedDecoder.from_model(model, {**variables, **cache}).save(directory)
+    return model, variables, ids, Pretrained.load(directory, dtype="float32")
+
+
+GLM5_EXPORT_SEEDS = {"released": 16, "native_geometry": 8, "dense": 16}
+"""Each standalone GLM-5 export's declared draws of ids for transformers' read of it (check 1), sized by
+`seeds_for` paired with Dew's logits on an AMD host."""
+
+
+@pytest.fixture(scope="module")
+@attending("reference")
+def glm5_exports(workspace):
+    """Each GLM-5 variant written standalone once (`glm5_exported`) and its directory, shared by the tests
+    reading it, which a group keyed by the variant holds together (`shared_setup`)."""
+    made = {}
+
+    def exported(variant: str):
+        if variant not in made:
+            directory = workspace / f"glm5-{variant}"
+            made[variant] = (*glm5_exported(variant, directory), directory)
+        return made[variant]
+    return exported
+
+
+@attending("reference")
+@pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
+@pytest.mark.parametrize("variant", ["released", "native_geometry", "dense"])
+def test_standalone_glm5_export_preserves_native_and_source_computation(variant, glm5_exports):
+    """A GLM-5 decoder written standalone reloads to itself, its model and every leaf
+    (`interop_support.assert_restores`), and transformers' read of the export is on par with its logits over
+    drawn ids (check 1, transformers in float64 the truth); its prediction depths' logits and drafts are
+    the next tests', apart so each fits its group (ledger 4287), the variant's export written once for the
+    three (`glm5_exports`)."""
+    model, variables, ids, restored, directory = glm5_exports(variant)
+    assert_restores(model, variables, restored)
+    forward = jax.jit(model.apply)
+    label = f"GLM-5 {variant} export read by transformers"
+    drawn = token_draw(0x615, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
+    # A routed variant's draws redrawn clear of its routing's ties; the dense one routes nothing to clear.
+    draw = drawn if model.mixture is None else clearing_selections(restored, drawn, label)
+    assert_as_exact(as_given(lambda tokens: np.asarray(forward(variables, tokens), np.float64)),
+                    reference_read(CASES["glm5_next"], directory, wide=False), draw, label,
+                    seeds=GLM5_EXPORT_SEEDS[variant],
+                    truth_fn=reference_read(CASES["glm5_next"], directory, wide=True))
+    written = json.loads((directory / "config.json").read_text())
+    assert written["index_share_for_mtp_iteration"] == model.index_share_for_mtp_iteration
