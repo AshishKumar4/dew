@@ -20,9 +20,8 @@ const payload = JSON.stringify(data).replace(/</g, '\\u003c');
 	<p class="moe-frame-label" data-moe-label>{data.frames[0].label}</p>
 	<svg viewBox={`0 0 ${data.mesh.data * (data.mesh.fsdp * 130 + 40) - 30} ${data.mesh.expert * 190 + 20}`} role="img" data-moe-routes aria-label="Recorded expert routing among eight simulated CPU devices" />
 	<figcaption>
-		Eight simulated CPU devices: data {data.mesh.data} × expert {data.mesh.expert} × FSDP {data.mesh.fsdp}.
-		Arrows show the recorded assignments sent between devices; each circle shows the assignments kept locally.{' '}
-		<a href="/examples/moe-mesh/moe-mesh.json">Full routing record</a>.
+		Eight simulated CPU devices, data {data.mesh.data} × expert {data.mesh.expert} × FSDP {data.mesh.fsdp} ·{' '}
+		<a href="/examples/moe-mesh/moe-mesh.json">Routing record</a>
 	</figcaption>
 	<script type="application/json" data-moe-data set:html={payload} />
 </figure>

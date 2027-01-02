@@ -16,7 +16,7 @@ interface Props {
 	cell: string;
 	colab: string;
 	// The cell's own image, recorded by site/scripts/capture_snippets.py --display.
-	recording: { image: string; meta: { where: string; dew: string; date: string }; seconds: number };
+	recording: { image: string; meta: { where: string; dew: string }; seconds: number };
 }
 const { cell, colab, recording } = Astro.props;
 const liveEnabled = Boolean(live.endpoint && live.turnstileSitekey);
@@ -26,7 +26,7 @@ const liveEnabled = Boolean(live.endpoint && live.turnstileSitekey);
 	<div class="sampler-code">
 		<div class="sampler-editor">
 			<div class="sampler-editor-bar">
-				<span>sample.py, editable</span>
+				<span>sample.py</span>
 				<span class="sampler-editor-actions">
 					{
 						liveEnabled && (
@@ -39,7 +39,6 @@ const liveEnabled = Boolean(live.endpoint && live.turnstileSitekey);
 			</div>
 			<PythonEditor code={cell.trimEnd()} kind="image" rows={cell.trimEnd().split('\n').length + 1} label="The sampling cell" />
 		</div>
-		<p class="framework-note">Run sends the cell's Dew calls to a process on the host that already holds the model. The same cell runs as is with Dew installed.</p>
 	</div>
 
 	<figure class="sampler-stage" data-stage="idle">
@@ -50,10 +49,8 @@ const liveEnabled = Boolean(live.endpoint && live.turnstileSitekey);
 		</div>
 		<div class="sampler-bar" data-bar aria-hidden="true"><span></span></div>
 		<figcaption>
-			<p class="sampler-status" data-status aria-live="polite">
-				{liveEnabled && 'Run opens an isolated Python context backed by the shared Dew model on a 4-vCPU CPU host.'}
-			</p>
-			<p class="sampler-detail" data-detail>Recorded on {recording.meta.where} with Dew <a href={`https://github.com/AshishKumar4/dew/commit/${recording.meta.dew}`}><code>{recording.meta.dew.slice(0, 7)}</code></a> on {recording.meta.date}, in {Math.round(recording.seconds)} s.</p>
+			<p class="sampler-status" data-status aria-live="polite"></p>
+			<p class="sampler-detail" data-detail>Recorded on {recording.meta.where} in {Math.round(recording.seconds)} s · Dew <a href={`https://github.com/AshishKumar4/dew/commit/${recording.meta.dew}`}><code>{recording.meta.dew.slice(0, 7)}</code></a></p>
 		</figcaption>
 	</figure>
 
@@ -62,7 +59,7 @@ const liveEnabled = Boolean(live.endpoint && live.turnstileSitekey);
 		<div data-output></div>
 	</details>
 	<p class="sampler-colab">
-		Or <a href={colab} target="_blank" rel="noopener">open it in Colab</a> to run it on a GPU and change anything.
+		<a href={colab} target="_blank" rel="noopener">Open in Colab</a>
 	</p>
 	<div class="turnstile-holder" data-turnstile></div>
 </div>
