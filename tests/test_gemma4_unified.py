@@ -380,8 +380,8 @@ def test_unified_backward_follows_the_recorded_reference(source):
 
 @attending("reference")
 def test_a_runs_media_processor_reloads_once_its_source_is_gone(tmp_path):
-    """A language-model run over a source with a media processor holds that processor's files: its task, loaded
-    once the source's directory is gone, reads a prompt to the same ids."""
+    """A language-model run over a source with a media processor holds that processor's files: its task,
+    loaded once the source's directory is gone, reads a prompt to the same ids."""
     import optax
 
     from dew.checkpoints import Checkpoints

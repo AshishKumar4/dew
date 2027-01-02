@@ -12,12 +12,14 @@ import numpy as np
 import pytest
 from flax.traverse_util import flatten_dict
 from interop_support import respelled
-from model_support import attending, encoded_form
+from model_support import attending, encoded_form, flat_tree
 from safetensors.numpy import load_file, save_file
 
+from dew._records import reading_saved
 from dew.interop import Pretrained, codecs
 from dew.interop.sources import load_shards
 from dew.quantization import QUANTIZATION
+from dew.registry import from_record, record_fields
 
 TINY = Path(__file__).parent / 'fixtures' / 'hf' / 'mimo-v2-tiny'
 WHOLE = Path(__file__).parent / 'fixtures' / 'hf' / 'mimo-v2-vl-tiny'
@@ -94,6 +96,22 @@ def test_a_release_with_its_towers_loads_whole_and_saves_back_as_it_came(tmp_pat
     assert isinstance(model, MultimodalTransformer)
     assert None not in (model.vision, model.projection, model.audio)
     assert model.num_nextn_predict_layers == 2
+    # Every parameter of the audio tower is one the release stores: the tokenizer's keys carry no bias, its
+    # queries and values theirs. A run saved when each did reads back as it computed.
+    tower = flat_tree(loaded.variables['params']['audio_tower']['tokenizer'])
+    biases = {name.split('.')[-2] for name in tower if 'self_attn' in name and name.endswith('.bias')}
+    assert 'k_proj' not in biases and {'q_proj', 'v_proj'} <= biases, biases
+
+    def unstated(record):
+        """`record` as a run saved before the field left it."""
+        return {name: unstated(value) for name, value in record.items()
+                if name != 'key_bias'} if isinstance(record, dict) else record
+
+    stated = record_fields(model.audio, type(model.audio))
+    assert unstated(stated) != stated
+    with reading_saved():
+        assert from_record(type(model.audio), unstated(stated)).tokenizer.key_bias
+    assert from_record(type(model.audio), stated) == model.audio
     loaded.save(tmp_path / 'saved')
     text = Pretrained.load(release, dtype='float32', text_only=True)
     # Its language model alone keeps every other tensor, the folder's among them, and writes it back.

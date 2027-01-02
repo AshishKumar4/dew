@@ -35,6 +35,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A masked-diffusion run over a model that names no mask token reloads, under its process's.
 - `Pretrained.load` reads each Gemma 4 layer's head geometry from its own `per_layer_config` entry. Every full
   layer took the last entry's. An entry of a layer the model lacks is refused.
+- A MiMo-V2.6 bundle's audio tokenizer loads without the key bias its release stores none of. A load drew a
+  trainable zero there that no export could write. A run saved with one keeps it. A release that lacks a bias
+  its audio encoder does store is refused.
 - `Pretrained.load(..., fallback="torchax", trust_remote_code=True)` runs the source's own modeling code.
 - `PretrainedAutoencoder` reads an AutoencoderKL stored in shards, at the one commit its revision names.
 - A FLUX.2 pipeline bound to saved variables reads its latent statistics alone of its autoencoder's weights.

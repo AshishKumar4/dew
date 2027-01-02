@@ -4,8 +4,6 @@ fields (`dew.interop.towers.common`), for the model `dew.nn.mimo_audio` computes
 import re
 from collections.abc import Mapping
 
-import numpy as np
-
 from dew import _records
 from dew.data.processors import LogMel
 from dew.interop.decoder_parts import folder_name
@@ -21,8 +19,6 @@ from dew.interop.layouts import (
     same,
     unplaced,
 )
-from dew.interop.unread import Stored, held
-from dew.interop.weights import Tree, checkpoint_dtype, insert, placed
 from dew.nn.mimo_audio import MiMoAudio, MiMoAudioTokenizer
 from dew.registry import Record
 
@@ -100,24 +96,7 @@ _ROUTES = Table(
 `speech_embeddings.`) and the tokenizer folder's encoder's."""
 
 
-def _read_mimo_audio(tensors: Mapping[str, Stored], path_of, param_dtype: str
-                     ) -> tuple[Tree[Stored], tuple]:
-    """The tower's variables and the layouts that write its tensors back (`placed`), each of the
-    tokenizer's key maps, which carry no bias, beside a zero one. The code encoder's hold theirs, and one a
-    source lacks stays a missing weight."""
-    variables, layouts = placed(tensors, path_of, param_dtype)
-    for name, tensor in tensors.items():
-        bias = name.removesuffix("weight") + "bias"
-        path = (path_of(name) if name.startswith(_TOKENIZER_ENCODER) and name.endswith("k_proj.weight")
-                and bias not in tensors else None)
-        if path is not None:
-            insert(variables, (*path[:-1], "bias"),
-                   held(np.zeros(tensor.shape[0], checkpoint_dtype(held(tensor).dtype, param_dtype))), bias)
-    return variables, layouts
-
-
-MIMO_AUDIO = TowerLayout("", _ROUTES, read=_read_mimo_audio,
-                        roots=("audio_encoder.", "speech_embeddings.", _TOKENIZER_ENCODER))
+MIMO_AUDIO = TowerLayout("", _ROUTES, roots=("audio_encoder.", "speech_embeddings.", _TOKENIZER_ENCODER))
 
 
 def tokenizer_mel(tokenizer: MiMoAudioTokenizer) -> LogMel:
