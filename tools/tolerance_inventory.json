@@ -58,7 +58,7 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_multimodal_model.py": {
-   "comparisons": 8,
+   "comparisons": 7,
    "lane": "Kernels"
   },
   "tests/test_multiprocess.py": {

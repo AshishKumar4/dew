@@ -8,7 +8,6 @@ and Dew's routed kernel seams (`router`, `routed`, `norm_swiglu`, `sparse_select
 
 from __future__ import annotations
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np

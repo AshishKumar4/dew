@@ -3,7 +3,6 @@ choice and a program's kept communicators key on (row 10743): an edit outside a 
 records, one inside it computes them again, and a closure holding an import by a computed name no review
 covers is keyed by the whole package."""
 
-import json
 import shutil
 from pathlib import Path
 

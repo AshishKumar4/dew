@@ -23,7 +23,6 @@ from dew.quantization import (
     FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
-    frozen_fp8_leaves,
     frozen_fp8_product,
 )
 from dew.registry import models
