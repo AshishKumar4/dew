@@ -289,8 +289,8 @@ QWEN3_VL_MOE_TEXT = DecoderFamily(
     ('qwen3_vl_moe_text',),
     # Qwen3-MoE's, its router renormalizing its selected weights whatever norm_topk_prob states:
     # Qwen3VLMoeTextTopKRouter always divides them by their sum (modeling_qwen3_vl_moe.py, transformers
-    # 5.17), and its config reads no such field. It windows no layer, whatever window is stated
-    # (configuration_qwen3_vl_moe.py:117).
+    # 5.17), and its config reads no such field. It windows no layer, whatever window is stated:
+    # its text model builds the causal mask alone (modeling_qwen3_vl_moe.py:892).
     ConfigLayout(decoder_layout(DecoderSpelling(
                      rope=RopeSpelling(theta=500000.0), qk_norm=True, tie_embeddings=True)),
                  qwen_experts(count=60, top_k=4, width=1408, normalized=None),
