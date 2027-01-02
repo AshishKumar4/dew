@@ -708,15 +708,13 @@ class Restated[Model]:
     layout: ConfigLayout[Model]
     own: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     fixed: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
-    defaults: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
-    """Shared keys at the class's own default where the config states none."""
     undeclared: frozenset[str] = frozenset()
     """Shared keys the family's class declares none of: read where a config states them, written as
     nothing."""
 
     def read(self, hf_config: Mapping[str, object], used: set[str],
              record: NativeFields[Model]) -> NativeFields[Model]:
-        view = {**self.defaults, **hf_config}
+        view = dict(hf_config)
         for shared, own in self.own.items():
             if own in view:
                 view[shared] = view[own]

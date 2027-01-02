@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Mapping
 
 from dew import _records
@@ -44,6 +45,22 @@ def native_fields[**Fields, Value](constructor: Callable[Fields, Value]
         return NativeFields(constructor, kwargs)
 
     return recorded
+
+
+@functools.cache
+def declared_section(wrapper: str, section: str, *, default: bool = False) -> str | None:
+    """The one type transformers' config class of `wrapper` reads its nested `section` (`vision_config`) as
+    (`sub_configs`); for a section that takes any (`AutoConfig`), None, or the type it has where the config
+    states none with `default`. None too where transformers has no such class, or the class no such section.
+    It imports the wrapper's config module, which a stated type never needs."""
+    from transformers import CONFIG_MAPPING, PretrainedConfig
+
+    if wrapper not in CONFIG_MAPPING or section not in CONFIG_MAPPING[wrapper].sub_configs:
+        return None
+    held = CONFIG_MAPPING[wrapper].sub_configs[section]
+    if not (isinstance(held, type) and issubclass(held, PretrainedConfig)):
+        held = getattr(CONFIG_MAPPING[wrapper](), section, None) if default else None
+    return getattr(held, "model_type", None) or None
 
 
 def flag(config: Mapping[str, object], name: str, *, default: bool) -> bool:

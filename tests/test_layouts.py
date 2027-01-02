@@ -150,3 +150,40 @@ def test_a_towers_declared_config_reads_every_release_as_its_translation_does():
         assert dict(fields) == dict(tower["fields"]), path.parent.name
         read.add(tower["class"])
     assert {"mimo", "llama4", "moonvit", "qwen3_5", "siglip"} <= read
+
+
+def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
+    """Each family transformers has a config class of reads a config with any one of its class's defaults
+    left out as transformers does, as the whole one, or refuses it: never as another model."""
+    import json
+
+    from transformers import CONFIG_MAPPING
+
+    from dew.interop.decoder_parts import translate_family_config
+    from dew.interop.hf_decoders import families
+
+    refused, compared, apart = [], [], {}
+    for model_type, family in families().items():
+        if model_type not in CONFIG_MAPPING:
+            continue
+        whole = json.loads(json.dumps(CONFIG_MAPPING[model_type]().to_dict()))
+        try:
+            expected, _ = translate_family_config(whole, family)
+        except (ValueError, KeyError, TypeError) as error:
+            refused.append(f"{model_type}: {error!r:.200}")
+            continue
+        compared.append(model_type)
+        for omitted in set(whole) - {"model_type"}:
+            try:
+                read, _ = translate_family_config({key: value for key, value in whole.items()
+                                                   if key != omitted}, family)
+            except (ValueError, KeyError):
+                continue
+            if read != expected:
+                apart[f"{model_type}.{omitted}"] = {
+                    key: (expected.get(key), read.get(key)) for key in {*expected, *read}
+                    if expected.get(key) != read.get(key)}
+    print("REFUSED", *refused, sep="\n")
+    print("COMPARED", len(compared), compared)
+    print("APART", *(f"{key}: {value!r:.300}" for key, value in apart.items()), sep="\n")
+    assert not apart and compared and not refused

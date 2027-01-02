@@ -253,10 +253,10 @@ def _moe_decoder(*, keys: Mapping[str, str], spelling: RopeSpelling | None,
     state them."""
     return ConfigLayout(
         inert('rope_scaling', 'the released MoE checkpoints use plain rotary positions'),
-        decoder_layout(DecoderSpelling(reads=frozenset({'attention_bias'}), keys=keys,
-                                       defaults={'rms_norm_eps': 1e-5}),
+        decoder_layout(DecoderSpelling(reads=frozenset({'attention_bias'}), keys=keys),
                        rope=plain_rope_part(spelling, default_factor=default_factor,
                                             reference='LLaDA MoE rotary')),
+        ConfigField('rms_norm_eps', 'norm_eps', 1e-5, parse=_records.number),
         constant('causal', value=False), _mask(_MOE_MASK_ID))
 
 

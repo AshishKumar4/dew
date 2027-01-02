@@ -27,7 +27,6 @@ def _multi_query(hf_config: Mapping[str, object], used: set[str], record: Decode
 FALCON_CONFIG = ConfigLayout(
     decoder_layout(DecoderSpelling(
         reads=frozenset(), tie_embeddings=True, scale_after_cast=False, activation=None,
-        defaults={'hidden_size': 4544, 'num_attention_heads': 71},
         undeclared=frozenset({'num_key_value_heads', 'head_dim', 'rms_norm_eps'})),
         width=four_wide('ffn_hidden_size')),
     ConfigPart(_multi_query, lambda model: {'multi_query': model.kv_heads == 1}),
@@ -62,5 +61,5 @@ FALCON = DecoderFamily(
     packed=grouped_qkv('.self_attention.query_key_value'),
     preserve_source_layout=False,
     tied_head_names=('lm_head.weight', 'transformer.word_embeddings.weight'),
-    defaults={'max_position_embeddings': 2048},
+    defaults={'hidden_size': 4544, 'num_attention_heads': 71, 'max_position_embeddings': 2048},
 )

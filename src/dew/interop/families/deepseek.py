@@ -154,7 +154,7 @@ MINIMAX_M2_CONFIG = ConfigLayout(
     # MTP tensor instead of dropping a prediction block.
     unread('use_mtp', 'num_mtp_modules', 'mtp_transformer_layers', 'mlp_intermediate_size',
            'shared_moe_mode'),
-    decoder_layout(DecoderSpelling(reads=frozenset(), qk_norm=True, defaults={'head_dim': 128}),
+    decoder_layout(DecoderSpelling(reads=frozenset(), qk_norm=True),
                    rope=ConfigPart(_minimax_rope, _minimax_rope_written)),
     constant('qk_norm_scope', value='projection'),
     # The selection-only bias and normalized sigmoid weights reuse DeepSeek's router without groups,
@@ -1191,7 +1191,7 @@ MINIMAX_M2 = DecoderFamily(
     routes=spelled(_MINIMAX_M2_NAMES),
     preserve_source_layout=True,
     padding_idx=True,
-    defaults={'max_position_embeddings': 196608},
+    defaults={'head_dim': 128, 'max_position_embeddings': 196608},
 )
 
 

@@ -524,12 +524,11 @@ def _v2_routed(hf_config: Mapping[str, object], used: set[str], record: DecoderF
 MIMO_V2_CONFIG = ConfigLayout(
     ConfigPart(_v2_layers, lambda model: {'hybrid_layer_pattern': [
         int(kind == 'sliding_attention') for kind in model.per_layer_types]}),
-    # MiMoV2Config's geometry and its defaults (configuration_mimo_v2.py:156-197): the epsilon under its
-    # own name, the window under either.
+    # MiMoV2Config's geometry (configuration_mimo_v2.py:156-197): the epsilon under its own name, the
+    # window under either.
     decoder_layout(DecoderSpelling(reads=frozenset({'sliding_window', 'attention_bias'}),
                                    windows=('sliding_window', 'sliding_window_size'),
-                                   keys={'rms_norm_eps': 'layernorm_epsilon'},
-                                   defaults={'layernorm_epsilon': 1e-6, 'num_attention_heads': 32}),
+                                   keys={'rms_norm_eps': 'layernorm_epsilon'}),
                    rope=plain_rope_part(default_factor=1.0, reference='MiMoV2RotaryEmbedding')),
     ConfigPart(_v2_values, lambda model: {'v_head_dim': model.value_head_dim}), *_attention(scale=None),
     ConfigPart(_v2_kinds, _v2_kinds_written),
@@ -544,4 +543,5 @@ MIMO_V2 = DecoderFamily(
     packed=_FUSED_QKV, packs=lambda config: config.get('attention_projection_layout') == 'fused_qkv',
     preserve_source_layout=True, release_code=SourceCode(*release_pins.MIMO_V2),
     wrapper=_mimo_v2_wrapper, wrapper_folders=(_AUDIO_TOKENIZER,),
+    defaults={'layernorm_epsilon': 1e-6, 'num_attention_heads': 32},
 )
