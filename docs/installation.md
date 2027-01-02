@@ -119,8 +119,7 @@ Dew's CUDA and PJRT plugins are post57's on x86_64 and aarch64 (a GH200's Grace)
 The build is upstream JAX main of 2026-12-09 (`11e69865ff`) on XLA `4816cb7877`. It adds:
 
 - Mosaic GPU kernels that launch as clusters and overlap with the kernel before them, compile for a GPU that is not attached, and report their registers, spills and shared memory.
-- On Linux x86_64 and aarch64, XLA compiles each `rime.*` operation for the GPU with the compiler library in the installed `rime` wheel.
-- Pallas Triton, which upstream removed and some of Dew's kernels still use.
+- On Linux x86_64 and aarch64, XLA compiles each `rime.*` operation for the GPU with the compiler library in the installed `rime` wheel (`librime_xla.so`).
 - XLA fixes for rounding, fusion, ragged all-to-alls and out-of-memory errors, and faster fusion of long training steps.
 - A persistent compilation cache whose keys agree across processes and change with the plugin build, and programs larger than 2 GiB.
 - Fixes to staged custom derivatives, `shard_map` and `vmap` over mesh axes.

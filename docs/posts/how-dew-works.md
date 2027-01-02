@@ -1,7 +1,5 @@
 # How Dew works, from a model to kernels on the GPU
 
-A new page, [How Dew works](../design/architecture.md), follows one training run through Dew, from the Flax model and data you write down to the kernels that run on the GPU, and checks each step against the code.
+[How Dew works](../design/architecture.md) traces a full training run through Dew: from a plain Flax model and Grain dataset through the single `OuterProgram` compile seam, automatic memory-planner rung ladder, and persistent compilation cache down to native GPU execution and lossless bit-plane checkpoints.
 
-It covers the parts Dew built itself. The algebra engine rewrites a traced program's math into a cheaper equal form at compile time, using an e-graph and a price for each form. The template engine generates each GPU kernel from the device's own facts, with its math, its main loop and its architecture-specific steps kept apart. The page also covers how a layer's call finds its kernel, how a kernel becomes PTX and then a cubin inside XLA's executable, and how the accuracy gate holds every kernel to a float64 truth.
-
-Where the code and the design specs disagree, the page follows the code and says so, and a table at the end gives the state of each part: on by default, built but off, in progress or planned.
+Its companion deep dive, [Compiler, algebra, and Rime](../concepts/compiler-engine.md), walks through the engine underneath: typed e-graph saturation with untrusted HiGHS MILP extraction and Lean-proved primal/dual optimality certificates (`rime-algebra`), physics-bounded cost pricing backed by `nvgpu-lean` SASS tie-breaking and 2-second online silicon calibration (`rime-facts`), unified CuTe layout lowering and `certify_kernel` auditing (`rime-cute`, `rime-ptx`), and execution via both Stage 5 (`librime_xla.so` inside XLA:GPU) and Stage 6 (`rime_cuda` PJRT monolithic shape-polymorphic CUDA graphs).

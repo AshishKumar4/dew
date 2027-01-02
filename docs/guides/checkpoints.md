@@ -228,15 +228,33 @@ The checkpointer keeps the union of these policies, the latest full states, all 
 
 Ranking reads the finished evaluation scalars on the host and transfers no parameters. All trackers share the same evaluation, and a step that enters several best-K sets still requests one save. A weights-only winner is small because it leaves out the optimizer state and the data position.
 
-## How arrays are stored
+## How arrays are stored (`PlaneCodec` and fallback Blosc)
 
-`Checkpoints` stores every array with blosc's byte shuffle followed by zstd at level 5 (`dew.checkpoints.CODEC`). The shuffle puts the same byte of every value side by side, so a float's exponent bytes, which take few distinct values, sit together where zstd codes them in few bytes. It is a standard zarr codec, so TensorStore and Orbax read the arrays without Dew. Measured on trained GPT-2 small FP32 masters and AdamW and Muon moments, it saves 12.1 to 18.1% of their bytes, where zstd over the values saves 6.8 to 9.3%. On SmolLM2-135M's trained BF16 weights and BF16 moments it saves 28.4 to 38.2%, where zstd saves 19.9 to 26.2%. Concatenating arrays, or coding them with a shared zstd dictionary, saved at most 0.4 points more than zstd per array. A checkpoint written with another codec, such as the plain zstd Dew used before, restores as it was written, because each array's zarr metadata names its own codec.
+By default, `Checkpoints` uses `PlaneCodec` (`dew.checkpoints.CODEC`: `level=1, min_bytes=65536, sample_bytes=65536, compress_threshold=0.95`) for every floating-point array (`bfloat16`, `float16`, `float32`) of at least 64 KiB, and falls back to Blosc bitshuffle + Zstd level 1 (`_DEFAULT_FALLBACK`) for smaller arrays and non-float tensors.
 
-## The EMA copy on disk
+Standard Zstd compresses neural network weights poorly (typically 6 to 9% on FP32) because mantissa bits are nearly uniform white noise, while IEEE 754 exponents cluster tightly around a few values. Worse, in IEEE 754 binary layout the 8-bit exponent straddles a byte boundary (bits 14..7 in 16-bit floats, bits 30..23 in 32-bit floats), splitting the most compressible byte across two bytes.
 
-Orbax's plain zstd saves 6 to 9% on the weights and Adam moments in the two runs below, because past the sign and exponent their bits look random. An EMA copy is different. It agrees with the weights it follows in its sign, its exponent and its leading mantissa bits.
+`PlaneCodec` solves both problems losslessly in two steps:
 
-So for each EMA leaf with the same floating dtype and shape as its weight, `Checkpoints` stores the XOR of the two, split into byte planes. The planes sit on a leading `uint8` axis, one plane per byte, least significant first. The XOR is zero wherever the two values agree, and the planes gather those zeros into long runs, which zstd compresses well. The step's metadata lists the leaves stored this way. `restore` and `stored` return them bit for bit as the run trained them, in the dtype and placement the template asks for and on any mesh. Checkpoints written before Dew stored the EMA this way list no such leaves and restore as they were written.
+1. **1-bit left rotation (`rotl1`):** viewing each element as an unsigned little-endian word $w$ of width $b \in \{16, 32\}$, compute $w' = (w \ll 1) \mid (w \gg (b - 1))$. This aligns the 8-bit exponent cleanly onto a single byte boundary (moving the sign bit to bit 0 beside the mantissa) and splits the array into byte-aligned Zarr planes under the reserved `__dew_planes__` TensorStore namespace, indexed by a single step-level `_planes` JSON manifest beside `_sharding`:
+   - **`bfloat16` / `float16` (2 bytes):** `exp` (`uint8`, byte 1) and `mant` (`uint8`, byte 0).
+   - **`float32` (4 bytes):** `exp` (`uint8`, byte 3), `hi` (`uint8`, byte 2), and `lo` (`<u2`, bytes 0..1).
+2. **Adaptive mantissa bypass:** the `exp` plane always compresses with fast Zstd level 1. On each mantissa plane (`mant`, `hi`, `lo`), Dew compresses a 64 KiB sample first; if the compressed size exceeds `0.95` of the raw sample, the plane is written uncompressed (`compressor: null`), skipping wasted CPU compression time on random low mantissa bits while keeping restore throughput at raw disk speed.
+
+Pass `--trainer.checkpoint-codec blosc` to store whole arrays with Blosc instead (which is readable directly by plain TensorStore and Orbax without decoding `_planes`). Measured on trained GPT-2 small FP32 masters and AdamW/Muon moments, Blosc byte-shuffle + Zstd saves 12.1 to 18.1% (vs 6.8 to 9.3% for plain Zstd), and on SmolLM2-135M BF16 weights and moments it saves 28.4 to 38.2% (vs 19.9 to 26.2% for plain Zstd). Every checkpoint records its codec in Zarr metadata and `_planes`, so checkpoints written under `plane`, `blosc`, or plain `zstd` restore automatically as written.
+
+## The EMA copy on disk (ZigZag ordered deltas)
+
+An EMA copy tracks the live weights closely, agreeing in sign, exponent, and leading mantissa bits. Rather than storing a second full floating-point tree, `Checkpoints` encodes each matching EMA leaf (and chained post-hoc EMA profiles) as byte planes of its difference from the live weights (`DELTA_ENCODING = "zigzag"`).
+
+Naive bitwise XOR (`ema ^ live`) breaks whenever a tiny update crosses a power-of-two exponent boundary. Consider a live FP32 weight at `0.99999994` (`0x3f7fffff`) and an EMA weight one ULP higher at `1.0000000` (`0x3f800000`):
+
+- **Legacy XOR (`encoding="xor"`):** `0x3f7fffff ^ 0x3f800000 = 0x00ffffff`, flipping 24 bits across three bytes (`0xff, 0xff, 0xff`) even though the numbers are adjacent floats.
+- **Order-preserving ZigZag (`encoding="zigzag"`, default):** first apply the bijection `_float_to_ordered(b)` which maps positive floats via `b ^ sign_bit` and negative floats via `~b`, turning IEEE 754 bit patterns into a monotone unsigned integer order (including across `+0.0 / -0.0` and exponent carries). Take the wrapping signed difference $d = \text{ord}(\text{ema}) - \text{ord}(\text{live}) = +1$ and ZigZag-encode $z = (d \ll 1) \oplus (d \gg (8w - 1)) = 2 = \texttt{0x00000002}$. Split little-endian into byte planes, bytes 1, 2, and 3 are all zero (`0x02, 0x00, 0x00, 0x00`), collapsing into long zero runs for Zstd.
+
+Checkpoints written before ZigZag became default omit `custom["delta_encoding"]` (or record `"xor"`) and restore bit-for-bit through the legacy XOR inverse. The tables below record the baseline XOR-byte-plane savings measured against raw Zstd on two DiT checkpoints (ZigZag strictly improves over XOR at exponent and sign crossings while keeping the exact same zero-overhead plane layout):
+
+![Inside a checkpoint: a float32 rotated one bit so its exponent fills a byte, and split into planes; an EMA one step above the live weight stored as 0x00000002 where XOR gives 0x00ffffff; unchanging weights saved once under their digest; and commits only after whole accumulations, with the data cursor of the same point.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/checkpoints-planecodec.svg)
 
 | Run | EMA, zstd alone | XOR, then zstd | XOR and byte planes, then zstd |
 |---|---|---|---|

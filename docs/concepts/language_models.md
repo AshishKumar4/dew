@@ -436,6 +436,84 @@ The Gemma 3n and Gemma 4 audio encoders are `dew.nn.audio.Gemma3nAudio` and `Gem
 
 An encoder takes `input_features` shaped `[B, T, F]` and a boolean `input_features_mask` that is True for valid frames, and returns `AudioEncoding(features, mask)`, with the mask subsampled to the encoder's frame rate. A loaded source's processor (`Pretrained.load(...).processor`) runs the checkpoint's own Transformers feature extractor, which turns 16 kHz mono waveforms into those two arrays. Nothing resamples the audio. Gemma 3n projects audio through `Gemma3nProjector.soft_embeddings`, without the scaling used for vision. Gemma 4 reuses `Gemma4Projector`, with its input width taken from `output_proj_dims`.
 
+## Hybrid backbones, recurrent depth, and packed coordinates
+
+`CausalTransformer` composes heterogeneous `LayerKind` stages (full attention, sliding-window attention, sparse QSA attention, Gated DeltaNet, Kimi Delta Attention, Mamba2, and MoE blocks), multi-stream residual mixing, recurrent pass execution, and document-packed sequence layouts through shared primitives so every model family inherits the same kernels, sharding, and serving behavior.
+
+### Recurrent depth (`Loop`) and cross-pass reads (`ResidualReads`, `TimeReads`)
+
+A looped decoder executes a contiguous span of physical layers $[l_{\text{start}}, l_{\text{end}})$ multiple times between a prelude ($0 \dots l_{\text{start}} - 1$) and a coda ($l_{\text{end}} \dots L - 1$) (`dew.nn.backbones.looping`):
+
+1. **Compiled execution layout:** pass 0 runs once to seed the recurrent state, and later passes $1 \dots K - 1$ run inside a scanned `PassStack` so compile time and XLA program size stay $O(1)$ in the pass count $K$.
+2. **Truncated backpropagation (`backprop_steps`):** when `backprop_steps < K`, Dew inserts a static gradient boundary before the last `backprop_steps` passes so earlier passes execute forward without retaining intermediate activations for backward.
+3. **Variable pass counts and shared KV caches:** at inference time, `counted_step` dispatches per-call pass counts through `lax.cond`/`lax.switch` without recompiling. Under `shared_cache`, `SharedPassView` lets every intermediate pass read the entering KV cache while only the final pass commits new keys and values to the resident store.
+
+Plain looped transformers overwrite the residual stream at every pass, forcing one fixed-width vector to remember both early features and late refinements. `ResidualReads` (`dew.nn.pass_rules`) instead partitions $[l_{\text{start}}, l_{\text{end}})$ into sub-blocks of `block_size` layers and records each sub-block's float32 residual offset in a `SpanOffsets` bank. Before layer $l$ runs, it attends across $n$ source vectors $v_1, \dots, v_n$ (the block input $a$, the previous pass's sub-block offsets, and the current pass's completed sub-blocks and partial offset) to form a **temporary input departure** $D_l$:
+
+$$\alpha_s = n \cdot \operatorname{softmax}_s\!\left(\frac{q_l \cdot \operatorname{RMSNorm}(v_s)}{\sqrt{d}}\right), \qquad D_l = \sum_{s=1}^{n} \bigl((\omega_{l,s} + \beta_{l,s})\alpha_s - \omega_{l,s}\bigr) v_s$$
+
+Layer $l$ evaluates $R_l(r + D_l)$ and adds only $R_l(r + D_l)$ back to $r$ (leaving $D_l$ out of the carried residual stream so each layer injects only its own increment). When pass count varies continuously, `TimeReads(knots, anchor_shift, shortcut)` parameterizes the reader weights as a function of normalized pass time $\tau \in [0, 1]$ by linearly interpolating `active_rows` across evenly spaced knots (2 active rows for linear knot interpolation, 4 with shortcut mixing), adding a learned `AnchorShift` $c(\tau)$, an optional low-rank `adapter_rank` input projection, and `CrossPassMemory` (`memory_lanes`) slots carried across passes.
+
+### Multi-stream hyper-connections (`mHC`)
+
+Standard transformers carry one residual stream of width $D$. `HyperConnections` (`dew.nn.hyper_connections`) widens the residual bus to $H = \text{hc\_mult}$ parallel streams $X \in \mathbb{R}^{B \times S \times H \times D}$ while guaranteeing norm stability across depth via doubly-stochastic stream mixing:
+
+1. Flatten and RMS-normalize the $H$ streams in float32: $\tilde{x} = \operatorname{RMSNorm}(\operatorname{reshape}(X, [B, S, H D]))$, then project $m = \tilde{x} W_{\text{mix}}^\top$ into three slices of widths $(H, H, H^2)$.
+2. Compute positive read weights, write gains, and a doubly-stochastic mixing matrix $C \in \mathbb{R}^{H \times H}$:
+
+$$\text{pre} = \sigma(m_{:H} \cdot s_0 + b_0) + \varepsilon, \qquad \text{post} = 2\,\sigma(m_{H:2H} \cdot s_1 + b_1)$$
+
+$$C = \operatorname{SinkhornKnopp}\!\bigl(\operatorname{softmax}(m_{2H:} \cdot s_2 + b_2) + \varepsilon,\; \text{iters}\bigr)$$
+
+   `sinkhorn` normalizes columns first and runs `iters - 1` alternating row and column normalizations in float32 so every row and column of $C$ sums to 1, preventing exponential stream blowup across deep stacks.
+3. Collapse into the sublayer, then scatter and mix:
+
+$$h = \sum_{h'=1}^{H} \text{pre}_{h'} X_{h'}, \qquad X'_{h''} = \text{post}_{h''}\, f(h) + \sum_{h'=1}^{H} C_{h', h''}\, X_{h'}$$
+
+Two lighter variants share the same wiring: **Single-Pass mHC** (`head='carried'`, `Carried(streams, pre)`) carries the prior site's `pre` weights forward to save one projection per sublayer, while **low-rank gated residuals** (`hc_lowrank`) apply $g = \sigma(W_{\text{up}}(\operatorname{SiLU}(W_{\text{down}}(\operatorname{RMSNorm}(x))/H)))$ without cross-stream matrix mixing.
+
+![A Loop runs the same layers K times between a prelude and a coda, with gradient through the last passes alone and one write to the KV cache. ResidualReads gives a layer a departure read from earlier blocks at its input only. mHC collapses four residual streams into the layer and mixes them by a doubly stochastic matrix.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/lm-loop-mhc.svg)
+
+### Sparse attention (`QSA`) and chunked linear recurrences (`GDN` / `KDA`)
+
+Long-context hybrid backbones pair dense local or full attention with two sub-quadratic sequence mixers:
+
+- **Query-Sparse Attention (`QSA`, `dew.nn.qsa`):** groups causal keys into fixed blocks of `indexer_compress_ratio` tokens, mean-pools each complete block, applies RMSNorm with `(1 + w)` gain, and rotates the pooled key at the block's first token position. A lightweight indexer with `indexer_n_heads` RoPE query heads of width `indexer_head_dim` scores every complete causal block:
+
+$$\text{score}(t, b) = \sum_{h=1}^{H_{\text{idx}}} \frac{\operatorname{ReLU}(q_{t,h} \cdot k_{\text{block}, b})}{\sqrt{d_{\text{idx}}}}$$
+
+  Main attention attends only to the top `indexer_budget // indexer_compress_ratio` complete blocks plus any trailing partial block unconditionally. During decode, `KVStore` stores `qsa_index_keys`, `qsa_index_places`, `qsa_index_starts`, `qsa_windows`, and `qsa_window_firsts` as co-pooled `SlotLeaf` tensors so paged decode scores and gathers only the selected keys without scanning full cache capacity.
+- **Gated DeltaNet (`GDN`) and Kimi Delta Attention (`KDA`, `dew.nn.kda`):** both obey the single token-level affine recurrence (see [algebraic optimization](../design/algebra.md)):
+
+$$h_t = (I - s_t B_t C_t^\top)\, D_t h_{t-1} E_t + B_t U_t^\top, \qquad o_t = Q_t^\top h_t + R_t$$
+
+  GDN uses a scalar per-head decay $D_t = \exp(g_t) I$, while KDA uses a per-key-dimension vector decay $D_t = \operatorname{diag}(\exp(g_t))$ computed in float32 by `recurrence.gate_law` from the low-rank projection $p_t = f_b(f_a(x_t)) + \text{dt\_bias}$: `KimiDeltaAttentionMixer` defaults to `linear_lower_bound=-5.0`, giving $g_t = -5 \cdot \sigma(\exp(A_{\log}) \cdot p_t) \in (-5, 0)$, and with `linear_lower_bound=None` computes $g_t = -\exp(A_{\log}) \cdot \operatorname{softplus}(p_t) \le 0$. Because $g_t \le 0$ in both regimes, $D_t = \operatorname{diag}(\exp(g_t))$ strictly contracts the recurrent state rather than amplifying it. Alongside $D_t$, KDA uses step size $\beta_t = \sigma(b(x_t))$, $l_2$-normalized $q_t, k_t$, and sigmoid-gated output normalization (`o_norm`). Rather than scanning sequentially over all $S$ tokens, Dew factors the sequence into chunks of width $C$ using the **compact WY representation**: with segment-local masked float32 inclusive decay prefix $G_i = \sum_{r \le i} g_r$ (avoiding cross-document prefix-difference cancellation of order $10^{-6}$) and $\Gamma_{ij} = \exp(G_i - G_j)$, the chunk's corrected values $W$ solve a $C \times C$ unit lower-triangular system:
+
+$$\Bigl(I + \operatorname{diag}(s)\,\operatorname{strictly\_lower}\!\bigl(\sum_k C_{ik} B_{jk} \Gamma_{ijk}\bigr)\Bigr) W = U - \operatorname{diag}(s)(C \odot \gamma) h_{\text{in}}$$
+
+  Execution splits into three stages: parallel per-chunk `prepare` (forming the triangular inverse and local contributions), a short sequential carry `step` across chunk boundaries ($h_{\text{out}} = \gamma_{\text{last}} h_{\text{in}} + \sum_j (B_j \exp(G_{\text{last}} - G_j)) W_j^\top$), and parallel `mapped` output contraction using tensor-core matrix multiplies.
+
+![Left, QSA scores pooled blocks of keys and attends to the best three and the unfinished last one. Right, GDN and KDA prepare every chunk at once, carry a small state from chunk to chunk in order, and compute all outputs at once.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/lm-qsa-wy.svg)
+
+### Packed `Coordinates` and `Forks` prefix trees
+
+Packing multiple variable-length documents into a fixed `[B, S]` batch row removes padding waste without allowing cross-document leakage (`dew.layout`). Every packed batch carries a `Coordinates` bundle:
+
+| Field | Shape | Invariant |
+|---|---|---|
+| `segments` | `int32 [B, S]` | 1-indexed contiguous document ID per token; `0` marks padding. |
+| `positions` | `int32 [B, S]` | Logical RoPE position restarting at `0` for each new segment (or parent length under `Forks`). |
+| `real` | `bool [B, S]` | `True` on live tokens (`segments > 0`), `False` on padding. |
+| `forks` (`Forks`) | `parents [B, D], depth` | Optional tree over the $D$ segments in a row: every parent index strictly precedes its children (`parents[b, d] < d`, `0` for roots). |
+
+When multiple completions or candidate trajectories share a common prompt inside one packed row (GRPO rollouts, multi-turn chat trees, or speculative verification), `Forks` stores the shared prefix segment **once** and links child segments to its index. Every layer honors `Forks` uniformly without duplicating prefix compute:
+
+- **Attention** masks keys to ancestor segments along the path from the root to token $t$'s segment (`segments[k]` is an ancestor of `segments[t]`, with causal ordering inside the same segment).
+- **Linear recurrences (GDN, KDA, Mamba2)** reset state at root segments and inherit `h_exit` from `parents[d]` at the boundary of each child segment via `window_predecessors`.
+- **Short causal convolutions** gather the final $W - 1$ tail tokens from `parents[d]` instead of reading across an unrelated document boundary.
+
+![One packed row holding a prompt, two completions that continue it, an unrelated document and padding: its segment IDs and positions, the links from parent to child, and the attention mask, in which a token reads its own segment and its parent.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/lm-packed-forks.svg)
+
 ## Diffusion language models
 
 Masked diffusion (MDLM, LLaDA, Dream) and DiffusionGemma's block diffusion denoise a whole span at once rather than decode token by token; they have their own page, [Diffusion language models](diffusion_language_models.md).

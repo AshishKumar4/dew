@@ -45,6 +45,54 @@ Every run also traces two of its own steps soon after its first compile, and kee
 
 Time a change with the same data, shapes and hardware on both sides, and leave out the first steps, which compile.
 
+## Memory planning, layer-wise backward updates, and exact pooling
+
+Training large models near peak HBM capacity usually forces trial-and-error tuning of microbatch sizes, activation checkpointing policies, and optimizer sharding. Dew automates memory fitting inside `OuterProgram` and pairs it with layer-wise backward updates and exact multi-microbatch loss normalization.
+
+### Automatic memory-planner rung ladder (`FitSearch`)
+
+When a training `Transaction` compiles for a new batch shape, `FitSearch` (`dew.training.planning`, `dew.training.ladder`) searches for the fastest configuration that fits device HBM without spilling registers:
+
+1. **Microbatch splitting before recomputation (`splits`):** shrinking per-microbatch rows cuts activation memory linearly without adding forward recomputation FLOPs, while keeping the global batch size constant via gradient accumulation. `FitSearch` therefore tests legal microbatch splits that divide cleanly across the mesh's row shards before activating activation checkpointing.
+2. **Structured `Rung` ladder:** if microbatch splitting alone still exceeds HBM, `FitSearch` walks a ranked ladder of `Rung` knobs:
+   - **Selective `Residual` checkpoints:** saves only expensive, low-byte tensors rather than recomputing entire blocks (`NORMED`, `ATTENTION_KEPT`, `SCAN`, `GATED_PRODUCT`, `MX_CODES`).
+   - **Vocabulary head tiling (`head_tile`):** tiles the `[B, S, V]` logit projection and cross-entropy backward pass across chunks so large vocabularies never materialize full `[B, S, V]` logits in HBM.
+   - **Weight gathering and pipelining (`gathered`, `loop_gathered`, `pipelined`):** switches between gathering FSDP weights per layer vs per scan pass and enabling overlapped pipeline schedules.
+3. **Cold forecasts and miss-driven jumps (`priced`, `predicted_short`):** rather than linearly compiling every rung one by one, `FitSearch` forecasts each rung's live-set byte savings from the traced `LiveProfile`. When XLA reports a concrete byte shortfall on a failing rung (`Shortfall`), `predicted_short` jumps straight over every intervening rung whose forecast cannot cover the deficit, typically landing on the winning rung on the second compile.
+4. **Compile-time ELF spill rejection (`spill_record`):** even if an XLA executable fits in HBM, register spilling inside a compiled kernel can silently tank MFU. `OuterProgram` inspects the compiled ELF cubin's local-memory spill bytes before the first step launches and rejects spilling candidates as a planning miss.
+
+### Layer-wise backward updates (`in_backward`)
+
+Standard reverse-mode autodiff materializes a full-stack gradient tree `grads` (equal in size to all trainable parameters) before calling `optax.apply_updates`, holding weights, optimizer moments, and the entire gradient buffer simultaneously in HBM.
+
+`dew.nn.in_backward` eliminates the full-stack gradient buffer for scanned decoder stacks on eligible leaf-local single-microbatch updates (`consumed_where_made` and `leaf_local` in `dew.training.transaction`: device-resident state, no dynamic loss scaling or `frozen` split, and an optimizer whose update reads each gradient leaf independently without cross-leaf reductions) by wrapping `scanned_run` in a custom VJP:
+
+1. During the forward scan, layers run identically to a standard scanned stack.
+2. During the reverse scan (walking top-down from layer $L - 1$ to $0$), as soon as layer $l$'s parameter gradients $g_l$ finish computing, the custom VJP immediately invokes the optimizer transform on layer $l$ alone, updates layer $l$'s weights, `MASTERS`, and optimizer `MOMENTS` in place, and drops $g_l$ before stepping to layer $l - 1$.
+3. Global gradient-norm monitoring stays exact inside `in_backward` without keeping $g_0 \dots g_{L-1}$ alive: each layer records its scalar squared norm and non-finite flag into an `[L]` `NORMS` summary array. Global gradient clipping (such as `OptimConfig(clip=1.0)`) depends on the global norm across every leaf before any parameter can update, so `leaf_local` returns `False`, the step falls off leaf-local `in_backward`, and full-stack gradients are retained until the commit step.
+
+For eligible leaf-local updates, peak HBM drops by nearly a full parameter copy on deep decoders while keeping the exact same single-layer weight updates.
+
+![Left, a fit ladder: the first compile misses the device's memory and the search jumps to in_backward, the first rung forecast to fit. Right, memory through a backward pass: standard autodiff holds every layer's gradient until the update, in_backward updates and frees each in turn.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/perf-fitsearch-inbackward.svg)
+
+### Single-pass exact loss and moment pooling (`Ratio`, `Weighted`, `Moments`)
+
+In packed document training or multi-objective batches, different microbatches and devices hold different counts of real (non-padding, non-prompt) target tokens. Computing each microbatch's mean loss $\bar{\ell}_m = \text{total}_m / \text{mass}_m$ and averaging $\frac{1}{M}\sum_m \bar{\ell}_m$ silently overweights sparse microbatches and skews the gradient relative to an unsplit global batch.
+
+Dew objectives (`dew.objectives.base`) prevent this bias structurally through three `Pooled` types:
+
+- **`Ratio(total, mass)`:** carries numerator `total` and denominator `stop_gradient(mass)` separately across microbatches and mesh axes, summing both (`sum(total)` and `sum(mass)`) and performing exactly one division at the end:
+
+$$\mathcal{L} = \frac{\sum_{m=1}^{M} \text{total}_m}{\sum_{m=1}^{M} \operatorname{stop\_gradient}(\text{mass}_m)}$$
+
+  Gradients are identical to running the entire global batch in one pass regardless of how microbatches or devices partition the tokens.
+- **`Weighted(terms, weights)`:** combines heterogeneous objective terms (for example main cross-entropy over real tokens, MTP losses over shifted depths, per-sequence router auxiliary losses over rows, and global z-losses) where each term carries its own `Ratio` mass, normalizing every term by its exact global mass in a single backward pass.
+- **`Moments` (`joined_moments`):** merges running means, variances, and covariances across uneven shards or accumulation windows via the numerically stable Chan-Golub-LeVeque pairwise update:
+
+$$n_{AB} = n_A + n_B, \qquad \delta = \mu_B - \mu_A, \qquad \mu_{AB} = \mu_A + \delta\,\frac{n_B}{n_{AB}}, \qquad M_{2,AB} = M_{2,A} + M_{2,B} + \delta^2\,\frac{n_A n_B}{n_{AB}}$$
+
+![Micro-batches of 120 and 40 real tokens with mean losses 2.0 and 4.0. The mean of means is 3.0 and weighs a token of the second three times one of the first; Ratio pools totals and masses, 400 over 160, for 2.5, the whole batch's mean.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/perf-ratio-weighted.svg)
+
 ## XLA flags
 
 `import dew` sets a few XLA flags before JAX starts its backend, unless `XLA_FLAGS` already names them. The main one is `--xla_allow_excess_precision=false`, which keeps every bf16 rounding the program states, so that one device and several compute the same forward. Import Dew before JAX so the flags take effect.
