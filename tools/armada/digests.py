@@ -717,9 +717,9 @@ class _Purity:
         by its name, or as an attribute of that module's own name; not of a package's, which may not hold the
         submodule yet (`import collections` holds no `collections.abc` until something imports it)."""
         name = None
-        base = node.value if isinstance(node, ast.Attribute) else None
-        if isinstance(base, ast.Name) and (held := self.dotted(base)) in TYPE_MODULES:
-            name = f"{held}.{node.attr}"
+        if isinstance(node, ast.Attribute):
+            held = self.dotted(node.value) if isinstance(node.value, ast.Name) else None
+            name = f"{held}.{node.attr}" if held in TYPE_MODULES else None
         elif isinstance(node, ast.Name):
             name = self.dotted(node)
         module, _, attribute = (name or "").rpartition(".")
