@@ -366,8 +366,8 @@ def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_ser
     server.run()
     for key, future in zip(keys, futures, strict=True):
         alone = pipe(["a bird"], key=key, steps=2).host().images
-        np.testing.assert_array_equal(np.asarray(future.result().images), alone)
-    assert not np.array_equal(futures[0].result().images, futures[1].result().images)
+        np.testing.assert_array_equal(future.result().host().images, alone)
+    assert not np.array_equal(*(future.result().host().images for future in futures))
 
     prepared = dataclasses.replace(pipe.prepare(["a bird"], key=1, steps=2), unconditional=None)
     guided = dataclasses.replace(pipe, variables={**pipe.variables, "guide": {

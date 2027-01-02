@@ -222,20 +222,26 @@ def test_a_laya_release_of_an_unknown_option_layout_is_refused(tmp_path):
 @attending("xla")
 def test_a_server_stepped_by_an_engine_compiles_its_declared_passes_behind_the_first(decide):
     """A lazy server an engine steps, never run to its end, compiles the rest of its declared programs behind
-    its first pass, and a request longer than any of them is refused as it is admitted, the others of its
-    queue answered."""
+    its first pass. A request whose row is longer than its budget's tokens, though its layout's window holds
+    it, is refused as it is admitted, where its pass ran past the budget."""
     task = replace(decide, budget=replace(decide.budget, options=4, lengths=2, counts=(1,), rows=2))
     name = next(iter(REQUEST["questions"]))
     body = {"state": "Is the site down?", "questions": {name: REQUEST["questions"][name]}}
     whole = ScoringServer.from_task(*task.scoring(), ahead=True)
     lazy = ScoringServer.from_task(*task.scoring())
     first = lazy.submit(body)
-    with pytest.raises(ValueError):
-        lazy.submit({**body, "state": "the site is down " * task.layout.max_len})
     lazy.step()
     lazy.warmed()
     assert set(map(repr, lazy.programs)) >= set(map(repr, whole.programs))
     assert first.result()
+
+    tight = replace(task, budget=replace(task.budget, tokens=task.layout.max_len // 2))
+    server = ScoringServer(*tight.scoring())
+    with pytest.raises(ValueError):
+        server.submit({**body, "state": "the site is down " * task.layout.max_len})
+    held = server.submit(body)
+    server.run()
+    assert held.result() == first.result()
 
 
 # ------------------------------------------------- questions over one state, whoever asks them and when
