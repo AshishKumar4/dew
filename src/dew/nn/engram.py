@@ -527,7 +527,7 @@ class Embedded(nn.Module):
         return table_axes(self.parts)
 
     def setup(self):
-        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`), or one its
+        # A frozen table its run holds as its rows' codes (`dew.quantization.frozen_storage`), or one its
         # placement holds padded, is read as it is held (`dense.lookup_table`).
         self.embedding = lookup_table(self, 'embedding', declared(nn.initializers.normal(1.0), self._axes),
                                       (self.parts, self.rows, self.features), jnp.float32)

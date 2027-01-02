@@ -740,17 +740,6 @@ def _take_optional[T](operands: Sequence[T], start: int, *present: bool) -> tupl
     return tuple(taken), cursor
 
 
-def _f32_order_keys(values: jax.Array) -> jax.Array:
-    """IEEE-754 order-preserving int32 keys: NaN > +inf > finite > -inf, -0.0 == +0.0."""
-    sf = values.astype(jnp.float32)
-    norm = jnp.where(
-        sf == jnp.float32(0.0), jnp.float32(0.0),
-        jnp.where(jnp.isnan(sf), jnp.float32(jnp.nan), sf),
-    )
-    bits = lax.bitcast_convert_type(norm, jnp.int32)
-    return bits ^ (lax.shift_right_arithmetic(bits, jnp.int32(31)) & jnp.int32(0x7FFFFFFF))
-
-
 def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -> jax.Array:
     """`whole` in f32 as the first of `splits` along a new `axis`, `empty` in the others: a split launch's
     partials, where its meaning computes them all in one."""

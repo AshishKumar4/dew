@@ -68,14 +68,8 @@ from .kernels.projections import (
     shard_placement,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
-from .sharding import (
-    explicit_placement,
-    launched_whole,
-    on_shards,
-    placed_layout,
-    spec_partitions,
-    stored_path,
-)
+from .kernels.split_rows import split_map
+from .sharding import explicit_placement, launched_whole, placed_layout, spec_partitions, stored_path
 
 
 @dataclasses.dataclass(frozen=True)
@@ -901,7 +895,7 @@ def gated_site_seam(
             operands = (streams, whole, *kernels)
             scale_idx, k_shift = 1, 1
         shifted_gathered = {idx + k_shift: g_spec for idx, g_spec in gathered.items()}
-        made = on_shards(run_local, split, operands, whole=(scale_idx,), out_specs=out_specs,
+        made = split_map(run_local, split, operands, whole=(scale_idx,), out_specs=out_specs,
                          gathered=shifted_gathered)
     return (made[0], made[1], made[2]) if injects else (made[0], made[1], None)
 
@@ -910,11 +904,13 @@ def _mapped[R](product: Callable[..., R], inputs: jax.Array, kernels: tuple,
                shards: tuple[jax.sharding.PartitionSpec, dict] | None) -> R:
     """`product(inputs, *kernels)`, or, with `shards` (a split and the kernels' placements, `mapped_shards`'
     or `shard_placement`'s), each device's rows its own call, the kernels entering apart, each placed by the
-    layout and gathered whole there (`on_shards`), so each one's gradient leaves the map at its own shape."""
+    layout and gathered whole there (`on_shards`), so each one's gradient leaves the map at its own shape,
+    every recipe product a call runs splitting its rows as the map does (`split_rows.split_map`): their
+    NVFP4 scales the whole rows', as their projections' apart."""
     if shards is None:
         return product(inputs, *kernels)
     split, gathered = shards
-    return on_shards(product, split, (inputs, *kernels), gathered=gathered)
+    return split_map(product, split, (inputs, *kernels), gathered=gathered)
 
 
 def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> jax.Array:

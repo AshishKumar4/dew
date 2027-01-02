@@ -1438,12 +1438,17 @@ class Finished:
     stopping: Finishing
 
     def __call__(self, state: StepState, tokens: jax.Array) -> Finish:
-        ended = cut = jnp.zeros(tokens.shape, bool)
-        for stop in self.stopping.ending:
-            ended = ended | stop(state, tokens)
-        for stop in self.stopping.truncating:
-            cut = cut | stop(state, tokens)
-        return Finish(ended | cut, ended)
+        ended = self.ended_by(state, tokens)
+        return Finish(ended | self.cut_by(state, tokens), ended)
+
+    def ended_by(self, state: StepState, tokens: jax.Array) -> jax.Array:
+        """The rows a criterion that ends a row ended (`Finishing.ending`)."""
+        return _finished_by(self.stopping.ending, state, tokens)
+
+    def cut_by(self, state: StepState, tokens: jax.Array) -> jax.Array:
+        """The rows a criterion cut short at a length (`Finishing.truncating`, `Truncates`): a row's every
+        continuation alike, its length theirs."""
+        return _finished_by(self.stopping.truncating, state, tokens)
 
     @property
     def ending_ids(self) -> int:
@@ -1459,6 +1464,14 @@ class Finished:
         them all): a stop string or a caller's own ends one on what it holds, so no count bounds how many of
         a step's best continuations it ends (`dew.sampling.strategies.Beam`)."""
         return all(isinstance(stop, EndOfSequence) for stop in self.stopping.ending)
+
+
+def _finished_by(criteria: tuple[Stopping, ...], state: StepState, tokens: jax.Array) -> jax.Array:
+    """The rows any of `criteria` finished, each combined with OR."""
+    finished = jnp.zeros(tokens.shape, bool)
+    for stop in criteria:
+        finished = finished | stop(state, tokens)
+    return finished
 
 
 def finish(stopping: Finishing) -> Finished:

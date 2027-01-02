@@ -304,6 +304,13 @@ class MixerBase:
         none else; a parallel layer's each branch's own (`ParallelMixer`)."""
         return (name,) if self.reads_pass_kv else ()
 
+    def placed(self, placement: str) -> MixerBase:
+        """This kind stating the placement it computes under its decoder's `placement` (`MixerContext.
+        position_embedding`), so two kinds that place their tokens alike compare alike however each states
+        it (`dew.nn.mixers.attention.placed_fields`): itself where it places none of its own, an attention
+        kind its resolved positions (`AttentionMixer.placed`), a parallel layer each branch's."""
+        return self
+
     draws_init_std = False
     """Whether the mixer this kind builds draws its projections at the context's `init_std` and
     `output_init_std` (lm-engine's `initializer_range`), as attention, Mamba-2 and a dense feed-forward

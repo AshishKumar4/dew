@@ -82,13 +82,12 @@ ON_BLOCKS = ((0, 128), (256, 384))
 """Spans on every recipe's blocks along the width: 128-column weight blocks, 32 and 16 cotangent blocks."""
 
 
-def _recipe_call(recipe: str, scaling: str = "current"):
+def _recipe_call(recipe: str):
     """A 384-column bfloat16 Dense over a 128-deep kernel of small integers, its largest in a column no read
-    keeps, its numerics `recipe`'s (its tensor `scaling`), one-hot rows and a one-hot cotangent of each
-    column read: every output and every gradient entry one product, so each is its arithmetic's alone,
-    whatever the order of its sums."""
-    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe,
-                                                                                tensor_scaling=scaling))
+    keeps, its numerics `recipe`'s, one-hot rows and a one-hot cotangent of each column read: every output
+    and every gradient entry one product, so each is its arithmetic's alone, whatever the order of its
+    sums."""
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe))
     layer = Dense(384, dtype=jnp.bfloat16, use_bias=False)
     rows = jnp.asarray(np.eye(128, dtype=np.float32), jnp.bfloat16)
     with run_precision(numerics), projection_role("mixer"):

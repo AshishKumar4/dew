@@ -69,8 +69,9 @@ def _scales_in_rows(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
 
 def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
     """Dequantize a block-scaled or step-scaled GEMM operand (`[M, K]` or `[G, N, K]`) to FP32: E8M0 scales as
-    `bits.e8m0_decoded` reads them, E2M1 codes as `bits.decoded` forms them."""
-    from dew.nn.kernels import bits
+    `bits.e8m0_decoded` reads them, NVFP4's codes and scales as their format decodes them
+    (`formats.nvfp4_values`)."""
+    from dew.nn.kernels import bits, product as formats_of
 
     if scale_mode == "step_scales_1x128":
         # A scale each row's 128-deep step, laid `[..., K / 128, rows]` as the kernels read them
@@ -84,22 +85,16 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     if scale_mode == "block_scaled_mxfp8":
         xf = x.astype(jnp.float32)
         rows, cols = xf.shape[-2], xf.shape[-1]
-        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 32)
+        block = formats_of.MXFP8.depth
+        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // block)
         sf = bits.e8m0_decoded(sb)
-        return (xf.reshape(*xf.shape[:-1], cols // 32, 32) * sf[..., None]).reshape(xf.shape)
+        return (xf.reshape(*xf.shape[:-1], cols // block, block) * sf[..., None]).reshape(xf.shape)
     if scale_mode == "block_scaled_nvfp4":
-        if x.dtype == jnp.float4_e2m1fn:
-            xf = x.astype(jnp.float32)
-        else:
-            raw = lax.bitcast_convert_type(x, jnp.uint8).astype(jnp.uint32)
-            # Each byte's two codes by integer arithmetic (`bits.decoded`): a table of their values would be a
-            # constant the composite takes as an operand ahead of its own.
-            codes = jnp.stack([raw & jnp.uint32(0x0F), raw >> jnp.uint32(4)], axis=-1)
-            xf = bits.decoded(codes, bits.E2M1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
-        rows, cols = xf.shape[-2], xf.shape[-1]
-        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 16)
-        sf = lax.bitcast_convert_type(sb, jnp.float8_e4m3fn).astype(jnp.float32)
-        return (xf.reshape(*xf.shape[:-1], cols // 16, 16) * sf[..., None]).reshape(xf.shape)
+        # The format's one decode of its block values, float4 or packed codes, scales in rows or tiles.
+        from dew.nn.kernels.formats import nvfp4_values
+
+        codes = x if x.dtype == jnp.float4_e2m1fn else lax.bitcast_convert_type(x, jnp.uint8)
+        return nvfp4_values(codes, lax.bitcast_convert_type(scales, jnp.uint8), tiled=scales.ndim > 3)
     raise ValueError(f"Unsupported GEMM scale_mode: {scale_mode!r}")
 
 

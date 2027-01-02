@@ -450,14 +450,11 @@ def _check_paired_mxfp8_and_rime_composites(rng, numerics, indices) -> None:
     np.testing.assert_array_equal(np.asarray(bounds[1:] - bounds[:-1]), np.asarray(ref_ord.runs(4)[1]))
     np.testing.assert_array_equal(np.asarray(inv), np.asarray(_inverted(ref_ord.slots)))
     # Planner-gated public caller must succeed cleanly on both rc.18 (portable) and rc.19+ (native).
-    routed_ord, r_bounds, r_inv = expert_routes.routed_order(e_ids, 4)
+    routed_ord = expert_routes.routed_order(e_ids, 4)
     np.testing.assert_array_equal(np.asarray(routed_ord.slots), np.asarray(ref_ord.slots))
     np.testing.assert_array_equal(np.asarray(routed_ord.ids), np.asarray(ref_ord.ids))
-    if r_bounds is not None:
-        np.testing.assert_array_equal(np.asarray(r_bounds[1:] - r_bounds[:-1]),
-                                      np.asarray(ref_ord.runs(4)[1]))
-    if r_inv is not None:
-        np.testing.assert_array_equal(np.asarray(r_inv), np.asarray(_inverted(ref_ord.slots)))
+    np.testing.assert_array_equal(np.asarray(routed_ord.runs(4)[1]), np.asarray(ref_ord.runs(4)[1]))
+    np.testing.assert_array_equal(np.asarray(routed_ord.inverse()), np.asarray(_inverted(ref_ord.slots)))
     _check_explicit_paired_mxfp8()
 
 

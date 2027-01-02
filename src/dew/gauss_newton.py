@@ -100,7 +100,8 @@ def solves_equations(opt_state) -> bool:
 def solved_directions(damping: float = 0.0,
                       clip: float | None = None) -> optax.GradientTransformationExtraArgs:
     """The damped Gauss-Newton solve of an update's system (the module's docstring) as a descent direction,
-    in the parameters' tree and each in its own dtype, the gradient it is handed aside: the direction a
+    in the parameters' tree and each in its own dtype (the gradient's where it is handed none), the
+    gradient it is handed aside, none of it read: the direction a
     rate's transform then scales and negates (`gauss_newton`, or a param group's own rate). An update whose
     statistics hold fewer rows than it has (a run's last, whose stream ended inside its window) solves the
     rows it holds (row 5722). Where `clip` is set, a direction longer
@@ -114,7 +115,7 @@ def solved_directions(damping: float = 0.0,
         return GaussNewtonState()
 
     def update_fn(updates, state, params=None, *, statistics=None, **extra_args):
-        del params, extra_args
+        del extra_args
         if statistics is None:
             raise ValueError("a Gauss-Newton update was handed no statistics: a wrapper that hands its inner "
                              "update no extra arguments (optax.MultiSteps) holds it, which pools no system "
@@ -124,7 +125,7 @@ def solved_directions(damping: float = 0.0,
             raise ValueError("a Gauss-Newton update solves its objective's system (NormalEquations or "
                              "RowEquations, dew.objectives.Step.equations), which this run's statistics are "
                              f"not ({type(statistics).__name__}): train a Residuals objective")
-        flat, unravel = ravel_pytree(updates)
+        flat, unravel = ravel_pytree(updates if params is None else params)
         step = statistics.solved(damping)
         if clip is not None:
             # Optax's own cap of a global norm, which divides by the norm before it scales.

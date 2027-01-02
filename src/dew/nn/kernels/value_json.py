@@ -114,7 +114,24 @@ def _rime_value(stored: dict) -> Rebuilt:
         raise Unreadable(f"{name}'s stored args are not this checkout's: {error}") from error
 
 
+def _target_state(handle: _rime_facts.TargetHandle) -> dict[str, JSON]:
+    """A target as a record stores it: Rime's versioned state of it (`TargetHandle.to_state_dict`), the one
+    transport its pickle takes too (`targets.GpuTarget.__reduce__`), its overrides and provenance among it."""
+    return {"state": encoded(handle.to_state_dict())}
+
+
 def _target_handle(stored: dict) -> _rime_facts.TargetHandle:
+    """A target a record stores (`_target_state`), its state read back by Rime's reader of it, which refuses
+    a state of another schema; one an earlier Dew stored by its constructor's arguments read by them, the
+    one translation its records need."""
+    if "state" in stored:
+        state = decoded(stored["state"])
+        if not isinstance(state, dict):
+            raise Unreadable(f"TargetHandle's stored state is no mapping: {state!r}")
+        try:
+            return _rime_facts.TargetHandle.from_state_dict(state)
+        except (TypeError, ValueError) as error:
+            raise Unreadable(f"TargetHandle's stored state is not this checkout's: {error}") from error
     args = decoded(stored.get("args"))
     if not isinstance(args, tuple):
         raise Unreadable(f"TargetHandle's stored args are no tuple: {args!r}")
@@ -268,11 +285,10 @@ _KINDS = (
           lambda value: type(value).__name__, _rime_value,
           beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
     _Kind("target_handle", lambda value: isinstance(value, _rime_facts.TargetHandle),
-          lambda value: value.semantic_key(), _target_handle,
-          beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
+          lambda value: value.semantic_key(), _target_handle, beside=_target_state),
     _Kind("gpu_target", lambda value: isinstance(value, targets.GpuTarget),
           lambda value: value._rime_handle.semantic_key(), _gpu_target,
-          beside=lambda value: {"args": encoded(value._rime_handle.__reduce__()[1])}),
+          beside=lambda value: _target_state(value._rime_handle)),
     _Kind("dataclass", dataclasses.is_dataclass, lambda value: class_name(type(value)), _dataclass,
          beside=lambda value: {"fields": {field.name: encoded(getattr(value, field.name))
                                           for field in dataclasses.fields(value) if field.init}}),

@@ -508,10 +508,10 @@ def test_a_trained_expert_trains_as_a_bank_holding_it_does(case):
     each of these anew)."""
     from dew.nn.dense import NVFP4_AMAX
     from dew.nn.kernels import generation
-    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+    from dew.nn.numerics import DTYPE_PRESETS, DelayedScaling, LowPrecision, Numerics
 
-    recipe = None if case == "dropout" else LowPrecision(recipe="nvfp4", roles=("experts",),
-                                                         tensor_scaling=case)
+    recipe = None if case == "dropout" else LowPrecision(
+        recipe="nvfp4", roles=("experts",), delayed=DelayedScaling() if case == "delayed" else None)
     rng = np.random.default_rng(3)
     tokens = jnp.asarray(rng.integers(0, 64, (2, 16)), jnp.int32)
     gates = [(f"layers_{layer}", "mlp", "experts", "gate_proj") for layer in range(2)]

@@ -127,29 +127,28 @@ class _Launched(Protocol):
     def launch(self) -> rime_common.Launch | None: ...
 
 
-class _NormSpec(Protocol):
-    @property
-    def epsilon(self) -> float: ...
-    @property
-    def dtype(self) -> str: ...
-    @property
-    def stored(self) -> str: ...
-    @property
-    def epilogue(self) -> Callable[[jax.Array], jax.Array] | None: ...
-    @property
-    def offset(self) -> bool: ...
-    @property
-    def after_cast(self) -> bool: ...
-    @property
-    def inverse_rounded(self) -> bool: ...
-    @property
-    def weight_first(self) -> bool: ...
-    @property
-    def activation(self) -> str: ...
-    @property
-    def gate_first(self) -> bool: ...
-    @property
-    def rounded(self) -> bool: ...
+class RowNorm(NamedTuple):
+    """One fused norm's static arithmetic, the one record of it its call (`dew.nn.kernels.norm_swiglu`), its
+    descriptor (`_norm_desc`) and its launches read: its weight read in its original `stored` dtype (a
+    sharded call's widened before the map so its transpose sums its partials before rounding), any offset
+    added in it. The activation gates only a norm called with a gate."""
+    epsilon: float
+    dtype: str
+    offset: bool
+    stored: str
+    after_cast: bool
+    activation: str
+    inverse_rounded: bool = False
+    weight_first: bool = False
+    """The weight folded into the inverse before the rows (`precision.rms_weighted`'s, Flax's association):
+    the forward's one multiply's order, which the reverse repeats where an epilogue reads the product."""
+    epilogue: Callable[[jax.Array], jax.Array] | None = None
+    """An activation after the norm, on its fp32 result before the one cast (`RMSNorm.activation`, row 821;
+    Rime's element program of it, `rows_dispatch.epilogue_programs`); None for none."""
+    gate_first: bool = False
+    """A gated norm's gate before the norm (`norms.OutputNorm.gate_first`, Mamba-2's): the rows normalized
+    the gated ones."""
+    rounded: bool = False
 
 
 def target_sm() -> str | None:
@@ -595,7 +594,7 @@ def _gate_form(has_gate: bool, gate_first: bool, rounded: bool) -> str:
     return "gate_after_rounded" if rounded else "gate_after"
 
 
-def _norm_desc(x: jax.Array, weight: jax.Array | None, norm: _NormSpec, *, branch: jax.Array | None = None,
+def _norm_desc(x: jax.Array, weight: jax.Array | None, norm: RowNorm, *, branch: jax.Array | None = None,
                gate: jax.Array | None = None, inject: jax.Array | None = None,
                has_total: bool = False) -> RowNormDesc:
     """The launch's `RowNormDesc` of a norm whose selector took Rime's (`norm_rime_desc` of its operands)."""
@@ -609,7 +608,7 @@ def _norm_desc(x: jax.Array, weight: jax.Array | None, norm: _NormSpec, *, branc
 
 
 def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None,
-                 gate: jax.Array | None, inject: jax.Array | None, norm: _NormSpec, *,
+                 gate: jax.Array | None, inject: jax.Array | None, norm: RowNorm, *,
                  total: jax.Array | None = None) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
     """Run RMSNorm / stream RMSNorm / gated RMSNorm forward via `rime.row_norm_fwd`: the weight in its
     stored dtype and the output in the norm's, each row's sum of squares read from `total` where a
@@ -632,7 +631,7 @@ def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None
 
 
 def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | None,
-                 mean_square: jax.Array, dy: jax.Array, ds: jax.Array | None, norm: _NormSpec,
+                 mean_square: jax.Array, dy: jax.Array, ds: jax.Array | None, norm: RowNorm,
                  branch: jax.Array | None = None
                  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
     """Run RMSNorm / stream RMSNorm / gated RMSNorm backward via `rime.row_norm_bwd`: the stream's, the
@@ -660,7 +659,7 @@ def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | N
     return dx, dgate, dscale, dinject
 
 
-def _collapsed_inputs(streams: jax.Array, pre: jax.Array, scale: jax.Array | None, norm: _NormSpec):
+def _collapsed_inputs(streams: jax.Array, pre: jax.Array, scale: jax.Array | None, norm: RowNorm):
     *lead, parts, width = streams.shape
     rows = math.prod(lead)
     x_2d = streams.reshape(rows, parts * width)
@@ -671,7 +670,7 @@ def _collapsed_inputs(streams: jax.Array, pre: jax.Array, scale: jax.Array | Non
 
 
 def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | None,
-                       norm: _NormSpec) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
+                       norm: RowNorm) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
     """Run collapsed hyper-connection read + RMSNorm forward via `rime.mhc_collapsed_norm`."""
     from dew._rime.composites import rows as rime_rows
 
@@ -685,7 +684,7 @@ def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
 
 def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | None,
                        mean_square: jax.Array, dy: jax.Array, dread: jax.Array | None,
-                       norm: _NormSpec) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+                       norm: RowNorm) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Run collapsed hyper-connection read + RMSNorm backward via `rime.mhc_collapsed_norm`."""
     from dew._rime.composites import rows as rime_rows
 

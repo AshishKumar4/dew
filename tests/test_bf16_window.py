@@ -1,5 +1,5 @@
 """`formats.Bf16Window`: a frozen bfloat16 matrix's lossless 13-bit window (row 5387), served as a
-Dense's kernel by `quantization.bf16_windows`, its kernels given back by `decoded_packed`."""
+Dense's kernel by `quantization.frozen_storage`, its kernels given back by `decoded_packed`."""
 
 import contextlib
 import functools
@@ -175,7 +175,7 @@ a narrow bias adds to a rounded product; fp16 zeroes `2**-30`; the window's dot 
 
 @pytest.mark.parametrize("case", SERVED)
 def test_a_dense_served_its_window_computes_as_over_its_kernel(case):
-    """`quantization.bf16_windows`: the window's product multiplies its operands whole, so each
+    """`quantization.frozen_storage`'s windows: the window's product multiplies its operands whole, so each
     layer's own product runs; where the backend runs no such algorithm (a CPU), both refuse alike."""
     layer, variables, x, run = SERVED[case]()
 
@@ -187,12 +187,58 @@ def test_a_dense_served_its_window_computes_as_over_its_kernel(case):
                 return type(refused)
         return out.dtype, np.asarray(out, np.float32).view(np.uint32)
 
-    plain, served = applied(variables), applied(quantization.bf16_windows(variables, sites=[""]))
+    served = applied(quantization.frozen_storage(layer, variables, x, windows=[""]))
+    plain = applied(variables)
     if isinstance(plain, tuple):
         assert served[0] == plain[0]
         np.testing.assert_array_equal(served[1], plain[1])
     else:
         assert served is plain
+
+
+@pytest.mark.parametrize("layer", ["Dense", "DenseGeneral"])
+def test_frozen_storage_windows_a_kernel_its_forward_multiplies_through_the_packed_reader(layer):
+    """`quantization.frozen_storage` holds a window at a site its model's forward multiplies through
+    `dense.packed_matrix` (`dense.storage_reads`): a Dense's bfloat16 `[in, out]` kernel, served as its
+    kernel bit for bit; a one-axis DenseGeneral's of the same shape, which it reads as its own parameter, is
+    refused by its site, where its windowing took it by its leaf's name and rank and its next forward found
+    no kernel (the Pass-1 audit's storage sites)."""
+    from dew.nn.dense import DenseGeneral
+
+    x = jnp.asarray(np.random.default_rng(5387).normal(0.0, 1.0, (4, 128)), jnp.bfloat16)
+    module = (Dense if layer == "Dense" else DenseGeneral)(
+        features=64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
+    variables = module.init(jax.random.key(0), x)
+    if layer == "DenseGeneral":
+        with pytest.raises(ValueError):
+            quantization.frozen_storage(module, variables, x, windows=[""])
+        return
+    windowed = quantization.frozen_storage(module, variables, x, windows=[""])
+    assert "kernel" not in windowed["params"]
+    np.testing.assert_array_equal(np.asarray(module.apply(windowed, x)).view(np.uint16),
+                                  np.asarray(module.apply(variables, x)).view(np.uint16))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_kernel_one_process_splits_by_its_columns_is_windowed_where_it_lives():
+    """A Dense's bfloat16 kernel a one-process mesh splits by its columns over two devices is windowed where
+    it lives (`quantization._resident_window`): each device's planes its own columns', placed as they are,
+    decoding to the kernel bit for bit, where a process of its own gathered the whole kernel to its host and
+    windowed it there (the Pass-1 audit's one-process window)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Auto,))
+    weights = _drawn((256, 128))
+    x = jnp.asarray(np.random.default_rng(5387).normal(0.0, 1.0, (4, 256)), jnp.bfloat16)
+    module = Dense(features=128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
+    kernel = jax.device_put(jnp.asarray(weights), NamedSharding(mesh, P(None, "tensor")))
+    windowed = quantization.frozen_storage(module, {"params": {"kernel": kernel}}, x, windows=[""])
+    window = windowed[quantization.QUANTIZATION]["kernel"]
+    for plane in (window.words, window.meta):
+        assert isinstance(plane, jax.Array), type(plane)
+        assert {shard.data.shape[0] for shard in plane.addressable_shards} == {64}, plane.sharding
+    np.testing.assert_array_equal(np.asarray(window.admitted().decoded()).view(np.uint16),
+                                  weights.view(np.uint16))
 
 
 def test_a_window_products_rows_cotangent_keeps_a_cancellation():
@@ -223,7 +269,8 @@ def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
     loaded = Pretrained.load(str(Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"), dtype="bfloat16",
                              param_dtype="bfloat16")
     path = next(layout.paths[0] for layout in loaded.weight_layouts if ".mlp.down_proj." in layout.name)
-    windowed = quantization.bf16_windows(loaded.variables, sites=["/".join(path[1:-1])])
+    windowed = quantization.frozen_storage(loaded.model, loaded.variables, jnp.ones((1, 4), jnp.int32),
+                                           windows=["/".join(path[1:-1])])
     assert quantization.QUANTIZATION in windowed
     for name, variables in (("plain", loaded.variables), ("windowed", windowed)):
         loaded.save(tmp_path / name, variables=variables)
@@ -234,14 +281,14 @@ def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
 
 
 def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude():
-    """`quantization.bf16_windows`: the window's layer reads `NVFP4_HISTORY` as its kernel's, under
-    histories that quantize the rows apart so an ignored history would show (row 13699)."""
+    """`quantization.frozen_storage`'s windows: the window's layer reads `NVFP4_HISTORY` as its kernel's,
+    under histories that quantize the rows apart so an ignored history would show (row 13699)."""
     from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY
     from dew.nn.kernels import generation
-    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+    from dew.nn.numerics import DTYPE_PRESETS, DelayedScaling, LowPrecision, Numerics, projection_role
 
     delayed = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
-                                                                              tensor_scaling="delayed"))
+                                                                              delayed=DelayedScaling()))
     rng = np.random.default_rng(13699)
     x = jnp.asarray(rng.standard_normal((4, 128)), jnp.bfloat16)
     layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
@@ -253,7 +300,7 @@ def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude
             held = {**variables, NVFP4_HISTORY: jax.tree.map(lambda history, largest=largest:
                                                              jnp.full_like(history, largest),
                                                              variables[NVFP4_HISTORY])}
-            windowed = quantization.bf16_windows(held, sites=[""])
+            windowed = quantization.frozen_storage(layer, held, x, windows=[""])
             (plain, plain_amax), (served, served_amax) = (layer.apply(tree, x, mutable=[NVFP4_AMAX])
                                                           for tree in (held, windowed))
             assert jax.tree.leaves(plain_amax), "the unpacked layer sows its rows' largest magnitude"

@@ -290,7 +290,7 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.kernels.formats import NvFp4
     from dew.objectives.lm import LMObjective
-    from dew.quantization import QUANTIZATION, coded_tables
+    from dew.quantization import QUANTIZATION, frozen_storage
     from dew.state import TrainState
 
     if layout == "w4a4":
@@ -329,7 +329,7 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout
     else:
         decoder = Pretrained.load(CODECS.parent / "hf/qwen3-tiny", dtype="float32")
         model, variables = decoder.model, decoder.variables
-    coded = coded_tables(variables, sites=("embed_tokens",))
+    coded = frozen_storage(model, variables, jnp.ones((1, 8), jnp.int32), tables=("embed_tokens",))
     objective = LMObjective(model, seq_len=8, variables=coded)
     one = jnp.asarray(1, jnp.int32)
     state = TrainState(step=one, microstep=one, updates=one, variables=coded, opt_state=(),
@@ -581,9 +581,9 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
 
     # A coded lookup has its own tree and no digest field. Source-free
     # shape planning, placement and a host read must all retain the node.
-    from dew.quantization import coded_tables
+    from dew.quantization import frozen_storage
 
-    coded = coded_tables(live.variables, sites=("embed_tokens",))
+    coded = frozen_storage(live.model, live.variables, jnp.ones((1, 2), jnp.int32), tables=("embed_tokens",))
     with trainer.checkpoints("adapted") as checkpoints:
         checkpoints.save(2, {"variables": coded})
         checkpoints.wait()

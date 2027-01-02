@@ -1746,38 +1746,6 @@ class AdapterBinding:
     experts: tuple[str | None, ...] = dataclasses.field(default=(), metadata={ADDED: True})
 
 
-def _binding_record(binding: AdapterBinding) -> dict[str, JSON]:
-    """A binding as its adapter's record holds it (`AdapterRecord.recorded_fields`), its experts where it
-    names any."""
-    return {"name": binding.name, "shape": list(binding.shape),
-            "transpose": None if binding.transpose is None else list(binding.transpose),
-            **({"experts": list(binding.experts)} if binding.experts else {})}
-
-
-@dataclass(frozen=True)
-class TrainedBinding:
-    """Where a file writes one tensor an adapter trains whole (`LoRA.trained`): the leaves it is built
-    of, by their native paths (`/`-joined), and how, as its `WeightLayout` states it."""
-
-    paths: tuple[str, ...]
-    shape: tuple[int, ...]
-    transpose: tuple[int, ...] | None = None
-    concatenate: int | None = None
-    expert_index: int | None = None
-    padded: int | None = None
-    chunks: int | None = None
-
-    @classmethod
-    def of(cls, layout: WeightLayout) -> TrainedBinding:
-        return cls(tuple('/'.join(path) for path in layout.paths), layout.shape, layout.transpose,
-                   layout.concatenate, layout.expert_index, layout.padded, layout.chunks)
-
-    def layout(self, name: str) -> WeightLayout:
-        return WeightLayout(name, tuple(tuple(path.split('/')) for path in self.paths), self.shape,
-                            self.transpose, self.concatenate, self.expert_index, padded=self.padded,
-                            chunks=self.chunks)
-
-
 @dataclass(frozen=True)
 class AdapterRecord:
     """A bound adapter as a model's wrapper chain records it
@@ -1791,8 +1759,10 @@ class AdapterRecord:
     dropout: float
     layouts: Mapping[str, AdapterBinding]
     bases: Mapping[str, AdapterBase] = dataclasses.field(default_factory=dict)
-    trained: Mapping[str, TrainedBinding] = dataclasses.field(default_factory=dict, metadata={ADDED: True})
-    """The tensors the adapter trains whole (`LoRA.trained`), by the name a file writes each under."""
+    trained: Mapping[str, WeightLayout] = dataclasses.field(default_factory=dict, metadata={ADDED: True})
+    """The tensors the adapter trains whole (`LoRA.trained`), by the name a file writes each under: each
+    its source's layout (`WeightLayout`) whole, every field it states. A saved record of one written as its
+    paths `/`-joined beside its geometry reads as its layout (`dew._records.RESHAPED`)."""
     saved: tuple[str, ...] = dataclasses.field(default=(), metadata={ADDED: True})
     """The entries that select `trained` (`LoRA.trained`), which a saved config names."""
 
@@ -1811,20 +1781,12 @@ class AdapterRecord:
     def recorded_fields(self) -> Mapping[str, JSON]:
         """Its fields as a run records them (`dew.registry.Recorded`): those added since adapters were first
         recorded (`trained`, `saved`, a target's and a binding's `experts`, `expert_groups`, `_records.ADDED`)
-        only where they hold any, so a plain adapter's record is the one it always was."""
-        from dew.registry import record_fields
+        only where they hold any (`registry.added_left_out`), so a plain adapter's record is the one it
+        always was."""
+        from dew.registry import added_left_out, record_fields
 
-        record = record_fields(self, type(self))
-        record["targets"] = {module: {"rank": target.rank, "alpha": target.alpha,
-                                      **({} if target.experts is None else
-                                         {"experts": {"ids": list(target.experts.ids),
-                                                      "count": target.experts.count}}),
-                                      **({} if target.expert_groups is None else
-                                         {"expert_groups": target.expert_groups})}
-                             for module, target in self.targets.items()}
-        record["layouts"] = {module: _binding_record(binding) for module, binding in self.layouts.items()}
-        return {name: value for name, value in record.items()
-                if name not in ("trained", "saved") or getattr(self, name)}
+        with added_left_out():
+            return record_fields(self, type(self))
 
     def keeps_products_linear(self, train: bool) -> bool:
         """Where its branch drops nothing: outside training, or with no dropout
@@ -1854,7 +1816,7 @@ class AdapterRecord:
 
     def trained_layouts(self) -> dict[str, WeightLayout]:
         """The tensors the adapter trains whole, by the name a file writes each under (`trained`)."""
-        return {name: binding.layout(name) for name, binding in self.trained.items()}
+        return dict(self.trained)
 
 
 def recorded_adapter(wrappers: Sequence[Wrapper]) -> AdapterRecord | None:
@@ -1880,7 +1842,7 @@ def _record(bound: _Bound) -> AdapterRecord:
                          {'/'.join(path): _binding(bindings[path])
                           for path in sorted(targets) if path in bindings},
                          dict(bound.bases),
-                         {name: TrainedBinding.of(layout) for name, layout in sorted(bound.trained.items())},
+                         dict(sorted(bound.trained.items())),
                          bound.saved)
 
 

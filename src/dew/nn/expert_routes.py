@@ -75,22 +75,38 @@ padded_rows = _permutation(padded=True)
 
 
 class ExpertOrder(NamedTuple):
-    """Slots in their experts' order (`expert_order`)."""
+    """Slots in their experts' order (`expert_order`), with the edges and inverse a fused launch found beside
+    it (`routed_order`), which the order otherwise finds where a caller reads them (`edges`, `inverse`)."""
 
     slots: jax.Array
     """The slot at each place, int32."""
     ids: jax.Array
     """Its expert, as the sort leaves the ids it ordered: no gather of them by `slots`."""
+    found_edges: jax.Array | None = None
+    """`edges` as a fused launch found them, None where none did."""
+    found_inverse: jax.Array | None = None
+    """`inverse` as a fused launch found it, None where none did."""
+
+    def edges(self, experts: int) -> jax.Array:
+        """Where each of the first `experts` experts' slots start in the order, and their end, `[experts + 1]`
+        int32: found in the sorted ids by one search of the edges `0..experts`, an expert's end its
+        successor's start, in int32, which holds the last edge whatever the ids' dtype: a count of them
+        (`jnp.bincount`) adds one atomically for each slot, into zeros a GPU writes or copies for each count.
+        The one edges primitive of an expert order (`runs`, the native order's meaning)."""
+        if self.found_edges is not None:
+            return self.found_edges
+        return jnp.searchsorted(self.ids.astype(jnp.int32), jnp.arange(experts + 1, dtype=jnp.int32),
+                                method="scan_unrolled").astype(jnp.int32)
 
     def runs(self, experts: int) -> tuple[jax.Array, jax.Array]:
         """Where each of the first `experts` experts' slots start in the order and how many it has,
-        `[experts]` int32, found in the sorted ids by one search of the edges `0..experts`, an expert's end
-        its successor's start, in int32, which holds the last edge whatever the ids' dtype: a count of
-        them (`jnp.bincount`) adds one atomically for each slot, into zeros a GPU writes or copies for each
-        count."""
-        edges = jnp.searchsorted(self.ids.astype(jnp.int32), jnp.arange(experts + 1, dtype=jnp.int32),
-                                 method="scan_unrolled").astype(jnp.int32)
+        `[experts]` int32 (`edges`)."""
+        edges = self.edges(experts)
         return edges[:-1], edges[1:] - edges[:-1]
+
+    def inverse(self) -> jax.Array:
+        """The slots back in their own order (`_inverted` of `slots`)."""
+        return _inverted(self.slots) if self.found_inverse is None else self.found_inverse
 
 
 def expert_order(ids: jax.Array, bound: int) -> ExpertOrder:
@@ -103,10 +119,10 @@ def expert_order(ids: jax.Array, bound: int) -> ExpertOrder:
     return ExpertOrder(slots, ordered.astype(ids.dtype))
 
 
-def routed_order(ids: jax.Array, bound: int) -> tuple[ExpertOrder, jax.Array | None, jax.Array | None]:
-    """Sort `ids` into expert order, returning `(order, bounds, inverse)` from one fused `rime.expert_order`
-    launch when supported by the installed Rime schema and admitted by Rime's target planner, else
-    `(expert_order(ids, bound), None, None)` so callers compute bounds and inverse lazily on XLA."""
+def routed_order(ids: jax.Array, bound: int) -> ExpertOrder:
+    """`ids` in expert order (`expert_order`), its edges and inverse found beside it by one fused
+    `rime.expert_order` launch where the installed Rime's schema has it and its target planner admits it,
+    else found where a caller reads them (`ExpertOrder.edges`, `inverse`)."""
     from dew._rime import rows_dispatch as _rows_dispatch
     from dew._rime.composites import common as rime_common, rows as rime_rows
     from dew.nn.kernels import generation
@@ -116,8 +132,8 @@ def routed_order(ids: jax.Array, bound: int) -> tuple[ExpertOrder, jax.Array | N
         launch = rime_common.launch(rime_rows.expert_order, ids, experts=bound)
         if _rows_dispatch.rime_planned(launch, lambda op, sm: op.declined(sm)):
             slots, sorted_ids, bounds, inverse = rime_rows.expert_order(ids, experts=bound)
-            return ExpertOrder(slots, sorted_ids.astype(ids.dtype)), bounds, inverse
-    return expert_order(ids, bound), None, None
+            return ExpertOrder(slots, sorted_ids.astype(ids.dtype), bounds, inverse)
+    return expert_order(ids, bound)
 
 
 def slot_tokens(order: jax.Array, top_k: int) -> jax.Array:

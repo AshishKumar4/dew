@@ -32,7 +32,7 @@ from .derivatives import (
     zero_like,
 )
 from .expert_parameters import admitted_banks
-from .expert_routes import EXPERT_DISPATCHES, ExpertOrder, _inverted, expert_order
+from .expert_routes import EXPERT_DISPATCHES, ExpertOrder, expert_order
 from .kernels import formats, generation, projections
 from .kernels.outputs import OUTPUT_DIMS
 from .programs import holes
@@ -375,8 +375,8 @@ def _token_pairs(experts: jax.Array, per_shard: int, shards: int, share: int, ro
         places = jnp.arange(pair_slots, dtype=jnp.int32)
         key = jnp.where(lead, shard * count + token, shards * count + places.reshape(count, top_k))
         key_limit = shards * count + pair_slots
-    order, keys = expert_order(key.ravel(), key_limit)
-    inverse = _inverted(order)
+    held = expert_order(key.ravel(), key_limit)
+    order, keys, inverse = held.slots, held.ids, held.inverse()
     # A pair's key is its shard's token, each other slot's past every shard's.
     peer = jnp.minimum(jax.lax.div(keys, jnp.asarray(count, keys.dtype)), shards)
     base, _ = ExpertOrder(order, peer).runs(shards)

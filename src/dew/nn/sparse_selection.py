@@ -401,6 +401,35 @@ def top_k_selection(scores, keep, top_k: int, *, forced=None):
     return chosen if forced is None else jnp.concatenate([chosen, forced.astype(chosen.dtype)], axis=-1)
 
 
+def forced_blocks(queries: int, block: int, initial: int, local: int) -> jax.Array:
+    """The blocks of `block` keys each of `queries` queries forces into its selection, `[Q, initial + local]`:
+    the first `initial` and the `local` ending at its own, -1 one before the first (a query's own block
+    near the start). The one forced geometry NSA's and InfLLM-V2's selections list and MSA's masks
+    (`dew.nn.block_sparse`)."""
+    own = jnp.arange(queries)[:, None] // block
+    forced = jnp.concatenate([jnp.broadcast_to(jnp.arange(initial)[None], (queries, initial)),
+                              own - jnp.arange(local)[None, ::-1]], axis=-1)
+    return jnp.where(forced >= 0, forced, -1)
+
+
+def compressed_agreement(query: jax.Array, windows: jax.Array, *, stride: int, length: int,
+                         reach: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+    """Each query head's softmax over the compressed windows `windows` `[B, W, G, D]` it reaches, window w the
+    keys `[w * stride, w * stride + length)` (NSA's compressed keys, InfLLM-V2's pooled ones), reached by a
+    query at or past its last key, or as `reach` says (`[Q, W]`, or `[B, Q, W]` where a row hides keys):
+    fp32 logits of `query` `[B, Q, G * h, D]` grouped as the windows, scaled by the width's root, `[B, G, h,
+    Q, W]`, zero where unreached; and the reach. The one agreement NSA's and InfLLM-V2's selections rank
+    blocks by (`dew.nn.block_sparse`)."""
+    rows, queries, heads, width = query.shape
+    groups = windows.shape[2]
+    if reach is None:
+        reach = jnp.arange(windows.shape[1])[None, :] * stride + length <= jnp.arange(queries)[:, None] + 1
+    grouped = query.reshape(rows, queries, groups, heads // groups, width).astype(jnp.float32)
+    logits = jnp.einsum("bqghd,bwgd->bghqw", grouped, windows.astype(jnp.float32)) * width ** -0.5
+    held = reach if reach.ndim == 2 else reach[:, None, None]
+    return jnp.where(held, jax.nn.softmax(jnp.where(held, logits, -jnp.inf), axis=-1), 0.0), reach
+
+
 def selection_mask(indices, total: int):
     """`[B, S, K]` token indices, -1 for none, as the `[B, S, total]` bool mask
     the attention takes: a key is visible to a query iff one of the query's

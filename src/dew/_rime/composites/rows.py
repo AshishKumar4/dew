@@ -21,7 +21,6 @@ from .common import (
     _dtype_tag,
     _emit,
     _emit_working,
-    _f32_order_keys,
     _logistic_f32,
     _silu_f32,
     _take_optional,
@@ -856,7 +855,10 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
         mask = r_idx < jnp.maximum(live.reshape(()).astype(jnp.int32), jnp.int32(0))
         xf = jnp.where(mask[:, None] if xf.ndim == 2 else mask[None, :, None], xf, jnp.float32(0.0))
     if rounded_to is not None:
-        xf = xf.astype(_dtype_from_tag(rounded_to)).astype(jnp.float32)
+        # Its rounding kept whole under excess precision, as a recipe's read of a master keeps it.
+        from dew.nn.precision import rounded_operand
+
+        xf = rounded_operand(xf, _dtype_from_tag(rounded_to))
     quantize = functools.partial(_quantize_blocks_f32, format=format, tensor_scale=ts_eff, accurate=accurate,
                                  scale_group_blocks=scale_group_blocks, slices=slices,
                                  ceil_pow2_scale=ceil_pow2_scale)
@@ -947,16 +949,13 @@ def router(logits: jax.Array, *bias: jax.Array, meaning: Callable[..., tuple[jax
 
 def _expert_order_decomp(indices: jax.Array, *, experts: int, uses_pdl: bool = False
                          ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """`rime.expert_order`'s meaning: the route algebra's own order, edges and inverse
+    (`dew.nn.expert_routes.expert_order`, `ExpertOrder.edges`, `ExpertOrder.inverse`)."""
+    from dew.nn.expert_routes import expert_order as ordered
+
     del uses_pdl
-    keys = indices.astype(next(dtype for dtype in (jnp.uint8, jnp.uint16, jnp.uint32)
-                               if experts <= jnp.iinfo(dtype).max))
-    ordered, slots = lax.sort((keys, jnp.arange(indices.size, dtype=jnp.int32)), num_keys=1)
-    sorted_ids = ordered.astype(jnp.int32)
-    bounds = jnp.searchsorted(sorted_ids, jnp.arange(experts + 1, dtype=jnp.int32),
-                              method="scan_unrolled").astype(jnp.int32)
-    inverse = jnp.empty_like(slots).at[slots].set(
-        jnp.arange(slots.size, dtype=jnp.int32), unique_indices=True, wrap_negative_indices=False)
-    return slots, sorted_ids, bounds, inverse
+    order = ordered(indices, experts)
+    return order.slots, order.ids.astype(jnp.int32), order.edges(experts), order.inverse()
 
 
 def expert_order(indices: jax.Array, *, experts: int, uses_pdl: bool = False
@@ -1021,27 +1020,23 @@ def gather_row(rows: jax.Array, table: jax.Array, *, kind: str = "gather_sum",
 
 def _top_k_mask_decomp(*operands: jax.Array, top_k: int, uses_pdl: bool, has_keep: bool = False,
                        mask_output: bool = False) -> jax.Array:
+    """`rime.top_k_mask`'s meaning over f32 scores: the one ranking of them the sparse selection's portable
+    route runs (`sparse_selection._top_k_xla`: their order keys, the k-th largest, the ties at it lowest in
+    index while a row's count lasts, among those `keep` allows), as a mask or the logits it keeps; with no
+    keep and no mask, the logits `lax.top_k` of them picks (ties lowest in index, the same entries)."""
+    from dew.nn.sparse_selection import _order_keys, _top_k_xla
+
     del uses_pdl
     scores = operands[0]
     keep = (operands[1] != 0) if has_keep else None
     io_dtype = scores.dtype
     sf = scores.astype(jnp.float32)
-    keys = _f32_order_keys(sf)
-    if keep is not None:
-        keys = jnp.where(keep, keys, jnp.int32(jnp.iinfo(jnp.int32).min))
-    top_keys, top_indices = lax.top_k(keys, top_k)
-    idx_i32 = top_indices.astype(jnp.int32)
+    if mask_output or keep is not None:
+        sel = _top_k_xla(sf, True if keep is None else keep, top_k=top_k)
+        return sel if mask_output else jnp.where(sel != 0, sf, jnp.float32(-jnp.inf)).astype(io_dtype)
     rows, vocab = scores.shape
     row_idx = jnp.arange(rows, dtype=jnp.int32)[:, None]
-    if mask_output or keep is not None:
-        thresh = top_keys[:, -1:]
-        above, tied = keys > thresh, keys == thresh
-        quota = top_k - jnp.sum(above, axis=-1, keepdims=True, dtype=jnp.int32)
-        sel = above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))
-        if keep is not None:
-            sel = sel & keep
-        return (sel.astype(jnp.uint8) if mask_output
-                else jnp.where(sel, sf, jnp.float32(-jnp.inf)).astype(io_dtype))
+    idx_i32 = lax.top_k(_order_keys(sf, keep=True), top_k)[1].astype(jnp.int32)
     return (jnp.full((rows, vocab), jnp.float32(-jnp.inf), jnp.float32)
             .at[row_idx, idx_i32].set(sf[row_idx, idx_i32]).astype(io_dtype))
 

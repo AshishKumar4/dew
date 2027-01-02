@@ -445,7 +445,7 @@ class TokenEmbedding(nn.Embed):
     every row it reads."""
 
     def setup(self):
-        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`), or one its
+        # A frozen table its run holds as its rows' codes (`dew.quantization.frozen_storage`), or one its
         # placement holds padded, is read as it is held (`dense.lookup_table`), else the one `nn.Embed` draws.
         self.embedding = lookup_table(self, 'embedding', self.embedding_init,
                                       (self.num_embeddings, self.features), self.param_dtype)

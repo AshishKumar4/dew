@@ -602,6 +602,13 @@ class CausalTransformer(LinearProducts):
             return ('full_attention',) * self.num_layers
         return tuple(self.layer_types)
 
+    @classmethod
+    def computing_record(cls, fields: Mapping[str, object]) -> Mapping[str, object]:
+        """`fields`, a decoder's record as two are compared (`dew._computing`), its kinds placed."""
+        from dew.nn.mixers.attention import placed_fields
+
+        return placed_fields(cls, fields)
+
     def kind_of(self, layer_type: str) -> "ResolvedKind":
         """Return the `ResolvedKind` of `layer_type`, with the model's defaults where the kind is unset.
         A kind's rope scaling takes the model's place."""

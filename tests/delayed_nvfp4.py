@@ -10,13 +10,13 @@ from dew.data import Memory
 from dew.data.pipeline import Pipeline
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dense import NVFP4_HISTORY
-from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+from dew.nn.numerics import DTYPE_PRESETS, DelayedScaling, LowPrecision, Numerics
 from dew.objectives.lm import LMObjective
 from dew.training import Trainer
 
 SEQ = 16
 DELAYED = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
-                                                                           tensor_scaling="delayed"))
+                                                                           delayed=DelayedScaling()))
 """A run's numerics in the delayed-scaling NVFP4 recipe, which takes the feed-forward's projections."""
 
 
