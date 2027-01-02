@@ -176,8 +176,9 @@ def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
         if model_type not in CONFIG_MAPPING:
             continue
         default = CONFIG_MAPPING[model_type]()
-        wide = {"hidden_size": 2 * default.hidden_size}
-        heads = {"num_attention_heads": 2 * getattr(default, "num_attention_heads", 1)}
+        # A bundle (Kimi K2.5) states its decoder's sizes in its text config, a Mamba no heads.
+        wide, heads = ({name: 2 * getattr(default, name)} if hasattr(default, name) else {}
+                       for name in ("hidden_size", "num_attention_heads"))
         for sizes in ({}, wide, {**wide, **heads}):
             try:
                 whole = json.loads(json.dumps(CONFIG_MAPPING[model_type](**sizes).to_dict()))
