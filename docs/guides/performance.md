@@ -14,6 +14,7 @@ dew profile run.json
 
 - the step time, the time waiting for input and the first compile;
 - the device's time in compute, in communication and idle;
+- over several devices, what the step exchanges: each kind of collective, its bytes, and how many of them the compile schedules beside compute;
 - MFU and tokens per second;
 - the kernel each operation ran;
 - the three largest losses, which is where to start.

@@ -153,9 +153,10 @@ def test_a_towers_declared_config_reads_every_release_as_its_translation_does():
 
 
 def test_a_config_that_omits_a_field_reads_as_its_class_completes_it():
-    """A config with any one field left out reads as its transformers config class fills that field, or is
-    refused, never as another model: every family transformers has a class of, at the class's own sizes, at
-    twice its width, and at twice its width and heads, where a default read as a share of them shows."""
+    """A config with any one field left out reads as its transformers config class fills that field, and one
+    stated under another name of its class's as that field, or is refused, never as another model: every
+    family transformers has a class of, at the class's own sizes, at twice its width, and at twice its width
+    and heads, where a default read as a share of them shows."""
     import json
 
     from huggingface_hub.errors import StrictDataclassError
@@ -202,6 +203,16 @@ def test_a_config_that_omits_a_field_reads_as_its_class_completes_it():
                 apart[model_type, omitted] = meant if isinstance(meant, str) else {
                     key: (meant.get(key), held.get(key)) for key in {*meant, *held}
                     if meant.get(key) != held.get(key)}
+            # A field stated under another of its class's names alone (`attribute_map`), at another value.
+            for alias, name in CONFIG_MAPPING[model_type].attribute_map.items():
+                if type(value := whole.get(name)) not in (int, float) or alias in whole:
+                    continue
+                rest = {key: held for key, held in whole.items() if key != name}
+                meant, held = (read({**rest, key: 2 * value}, family) for key in (name, alias))
+                if not isinstance(held, str) and held != meant:
+                    apart[model_type, alias] = (name, meant if isinstance(meant, str) else {
+                        key: (meant.get(key), held.get(key)) for key in {*meant, *held}
+                        if meant.get(key) != held.get(key)})
     assert {"gemma", "gptj", "deepseek_v3", "qwen3"} <= compared and not apart, "\n".join(
         f"{key}: {value!r:.300}" for key, value in apart.items())
 
