@@ -16,6 +16,7 @@ before the threshold, as it does in OuroForCausalLM.forward: the last step reads
 the last pass whatever the threshold, and one before it is refused.
 """
 
+import operator
 from collections.abc import Mapping
 
 from dew import _records
@@ -25,9 +26,9 @@ from dew.interop.decoder_parts import (
     DecoderFields,
     Leaves,
     Renames,
-    native_layer_types,
     refuse,
     spelled,
+    window_layers,
 )
 from dew.interop.layouts import ConfigLayout, ConfigPart, constant
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -42,20 +43,6 @@ _GATE: Leaves = {'model.early_exit_gate.weight': ('early_exit_gate', 'kernel'),
 
 _REMOTE = 'ByteDance/Ouro-1.4B'
 """The repository whose remote code an exported config names, as the released ones do."""
-
-
-def _ouro_window(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    """OuroConfig's window, both ways: dropped unless use_sliding_window is set, and layer_types derived
-    with Qwen2Config's rule when none are stated (`native_layer_types`)."""
-    used.add('use_sliding_window')
-    windowed = {**hf_config, 'sliding_window': hf_config.get('sliding_window')
-                if hf_config.get('use_sliding_window') else None}
-    record['layer_types'] = native_layer_types(windowed, used, 'qwen2')
-    if windowed['sliding_window'] is None and 'sliding_attention' in _records.strings(record['layer_types'],
-                                                                                      'layer_types'):
-        refuse("layer_types with sliding attention",
-               "use_sliding_window is not set, so the window has no size")
-    return record
 
 
 def _ouro_loop(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
@@ -84,7 +71,8 @@ def _ouro_loop_written(model: CausalTransformer) -> Mapping[str, object]:
 
 
 OURO_CONFIG = ConfigLayout(
-    ConfigPart(_ouro_window, lambda model: {
+    # Qwen2Config's rule for the window, dropped unless use_sliding_window is set.
+    ConfigPart(window_layers(operator.ge, switched=True), lambda model: {
         'use_sliding_window': 'sliding_attention' in model.per_layer_types}),
     # The release's own OuroRotaryEmbedding builds its table through ROPE_INIT_FUNCTIONS
     # (modeling_ouro.py:445-459 of ByteDance/Ouro-1.4B), as transformers' classes do; no check holds a YaRN
@@ -101,6 +89,8 @@ OURO = DecoderFamily(
     lambda fields: fields.loop is not None, 'ouro', 'OuroForCausalLM',
     routes=spelled(_NAMES, leaves=_GATE),
     preserve_source_layout=False,
+    # OuroConfig's default for the window its switch turns on (configuration_ouro.py:168).
+    defaults={'sliding_window': 4096},
     # OuroModel's table pads config.pad_token_id (modeling_ouro.py:496-500), which OuroConfig leaves
     # to the base class's None.
     padding_idx=True,

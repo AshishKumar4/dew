@@ -41,6 +41,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   gone. One saved with a user's subclass of `RunProcessor` reloads with that class, as `trust=` admits it, and
   one saved with a subclass of a source's processor says, as it loads, that it reads the base in its place.
 - A masked-diffusion run over a model that names no mask token reloads, under its process's.
+- A Qwen2, Qwen3, Qwen3-MoE, Ouro or Dream config that sets `use_sliding_window` and states no window loads with
+  its class's, 4096. It was refused, or read with no window. A Qwen3-VL-MoE decoder slides no layer, as its
+  class does.
 - `Pretrained.load` reads a Gemma 4 config's `per_layer_config` by layer. An override of the sliding layers'
   heads was read as the full layers'. Layers of one kind that differ are refused, as transformers refuses them.
 - A MiMo-V2.6 bundle's audio tokenizer loads without the key bias its release stores none of. A load drew a

@@ -461,6 +461,25 @@ def test_a_gemma4_whose_sliding_layers_override_their_key_heads_reads_each_kind_
             **fields["per_layer_config"], "3": {"head_dim": 16}}})
 
 
+@pytest.mark.parametrize("model_type, stated", [
+    ("qwen2", {}), ("qwen3", {}), ("qwen2_moe", {}), ("qwen3_moe", {}),
+    ("qwen3_vl_moe_text", {"sliding_window": 16})])
+def test_a_qwen_config_that_switches_its_window_on_slides_the_layers_its_class_does(model_type, stated):
+    """A Qwen config under `use_sliding_window` slides the layers its transformers class does, by the window
+    the class takes where the config states none, which Dew refused or, of Qwen3-MoE, read as none; the
+    Qwen3-VL-MoE decoder's class slides none, whatever window is stated."""
+    from transformers import AutoConfig
+
+    fields = {"hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 4, "num_attention_heads": 2,
+              "num_key_value_heads": 2, "vocab_size": 64, "max_window_layers": 1, "use_sliding_window": True,
+              **stated}
+    reference = AutoConfig.for_model(model_type, **fields)
+    every = "sliding_attention" if reference.sliding_window else "full_attention"
+    read = translate_config({"model_type": model_type, **fields})
+    assert list(read["layer_types"]) == (getattr(reference, "layer_types", None) or [every] * 4)
+    assert read["kinds"].get("sliding_attention", {}).get("window") == (reference.sliding_window or None)
+
+
 LLADA_MOE = ('llada-moe-tiny', 'llada-moe-v2-tiny', 'llada2-tiny', 'llada21-tiny', 'llada22-tiny')
 
 
