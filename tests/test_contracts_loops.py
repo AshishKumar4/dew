@@ -412,7 +412,8 @@ def _on_a_b300(model, tokens: tuple[int, int], *, scan: str = "scanned", **kerne
 B300_OFFLOADS = {"a span's own, offloading": ("offloading", False, False),
                  "a cut window's endpoints, saving": ("saving", True, False),
                  "a cut window's banks a pass, offloading": ("offloading", True, True),
-                 "a span's own, its passes hosted": ("hosting", False, False)}
+                 "a span's own, its passes hosted": ("hosting", False, False),
+                 "a cut window's history, its passes hosted": ("hosting", True, False)}
 """The B300 compiles of `test_an_offloading_rungs_spans_and_windows_offload_on_a_b300`, a case each (each
 compile a cold train's minutes): a rung saving or offloading a residual, or saving every one and keeping its
 loop's recomputed passes on the host (`RematPolicy.spanned_offload`), its passes recomputed by none or a cut

@@ -355,6 +355,70 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
 
+def _compiled_selective(lowered, *, forked: bool):
+    """Match the compiled launch multiset against both planned walks, including the gradient reduction."""
+    import rime
+
+    from dew.nn.kernels import assembled
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    calls = kernel_calls(lowered)
+    assert not [call for call in calls if call.kind == "mosaic_gpu"]
+    launched = reached_operations(lowered, lambda op: op if rime_launch(op) else None)
+    operations = {rime_launch(op): op for op in launched}
+    entering = operations["rime.selective_scan"].results[2]
+    assert operations["rime.selective_scan_bwd"].operands[7 if forked else 6] == entering
+    forward, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan"]
+    reverse, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan_bwd"]
+    tokens, rates = forward.operands[0], forward.operands[2]
+    kept = forward.signature[1][2]
+    if forked:
+        # A document names its given and held slots on the same token table in both passes.
+        assert forward.operands[-1] == reverse.operands[-3] == (*tokens[:2], 2)
+        assert reverse.signature[0][6] == forward.signature[0][6]
+        assert kept == reverse.signature[0][7] == ((tokens[0], 1, rates[1], rates[0]), "f32")
+    else:
+        assert kept == reverse.signature[0][6]
+    expected = []
+    for backward in (False, True):
+        plan = rime.codegen_emit_selective_scan_ptx(
+            "sm_90a", *tokens, rates[1], biased=True, has_starts=not forked, backward=backward,
+            slots_given=forward.operands[6][1] if forked else 0, slots_held=kept[0][1] if forked else 0)
+        expected.extend(stage["kernel"]["symbol"] for stage in plan["launches"])
+    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
+    assert sorted(binary.kernel for binary in native) == sorted(expected)
+    assert all(each.frame == 0 for each in native), native
+
+
+@COMPILES_ON_CPU
+def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
+    """Mamba-1's selective scan as its layer hands it over (bf16 `x`, B and C, a bf16 step pre-activation and
+    its fp32 bias, fp32 rates and skip; 256 channels of 16 states over two rows of 128 tokens, two packed
+    documents each) trained as the automatic route gives it on an H100: the scan's selector takes Rime's
+    selective walk (`recurrence_selective.RIME_SELECTIVE`), its forward and backward Rime's native kernels,
+    none spilling, and no template launch beside them."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import recurrence_selective
+    from dew.nn.mixers.mamba import selective_scan as portable
+
+    tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((2, 128, 16), jnp.bfloat16)
+    rates = jax.ShapeDtypeStruct((256, 16), jnp.float32)
+    channel = jax.ShapeDtypeStruct((256,), jnp.float32)
+    starts = jnp.zeros((2, 128), bool).at[:, 57].set(True)
+
+    def trained(x, pre, a, b, c, skip, bias):
+        def scan(x, pre, a, b, c, skip, bias):
+            return recurrence_selective.selective_scan(x, pre, a, b, c, skip, None, starts, portable=portable,
+                                                       dt_bias=bias)
+        outputs, pulled = jax.vjp(scan, x, pre, a, b, c, skip, bias)
+        return pulled(outputs)
+
+    lowered = lowered_for(trained, (tokens, tokens, rates, rows, rows, channel, channel), "sm90")
+    _compiled_selective(lowered, forked=False)
+
+
 def _staged(calls) -> list:
     return [call.signature for call in calls
             if call.kind == "rime" and call.name == "recurrence_step_staged"]
@@ -421,7 +485,34 @@ def test_a_gated_delta_layer_verifies_and_commits_a_wave_through_two_staged_step
     assert len(native) == 2 and all(binary.frame == 0 for binary in native), native
 
 
+@COMPILES_ON_CPU
+def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
+    """Train a Mamba-1 scan with three documents per row, two given states and a slot for the state a
+    document leaves behind. The H100 program reads the fork table at run time. Both directions use
+    Rime's native channel walk without spilling."""
+    from kernel_compile import lowered_for
 
+    from dew.nn.kernels import recurrence_selective
+    from dew.nn.mixers.mamba import selective_scan as portable
+
+    tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((2, 128, 16), jnp.bfloat16)
+    rates = jax.ShapeDtypeStruct((256, 16), jnp.float32)
+    channel = jax.ShapeDtypeStruct((256,), jnp.float32)
+    given = jax.ShapeDtypeStruct((2, 2, 256, 16), jnp.float32)
+    boundaries = jax.ShapeDtypeStruct((2, 128), jnp.bool_)
+    slots = jax.ShapeDtypeStruct((2, 3), jnp.int32)
+
+    def trained(x, pre, a, b, c, skip, bias, state, starts, loads, stores):
+        def scan(x, pre, a, b, c, skip, bias, state):
+            return recurrence_selective.selective_scan(x, pre, a, b, c, skip, state, starts,
+                                                       portable=portable, loads=loads, stores=stores, held=1,
+                                                       dt_bias=bias)
+        outputs, pulled = jax.vjp(scan, x, pre, a, b, c, skip, bias, state)
+        return pulled(outputs)
+
+    operands = (tokens, tokens, rates, rows, rows, channel, channel, given, boundaries, slots, slots)
+    _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
 @COMPILES_ON_CPU
@@ -451,6 +542,8 @@ def test_a_named_selective_walk_under_the_accurate_forms_hands_the_scan_to_the_p
 
     assert walks(Numerics())
     assert not walks(ACCURATE)
+
+
 @pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     """RWKV4 from fla's empty carry (three parts) over two near ties, each frame's key decided by rounded

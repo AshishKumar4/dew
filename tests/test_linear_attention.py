@@ -27,6 +27,7 @@ from reference_error import as_given, assert_as_exact, widened, without_ynn
 from dew.nn.inputs import MixerCall
 from dew.nn.kernels import recurrence as kernel
 from dew.nn.kernels.recurrence import CHUNK_SIZE
+from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
 from dew.nn.kernels.recurrence_mainloop import Tiles, xla_mainloop
 from dew.nn.linear import KEY_STEP, STEP, GatedDeltaNet, recurrent_gated_delta_rule
 from dew.nn.mixers.mamba2 import SSD
@@ -73,6 +74,24 @@ def portable(query, key, value, g, beta, state=None, starts=None, chunk: int = C
     work = jnp.promote_types(jnp.result_type(query, key, value), jnp.float32)
     return xla_mainloop(Tiles(chunk), query, key, value, g, beta, state, starts, scale=key.shape[-1] ** -0.5,
                         delta=True, dtype=work)
+
+
+def torch_chunked(query, key, value, g, beta, state=None):
+    """The transformers chunk rule, with the layer's query and key normalization."""
+    import torch
+    from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
+
+    return torch_chunk_gated_delta_rule(
+        *(torch.as_tensor(np.asarray(x)) for x in (query, key, value, g, beta)),
+        initial_state=None if state is None else torch.as_tensor(np.asarray(state)),
+        output_final_state=True, use_qk_l2norm_in_kernel=True)
+
+
+def normalized(rule):
+    def run(query, key, value, g, beta, state=None):
+        with jax.default_matmul_precision("highest"):
+            return rule(l2norm(query), l2norm(key), value, g, beta, state)
+    return run
 
 
 PACKED_RULE_SEEDS = {(1, False): 8, (1, True): 8, (8, False): 8, (8, True): 8}
@@ -252,6 +271,41 @@ def test_a_bf16_layer_decodes_its_state_in_bf16_on_par_with_its_prefill(referenc
                                                          5)),
                     draw, "bf16 gated delta net decode", seeds=DECODE_SEEDS,
                     truth_fn=lambda hidden: wide.apply(widened(variables), hidden))
+
+
+ALIGNED_SEEDS = {"chunked": 8, "portable": 8}
+"""The aligned keys' declared draws of each chunked form against `torch_chunk_gated_delta_rule` (check 1),
+sized by `seeds_for` on armada."""
+
+
+def aligned_draw(seed: int):
+    """Keys nearly aligned within a chunk (a shared direction plus 0.05 of noise, normalised), unit queries,
+    normal values, a slow decay (`-0.01 U(0, 1)`) and a write gate near one (`0.99 + 0.01 U(0, 1)`), fp32: the
+    case real checkpoints reach."""
+    rng = np.random.default_rng([0xA119, seed])
+    batch, length, heads, width = 1, 128, 2, 16
+    key = rng.normal(size=(1, 1, heads, width)) + 0.05 * rng.normal(size=(batch, length, heads, width))
+    query = rng.normal(size=(batch, length, heads, width))
+    value = rng.normal(size=(batch, length, heads, width))
+    g = -0.01 * rng.random((batch, length, heads))
+    beta = 0.99 + 0.01 * rng.random((batch, length, heads))
+    query, key = (x / np.linalg.norm(x, axis=-1, keepdims=True) for x in (query, key))
+    return tuple(jnp.asarray(x, jnp.float32) for x in (query, key, value, g, beta))
+
+
+@pytest.mark.parametrize("form", ALIGNED_SEEDS)
+def test_the_chunked_rule_holds_with_aligned_keys(form):
+    """Keys nearly aligned within a chunk, the write gate near one and a slow decay: each chunked form's
+    output and memory (the public rule, at its own chunk, and the portable math at the upstream's 64) on
+    par with `torch_chunk_gated_delta_rule`'s, the chunked form they port, from that form in float64 (check
+    1). Held to the token-by-token recurrence instead, the portable form measured 2.4 times the recurrent
+    form's error at these draws (40 seeds), and it is on par with the upstream chunked form's there."""
+    from interop_support import torch_arms
+
+    reference_arm, truth = torch_arms(torch_chunked, torch_chunked)
+    dew = normalized({"chunked": chunk_gated_delta_rule, "portable": portable}[form])
+    assert_as_exact(dew, reference_arm, aligned_draw, f"the {form} rule at aligned keys",
+                    seeds=ALIGNED_SEEDS[form], truth_fn=truth)
 
 
 DECODE_FORMS = {"a decay a head": STEP, "a decay a key dimension": KEY_STEP, "a rated decay": SSD}
