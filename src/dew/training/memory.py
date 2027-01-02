@@ -44,7 +44,7 @@ from dew._devices import (
 )
 from dew._interrupts import interrupts_held
 from dew._peaks import most
-from dew._records import JSON, integer, integers, json_value, listed, record, scoped
+from dew._records import JSON, boolean, integer, integers, json_value, listed, record, scoped
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import UNSPLIT_AXES, parameter_axes
@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from rime._rime import RematSpanDict
 
     from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.training.ladder import Ladder
 
 _log = logging.getLogger(__name__)
 
@@ -472,27 +473,55 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
     return any(rung_of(entry) is not None for entry in (record if isinstance(record, list) else [record]))
 
 
-def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defaults: bool, *,
-                                 narrow: bool, ns_group: int | None = None, gathered: bool = False,
-                                 loop_gathered: bool = False, pipelined: bool = True) -> dict[str, JSON]:
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RungOptions:
+    """What a place on the fit ladder sets of a step beside its objective's own settings, each of which
+    decides the program the step runs: whether it compiles under XLA's defaults (`xla_defaults`, beside each
+    head: `dew.training.planning.FitSearch.ladder`), its own options at XLA's effort else (`pipelined`,
+    `EFFORT`); whether it reads the parameters through narrow copies (`narrow`, `dew.training.narrow`); the
+    stacks of one shape its Newton-Schulz joins at a time where the run states none (`ns_group`,
+    `dew.newton_schulz.released`: None joins them all); whether it keeps each layer's gathered compute weights
+    from its forward for its backward (`gathered`, `dew.nn.residuals.keeping_gathered`), and whether its
+    looped decoder reads its block gathered once (`loop_gathered`,
+    `dew.nn.backbones.loop_gathering.planned_gathering`)."""
+
+    xla_defaults: bool = False
+    narrow: bool = True
+    ns_group: int | None = None
+    gathered: bool = False
+    loop_gathered: bool = False
+    pipelined: bool = True
+
+    def record(self) -> dict[str, JSON]:
+        """The options as a rung records them: the later ones where they hold alone, as the records written
+        before each of them say nothing of it (`recorded`)."""
+        return {name: value for name, value in dataclasses.asdict(RungOptions.of(self)).items()
+                if value or name in ("xla_defaults", "narrow", "ns_group")}
+
+    @staticmethod
+    def of(holder: RungOptions | Ladder) -> RungOptions:
+        """The options `holder`, a rung, its search or its compiler, stands at."""
+        return RungOptions(**{field.name: getattr(holder, field.name)
+                              for field in dataclasses.fields(RungOptions)})
+
+    @classmethod
+    def recorded(cls, rung: Mapping[str, object]) -> RungOptions:
+        """The options a saved `rung` records, one before efforts at XLA's default effort."""
+        group = rung.get("ns_group")
+        earlier = RungOptions(pipelined=False)
+        flags = {field.name: boolean(rung.get(field.name, getattr(earlier, field.name)), f"rung {field.name}")
+                 for field in dataclasses.fields(RungOptions) if field.name != "ns_group"}
+        return RungOptions(ns_group=None if group is None else integer(group, "rung ns_group"), **flags)
+
+
+def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], options: RungOptions
+                                 ) -> dict[str, JSON]:
     """The rung of the fit ladder a step compiles at, as a checkpoint records it: the objective's head tile
-    and whether that head is fused, its trained modules' remat (`recompute_record`), whether the step keeps
-    XLA's default options, beside each head (`dew.training.planning.FitSearch.ladder`), whether it reads the
-    parameters through narrow copies (`dew.training.narrow`), and the stacks of one shape its Newton-Schulz
-    joins at a time where the run states none (`ns_group`, `dew.newton_schulz.released`: None joins them all),
-    and, where it does, that it keeps each layer's gathered compute weights from its forward for its backward
-    (`gathered`, `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it),
-    and, where it does, that its looped decoder reads its block gathered once (`loop_gathered`,
-    `dew.nn.backbones.loop_gathering.planned_gathering`; absent where it does not), and, where it does, that
-    its own options compile at XLA's effort (`pipelined`, `EFFORT`; absent where they do not, as every record
-    before it, which compiled at XLA's default effort). Each decides the program a step runs."""
+    and whether that head is fused, its trained modules' remat (`recompute_record`), and the step's own
+    `options` (`RungOptions.record`)."""
     tile = head_tile_of(objective)
-    found: dict[str, JSON] = {'head_tile': None if tile is None else list(tile),
-                              'head_fused': head_fused_of(objective), 'remat': recompute_record(objective),
-                              'xla_defaults': xla_defaults, 'narrow': narrow, 'ns_group': ns_group}
-    found = {**found, 'loop_gathered': True} if loop_gathered else found
-    found = {**found, 'pipelined': True} if pipelined else found
-    return {**found, 'gathered': True} if gathered else found
+    return {'head_tile': None if tile is None else list(tile), 'head_fused': head_fused_of(objective),
+            'remat': recompute_record(objective), **options.record()}
 
 
 def step_admitted(executable: jax.stages.Compiled, devices: Sequence, held: int = 0, built: int = 0, *,

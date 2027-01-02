@@ -78,6 +78,7 @@ from dew.training.memory import (
     LiveProfile,
     LiveSet,
     MemoryMiss,
+    RungOptions,
     admitted_or_missed,
     at_effort,
     ceiling_headroom,
@@ -1266,9 +1267,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`keeping.same_rungs`, row 17771)."""
         tiers = self.tiers(start, defaults)
         self.at(start)
-        places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
+        options = RungOptions(narrow=narrow, ns_group=ns_group)
+        places = [Rung.standing(self.objective, options)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
-            place = Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)
+            place = Rung.standing(self.objective, options)
             if remat_set and (self.remat == "none" or not keeping.same_rungs(place.modules, start.modules)):
                 continue
             places.append(place)

@@ -7,20 +7,30 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import json
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from flax import linen as nn
 
-from dew._records import JSON
+from dew._records import JSON, integer, json_value, listed, record
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.kernels import compiling
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.training import keeping
 from dew.training.live_buffers import Fused
-from dew.training.memory import LIMIT_EXIT, Held, LiveProfile, LiveSet, limit_exited, rung_record, unlimited
+from dew.training.memory import (
+    LIMIT_EXIT,
+    Held,
+    LiveProfile,
+    LiveSet,
+    RungOptions,
+    limit_exited,
+    rung_record,
+    unlimited,
+)
 
 if TYPE_CHECKING:
     import jax
@@ -31,27 +41,18 @@ if TYPE_CHECKING:
     from dew.training.planning import Probe
 
 
-@dataclasses.dataclass(frozen=True)
-class Rung:
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Rung(RungOptions):
     """A place on the fit ladder (`FitSearch.ladder`): the modules the objective runs (their remat), its
-    head's tile and fusion, whether the step compiles under XLA's defaults (`required` alone) and whether it
-    reads narrow copies, all `FitSearch.at` puts the objective and the search at; and whether its step keeps
-    each layer's gathered compute weights for its backward (`gathered`, `StepSettings.gathered`), a place the
-    offline frontier alone asks (`FitSearch.above`); and whether its looped decoder reads its block gathered
-    once (`loop_gathered`, `StepSettings.loop_gathered`), a place the search asks beside the one its ladder
-    names (`FitSearch.gathered_beside`, `FitSearch.jumped`); and whether its own options compile at XLA's
-    effort (`pipelined`, `memory.EFFORT`), which a step over several GPUs reads first and without it next, at
-    each place before XLA's defaults (`FitSearch.own_defaults`); and which of its modules no backward reads
-    (`frozen`, a teacher's)."""
+    head's tile and fusion, and the options its step compiles under (`RungOptions`), all `FitSearch.at` puts
+    the objective and the search at. A step that keeps its gathered weights (`gathered`) is a place the
+    offline frontier alone asks (`FitSearch.above`), one that reads its looped block gathered once
+    (`loop_gathered`) one the search asks beside the one its ladder names (`FitSearch.gathered_beside`,
+    `FitSearch.jumped`), and one at XLA's effort (`pipelined`) one a step over several GPUs reads first and
+    without it next, at each place before XLA's defaults (`FitSearch.own_defaults`)."""
     modules: tuple[nn.Module, ...]
     tile: tuple[int, int] | None
     fused: bool
-    xla_defaults: bool
-    narrow: bool
-    ns_group: int | None = None
-    gathered: bool = False
-    loop_gathered: bool = False
-    pipelined: bool = True
     frozen: frozenset[int] = frozenset()
     """The places among `modules` of those whose parameters the step moves not (`ProgramModule.trained`: a
     frozen teacher's or reference's), whose forward keeps no residual for a backward, so their remat says
@@ -65,15 +66,13 @@ class Rung:
         return tuple(module for at, module in enumerate(self.modules) if at not in self.frozen)
 
     @staticmethod
-    def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None,
-           gathered: bool = False, loop_gathered: bool = False, pipelined: bool = True) -> Rung:
-        """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining its
-        Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or not,
-        reading its looped block gathered or not, and its options at XLA's effort or not."""
+    def standing(objective: Objective, options: RungOptions) -> Rung:
+        """Where `objective` stands, its step compiled under `options`."""
         entries = objective.program_key()
-        return Rung(tuple(entry.module for entry in entries), head_tile_of(objective),
-                    head_fused_of(objective), xla_defaults, narrow, ns_group, gathered, loop_gathered,
-                    pipelined, frozenset(at for at, entry in enumerate(entries) if not entry.trained))
+        return Rung(modules=tuple(entry.module for entry in entries), tile=head_tile_of(objective),
+                    fused=head_fused_of(objective),
+                    frozen=frozenset(at for at, entry in enumerate(entries) if not entry.trained),
+                    **dataclasses.asdict(RungOptions.of(options)))
 
     @property
     def options(self) -> tuple[bool, bool]:
@@ -100,17 +99,64 @@ class Ladder[LossT, EffectsT]:
     pipelined: bool
 
     def current(self) -> dict[str, JSON]:
-        return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
-                           gathered=self.gathered, loop_gathered=self.loop_gathered, pipelined=self.pipelined)
+        return rung_record(self.objective, RungOptions.of(self))
 
     def rung_now(self) -> Rung:
-        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered,
-                       self.loop_gathered, self.pipelined)
+        return Rung.standing(self.objective, RungOptions.of(self))
 
     def at(self, rung: Rung) -> None:
         rung.put(self.objective)
-        self.xla_defaults, self.narrow, self.ns_group = rung.xla_defaults, rung.narrow, rung.ns_group
-        self.gathered, self.loop_gathered, self.pipelined = rung.gathered, rung.loop_gathered, rung.pipelined
+        for option in dataclasses.fields(RungOptions):
+            setattr(self, option.name, getattr(rung, option.name))
+
+
+class Plan(NamedTuple):
+    """A checkpoint's rung alone, or the split and policy a local search measured beside its rung."""
+
+    rung: JSON
+    split: int | None = None
+    policy: tuple | None = None
+
+
+type PlanKey = tuple[str, Hashable]
+"""A plan's batch layout (`batch_layout`) and the program its phases tell apart (`PhasePasses.program`), None
+for the objective's own."""
+
+
+def plans_record(plans: Mapping[PlanKey, Plan]) -> dict[str, JSON]:
+    """`plans` as a checkpoint's rung holds them (`plans_read`): under `shapes` the rung each layout compiled
+    at, under `programs` each rung of a program its phases tell apart, by layout and program, so an A/B/A run
+    resumes A at A's rung, not the last-saved B's; and under `splits` each plan's split likewise (a contest's
+    winner, `dew.training.contest`)."""
+    def keyed(key: PlanKey, value: JSON) -> JSON:
+        return [key[0], json.loads(json.dumps(key[1])), value]
+
+    shapes: dict[str, JSON] = {layout: plan.rung for (layout, program), plan in plans.items()
+                               if program is None}
+    programs = [keyed(key, plan.rung) for key, plan in plans.items() if key[1] is not None]
+    splits = [keyed(key, plan.split) for key, plan in plans.items() if plan.split is not None]
+    return {'shapes': shapes, **({'programs': programs} if programs else {}),
+            **({'splits': splits} if splits else {})}
+
+
+def plans_read(rung: Mapping[str, object]) -> dict[PlanKey, Plan]:
+    """The plans `plans_record` wrote in a checkpoint's `rung`. One written before shapes had rungs of their
+    own names none, and one before splits were saved none of theirs: its shapes are searched from their
+    rungs."""
+    def keyed(entry: JSON, at: str) -> tuple[PlanKey, JSON]:
+        match entry:
+            case [str(layout), None | int() | list() as program, held]:
+                return (layout, tuple(program) if isinstance(program, list) else program), held
+        raise ValueError(f"{at} holds a plan's layout, program and value, got {entry!r}")
+
+    def entries(name: str) -> dict[PlanKey, JSON]:
+        return dict(listed(rung.get(name, []), f"rung {name}", read=keyed, what=f"a list of {name}"))
+
+    rungs: dict[PlanKey, JSON] = {(layout, None): json_value(held, f"rung of {layout}") for layout, held
+                                  in record(rung.get('shapes', {}), 'rung shapes').items()}
+    splits = {key: integer(split, f"split of {key[0]}") for key, split in entries('splits').items()}
+    return {key: Plan(record(held, f"rung of {key[0]}"), splits.get(key))
+            for key, held in {**rungs, **entries('programs')}.items()}
 
 
 def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[Held], bool]] | None:

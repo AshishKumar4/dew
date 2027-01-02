@@ -18,7 +18,7 @@ from dew.checkpoints._state_trees import (
     parameter_storage,
     stored_shapes,
 )
-from dew.distributed.held_rows import NO_TABLES, HeldRows
+from dew.distributed.held_rows import NO_TABLES
 
 if TYPE_CHECKING:
     from dew._coordination import Admitted
