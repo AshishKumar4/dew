@@ -119,7 +119,7 @@ def test_a_prepared_server_compiles_the_width_it_is_told_and_waits_on_no_other(k
     burst, and where prompts prefill in a forward of their own of every second count between, one prompt's
     and a burst's again with no row drawing. Prompts that go on from cached pages, and rows preempted from a
     pool they outgrow, whose replays are wider than any prompt, prefill in those, and no step compiles."""
-    server = Server.from_task(flow_task(kind), slots=8, capacity=128, cache=PagedKV(page_size=4, pages=84))
+    server = Server.from_task(flow_task(kind), slots=8, capacity=128, cache=PagedKV(page_size=4, pages=56))
     apart = server.sizes.two_forwards
     assert apart == (kind == "biased")
     server.prepare([56])
@@ -142,8 +142,8 @@ def test_a_prepared_server_compiles_the_width_it_is_told_and_waits_on_no_other(k
 
 
 def test_a_server_prepares_one_width_after_another(monkeypatch):
-    """A server told of prompts of two widths compiles the narrower one's steps, the decoding step's with them,
-    then the wider one's: no round of compiles holds both (every width's at once crashed a B300's server)."""
+    """A server told of prompts of two widths compiles the narrower one's steps, the decoding step's with
+    them, then the wider one's: no round of compiles holds both, which crashed a B300's server."""
     compile, rounds = Programs.compile, []
 
     def recorded(self, calls, *, movers=False):
