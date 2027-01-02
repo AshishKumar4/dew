@@ -12,7 +12,7 @@ import enum
 import functools
 import itertools
 import math
-from collections.abc import Callable, Collection, Hashable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
@@ -48,6 +48,7 @@ from dew.nn.kernels.gemm import (
 from dew.nn.kernels.grouped_rows import as_given, as_groups, gather_rows, rows_taken_oob
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
+from dew.nn.kernels.split_rows import row_domain, split_map, stated_row_axes
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand, widened
 from dew.nn.residuals import GATHERED_WEIGHTS, RETAINED, Residual, keeps_gathered, offer
 from dew.nn.sharding import (
@@ -221,7 +222,8 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
     # quantization of it.
     matrix = reductions_dropped(sums_taken(matrix))
     largest = jnp.max(jnp.abs(widened(matrix)))
-    largest = largest if rounded_to is None else widened(largest.astype(rounded_to))
+    # Its rounding kept whole under excess precision, as the recipe's read of the matrix keeps it.
+    largest = largest if rounded_to is None else rounded_operand(largest, rounded_to)
     return columns(matrix), {"weight_scale": jax.lax.stop_gradient(bits.nvfp4_tensor_scale(largest)),
                              **rounding}
 
@@ -250,27 +252,6 @@ def _mx_rows_operand(x: jax.Array | MxFp8, *, tiled: bool) -> MxFp8:
     if not tiled and x.tiled:
         return MxFp8(x.codes, _row_scales(x))
     return x
-
-
-_SPLIT: contextvars.ContextVar[tuple[str, ...]] = _cache.outside_pricing(
-    contextvars.ContextVar("rows_split", default=()))
-
-
-def rows_split_over(axes: Collection[str]) -> contextlib.AbstractContextManager[None]:
-    """The recipe products called within: a map's body splitting their rows over the manual `axes` (no stage
-    axis), each share's current NVFP4 scales the whole tensors' (`split`), as one device quantizes them."""
-    return scoped(_SPLIT, tuple(sorted(axes)))
-
-
-def _row_domain(spec: jax.sharding.PartitionSpec) -> tuple[str, ...]:
-    """The axes splitting a recipe map's rows at `spec`: an enclosing map's stated ones and its own."""
-    return tuple(sorted({*stated_row_axes(), *spec_axes(spec)}))
-
-
-def stated_row_axes() -> tuple[str, ...]:
-    """The manual axes an enclosing map states split its recipe products' rows (`rows_split_over`): none
-    outside one or in an exchange's rounds. A vote among products spans them, so each member reaches them."""
-    return _SPLIT.get()
 
 
 def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
@@ -343,7 +324,7 @@ def _recipe_projection_normalized(rows: jax.Array | MxFp8, matrix: jax.Array,
     rounding = {} if rounded_to is None else {"rounded_to": rounded_to}
     if spec is not None:
         assert not isinstance(rows, MxFp8)
-        names, local_split = mesh_axes(spec[0]), _row_domain(spec)
+        names, local_split = mesh_axes(spec[0]), row_domain(spec)
 
         def projected(local_rows, mat, sizes_in, b, t_scale, w_scale):
             local_g = None if sizes_in is None else local_sizes(sizes_in, local_rows.shape[0], names)
@@ -547,28 +528,25 @@ def _selected_chain(chained, rows, up, down, activation, *, out_dtype, gate=None
         # Each device's rows its own chain, the matrices whole, each local quantization rounding them as it
         # reads them (`rounded`), as the chain apart does.
         plain_rows = rows.decoded(out_dtype) if isinstance(rows, MxFp8) else rows
-        domain = _row_domain(spec)
         if grouped:
             # Over its share of each group (`local_sizes`), as `_projected_apart` maps a projection's.
             axes = mesh_axes(spec[0])
 
             def grouped_each(rows, up, down, gate, group_sizes):
                 sizes = local_sizes(group_sizes, rows.shape[0], axes)
-                with rows_split_over(domain):
-                    return _grouped_chain(chained, rows, up, down, gate, activation, sizes,
-                                          out_dtype=out_dtype, names=names, rounded=rounded)
+                return _grouped_chain(chained, rows, up, down, gate, activation, sizes,
+                                      out_dtype=out_dtype, names=names, rounded=rounded)
 
-            out = on_shards(grouped_each, spec, (plain_rows, up, down, gate, group_sizes),
+            out = split_map(grouped_each, spec, (plain_rows, up, down, gate, group_sizes),
                             whole=(1, 2, 3, 4))
             return out if scatter is None else _scattered(out, scatter)
 
         def each(rows, up, down, gate, *scales):
-            with rows_split_over(domain):
-                return _selected_chain(chained, rows, up, down, activation, out_dtype=out_dtype,
-                                       gate=gate, tensor_scales=None if tensor_scales is None else scales,
-                                       names=names, rounded_to=rounded)
+            return _selected_chain(chained, rows, up, down, activation, out_dtype=out_dtype,
+                                   gate=gate, tensor_scales=None if tensor_scales is None else scales,
+                                   names=names, rounded_to=rounded)
 
-        return on_shards(each, spec, (plain_rows, up, down, gate, *(tensor_scales or ())),
+        return split_map(each, spec, (plain_rows, up, down, gate, *(tensor_scales or ())),
                          whole=(1, 2, 3, 4, 5))
     if grouped:
         return _grouped_chain(chained, rows, up, down, gate, activation, group_sizes,
@@ -1952,7 +1930,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
                 return out if side is None else biased(out, side)
 
             def mapped(lhs, rhs, side=None):
-                return on_shards(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3),
+                # Split rows, whose kept columns the recipe takes at the whole rows' scales (`split_map`).
+                return split_map(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3),
                                  gathered=gathered)
 
             if (columns is None and bias is not None and bias.dtype == out_dtype
@@ -2068,7 +2047,7 @@ def _master_columns(lhs: jax.Array, master: jax.Array, narrow, columns: Callable
 
     if shards is not None:
         split, gathered = shards
-        return on_shards(kept, split, (lhs, master, tensor_scale), whole=(2,), gathered=gathered)
+        return split_map(kept, split, (lhs, master, tensor_scale), whole=(2,), gathered=gathered)
     if path is not None:
         (master,) = held_whole(lhs, (master,), (path,))
     return kept(lhs, master, tensor_scale)
@@ -2371,7 +2350,7 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
             and (spec := _recipe_map(lhs)) is not None):
         # A layer's tokens placed as they lie (a sequence axis's beside the rows'), each device's laid out as
         # matrices and multiplied in its own map, the matrix and the scales whole (`_recipe_map`).
-        split = _row_domain(spec)
+        split = row_domain(spec)
 
         def local(lhs, rhs, tensor_scale, weight_scale):
             return _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale,

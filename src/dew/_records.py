@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import datetime
 import functools
 import hashlib
@@ -248,6 +249,13 @@ default records the configuration it always did (a data step's identity, `dew.da
 and resumes under this Dew, and one that sets it records it."""
 
 
+SAVED_DEFAULT = "saved_default"
+"""The metadata key of a configuration field whose default changed after runs were saved leaving it out:
+declared `dataclasses.field(default=..., metadata={SAVED_DEFAULT: earlier})`, a saved record that omits it
+reads it at `earlier`, the default those runs took (`saved_fields`), so a saved run computes and resumes as
+it did; a live record omitting it takes today's default, and every record written since states it."""
+
+
 RUNS = "runs"
 """The metadata key of a decoder field that says how the model runs or trains, not what it computes:
 precision and kernels, dropout, the initialization a loaded model's weights replace. `layer_scalar` is
@@ -400,13 +408,17 @@ def saved_fields[V](member: type, fields: Mapping[str, V], accepted: Collection[
     fields `member` or a base lost since, or holding a value retired since (`DECODED_REMOVED`, by each
     class's import path in `member`'s order of resolution; `retired`), but those of the names its reader
     accepts (`accepted`, the names the decoder takes for it: a subclass that records a retired name keeps
-    it); `fields` itself outside a saved record's reading, or where it holds none."""
+    it), and with each field whose default changed since that it leaves out at the default it was saved
+    under (`SAVED_DEFAULT`); `fields` itself outside a saved record's reading, or where it holds none."""
     if not _SAVED.get():
         return fields
     paths = (f"{kind.__module__}:{kind.__qualname__}" for kind in reversed(member.__mro__))
     retiring = {name: kernels for path in paths for name, kernels in DECODED_REMOVED.get(path, {}).items()}
     held = {name: value for name, value in fields.items() if not retired(name, value, retiring, accepted)}
-    return fields if len(held) == len(fields) else held
+    earlier = ({field.name: field.metadata[SAVED_DEFAULT] for field in dataclasses.fields(member)
+                if SAVED_DEFAULT in field.metadata and field.name not in held}
+               if dataclasses.is_dataclass(member) else {})
+    return fields if len(held) == len(fields) and not earlier else {**held, **earlier}
 
 
 REMOVED_FIELDS: Mapping[str, frozenset[str]] = {

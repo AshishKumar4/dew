@@ -485,13 +485,23 @@ def _computing(before: JSON, after: JSON, name: str) -> tuple[JSON, JSON]:
     both hold, marks as how it runs (its recompute, dropout, kernels: `dew._records.RUNS`), the numbers it
     trains in kept, as a resume's check reads them (`_computing.computing_parts`, `RunConfig.check_resume`).
     Another class's field of one name, which may say what it computes, is compared."""
+    from dew import _records
     from dew._computing import computing_parts
     from dew._records import NUMBERS, ROUNDS, TRAINS
+    from dew.nn.mixers.attention import placed_fields
     from dew.registry import models
 
     match [before, after]:
         case [dict() as was, dict() as now] if name == "model" and was.get("name") == now.get("name"):
             member = models[str(now["name"])]
+            # Each attention kind as it places its tokens, the checkpoint's read as a saved record is (a
+            # placement it leaves out at the one it was saved under), so a kind stating the decoder's
+            # placement and one following it resume as one.
+            match was.get("fields"), now.get("fields"):
+                case dict() as held, dict() as holds:
+                    with _records.reading_saved():
+                        saved = placed_fields(member, held)
+                    was, now = {**was, "fields": saved}, {**now, "fields": placed_fields(member, holds)}
             for part in ("fields", "defaults"):
                 match was.get(part), now.get(part):
                     case dict() as held, dict() as holds:

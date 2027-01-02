@@ -512,10 +512,13 @@ _VARIANT_FIELDS = {"index_width": ("msa", 64), "dense_below": ("infllm", INFLLM_
 leaves it at."""
 
 
-def refuse_selection(held) -> None:
-    """Raise `ValueError` for a block-sparse layer or kind `held` whose `selection` is none of
-    `BLOCK_SELECTIONS`, or that sets a field its selection does not read (`_VARIANT_FIELDS`): it would run
-    another selection, or ignore the field, silently."""
+def refuse_selection(held, ctx: MixerContext | None = None) -> None:
+    """Raise `ValueError` for a block-sparse layer or kind `held` whose selection would run another, or
+    ignore what it is asked, silently: a `selection` none of `BLOCK_SELECTIONS`; a field its selection does
+    not read (`_VARIANT_FIELDS`); a block or `top_k` it cannot take (none, InfLLM-V2's pooled stride, its
+    forced first and own blocks); and, over the layer's context `ctx` where given, what MSA's indexer loss
+    would part from the attention it trains toward (a logit softcap, sinks). The one check of a kind's value,
+    its build and a layer built directly (`BlockSparseSelfAttention.setup`)."""
     if held.selection not in BLOCK_SELECTIONS:
         raise ValueError(f"block_sparse_attention selects by one of {BLOCK_SELECTIONS}, got "
                          f"{held.selection!r}")
@@ -524,6 +527,21 @@ def refuse_selection(held) -> None:
     if stray:
         read = "; ".join(f"{name}, {_VARIANT_FIELDS[name][0]}'s alone" for name in stray)
         raise ValueError(f"block_sparse_attention's {held.selection} selection reads no {read}")
+    if held.block < 1 or held.top_k < 1:
+        raise ValueError(f"block_sparse_attention takes a positive block and top_k, got {held.block} and "
+                         f"{held.top_k}")
+    if held.selection == "infllm" and held.block % INFLLM_STRIDE:
+        raise ValueError(f"InfLLM-V2's selection pools keys every {INFLLM_STRIDE} places into whole "
+                         f"blocks, so takes a block of them, got {held.block}")
+    if held.selection == "infllm" and held.top_k < INFLLM_INITIAL + INFLLM_LOCAL:
+        raise ValueError(f"InfLLM-V2's selection forces each query's first and own blocks, and top_k "
+                         f"counts them: a top_k of {INFLLM_INITIAL + INFLLM_LOCAL} or more, not {held.top_k}")
+    if ctx is not None and held.selection == "msa" and ctx.attn_logit_softcap is not None:
+        raise ValueError("MSA's indexer loss takes its heads' plain softmax as its target, which a logit "
+                         "softcap would part from the attention it trains toward")
+    if ctx is not None and held.selection == "msa" and (ctx.attention_sinks or held.projected_sinks):
+        raise ValueError("MSA's indexer loss takes its heads' plain softmax as its target, which sinks "
+                         "would part from the attention it trains toward")
 
 
 class BlockSparseSelfAttention(CausalSelfAttention):
@@ -547,7 +565,7 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     takes them so (`CausalSelfAttention.prologued`)."""
 
     def setup(self):
-        refuse_selection(self)
+        refuse_selection(self, self.ctx)
         super().setup()
 
     def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
@@ -735,22 +753,7 @@ class BlockSparseAttentionMixer(AttentionMixer):
         if not ctx.causal:
             raise ValueError("block_sparse_attention requires causal=True: a query selects the blocks before "
                              "its own")
-        if self.selection == "infllm" and self.block % INFLLM_STRIDE:
-            raise ValueError(f"InfLLM-V2's selection pools keys every {INFLLM_STRIDE} places into whole "
-                             f"blocks, so takes a block of them, got {self.block}")
-        if self.selection == "msa" and ctx.attn_logit_softcap is not None:
-            raise ValueError("MSA's indexer loss takes its heads' plain softmax as its target, which a logit "
-                             "softcap would part from the attention it trains toward")
-        if self.selection == "msa" and (ctx.attention_sinks or self.projected_sinks):
-            raise ValueError("MSA's indexer loss takes its heads' plain softmax as its target, which sinks "
-                             "would part from the attention it trains toward")
-        if self.block < 1 or self.top_k < 1:
-            raise ValueError(f"block_sparse_attention takes a positive block and top_k, got {self.block} and "
-                             f"{self.top_k}")
-        if self.selection == "infllm" and self.top_k < INFLLM_INITIAL + INFLLM_LOCAL:
-            raise ValueError(f"InfLLM-V2's selection forces each query's first and own blocks, and top_k "
-                             f"counts them: a top_k of {INFLLM_INITIAL + INFLLM_LOCAL} or more, not "
-                             f"{self.top_k}")
+        refuse_selection(self, ctx)
         _, alibi = self.positions(ctx.position_embedding)
         if alibi or self.bidirectional_images or self.bidirectional_blocks:
             raise ValueError("block_sparse_attention adds no ALiBi bias and reads no image or block whole")

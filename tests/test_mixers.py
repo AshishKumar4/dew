@@ -548,19 +548,85 @@ def test_attention_named_without_a_placement_places_tokens_as_its_decoders_posit
         np.testing.assert_array_equal(np.asarray(named.apply(variables, tokens)), want)
 
 
-def test_a_latent_attention_asked_no_output_bias_beside_biased_projections_draws_none():
-    """A latent attention decoder asking biased projections (`attention_bias`) and an unbiased output
-    (`o_proj_bias=False`) draws its latent projections' biases and none of its output's
-    (`MixerContext.output_bias`), where an explicit False read as unset biased the output."""
+@pytest.mark.parametrize("kind", ["mla", "kpool_sparse_attention"])
+@pytest.mark.parametrize(("biased", "output"), [(True, False), (False, True)],
+                         ids=["latent biases alone", "output bias alone"])
+def test_a_latent_attention_draws_the_output_bias_its_context_asks(kind, biased, output):
+    """A latent attention decoder, MLA's or the k-pool's, asking its latent projections' biases
+    (`attention_bias`) and its output's otherwise (`o_proj_bias`) draws each as asked
+    (`MixerContext.output_bias`), where an explicit False read as unset biased the output and the k-pool's
+    output followed its projections' whatever it was asked."""
     from model_support import decoder
 
-    model = decoder("mla").clone(attention_bias=True, o_proj_bias=False)
+    held = decoder("mla") if kind == "mla" else tiny(mixer=mixers.build(kind))
+    model = held.clone(attention_bias=biased, o_proj_bias=output)
     params = jax.eval_shape(model.init, jax.random.key(0), jnp.ones((1, 4), jnp.int32))["params"]
     names = {"/".join(key.key for key in path if isinstance(key, jax.tree_util.DictKey))
              for path, _ in jax.tree_util.tree_leaves_with_path(params)}
-    assert any(name.endswith("kv_a_proj_with_mqa/bias") for name in names), sorted(names)
     assert any(name.endswith("o_proj/kernel") for name in names), sorted(names)
-    assert not any(name.endswith("o_proj/bias") for name in names), sorted(names)
+    assert any(name.endswith("kv_a_proj_with_mqa/bias") for name in names) == biased, sorted(names)
+    assert any(name.endswith("o_proj/bias") for name in names) == output, sorted(names)
+
+
+def test_an_attention_kind_read_from_a_saved_record_leaving_its_placement_out_places_as_it_was_saved():
+    """An attention kind's record that leaves its placement out (`{"class": "attention", "fields": {}}`, a
+    saved run's config) reads, as a saved record, at the placement it was saved under, rotated and without
+    ALiBi (`SAVED_DEFAULT`), so the run resumes and computes as it did; a live one follows its decoder's."""
+    from dew import _records
+    from dew.nn.mixers import AttentionMixer
+
+    record = {"class": "attention", "fields": {}}
+    with _records.reading_saved():
+        saved = mixers.from_record(record)
+    assert isinstance(saved, AttentionMixer) and (saved.nope, saved.alibi) == (False, False), saved
+    assert mixers.from_record(record) == AttentionMixer()
+
+
+@pytest.mark.parametrize(("placement", "saved", "now", "refused"), [
+    ("rotary", {"nope": False, "alibi": False}, {"nope": None, "alibi": None}, False),
+    ("rotary", {}, {}, False),
+    ("learned", {}, {}, True),
+    ("learned", {}, {"nope": False, "alibi": False}, False),
+], ids=["stated rotation beside none stated", "none stated", "learned left out", "learned stated as saved"])
+def test_a_resume_holds_an_attention_kind_to_the_placement_its_checkpoint_computed(placement, saved, now,
+                                                                                   refused):
+    """A resume compares a checkpoint's attention kind with its own by the placement each computes
+    (`differing_records`): a checkpoint's kind stating rotation and no ALiBi resumes under one stating none of
+    a rotary decoder, where their records differed; one leaving its placement out was saved rotating (the
+    default it was saved under), so a learned-position decoder's kind that follows its decoder, no longer
+    rotating, is refused, and one stating the rotation resumes."""
+    from dew.training.startup import differing_records
+
+    def artifact(mixer):
+        fields = {**TINY, "position_embedding": placement, "mixer": {"class": "attention", "fields": mixer}}
+        return {"model": {"name": "causal_transformer", "fields": fields, "defaults": {}}}
+
+    found = differing_records(artifact(saved), artifact(now), None, None)
+    assert bool(found) == refused, found
+
+
+def test_a_decoders_export_reads_back_an_attention_kind_by_the_placement_it_computes():
+    """An export's read-back (`refuse_rebuilt`) holds a decoder's attention kind to the placement it
+    computes: one stating a rotary decoder's rotation and no ALiBi reads back as one stating none, and one
+    reading back unrotated is refused."""
+    from dew.interop.decoder_parts import ExportRefused
+    from dew.interop.hf_decoders import refuse_rebuilt
+    from dew.nn.mixers import AttentionMixer
+
+    stated = tiny(mixer=AttentionMixer(nope=False, alibi=False))
+    refuse_rebuilt(stated, tiny(mixer=AttentionMixer()), "llama")
+    with pytest.raises(ExportRefused):
+        refuse_rebuilt(stated, tiny(mixer=AttentionMixer(nope=True)), "llama")
+
+
+def test_a_mixer_context_keeps_the_places_its_fields_are_given_by():
+    """A mixer context's fields given by position keep their places (`rope_theta` the ninth), the fields
+    added since among its last."""
+    # emb_features, num_heads, num_kv_heads, head_dim, max_seq_len, resident_seq_len, value_head_dim, causal
+    # and rope_theta, in their places.
+    given = (32, 4, 2, 8, 32, None, None, True, 500000.0)
+    context = MixerContext(*given)
+    assert context.rope_theta == 500000.0 and context.position_embedding == "rotary", context
 
 
 def test_a_lightning_layers_rates_follow_its_decoders_own_depth():
@@ -593,5 +659,11 @@ def test_a_block_sparse_kind_naming_no_selection_it_runs_is_refused():
         with pytest.raises(ValueError):
             mixers.build("block_sparse_attention", **stated)
     context = MixerContext(emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=32)
-    with pytest.raises(ValueError):
-        BlockSparseSelfAttention(ctx=context, selection="nsa").init(jax.random.key(0), jnp.ones((1, 8, 32)))
+    # Built directly, a layer is held to what its kind's build refuses: MSA's loss beside sinks or a softcap.
+    for layer in (BlockSparseSelfAttention(ctx=context, selection="nsa"),
+                  BlockSparseSelfAttention(ctx=dataclasses.replace(context, attention_sinks=True),
+                                           selection="msa"),
+                  BlockSparseSelfAttention(ctx=dataclasses.replace(context, attn_logit_softcap=30.0),
+                                           selection="msa")):
+        with pytest.raises(ValueError):
+            layer.init(jax.random.key(0), jnp.ones((1, 8, 32)))

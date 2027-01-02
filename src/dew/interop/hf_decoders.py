@@ -90,6 +90,7 @@ from dew.interop.weights import checkpoint_dtype, insert, nested
 from dew.interop.wrappers import TextCorrection, WrapperLayout
 from dew.nn import audio as audio_nn, vision as vision_nn
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.mixers.attention import placed as placed_mixer
 from dew.registry import from_record, towers, wrapper_layers
 
 if TYPE_CHECKING:
@@ -1630,7 +1631,12 @@ _RESOLVED: Mapping[str, Callable[[nn.Module], object]] = {
     "mlp_features": lambda model: model.mlp_widths,
     "head_dim": lambda model: model.features_per_head,
     "layer_types": lambda model: model.per_layer_types,
-    "kinds": lambda model: tuple(model.kind_of(kind) for kind in sorted(set(model.per_layer_types))),
+    # Each attention kind as it places its tokens, one stating the decoder's placement and one following it
+    # alike (`placed_mixer`).
+    "kinds": lambda model: tuple(
+        dataclasses.replace(held, mixer=placed_mixer(held.mixer, model.position_embedding))
+        for held in map(model.kind_of, sorted(set(model.per_layer_types)))),
+    "mixer": lambda model: placed_mixer(model.mixer, model.position_embedding),
     "partial_rotary_factor": lambda model: model.partial_rotary_factor or 1.0,
     "per_layer_input_vocab": lambda model: model.per_layer_input_vocab or model.vocab_size,
     "position_embedding_size": lambda model: (
