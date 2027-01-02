@@ -246,19 +246,6 @@ def gated(due: jax.Array, finite: jax.Array | None = None) -> Iterator[None]:
         yield
 
 
-PERIOD_NORMS = "layers_0"
-"""Where a run of a repeated period holds its norms (`NORMS`): under its period's first position, the key
-its other collections hold that position's layers under, so a reader of a stage-local state's first layer
-reads it as one of them (`CausalTransformer.layer_shapes`)."""
-
-
-def norms_of(tree) -> dict[str, jax.Array]:
-    """A run's norms (`NORMS`) as `scanned_run` writes them: a periodic run's from under its first position
-    (`PERIOD_NORMS`)."""
-    held = tree.get(PERIOD_NORMS, tree)
-    return {"sumsq": held["sumsq"], "nonfinite": held["nonfinite"]}
-
-
 def plan() -> InBackward | None:
     """The open plan, None outside one."""
     return _PLAN.get()
@@ -359,7 +346,7 @@ def _pulled(back: Callable, dx):
 
 def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: Tree | None,
                 moments: Mapping[str, Tree], norms: Tree, x: jax.Array, per_layer: tuple | jax.Array | None,
-                shared: Sequence[object]) -> jax.Array:
+                shared: Sequence[object], constant: Sequence[bool] | None = None) -> jax.Array:
     """`layer(weights_i, x, per_layer_i, *shared)` over the run's layers in order, as a scan computes it,
     whose backward updates the run in place (`InBackward`): its new weights, masters and moments, and each
     layer's gradient's norm and finiteness (`NORMS`), are the cotangents of `weights`, `masters`,
@@ -367,15 +354,23 @@ def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: 
     dropout key, its read-only collections), `shared` what every layer reads (attention metadata), passed
     in, not closed over. A floating array `shared` holds (a cross-attention's context, which a trainable
     encoder computes) takes the sum of every layer's cotangent, as a scan's closed-over input does; the
-    others none."""
+    others none, nor any of an element of `shared` that `constant` holds so (a frozen run's rows, read where
+    they lie: no layer differentiates them)."""
     current = plan()
     assert current is not None, "a run updates in its backward only inside a step's plan"
     traced = _Traced()
+
+    def array(leaf) -> bool:
+        return isinstance(leaf, jax.Array | np.ndarray)
+
     # What every layer reads crosses the rule as its arrays; its other leaves (a static field of the
     # attention metadata) are the rule's own.
-    arrays, shared_of = holes(tuple(shared), lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-    # Which of them the layers differentiate: the floating ones.
-    flows = tuple(bool(jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)) for leaf in arrays)
+    arrays, shared_of = holes(tuple(shared), array)
+    stills = [still for element, still in zip(shared, constant or (False,) * len(shared), strict=True)
+              for _ in holes(element, array)[0]]
+    # Which of them the layers differentiate: the floating ones of an element not held constant.
+    flows = tuple(bool(jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)) and not still
+                  for leaf, still in zip(arrays, stills, strict=True))
 
     flowing, merged = functools.partial(_flowing, flows=flows), functools.partial(_merged, flows=flows)
 

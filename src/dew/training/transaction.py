@@ -40,6 +40,8 @@ from dew.held_updates import holds_back, refuse_untold, update_applied, update_s
 from dew.mesh import LayoutRefused
 from dew.newton_schulz import spread_on
 from dew.nn import in_backward
+from dew.nn.backbones.decoder_stages import row_owners
+from dew.nn.backbones.stack_view import RunRows
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, rolled, rolled_waiting
 from dew.nn.finite import all_finite, checked, zeroed_unless
 from dew.nn.host_memory import global_norm, held, lying, on_host
@@ -58,7 +60,7 @@ from dew.nn.moe import fixed_routers
 from dew.nn.precision import at_least_fp32, widened
 from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
-from dew.nn.sharding import constrained, parameter_path, rows_spec, stage_sites
+from dew.nn.sharding import constrained, parameter_path, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
     Aux,
@@ -595,25 +597,18 @@ def _at(tree, path: tuple[str, ...]):
     return tree
 
 
-def _stage_runs(params: Variables, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
-    """The paths of the runs a one-stage scanned state holds stacked (`dew.training.stages`), whether
-    whole or by position of a repeated period: each under a `stages` subtree whose leaves lead with a stage
-    axis of one. A serial stack can share the same storage, but has no scan to update in."""
-    found = []
-    for name, child in params.items():
-        if not isinstance(child, Mapping):
-            continue
-        if name == "stages" and all(np.shape(leaf)[:1] == (1,) for leaf in jax.tree.leaves(child)):
-            unrolled = [site.view for site in stage_sites() if site.namespace == path and not site.scanned]
-            found.extend((*path, name, run) for run in child
-                         if not any(view.run_layers(run) for view in unrolled))
-        else:
-            found += _stage_runs(child, (*path, name))
-    return found
+def _in_backward_runs(variables: Variables) -> dict[tuple[str, ...], RunRows]:
+    """The runs a one-stage scanned state holds stacked that update in their backward (`dew.nn.in_backward`),
+    by their paths in it, and who holds each (`decoder_stages.row_owners`): each whose trained weights are its
+    `params` bank alone, what `FROZEN` holds of it its rows, read where they lie and never updated
+    (`LAYER_ROWS`). A run whose `params` holds rows, or whose frozen leaves lie in its bank (which `thaw`
+    joins into the weights the walk would move), runs as before."""
+    return {path: rows for path, rows in row_owners(variables).items()
+            if "rows" not in rows.held["params"] and "bank" not in rows.held.get(FROZEN, frozenset())}
 
 
 def _state_path(path: tuple[str, ...]) -> tuple[str, ...]:
-    """A scanned run's path in a one-stage state (`_stage_runs`) from its module's path in the model."""
+    """A scanned run's path in a one-stage state (`_in_backward_runs`) from its module's path in the model."""
     return (*path[:-1], "stages", path[-1])
 
 
@@ -676,9 +671,9 @@ def unfinite_state(kept: dict[str, Variables | optax.OptState | None]) -> jax.Ar
 def _unfinite_layer(runs: Sequence[tuple[jax.Array, int]]) -> jax.Array:
     """The model layer that tops the first scanned slot the backward's walk met a gradient not finite in,
     of `runs`' per-slot counts in the model's order (their stage and slot axes, one stage), each slot of a
-    run that many layers (`_period`: one, or a repeated period's): the layer itself for a run of layers, the
-    top of the period for a periodic one, whose positions share one count; numbered across the runs. -1 for
-    none."""
+    run that many layers (`RunRows.period`, one or a repeated period's): the layer itself for a run of
+    layers, the top of the period for a periodic one, whose positions share one count; numbered across the
+    runs. -1 for none."""
     first, offset = jnp.asarray(-1, jnp.int32), 0
     for counts, period in runs:
         counts = counts.reshape(-1)
@@ -686,13 +681,6 @@ def _unfinite_layer(runs: Sequence[tuple[jax.Array, int]]) -> jax.Array:
         first = jnp.maximum(first, jnp.max(jnp.where(counts > 0, tops, -1)))
         offset += counts.size * period
     return first
-
-
-def _period(run: Mapping) -> int:
-    """The layers each scanned slot of `run` (its tree in the state) holds: a repeated period's positions
-    (`layers_0`, `layers_1`, ...), one each, or one for a run of single layers."""
-    keys = [str(key) for key in run]
-    return len(keys) if keys and all(key.startswith("layers_") for key in keys) else 1
 
 
 def _pooling_weights(previous: Accumulation, stats):
@@ -739,8 +727,9 @@ class _Planned:
     """Where the runs pool their gradient into the window's accumulator in their backward
     (`Transaction._planned_accumulation`): the weights each layer pools by, set once the forward knows the
     microbatch's share of the window (`Transaction._pulled`); None where they update in it."""
-    runs: tuple[tuple[str, ...], ...] = ()
-    """The stacked runs the state holds, by their paths in it, which may pool (`Transaction._read_once`)."""
+    runs: Mapping[tuple[str, ...], RunRows] = dataclasses.field(default_factory=dict)
+    """The stacked runs the state holds that update or pool in their backward, by their paths in it, and who
+    holds each (`_in_backward_runs`), each of which the loss reads once (`Transaction._read_once`)."""
 
 
 @dataclasses.dataclass
@@ -1884,31 +1873,26 @@ class Transaction:
             admitted=admitted, deferred=pending.deferred)
 
     @staticmethod
-    def _run_norms(params: Variables, runs: Sequence[tuple[str, ...]]) -> Variables:
+    def _run_norms(params: Variables, runs: Mapping[tuple[str, ...], RunRows]) -> Variables:
         """Each run's norms the walk writes (`dew.nn.in_backward.NORMS`): a layer's sum of squares and count
-        not finite, under its period's where its run is periodic."""
+        not finite, where the run holds them (`RunRows.norms`: under a period's first position)."""
         norms: Variables = {}
-        for path in runs:
-            run = _at(params, path)
-            count = jax.tree.leaves(run)[0].shape[1]
-            zeros = jnp.zeros((1, count), jnp.float32)
-            held = {"sumsq": zeros, "nonfinite": zeros}
-            periodic = all(str(key).startswith("layers_") for key in run)
-            norms = merge(norms, _nested(path, {in_backward.PERIOD_NORMS: held} if periodic else held))
+        for path, rows in runs.items():
+            zeros = jnp.zeros((1, jax.tree.leaves(_at(params, path))[0].shape[1]), jnp.float32)
+            norms = merge(norms, _nested((*path, *rows.norms), {"sumsq": zeros, "nonfinite": zeros}))
         return norms
 
     def _planned_accumulation(self, state: TrainState) -> _Planned | None:
         """In-backward gradient pooling for a shared-mean accumulating window (`self.size > 1`): each
         scanned layer's unscaled gradient is pooled directly into `state.accumulation.gradient` during the
         backward walk, so no stacked `[L, ...]` gradient buffer is materialized."""
-        if (not self.shared or state.scale is not None or holds_back(state.opt_state)
-                or FROZEN in state.variables):
+        if not self.shared or state.scale is not None or holds_back(state.opt_state):
             return None
         previous = state.accumulation
         if previous is None or previous.gradient is None or not in_device(previous.gradient):
             return None
         params = state.variables["params"]
-        runs = _stage_runs(params)
+        runs = _in_backward_runs(state.variables)
         if not runs:
             return None
         pooling = _Pooling()
@@ -1927,7 +1911,7 @@ class Transaction:
 
         read = {in_backward.MASTERS: previous.gradient, in_backward.NORMS: self._run_norms(params, runs)}
         return _Planned(in_backward.InBackward(update=accumulate, moments=()), read, pooling=pooling,
-                        runs=tuple(runs))
+                        runs=runs)
 
     def planned(self, state: TrainState) -> _Planned | None:
         """The plan by which the runs a one-stage scanned state holds stacked update or accumulate in their
@@ -1935,9 +1919,10 @@ class Transaction:
         each layer's unscaled gradient pools in place into `state.accumulation.gradient`
         (`_planned_accumulation`); for a window of one read whole, where the step reads each gradient where
         it is made into the update (`consumed_where_made`), with no post-step effect, sampled summary,
-        QK-Clip, held update or adapter (a frozen base), and its optimizer holds what each parameter owns in
-        copies of their tree (`_param_copies`); None elsewhere. A run the model cannot update so (a routed
-        or adapted one) runs as before.
+        QK-Clip or held update, and its optimizer holds what each parameter owns in copies of their tree
+        (`_param_copies`); None elsewhere. A frozen base's rows each run reads where they lie, never updated
+        (`_in_backward_runs`). A run the model cannot update so (a routed or adapted one, one whose frozen
+        leaves lie in its bank) runs as before.
 
         The backward writes where the step commits (`dew.nn.in_backward.gated`, its loss's `active`): a
         window of one under no loss scale (`consumed_where_made` refuses `TrainState.scale`) commits every
@@ -1954,7 +1939,7 @@ class Transaction:
             return self._planned_accumulation(state) if pools else None
         if self.split != 1 or self.inspection is not None:
             return None
-        if self.aux_shape.effects is not None or FROZEN in state.variables:
+        if self.aux_shape.effects is not None:
             return None
         if holds_back(state.opt_state) or clips_qk(state.opt_state):
             return None
@@ -1962,7 +1947,7 @@ class Transaction:
         # traced (`consumed_where_made`) only for a run that could be updated so (row 6740: a model with no
         # stacked run traced a whole update it then discarded).
         params = state.variables["params"]
-        runs = _stage_runs(params)
+        runs = _in_backward_runs(state.variables)
         if not runs or (copies := _param_copies(state.opt_state, params)) is None:
             return None
         if not consumed_where_made(self.optimizer, state, 1, shared=self.shared,
@@ -2000,7 +1985,7 @@ class Transaction:
                                                                                    strict=True)}
 
         read = {**dict(zip(names, copies, strict=True)), in_backward.NORMS: self._run_norms(params, runs)}
-        return _Planned(in_backward.InBackward(update=update, moments=names), read, runs=tuple(runs))
+        return _Planned(in_backward.InBackward(update=update, moments=names), read, runs=runs)
 
     def realize_planned(self, planned: _Planned) -> Callable[[Variables, Batch, Step], Realization]:
         """`realize`, differentiating the collections `planned` adds beside the parameters, whose
@@ -2021,18 +2006,18 @@ class Transaction:
         handled = [_state_path(path) for path in planned.plan.handled]
         if not handled:
             return gradient, None
-        norms = cotangents[in_backward.NORMS]
+        # Each run's norms where it holds them (`RunRows.norms`), and the layers each of its slots holds.
+        owners = [planned.runs[path] for path in handled]
+        norms = [(_at(cotangents[in_backward.NORMS], (*path, *rows.norms)), rows.period)
+                 for path, rows in zip(handled, owners, strict=True)]
         applied = Applied(
             params=functools.reduce(merge, [_nested(path, _at(gradient, path)) for path in handled], {}),
             moments=tuple(functools.reduce(merge, [_nested(path, _at(cotangents[name], path))
                                                    for path in handled], {})
                           for name in planned.plan.moments),
-            sumsq=sum((jnp.sum(in_backward.norms_of(_at(norms, path))["sumsq"]) for path in handled),
-                      jnp.zeros((), jnp.float32)),
-            nonfinite=sum((jnp.sum(in_backward.norms_of(_at(norms, path))["nonfinite"]) for path in handled),
-                          jnp.zeros((), jnp.float32)),
-            unfinite_layer=_unfinite_layer([(in_backward.norms_of(_at(norms, path))["nonfinite"],
-                                             _period(_at(gradient, path))) for path in handled]))
+            sumsq=sum((jnp.sum(held["sumsq"]) for held, _ in norms), jnp.zeros((), jnp.float32)),
+            nonfinite=sum((jnp.sum(held["nonfinite"]) for held, _ in norms), jnp.zeros((), jnp.float32)),
+            unfinite_layer=_unfinite_layer([(held["nonfinite"], period) for held, period in norms]))
         zeros = functools.reduce(merge, [_nested(path, jax.tree.map(jnp.zeros_like, _at(gradient, path)))
                                          for path in handled], {})
         return merge(gradient, zeros), applied
