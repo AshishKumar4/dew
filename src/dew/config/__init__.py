@@ -2276,7 +2276,7 @@ class DecoderRunConfig(RunConfig):
         if not isinstance(self.loop, Loop):
             return model
 
-        def changed(base):
+        def changed(base: "nn.Module") -> "nn.Module":
             if not isinstance(base, Looping) or not isinstance(base, Looped) or base.loop is None:
                 raise ValueError(f"the run places a loop its resumed step's {type(base).__name__} runs none "
                                  "of")

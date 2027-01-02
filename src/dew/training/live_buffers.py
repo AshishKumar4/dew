@@ -1448,14 +1448,15 @@ def _of(instruction, operands, operand_shapes, parameters,
     return _filled(shape, None)
 
 
-def _bound(callee, operands) -> Mapping[int, Any]:
+def _bound(callee, operands) -> list[Any]:
     """What a called computation (a fusion's, a call's, a conditional branch's, an async op's wrapped one)
-    reads at each parameter it declares: its caller's operand at that position, and where its caller binds
-    none there (TPU's async ops wrap computations whose parameters their own operands do not all state) its
-    parameter's shape with every dimension's provenance unknown."""
-    return {instruction.parameter_number: operands[instruction.parameter_number]
-            if instruction.parameter_number < len(operands) else _filled(instruction.shape, None)
-            for instruction in callee.instructions if instruction.opcode == "parameter"}
+    reads at each parameter it declares, by its number: its caller's operand at that position, and where its
+    caller binds none there (TPU's async ops wrap computations whose parameters their own operands do not all
+    state) its parameter's shape with every dimension's provenance unknown."""
+    shapes = {instruction.parameter_number: instruction.shape
+              for instruction in callee.instructions if instruction.opcode == "parameter"}
+    return [operands[number] if number < len(operands) else _filled(shapes[number], None)
+            for number in range(len(shapes))]
 
 
 def _reordered(opcode, shape, operands, operand_shapes):
