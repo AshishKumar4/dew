@@ -1636,14 +1636,13 @@ def load_processor(source: sources.SourceReference, model: nn.Module, *, run: st
     else:
         root = Path(copied)
     directory = source.directory(root)
-    description = _composite_description(source if copied is None else replace(
-        source, name=copied, revision=None), root)
+    held = source if copied is None else replace(source, name=copied, revision=None)
+    description = _composite_description(held, root)
     component = None if description is None else description.backbone
     if component is None:
         config = _source_config(source.name, directory, source.revision)
         # The folders' configs beside it, which its media read (`_with_folders`).
-        config = _with_folders(config, source if copied is None else replace(
-            source, name=copied, revision=None), root)
+        config = _with_folders(config, held, root)
     else:
         config = component.config
         directory = directory / component.config_folder
@@ -2093,18 +2092,14 @@ def _source_metadata(requested: sources.SourceReference, selected: list, fallbac
 
 def _composite_description(source: sources.SourceReference, root: Path,
                            overrides: Mapping[str, object] | None = None) -> CompositeSource | None:
-    """A registered composite's metadata under the load's `overrides`, without reading or placing its
-    weights: `source`'s at the snapshot `root`, refused where its inventory lists a file its bundle reads
-    none of (`CompositeSource.refused`), which a metadata snapshot does not fetch."""
+    """A registered composite's metadata at `source`'s snapshot `root` under the load's `overrides`, without
+    reading or placing its weights, refused where the source lists a file it reads none of (`admitted`)."""
     from dew.registry import source_kinds
 
     for provider in source_kinds.values():
         description = provider.describe(source.directory(root), overrides)
         if description is not None:
-            for name, held in description.refused.items():
-                if source.lists(root, name):
-                    raise ValueError(f"{source.spelled()} carries {held} ({name}), which Dew reads none of")
-            return description
+            return description.admitted(source, root)
     return None
 
 

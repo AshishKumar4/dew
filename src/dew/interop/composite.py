@@ -20,6 +20,7 @@ from dew.interop.weights import TensorPath
 if TYPE_CHECKING:
     from dew.batch import Variables
     from dew.interop.pretrained import Pretrained
+    from dew.interop.sources import SourceReference
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,14 @@ class CompositeSource:
     """Files a release may carry beside what its bundle reads, by name, each what it holds: a source whose
     inventory lists any, fetched here or not, is refused (`pretrained._composite_description`), Dew
     reading none of it."""
+
+    def admitted(self, source: SourceReference, root: Path) -> CompositeSource:
+        """This description, refused where `source` at the snapshot `root` lists a file it reads none of
+        (`refused`), whether a metadata snapshot fetched it or not (`SourceReference.lists`)."""
+        for name, held in self.refused.items():
+            if source.lists(root, name):
+                raise ValueError(f"{source.spelled()} carries {held} ({name}), which Dew reads none of")
+        return self
 
 
 class SourceKind:
