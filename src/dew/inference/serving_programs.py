@@ -754,16 +754,17 @@ class Programs:
             held.shape, carried.active.sharding, lambda part: held[part]))
 
     def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:
-        """Compile the decoding steps (`StepSizes.decoded`), the admitting steps of `sizes` (`_by_width`) and,
-        over a pool, what moves its pages, its tables and its rows' states."""
-        narrowest, *wider = [*self._by_width(sizes)] or [[]]
+        """Compile the decoding steps (`StepSizes.decoded`), the admitting steps of `sizes`, a round a width
+        (`_by_width`), and, over a pool, what moves its pages, its tables and its rows' states."""
+        rounds, paged = [*self._by_width(sizes)] or [[]], isinstance(self.rows, PagedRows)
+        rounds[0][:0] = map(self.decoding_call, self.sizes.decoded())
         with self.context():
-            paged = isinstance(self.rows, PagedRows)
-            self.compile([*map(self.decoding_call, self.sizes.decoded()), *narrowest], movers=paged)
+            for at, calls in enumerate(rounds, 1):
+                seconds = self.compile(calls, movers=paged and at == 1)
+                _log.info("a server's steps compiled, round %d of %d, in %.1f s: %s", at, len(rounds),
+                          seconds, [call.size for call in calls])
             if paged:
                 self.movers.update(self.over.movers)
-            for calls in wider:
-                self.compile(calls)
 
     def _by_width(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> Iterator[list[Call]]:
         """The admitting steps of `sizes` (`admitting_calls`), those of one width to compile at once, the

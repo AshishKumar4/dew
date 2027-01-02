@@ -549,12 +549,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   where they ran every slot: a new request takes its group's lowest free slot, and once half the rows have
   ended the last ones move down. Each narrower step compiles behind the steps that come to it, as a shorter
   reach does.
-- `Server.prepare` compiles the steps of one prompt width at once, as many as the host's cores compile well, and
-  one width after another, where it compiled every step in turn. A server that was not prepared, but a repeatable one, compiles together every step its first
-  prompts run before their first token. A compile a step waits on, one begun behind the steps with it, waits
-  for no other behind them: on a host that compiles one program at a time it queued behind a larger pool's
-  steps. Cancelling or preempting a row runs a program compiled with the server, where its first compiled
-  three.
+- `Server.prepare` compiles the steps of one prompt width at once, as many as the host's cores compile well,
+  and one width after another, where it compiled every step in turn, and logs each width as it is done. A
+  server that was not prepared, but a repeatable one, compiles together every step its first prompts run
+  before their first token. A compile a step waits on, one begun behind the steps with it, waits for no
+  other behind them: on a host that compiles one program at a time it queued behind a larger pool's steps.
+  Cancelling or preempting a row runs a program compiled with the server, where its first compiled three.
 - A training run you resume, or start again in the same checkpoint directory, takes the step its last process
   compiled, and neither traces nor compiles it: the compilation cache keeps that step for the same run, Dew,
   packages, devices and settings. A run without checkpoints, a step whose run states no key, and one that runs

@@ -644,8 +644,9 @@ class StepSizes:
         for size in sorted({size[1:]: size for size in reached}.values(), reverse=True, key=lambda size: (
                 size.piece.width, size.piece.slots, size.piece.continues, not size.alone)):
             width = size.piece.width
-            waiting = Waiting(width, min(width, self.rows.least(True)) if splits else width,
-                              size.piece._replace(continues=self.apart or not self.continuing), ending=True)
+            waiting = Waiting(
+                width, min(width, self.rows.least(after_pages=True)) if splits else width,
+                size.piece._replace(continues=self.apart or not self.continuing), ending=True)
             if stand_in(size, waiting, ready) is None:
                 ready.append(size)
                 lacking.add(size[1:])

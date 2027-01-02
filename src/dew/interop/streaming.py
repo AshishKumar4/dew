@@ -356,8 +356,8 @@ class WeightLayout:
         return [part.reshape(shape) for part, shape in zip(parts, shapes, strict=True)]
 
     def restore(self, tensor: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
-        """The leaf of `shape` whose export is `tensor` (`restored`), for a layout that binds one whole leaf: a
-        tensor assembled from several has no one leaf to restore."""
+        """The leaf of `shape` whose export is `tensor` (`restored`), for a layout that binds one whole leaf:
+        a tensor assembled from several has no one leaf to restore."""
         if len(self.paths) != 1 or self.concatenate is not None or self.expert_index is not None:
             raise ValueError(f"{self.name} is assembled from several leaves, so no one leaf restores it")
         [leaf] = self.restored(tensor, [shape])
