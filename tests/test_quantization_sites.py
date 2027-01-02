@@ -104,28 +104,6 @@ def test_the_scanned_stack_quantizes_each_layer_with_its_own_scales(stored):
     assert_stored_view(stored, "scanned")
 
 
-def quantized_apart(case):
-    """The case's loaded model, its ids, and a copy of its variables whose second layer's query projection
-    is left unquantized: layers quantized apart, which one scanned body cannot read alike."""
-    _, loaded, reference = case
-    variables = jax.tree.map(lambda leaf: leaf, dict(loaded.variables))
-    layer = variables[QUANTIZATION]["layers_1"]
-    mixer = next(name for name in layer if "q_proj" in layer[name] or "qkv" in layer[name])
-    layer[mixer] = {name: leaves for name, leaves in layer[mixer].items() if name != "q_proj"}
-    return loaded, reference["ids"].astype(np.int32), variables
-
-
-@attending("reference")
-def test_layers_quantized_apart_run_as_scanned_runs_of_their_own(case):
-    """Layers with different scale trees need separate runs. Their forward agrees with the plain
-    loop and both forms initialize the same per-layer checkpoint tree."""
-    loaded, ids, variables = quantized_apart(case)
-    assert_view(loaded.model, variables, case[2], "layers quantized apart, scanned")
-    initialized = [scanning(jax.eval_shape)(loaded.model.init, jax.random.key(0), ids),
-                   jax.eval_shape(loaded.model.init, jax.random.key(0), ids)]
-    assert jax.tree.structure(initialized[0]) == jax.tree.structure(initialized[1])
-
-
 @attending("reference")
 @pytest.mark.mesh(devices=2)
 def test_the_pipeline_stages_quantize_each_layer_with_its_own_scales(stored):

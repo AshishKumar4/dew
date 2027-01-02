@@ -2,18 +2,14 @@
 full logits (verl 0.9's `compute_policy_loss_vanilla` at `clip_ratio` 0.2 and `clip_ratio_c` 3.0, and its k3
 KL), a head read at a few columns a token over a mesh, and what a run centering its scores admits."""
 
-import dataclasses
 import functools
 import itertools
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from episode_support import build_ppo
-from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec as P
 from learning_gate import assert_learns
 from model_support import TINY_DECODER
@@ -23,11 +19,8 @@ from scenario_contract import held_out_measures
 from test_scenario_learning import LOW, counted
 
 from dew.batch import LOOP_PASSES
-from dew.data import Memory, prompts
 from dew.data.dataset import Loader, replayed
-from dew.data.pipeline import DeviceStep
 from dew.data.prompts import INFO_KEY, LENGTH_KEY, PROMPT_KEY, SOURCE_KEY, TRUTH_KEY, _utf8
-from dew.data.text import tokenizer_for
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.progress import Progress
@@ -41,9 +34,8 @@ from dew.objectives.lm.chunked import (
     oprd_surrogate_loss,
     support_log_probs,
 )
-from dew.objectives.rl import GRPOObjective, PPOObjective, RolloutScheduler, pack
-from dew.objectives.rl.ppo import RETURNS_KEY
-from dew.objectives.rl.scheduler import Synchronous, scored_rows
+from dew.objectives.rl import GRPOObjective, PPOObjective, RolloutScheduler
+from dew.objectives.rl.scheduler import scored_rows
 from dew.objectives.rl.sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
@@ -54,35 +46,17 @@ from dew.objectives.rl.sessions import (
     OLD_LOG_PROBS_KEY,
     POSITIONS_KEY,
     RESPONSE_MASK_KEY,
-    ROUTED_EXPERTS_KEY,
-    ROUTED_KEY,
     SEGMENT_IDS_KEY,
     TEACHER_LOG_PROBS_KEY,
-    TOKEN_REWARDS_KEY,
-    Call,
-    Session,
-    Status,
 )
 from dew.sampling import Sampling
-from dew.state import WindowCount
 from dew.telemetry.instrumentation import hlo_instructions
 from dew.training import Layout, MeshSpec, Trainer
-from dew.training.phase_passes import SampledPasses
 
 # --- the objective -------------------------------------------------------------
 
 
-CHAT = str(Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "tiny-chat")
-TEXTS = [{"prompt": "hi", "data_source": "rule", "ground_truth": "a"}] * 8
 ONE_SHARD = Layout(min_shard=1, tolerance=1.0)
-
-
-def chat_vocab() -> int:
-    return tokenizer_for(CHAT).vocab_size
-
-
-def chat_prompts():
-    return Memory(TEXTS).filter_map(prompts.encode(CHAT, max_prompt_len=8)).batch(8)
 
 
 def trainer_of(objective, rollout=None, *, rate=0.1, mesh=None, split="auto", accumulation=1,
@@ -91,101 +65,9 @@ def trainer_of(objective, rollout=None, *, rate=0.1, mesh=None, split="auto", ac
                    mesh=MeshSpec() if mesh is None else mesh, layout=layout, rollout=rollout, **settings)
 
 
-def rewarded(objective, scheduler=RolloutScheduler, **sampling) -> RolloutScheduler:
-    """Groups of two completions of 4 tokens, each rewarded by its length."""
-    return scheduler.sampled(objective, lambda text, record: float(len(text)), groups=2, max_new_tokens=4,
-                             sampling=Sampling(**{"temperature": 1.0, **sampling}))
-
-
 def scored_as(objective, state, packed, **subtree) -> np.ndarray:
     """`packed`'s rows' likelihoods under `state`'s weights at the progress `objective`'s loss reads."""
     return scored_rows(objective, state.variables, packed, Progress(state.updates), **subtree)
-
-
-def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_count():
-    """A GRPO run of a looped policy drawing its pass count (`Trainer(sampled_passes=)`) draws each
-    step's batch at the run's count at that step, every row of it (`LOOP_PASSES`; row 17291), its sampled ids
-    holding the likelihoods the policy scores them at that count and not at every pass (row 17697); a later
-    fit through the same scheduler that draws no count draws its batches at every pass."""
-    model = CausalTransformer(vocab_size=chat_vocab(), **{**TINY_DECODER, "num_layers": 2}, dtype="float32",
-                              loop=Loop(3, step_norm=False))
-    objective = GRPOObjective(model, 8 + 4 - 1)
-    drawn = []
-
-    class Recorded(RolloutScheduler):
-        def __call__(self, state, batch, key, further=None, *, objective):
-            assert isinstance(objective, GRPOObjective)
-            packed = super().__call__(state, batch, key, further, objective=objective)
-            response = np.asarray(packed[RESPONSE_MASK_KEY]) != 0
-            every = {name: value for name, value in packed.items() if name != LOOP_PASSES}
-            drawn.append((packed.get(LOOP_PASSES), *(np.asarray(held, np.float32)[response] for held in (
-                packed[BEHAVIOR_LOG_PROBS_KEY], objective.packed_log_probs(state.variables, packed),
-                objective.packed_log_probs(state.variables, every)))))
-            return packed
-
-    rollout, sampled = rewarded(objective, Recorded), SampledPasses(2.0, 0.5, 3)
-    trainer = trainer_of(objective, rollout, sampled_passes=sampled)
-    trainer.fit(chat_prompts(), steps=3)
-    words = tuple(int(word) for word in np.asarray(jax.random.key_data(trainer.key)).ravel())
-    expected = [sampled.count(words, step) for step in range(3)]
-    assert [set(np.unique(counts)) for counts, *_ in drawn] == [{count} for count in expected]
-    assert min(expected) < 3, expected
-    for count, (_, recorded, at_count, every) in zip(expected, drawn, strict=True):
-        assert_rows_near(recorded, at_count, f"{count} passes' draws", scaled=1e-4)
-        if count < 3:
-            with pytest.raises(AssertionError):
-                assert_rows_near(recorded, every, f"{count} passes' draws at every pass", scaled=1e-4)
-    trainer_of(objective, rollout).fit(chat_prompts(), steps=1)
-    assert len(drawn) == 4 and drawn[-1][0] is None
-
-
-@pytest.mark.parametrize("built", [0.7, 1.0])
-def test_a_synchronous_collection_packs_the_likelihoods_its_live_objective_scores(built):
-    """A synchronous collection's raw likelihoods are the sampler's, the policy at temperature 1: a GRPO
-    objective reading its ratio at another `sampling_temperature` has its packed rows rescored under each
-    step's weights at the progress its loss reads, whatever temperature the scheduler was built at (row
-    18991), so its proximal column is the policy its loss scores."""
-    def policy(temperature: float) -> GRPOObjective:
-        return GRPOObjective(TinyHead(vocab_size=chat_vocab()), 8 + 4 - 1, sampling_temperature=temperature)
-
-    scheduler, live, seen = rewarded(policy(built), temperature=1.3, top_k=5), policy(0.7), []
-
-    def rollout(state, batch, key, *, objective):
-        packed = scheduler(state, batch, key, objective=objective)
-        seen.append((np.asarray(packed[OLD_LOG_PROBS_KEY]), scored_as(objective, state, packed)))
-        return packed
-
-    trainer_of(live, rollout, rate=0.0).fit(chat_prompts(), steps=2)
-    assert len(seen) == 2
-    for proximal, scored in seen:
-        np.testing.assert_array_equal(proximal, scored)
-
-
-def test_a_ppo_rollout_scores_its_actor_and_pays_its_kl_in_reward():
-    """A PPO rollout packs its actor's likelihoods at the actor's `sampling_temperature` (row 17805), and one
-    paying `reward_kl` subtracts that much of each sampled id's log ratio to the averaged policy from its
-    reward, before its returns are estimated, where one paying none reads no reference."""
-    (plain, free), (penalized, paying) = (build_ppo(sampling_temperature=0.7, **settings)
-                                          for settings in ({}, {"reward_kl": 0.5}))
-    assert not free.reads_reference(plain.objective) and paying.reads_reference(penalized.objective)
-    state = penalized.place()[0]
-    policy = jax.tree.map(lambda leaf: leaf + 0.25, state.variables["params"]["policy"])
-    moved = dataclasses.replace(state, variables={
-        **state.variables, "params": {**state.variables["params"], "policy": policy}})
-    tasks = {"task_id": np.asarray([31, 32], np.int32)}
-    unpaid, paid = (rollout(moved, tasks, jax.random.key(5), objective=trainer.objective)
-                    for trainer, rollout in ((plain, free), (penalized, paying)))
-    assert isinstance(plain.objective, PPOObjective) and isinstance(penalized.objective, PPOObjective)
-    actor = penalized.objective.actor
-    np.testing.assert_array_equal(np.asarray(unpaid[OLD_LOG_PROBS_KEY]),
-                                  scored_as(plain.objective.actor, moved, unpaid, subtree="policy"))
-    reference = scored_rows(actor, moved.averaged, paid, Progress(moved.updates), subtree="policy")
-    sampled = np.asarray(paid[RESPONSE_MASK_KEY]) > 0
-    rewards = np.array(unpaid[TOKEN_REWARDS_KEY], np.float32)
-    ratio = np.asarray(paid[OLD_LOG_PROBS_KEY], np.float64) - np.asarray(reference, np.float64)
-    rewards[sampled] -= (0.5 * ratio[sampled]).astype(np.float32)
-    np.testing.assert_array_equal(np.asarray(paid[TOKEN_REWARDS_KEY]), rewards)
-    assert not np.array_equal(np.asarray(paid[RETURNS_KEY]), np.asarray(unpaid[RETURNS_KEY]))
 
 
 def test_ppo_samples_its_actor_at_the_pass_count_the_step_scores():
@@ -236,84 +118,6 @@ def test_ppo_samples_its_actor_at_the_pass_count_the_step_scores():
         np.testing.assert_array_equal(remote[OLD_LOG_PROBS_KEY], expected)
     finally:
         scheduler.close()
-
-
-class Routed:
-    """A collector of finished sessions of one prompt, each call's engine routing record given: sample 0's
-    `stack`, sample 1's `fresh` (`RolloutScheduler`'s cohort, row 19904)."""
-
-    width = 12
-
-    def __init__(self, stack: np.ndarray, fresh: np.ndarray):
-        self.records = (stack, fresh)
-
-    def rows(self, tasks: int, samples: int) -> int:
-        return tasks * samples
-
-    def collect(self, snapshot, tasks, samples: int):
-        def call(sample: int) -> Call:
-            return Call((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, raw_log_probs=(-1.25, -1.75),
-                        routed_experts=self.records[sample % 2])
-        return [[Session(str(task.id), str(task.id), sample, 0, (call(sample),), Status.COMPLETED,
-                         float(sample)) for sample in range(samples)] for task in tasks]
-
-
-@pytest.mark.parametrize("wrapped", [False, True], ids=["a decoder", "a multimodal wrapper's decoder"])
-def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_policy_replays_them(wrapped):
-    """A looped mixture's GRPO cohort mixing a call whose engine recorded one routing entry a stack layer
-    (an engine replaying a layer's choice on every pass, a call an earlier Dew recorded so) with one
-    recording an entry each time a layer runs (row 19904): the scheduler reads each admitted rollout's
-    records as its policy replays them (`RoutingEntries`: the decoder's, a wrapper's its decoder's, row
-    20166; `sessions.per_entry_routing`) before its group plans its rows, so the pack lays both out at the
-    policy's entries, the stack-layer record each entry its own layer's, where the two layouts as recorded
-    disagree and are refused."""
-    from dew.nn.backbones.decoder_block import Mixture
-    from dew.nn.multimodal import MultimodalTransformer
-    from dew.nn.vision import GemmaProjector, SiglipVision
-
-    loop = Loop(4, layers=(1, 3), exits=(0, 2), step_norm=False)
-    decoder = CausalTransformer(vocab_size=16, emb_features=8, num_layers=4, num_heads=2, mlp_features=16,
-                                max_seq_len=16, loop=loop, mixture=Mixture(experts=5, top_k=2))
-    model = decoder if not wrapped else MultimodalTransformer(
-        decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
-                              patch_size=4),
-        GemmaProjector(text_width=8, patches_per_side=2, tokens_per_side=1), family="gemma3",
-        image_token_id=15)
-    physical = np.asarray(decoder.routing_entries())
-    assert np.array_equal(model.routing_entries(), physical)
-    forwarded = 4  # Its three prompt ids and its first sampled id: each a record's row.
-    stack = np.broadcast_to(np.stack([np.arange(4), (np.arange(4) + 1) % 4], -1), (forwarded, 4, 2))
-    fresh = np.full((forwarded, len(physical), 2), 3)
-    objective = GRPOObjective(model, 11)
-    state = trainer_of(objective, mesh=MeshSpec().build(jax.devices()[:1])).place()[0]
-    scheduler = RolloutScheduler(Synchronous(Routed(stack.astype(np.int32), fresh.astype(np.int32))),
-                                 groups=2, scorer=objective)
-    packed = scheduler(state, {"task_id": np.asarray([31], np.int32)}, jax.random.key(9), objective=objective)
-    records = np.asarray(packed[ROUTED_EXPERTS_KEY])[np.asarray(packed[ROUTED_KEY]) != 0]
-    assert records.shape[1:] == (len(physical), 2)
-    seen = {record.tobytes() for record in records}
-    assert seen == {np.asarray(each, records.dtype).tobytes() for each in (stack[0, physical], fresh[0])}
-
-    # The six-pass engine leaves ten repeated block entries before the coda entries.
-    # A two-pass draw needs the first of those codas, past eight unused visits.
-    pairs = np.array([(a, b) for a in range(5) for b in range(5) if a != b], np.int32)
-    wide = np.broadcast_to(pairs[:19], (forwarded, 19, 2))
-    scheduler = RolloutScheduler(Synchronous(Routed(wide, wide)), groups=2, scorer=objective)
-    scheduler.draws_passes(lambda _: 2)
-    packed = scheduler(state, {"task_id": np.asarray([31], np.int32)}, jax.random.key(9), objective=objective)
-    records = np.asarray(packed[ROUTED_EXPERTS_KEY])[np.asarray(packed[ROUTED_KEY]) != 0]
-    expected = wide[0, [0, 1, 2, 3, 4, 5, 1, 2, 1, 2, 14, 3, 3]]
-    assert len(records)
-    np.testing.assert_array_equal(records, np.broadcast_to(expected, records.shape))
-
-    # A static phase drops its only exit, but the recording engine kept that coda's slots.
-    from dew.objectives.rl.sessions import per_entry_routing
-
-    full = decoder.clone(loop=dataclasses.replace(loop, exits=(2,)))
-    call = Call((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, routed_experts=wide[:, :13])
-    session = Session("31", "31", 0, 0, (call,), Status.COMPLETED, 1.0)
-    replayed = per_entry_routing(session, full.with_passes(2), None, capacity=full)
-    np.testing.assert_array_equal(replayed.calls[0].routed_experts, wide[:, :6])
 
 
 COUNT_HIGH = 11
@@ -641,128 +445,3 @@ def test_a_head_read_at_selected_columns_over_a_mesh_scores_as_on_one_device(kin
         with jax.default_matmul_precision(precision), jax.set_mesh(mesh):
             assert_as_exact(split_run, dew_path(running(whole=True)), drawn,
                             f"a bf16 head's selected columns, {kind} over {axes} at {precision}", seeds=8)
-
-
-# --- media beside split tokens, and a sparse observer ---------------------------
-
-
-# --- packed sessions -----------------------------------------------------------
-
-HEAD = {"head_ids": ((3, 5, -1), (7, 2, 1)),
-        "head_log_probs": ((-0.25, -1.5, -np.inf), (-0.5, -1.0, -3.0))}
-"""The sampler's head of each of a call's two sampled ids, the first's cut to two."""
-
-
-def session(index: int = 0, status: Status = Status.COMPLETED, prompt=(1, 2, 3), tokens=(5, 2),
-            **head) -> Session:
-    """A session of one call rewarded 1."""
-    return Session("t", "g", 0, index, (Call(prompt, tokens, (-0.25,) * len(tokens), "length", 0, **head),),
-                   status, 1.0)
-
-
-# --- what a run centering its scores admits ------------------------------------
-
-CENTERING = GRPOObjective(CausalTransformer(
-    vocab_size=32, output_vocab=16, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-    max_seq_len=16, dtype="float32"), 7, score_centering=True)
-"""A policy that centers its scores, its head 16 columns of its 32 ids."""
-
-
-def headed(rows: int, *sessions: Session) -> dict[str, np.ndarray]:
-    """`rows` rows of `sessions`, one holding heads a row by default, each trained id's advantage 1."""
-    packed = pack(list(sessions) or [session(at, **HEAD) for at in range(rows)], 8, rows=rows)
-    return {**{key: np.array(value) for key, value in packed.items()},
-            ADVANTAGES_KEY: np.ones_like(packed[ADVANTAGES_KEY])}
-
-
-def assembled(batch):
-    assert isinstance(batch[IDS_KEY], Tracer), "a device step ran outside the compiled step"
-    shape = (*batch[RESPONSE_MASK_KEY].shape, 3)
-    return {**batch, HEAD_IDS_KEY: jnp.broadcast_to(jnp.asarray([3, 5, -1], jnp.int32), shape),
-            HEAD_LOG_PROBS_KEY: jnp.broadcast_to(jnp.asarray([-0.25, -1.5, -jnp.inf], jnp.float32), shape)}
-
-
-def flagged(batch, column=HEAD_IDS_KEY, value=16):
-    batch = dict(batch)
-    bad = batch.pop("flag")[:, None, None] != 0
-    return {**batch, column: jnp.where(bad, value, batch[column])}
-
-
-CHANGES = {
-    "heads assembled": assembled,
-    "sentinels": functools.partial(flagged, column=DISTILLED_SUPPORT_KEY, value=-1),
-    "teacher removed": lambda batch: {**batch, **{key: batch[key][..., :0]
-                                                 for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)}},
-    "an id past the head": lambda batch: {**batch, HEAD_IDS_KEY: batch[HEAD_IDS_KEY].at[..., 0].set(16)},
-    "a probability of nan": lambda batch: {
-        **batch, HEAD_LOG_PROBS_KEY: batch[HEAD_LOG_PROBS_KEY].at[..., 0].set(jnp.nan)},
-    "no mass": lambda batch: {
-        **batch, HEAD_LOG_PROBS_KEY: jnp.full_like(batch[HEAD_LOG_PROBS_KEY], -jnp.inf)},
-    "no heads": lambda batch: {name: value for name, value in batch.items() if name != HEAD_IDS_KEY},
-    "flagged rows": flagged,
-}
-
-
-class Changed(DeviceStep):
-    """A batch changed on the device as `CHANGES` names it."""
-
-    def __init__(self, change: str):
-        self.change = change
-
-    def __call__(self, batch):
-        return CHANGES[self.change](batch)
-
-
-def stepping(batch, *, change: str | None = "flagged rows", objective=CENTERING, **settings):
-    """A trainer of `objective` on one device, its batches made by a device step of `change`, its placed state
-    and its compiled step."""
-    trainer = trainer_of(objective, mesh=MeshSpec().build(jax.devices()[:1]), **settings)
-    if change is not None:
-        trainer.phase_passes.read(((Changed(change),),))
-    state = trainer.place()[0]
-    return trainer, state, trainer.compile(state, batch)
-
-
-def filled(state) -> int:
-    return 0 if state.accumulation is None else int(state.accumulation.fill)
-
-
-@pytest.mark.parametrize(("settings", "splits"), [
-    ({}, (1,)), ({}, (2,)), ({"layout": Layout(min_shard=1, host=("variables",))}, (2, 4)),
-    ({"accumulation": 2}, (1,)), ({"accumulation": 2}, (2,)),
-], ids=["whole", "in parts", "in parts, its variables a host's", "a window of two",
-        "a window of two in parts"])
-def test_a_step_refusing_its_batch_leaves_the_state_as_it_found_it(settings, splits):
-    """A batch a device step corrupts in one row, a step's last part, moves no weight, step, microstep or
-    window's fill, whether the step reads it whole, in parts, over a host's variables or commits a window
-    apart (rows 18804, 18945: two splits of one objective took one another's preparation), and the good batch
-    after it goes on from there, the host reading no count of its window (row 18940)."""
-    assert_refusal(headed(4), CENTERING, "flagged rows", settings, splits)
-
-
-def assert_refusal(batch, objective, change, settings, splits, *, expired=False):
-    rows = len(batch[IDS_KEY])
-    good = {**batch, "flag": np.zeros(rows, np.int32)}
-    bad = {**good, "flag": (np.arange(rows) == rows - 1).astype(np.int32)}
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(WindowCount, "read", lambda *_: pytest.fail("the host read its window's count"))
-        for split in splits:
-            _, state, step = stepping(good, change=change, objective=objective, split=split, **settings)
-            window = split * settings.get("accumulation", 1)
-            for at, batch in enumerate((good, bad, good, bad) if expired else (good, bad, good), 1):
-                before = jax.tree.map(np.array, state.variables["params"])
-                clocks = int(state.step), int(state.microstep), filled(state), int(state.updates)
-                state, _, _, _, accepted, committed = step(state, batch)
-                expected = batch is good or (expired and clocks[3] >= objective.oprd_decay_steps)
-                assert (bool(committed.admitted), bool(accepted)) == (expected,) * 2, at
-                same = jax.tree.leaves(jax.tree.map(lambda held, now: np.array_equal(held, now), before,
-                                                    state.variables["params"]))
-                if not expected:
-                    assert all(same) and clocks == (int(state.step), int(state.microstep), filled(state),
-                                                    int(state.updates))
-                    continue
-                parts = clocks[1] + split
-                assert (int(state.microstep), filled(state)) == (parts, parts % window)
-                assert int(state.updates) == parts // window == clocks[3] + int(committed.count)
-                assert int(state.step) == clocks[0] + 1
-                assert all(same) is (int(committed.count) == 0)

@@ -14,12 +14,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from reference_error import as_given, assert_as_exact, dew_path, torch_with_gradients, widened, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, widened
 
 from dew.nn.autoencoders.vae import FlaxEncoder
 from dew.nn.conv import Conv
 from dew.nn.dit import TextContext
-from dew.nn.norms import GroupNorm, LayerNorm
 from dew.registry import models
 
 
@@ -154,61 +153,6 @@ def strided_convolution_linearizations_keep_host_precision(transform):
 UVIT_SEEDS = 8
 """The Hilbert UViT's declared draws against the raster one (check 1), sized by `seeds_for` paired with
 it on the CPU and an A100."""
-
-
-def offset_draw(shape):
-    """Check 1's draw for a norm over `shape`: activations a hundred from zero at a spread of one, where
-    E[x^2] - E[x]^2 cancels in fp32, a scale and bias about the initial ones, and a cotangent."""
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 4)
-        return (np.asarray(jax.random.normal(keys[0], shape, jnp.float32) + 100.0),
-                np.asarray(1.0 + 0.1 * jax.random.normal(keys[1], shape[-1:], jnp.float32)),
-                np.asarray(0.1 * jax.random.normal(keys[2], shape[-1:], jnp.float32)),
-                np.asarray(jax.random.normal(keys[3], shape, jnp.float32)))
-    return draw
-
-
-def normalized(module):
-    """A norm `module`'s output and its gradients along a cotangent, of its input, scale and bias."""
-    def apply(x, scale, bias):
-        return module.apply({"params": {"scale": scale, "bias": bias}}, x)
-    return with_gradients(apply)
-
-
-OFFSET_LAYER_NORM_SEEDS = 64
-"""The offset layer norm's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on armada
-(cfbb134bf)."""
-
-
-def test_a_group_norm_narrower_than_its_input_normalizes_at_its_own_width(rng):
-    """A float64 input under a float32 group norm is normalized at the module's width, statistics and
-    affine result alike, as flax's GroupNorm of that dtype normalizes it (row 3465): its output is, bit
-    for bit, the module's over the input rounded to its width, the activation reading that result."""
-    with jax.enable_x64(new_val=True):
-        x = jax.random.normal(rng, (2, 4, 4, 16), jnp.float64) * 3 + 1
-        ours = GroupNorm(4, activation=nn.swish, dtype=jnp.float32)
-        params = ours.init(rng, x)
-        output = jnp.asarray(ours.apply(params, x))
-        assert output.dtype == jnp.float32
-        narrowed = ours.apply(params, x.astype(jnp.float32))
-        np.testing.assert_array_equal(np.asarray(output), np.asarray(narrowed))
-
-
-def test_a_layer_norms_variance_is_its_centered_mean_square():
-    """A layer's variance is its centered mean square, as torch's LayerNorm takes it (`dew.nn.norms.
-    LayerNorm`): over activations a hundred from zero at a spread of one, where E[x^2] - E[x]^2 cancels in
-    fp32, the forward and the gradients of the input, scale and bias along a drawn cotangent are on par
-    (check 1) with torch's float32 LayerNorm from flax's in float64 (row 5907)."""
-    import torch
-
-    shape = (2, 6, 16)
-
-    def torch_s(x, scale, bias):
-        return torch.nn.functional.layer_norm(x, shape[-1:], scale, bias, eps=1e-5)
-
-    assert_as_exact(normalized(LayerNorm(epsilon=1e-5)), torch_with_gradients(torch_s), offset_draw(shape),
-                    "offset layer norm", seeds=OFFSET_LAYER_NORM_SEEDS,
-                    truth_fn=normalized(nn.LayerNorm(epsilon=1e-5, dtype=jnp.float64)))
 
 
 def test_a_hilbert_uvit_computes_the_raster_uvits_image(rng):

@@ -106,18 +106,6 @@ def write_byte_vocabulary(writer) -> None:
     writer.add_bos_token_id(0)
     writer.add_eos_token_id(1)
 
-def stacked_experts(rng: np.random.Generator, *, shared: bool) -> dict[str, np.ndarray]:
-    """Two experts' projections a layer, as llama.cpp stacks them under its own names; where a family has a
-    `shared` expert (Qwen2-MoE), its gate's one row flat, as older converters stored it."""
-    drawn = {}
-    for layer in range(LAYERS):
-        for name in ("gate", "up", "down"):
-            stacked = rng.normal(size=(2, FFN, HIDDEN)).astype(np.float32)
-            drawn[f"blk.{layer}.ffn_{name}_exps.weight"] = stacked
-        if shared:
-            drawn[f"blk.{layer}.ffn_gate_inp_shexp.weight"] = rng.normal(size=HIDDEN).astype(np.float32)
-    return drawn
-
 
 def write_gguf(
     path,

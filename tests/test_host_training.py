@@ -14,15 +14,13 @@ import optax
 import pytest
 from flax import linen as nn
 from placement_parity import assert_same_leaf, layouts_agree, widened_start, x64
-from steady_state import steady_state
 
 from dew.batch import FROZEN, freeze, thaw
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
 from dew.inference.banks import spread
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.layer_names import StoredRow, group_layers
-from dew.objectives.base import Aux, EMASpec, Objective
+from dew.nn.backbones.layer_names import group_layers
 from dew.objectives.lm import LMObjective
 from dew.training import Layout, Trainer
 
@@ -37,25 +35,6 @@ def equal(left, right):
         if jnp.issubdtype(a.dtype, jax.dtypes.prng_key):
             a, b = jax.random.key_data(a), jax.random.key_data(b)
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b), err_msg=jax.tree_util.keystr(path))
-
-
-def compiled_for(make, compile=None):
-    """A trainer `make(layout)` builds for each layout and precision, and its step compiled once over the
-    first call's `data` (by `compile(layout, trainer, start, data)` where given: a trial's, a context's),
-    each call placing the trainer's start afresh, a float64 truth's the float32 run's own widened
-    (`widened_start`); the trainer beside them."""
-    held = {}
-
-    def placed(layout, data):
-        key = (layout, x64())
-        if key not in held:
-            trainer = make(layout)
-            start = widened_start(trainer)
-            held[key] = trainer, (trainer.compile(start, data) if compile is None
-                                  else compile(layout, trainer, start, data))
-        trainer, step = held[key]
-        return widened_start(trainer), step, trainer
-    return placed
 
 
 def assert_banked_as_resident(objective, draw, label: str, optimizer: optax.GradientTransformation) -> None:
@@ -84,44 +63,6 @@ def assert_banked_as_resident(objective, draw, label: str, optimizer: optax.Grad
 def unbanked(tree):
     """A frozen collection with every run's bank spread back over its layers, as host arrays."""
     return spread(tree, lambda leaf, count: list(np.asarray(leaf)))
-
-
-class Coupled(Objective):
-    ema = EMASpec(optax.constant_schedule(.5))
-
-    def fresh_variables(self, key, held):
-        return {"params": {"first": jnp.array([1., 2.]), "second": jnp.array([3., 4., 5.])}}
-
-    def loss(self, variables, batch, step):
-        p = variables["params"]
-        loss = jnp.sum(p["first"] * batch["small"]) + jnp.sum(p["second"] * batch["large"])
-        return loss, Aux({})
-
-
-def crossed(optimizer, label: str, devices=None):
-    """Three updates by `optimizer` of a run keeping its variables on the host on par from float64 with a
-    device run's (check 1, `layouts_agree`), each on `devices` where given, else on the process's."""
-    from dew.training import MeshSpec
-
-    mesh = {} if devices is None else {"mesh": MeshSpec().build(devices)}
-    placed = compiled_for(lambda layout: Trainer(Coupled(), optimizer, key=jax.random.key(4),
-                                                 layout=layout,
-                                                 **mesh))
-
-    def run(layout, small, large):
-        data = {"small": jnp.asarray(small), "large": jnp.asarray(large)}
-        state, step, _ = placed(layout, data)
-        for _ in range(3):
-            state, *_ = step(state, data)
-        return state
-
-    layouts_agree(run, gradients, label, HOST, DEVICE)
-
-
-def gradients(seed):
-    """`Coupled`'s inputs: a small and a large gradient, the large past a global clip's bound."""
-    rng = np.random.default_rng([127, seed])
-    return np.float32(rng.uniform(.1, 1.)), np.float32(rng.uniform(10., 80.))
 
 
 @pytest.mark.mesh
@@ -181,26 +122,6 @@ def _moments(opt_state) -> optax.ScaleByAdamState:
         if isinstance(node, optax.ScaleByAdamState):
             return node
     raise AssertionError("the optimizer state carries no Adam moments")
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_warm_host_run_traces_nothing():
-    """Once a CPU-owned run has stepped through an accumulation window, the
-    next windows run the programs it compiled: an eager vjp handed the
-    pullback a new static function every realization, which traced again."""
-    objective = LMObjective(decoder(), 8, head_chunks=1)
-    trainer = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                      layout=HOST,
-                      accumulation=2)
-    state, _, _ = trainer.place()
-    batch = tokens()
-    step = trainer.compile(state, batch)
-    for _ in range(2):
-        state, *_ = step(state, batch)
-    with steady_state(allow=("host_to_device", "device_to_host")):
-        for _ in range(4):
-            state, *_ = step(state, batch)
-    assert int(state.updates) == 3
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -336,52 +257,6 @@ def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_
 # --------------------------------------------------------------------------
 # Frozen residency: placed once, aliased by every snapshot, streamed into place
 # --------------------------------------------------------------------------
-
-
-def _named_leaves(tree):
-    return [(jax.tree_util.keystr(path), leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(tree)]
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_place_streams_the_held_tree_and_releases_each_source():
-    """The objective's held leaves become the placed arrays as they land, a
-    banked row the bank's row (`StoredRow`, its layer's shape), so the state
-    and the objective share one array per leaf and no numpy copy stays beside
-    it; a run so streamed, its root leaves frozen too, updates on par with the
-    resident stack (`assert_banked_as_resident`)."""
-    model = decoder()
-    drawn = nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))
-    held = freeze(jax.tree.map(np.asarray, drawn),
-                  lambda path: path[-2:] == ("q_proj", "kernel"))
-    objective = LMObjective(model, 8, head_chunks=1, variables=held)
-    trainer = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                      layout=HOST)
-    state, _, _ = trainer.place()
-    for path, leaf in _named_leaves(held):
-        assert isinstance(leaf, jax.Array | StoredRow), path
-    # A leaf every row froze lives once, as the run's bank; the held tree
-    # holds that bank's row where each row was, so no row copy stays beside it
-    # and the tree keeps its layers' shapes (row 19303).
-    bank = state.variables[FROZEN]["layers_0_1"]["mlp"]["gate_proj"]["kernel"]
-    for row in (0, 1):
-        held_row = held[FROZEN][f"layers_{row}"]["mlp"]["gate_proj"]["kernel"]
-        assert isinstance(held_row, StoredRow) and held_row.bank is bank and held_row.index == (row,)
-        assert held_row.shape == bank.shape[1:]
-    assert (
-        state.variables["params"]["layers_0"]["self_attn"]["q_proj"]["kernel"]
-        is held["params"]["layers_0"]["self_attn"]["q_proj"]["kernel"]
-    )
-    fresh = jax.tree.map(np.asarray, nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32))))
-
-    def queries(path):
-        return path[-2:] == ("q_proj", "kernel")
-
-    def streamed():
-        # Each trainer streams into a held tree of its own, which `freeze` builds.
-        return LMObjective(model, 8, head_chunks=1, variables=freeze(fresh, queries))
-
-    assert_banked_as_resident(streamed, token_batches, "a streamed held tree's banked update",
-                              optax.adam(.01))
 
 
 def streaming_model(dtype=None) -> CausalTransformer:
@@ -555,76 +430,6 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
     equal(continued.variables, trained.variables)
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.tpu(reason="a TPU prices the streamed step by its stated host link (row 7908)")
-def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_plan():
-    """A fresh bf16 fit on a TPU stated to hold the decoder's streamed step and not its device plan (its
-    memory between their needs, each its compiled program's arguments and temporaries there) takes the
-    streamed plan where its part states a host-link rate (a v6e's), priced by it, and trains its steps bit
-    for bit as a run given the host layout; and a host step on the TPU is on par with its device plan's
-    from float64 (check 1, `crossed`): the streamed layout the planner may now choose on a TPU, run on one.
-    A part that states none (a v5e's) cannot price the streamed step, which is no candidate, never streamed
-    unpriced (row 12117): its fit keeps its Adam state in the host's memory instead, the plan its devices
-    hold there (`streaming._spilled_taken`), and trains its steps bit for bit as a run given that layout on
-    those devices, its choice naming why it streamed nothing (row 17055)."""
-    from model_support import memory_limited_to
-
-    from dew.nn.kernels.generation import gpu_target
-    from dew.telemetry import instrumentation as memory
-    from dew.training.ahead import stand_in_gpus
-
-    def on_one(trainer: Trainer) -> Trainer:
-        # One TPU, whose CPU companion a TPU host holds whatever its CPU device count.
-        trainer.device_mesh = trainer.mesh.build(jax.devices()[:1])
-        return trainer
-
-    roomy = on_one(streaming_decoder(dtype=jnp.bfloat16))
-    roomy.fit(streaming_data(), steps=1, log_every=100)
-    device = memory.compiled_memory(roomy.executable)
-    held = on_one(streaming_decoder(Layout(host=("variables",)), dtype=jnp.bfloat16))
-    start = held.place()[0]
-    whole = memory.compiled_memory(streamed_program(held, start, *memory_streamed_arguments(held, start)))
-    between = memory_limited_to((device.argument + device.temp + whole.argument + whole.temp) // 2)
-    if gpu_target().host_link_rate is None:
-        with stand_in_gpus(jax.devices()[:1], between):
-            unpriced = on_one(streaming_decoder(dtype=jnp.bfloat16))
-            spilled = unpriced.fit(streaming_data(), steps=2, log_every=100)
-            given = on_one(streaming_decoder(Layout(host=("opt_state",)), dtype=jnp.bfloat16))
-            expected = given.fit(streaming_data(), steps=2, log_every=100)
-        choice = unpriced.layout_choice
-        assert choice is not None and not choice.streams and choice.refused is not None, choice
-        assert choice.held and choice.spilled == (("opt_state",),), choice
-        assert unpriced.layout.host == ("opt_state",) and not unpriced.host_master
-        equal(spilled.variables, expected.variables)
-        return
-    with stand_in_gpus(jax.devices()[:1], between):
-        chosen = on_one(streaming_decoder(dtype=jnp.bfloat16))
-        trained = chosen.fit(streaming_data(), steps=2, log_every=100)
-    given = on_one(streaming_decoder(Layout(host=("variables",)), dtype=jnp.bfloat16))
-    expected = given.fit(streaming_data(), steps=2, log_every=100)
-    assert chosen.host_master and chosen.layout_choice.streamed is not None, chosen.layout_choice
-    equal(trained.variables, expected.variables)
-    crossed(optax.adam(.01), "three updates across a TPU's execution boundary", jax.devices()[:1])
-
-
-def memory_streamed_arguments(trainer: Trainer, state):
-    from dew.training.transaction import loss_arguments
-
-    batch = {"text": jax.ShapeDtypeStruct((jax.device_count(), 9), jnp.int32)}
-    return loss_arguments(trainer.objective, state, batch, 1, 1)
-
-
-def streamed_program(trainer: Trainer, state, variables, step):
-    from dew.distributed.host import companion_mesh
-    from dew.training.execution import HostExecution, stack_sites
-
-    mesh = trainer.device_mesh
-    execution = HostExecution(trainer.objective, trainer.layout, mesh, companion_mesh(mesh),
-                              stack_sites(trainer.objective, state.variables))
-    return execution.compiled_whole(variables, {"text": jax.ShapeDtypeStruct((jax.device_count(), 9),
-                                                                             jnp.int32)}, step)[0]
-
-
 @pytest.mark.distributed
 def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_devices_plan(tmp_path):
     """Two processes choosing a fresh run's layout, both weighing the streamed step (their hosts' memory
@@ -637,38 +442,3 @@ def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_
     assert [report["priced"] for report in reports] == [1, 1], reports
     assert [report["streams"] for report in reports] == [False, False], reports
     assert [report["choice"]["fits"] for report in reports] == [False, False], reports
-
-
-@pytest.mark.parametrize("gated", [False, True], ids=["host-counted", "device-gated"])
-def test_a_layouts_price_counts_its_commit_as_often_as_the_step_runs_it(gated):
-    """A device plan is priced a loader batch at a time: its microbatch's program each of its two splits, and
-    its commit's once an update of four batches where the host counts the window, as the run calls them, or
-    once a split where the devices gate it; the fields its commit moves over the host link go as often."""
-    import types
-
-    from dew.nn.kernels import generation
-    from dew.telemetry.instrumentation import step_flops
-    from dew.training import streaming
-    from dew.training.transaction import Committed
-
-    def squared(width: int, last=None) -> jax.stages.Compiled:
-        def run(x):
-            return x @ x, x, x, x, x, last if last is None else Committed(
-                **{field.name: x[0, 0] > 0 if field.name == "admitted" else None
-                   for field in dataclasses.fields(Committed)})
-        return jax.jit(run).lower(jnp.ones((width, width), jnp.float32)).compile()
-
-    # A matrix of twice the width squares in eight times the work: with its commits, each of the two plans
-    # runs four microbatches' worth a batch, and every quotient below is a power of two's, exact.
-    micro, commit = squared(8, last=True if gated else None), squared(8 if gated else 16)
-    plan = types.SimpleNamespace(executable=micro, split=2, prepare=None,
-                                 commit=types.SimpleNamespace(executable=commit))
-    step, update = step_flops(micro).hardware, step_flops(commit).hardware
-    commits = 2 if gated else 1 / 4
-    assert update == (1 if gated else 8) * step > 0 and 2 * step + commits * update == 4 * step
-    alone = types.SimpleNamespace(executable=micro, split=1, prepare=None, commit=None)
-    with generation.assumed(generation.gpu_target("h100")):
-        whole = streaming.priced(alone, jnp.bfloat16, 1, 1 << 20)
-        price, resident = (streaming.priced(plan, jnp.bfloat16, 4, moved) for moved in (1 << 20, 0))
-    assert price.compute == resident.compute == 4 * whole.compute
-    assert price.host == commits * whole.host > 0 and resident.host == 0

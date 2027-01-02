@@ -84,5 +84,3 @@ def test_a_meanflow_update_read_as_halves_is_on_par_with_its_whole_batch():
     whole = summed(objective, slice(0, rows))
     assert_as_exact(halves, dew_path(whole), draw, "meanflow halves", seeds=HALVES_SEEDS,
                     truth_fn=float64_replay(whole, compiled=True))
-
-

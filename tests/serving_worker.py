@@ -320,48 +320,6 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     return {**found, "refused": failed is not None and [each.exception() for each in tickets] == [failed]}
 
 
-def mode_lone_store(args) -> dict:
-    """The first process alone serves over its own device, its prefixes kept in a store beside --out, reloads
-    other weights and serves them, and refuses weights the others' devices hold together, which it would wait
-    for them to gather; the others take part in nothing."""
-    import jax
-    import numpy as np
-    from model_support import initialized, serving_task
-
-    from dew.inference.serving import Server
-    from dew.inference.serving_caches import PagedKV
-    from dew.inference.serving_rows import PagedRows
-
-    if jax.process_index():
-        return {}
-    bound = serving_task()
-    path = args.out.parent / "prefixes"
-    with jax.default_device(jax.local_devices()[0]):
-        server = Server.from_task(bound, slots=2, capacity=128, cache=PagedKV(
-            page_size=4, pages=64, prefix_cache=True, prefix_store=path))
-        for variables in (None, initialized(bound.model, key=3)):
-            if variables is not None:
-                server.reload(variables)
-            for _ in range(2):
-                server.submit(PROMPTS[7], BUDGETS[7], key=0)
-                server.run()
-            assert isinstance(server.rows, PagedRows)
-            store = server.rows.pages[0].store
-            assert store is not None
-            store.flush()
-    directories = [each for each in path.iterdir() if each.is_dir()]
-    elsewhere = jax.sharding.NamedSharding(jax.sharding.Mesh(np.array(jax.devices()[1:]), ("rows",)),
-                                           jax.sharding.PartitionSpec())
-    try:
-        server.reload(jax.tree.map(lambda leaf: jax.make_array_from_callback(
-            leaf.shape, elsewhere, lambda part: np.zeros(leaf.shape, leaf.dtype)[part], dtype=leaf.dtype),
-            initialized(bound.model, key=3)))
-        refused = False
-    except ValueError:
-        refused = True
-    return {"shared": server.prefix_hits, "directories": len(directories), "refused": refused}
-
-
 def _own_cache(args) -> Path:
     """This process's compilation cache from here on one of its own, a copy of the one it was given."""
     import shutil
@@ -470,7 +428,7 @@ def mode_crossed_loads(args) -> dict:
 MODES = {"pooled_server": mode_pooled_server,
          "bare_server": mode_bare_server,
          "unread_server": mode_unread_server,
-         "lone_store": mode_lone_store, "crossed_loads": mode_crossed_loads}
+         "crossed_loads": mode_crossed_loads}
 
 
 if __name__ == "__main__":

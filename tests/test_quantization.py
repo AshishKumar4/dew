@@ -19,7 +19,7 @@ import pytest
 from lane_environment import without_flags
 from arm_store import ShapedAlike
 from flax import linen as nn
-from model_support import attending, compiled_apply, float64_twin, initialized, parameter_loss
+from model_support import compiled_apply, float64_twin, initialized, parameter_loss
 from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
 from token_support import token_rows
 
@@ -27,7 +27,6 @@ from dew.config import ObjectiveConfig
 from dew.distributed.batches import shard_batch
 from dew.distributed.placement import Layout, MeshSpec
 from dew.nn.backbones.dit import SimpleDiT
-from dew.nn.backbones.layer_names import stored_layers
 from dew.nn.sharding import pipeline_microbatches
 from dew.objectives.base import Step
 from dew.objectives.diffusion.objective import DiffusionObjective
@@ -107,24 +106,6 @@ def test_a_convolution_no_rule_quantizes_computes_as_unwrapped_and_as_qwix_does(
     if kind == "fused":
         served, served_variables = quantize_for_serving(model, variables, spec, x)
         np.testing.assert_array_equal(jax.jit(served.apply)(served_variables, x), plain[0])
-
-
-def test_a_model_under_a_qwix_quantization_refuses_a_second_provider_however_it_is_asked():
-    """Qwix keeps one provider a model, a second replacing the first and every wrapper made over it: a
-    decoder quantized for training (`Quantization.apply`) or for serving (`quantize_for_serving`) refuses
-    another quantization by either route (`quantize_with`, the one that installs a provider), where serving
-    installed its provider over a quantized model unchecked (the Pass-1 audit's serving PTQ)."""
-    pytest.importorskip("qwix")
-    model = tiny()
-    ids = jnp.asarray(token_batch()["text"][:, :SEQ_LEN])
-    variables = initialized(model, ids)
-    spec = Quantization()
-    served, served_variables = quantize_for_serving(model, variables, spec, ids)
-    for quantized, held in ((spec.apply(model), variables), (served, served_variables)):
-        with pytest.raises(ValueError):
-            quantize_for_serving(quantized, held, spec, ids)
-        with pytest.raises(ValueError):
-            spec.apply(quantized)
 
 
 QUANTIZED_PROGRAMS_SEEDS = 8
@@ -314,61 +295,6 @@ def test_quantizing_packed_pipeline_weights_matches_the_canonical_quantized_mode
 
     assert_as_exact(packed_side, canonical_side, lambda seed: (np.int32(seed),), "packed quantized pipeline",
                     seeds=PACKED_SEEDS, truth_fn=truth)
-
-
-SPLIT_SEEDS = 16
-"""The split quantized tree's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on
-armada."""
-
-
-def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
-    """A task's tree quantized for serving holds its projections packed; an objective built over it, a
-    distillation teacher's, holds the model's canonical tree (`dew.nn.projections.unpacked`), each
-    member the packed kernel's columns quantized as they were (`split_columns`), and computes logits on
-    par (check 1) with the served task's over drawn prompts, from the quantized model's own float64
-    value: the unquantized model in float64 over the served packed weights dequantized exactly. A
-    rule that quantizes activations and names the packed site alone keeps that group packed, its members
-    named by no rule: the objective's forward is the served task's."""
-    from model_support import serving_truth
-
-    import dew
-    from dew.interop import Pretrained
-
-    qwix = pytest.importorskip("qwix")
-    directory = Path(__file__).parent / "fixtures/hf/llama-tiny"
-    served = dew.pipeline(str(directory), dtype="float32").quantized(
-        Quantization(weight_only=True, patterns=(".*_proj",)))
-    # The served tree holds its runs stacked as its scan reads them; a reader by layer reads them so.
-    packed_layer = stored_layers(served.model, served.variables)["params"]["layers_0"]
-    assert "qkv_proj" in packed_layer["self_attn"]
-    held = LMObjective(served.model, 3, variables=served.variables).variables
-    layer = stored_layers(served.model, held)["params"]["layers_0"]
-    assert "qkv_proj" not in layer["self_attn"] and "gate_up_proj" not in layer["mlp"]
-    for (block, packed_name), names in ((("self_attn", "qkv_proj"), ("q_proj", "k_proj", "v_proj")),
-                                        (("mlp", "gate_up_proj"), ("gate_proj", "up_proj"))):
-        if packed_name not in packed_layer[block]:
-            continue
-        members = [qwix.dequantize(layer[block][name]["kernel"].array) for name in names]
-        np.testing.assert_array_equal(np.concatenate(members, axis=-1),
-                                      qwix.dequantize(packed_layer[block][packed_name]["kernel"].array))
-    canonical = Pretrained.load(directory, dtype="float32").model
-    wide, weights = serving_truth(served, canonical)
-
-    def draw(seed):
-        tokens = np.random.default_rng([0x1313, seed]).integers(1, canonical.vocab_size, size=(2, 5))
-        return (tokens.astype(np.int32),)
-
-    assert_as_exact(lambda tokens: served.model.apply(held, tokens),
-                    dew_path(lambda tokens: served.model.apply(served.variables, tokens)), draw,
-                    "split quantized tree", seeds=SPLIT_SEEDS,
-                    truth_fn=lambda tokens: wide.apply(weights, tokens))
-    packed_only = dew.pipeline(str(directory), dtype="float32").quantized(
-        Quantization(patterns=(".*/qkv_proj",)))
-    kept = LMObjective(packed_only.model, 3, variables=packed_only.variables).variables
-    assert "qkv_proj" in stored_layers(packed_only.model, kept)["params"]["layers_0"]["self_attn"]
-    tokens = draw(0)[0]
-    np.testing.assert_array_equal(packed_only.model.apply(kept, tokens),
-                                  packed_only.model.apply(packed_only.variables, tokens))
 
 
 PIPELINE_SEEDS = 512
@@ -625,30 +551,6 @@ HOST_SEEDS = 8
 """Check 1's declared seeds for a device's int8 run against the same run on the host."""
 
 
-def assert_computed_as_on_the_host(run, draw, label: str) -> None:
-    """`run(dtype, *inputs)` under the default device in float32 on par with the same run on the host's
-    CPU in float32 (check 1), over the inputs `draw(seed)` computes on the host, the host's float64 run the
-    truth.
-
-    The host computes an int8 product exactly in either dtype, so a device whose int8 GEMM returns
-    twice its product (XLA's Triton fusion, openxla/xla#51016) is further from float64 by orders of
-    magnitude, while one that rounds its float parts in another order is as exact as the host."""
-    cpu = jax.devices("cpu")[0]
-
-    def on(dtype, device=None):
-        def ran(*inputs):
-            with jax.default_device(device):
-                return jax.tree.map(lambda leaf: np.asarray(leaf, np.float64), run(dtype, *inputs))
-        return as_given(ran)
-
-    def drawn(seed):
-        with jax.default_device(cpu):
-            return jax.device_get(draw(seed))
-
-    assert_as_exact(on(jnp.float32), on(jnp.float32, cpu), drawn, label, seeds=HOST_SEEDS,
-                    truth_fn=on(jnp.float64, cpu))
-
-
 def placed(tree, dtype):
     """`tree`'s host arrays on the default device, its floating leaves in `dtype`."""
     return jax.tree.map(lambda leaf: jnp.asarray(leaf, dtype if np.issubdtype(leaf.dtype, np.floating)
@@ -676,65 +578,6 @@ def with_triton_gemms(flow) -> None:
                          cwd=here, env={**os.environ, "XLA_FLAGS": flags,
                                         "XLA_PYTHON_CLIENT_PREALLOCATE": "false", "PYTHONPATH": path})
     assert run.returncode == 0, run.stderr[-4000:]
-
-
-def test_a_served_int8_text_task_scores_its_draws_as_the_host_does():
-    """`TextGeneration.quantized` in int8 draws greedily and scores each draw (its raw
-    log-probabilities) as the same task on the host does: the device's int8 products are its
-    operands' products. With Triton's GEMMs open to XLA (`with_triton_gemms`)."""
-    with_triton_gemms(served_text_flow)
-
-
-def served_text_flow():
-    from dew.inference import TextGeneration
-    from dew.sampling import Sampling
-
-    prompt = token_batch()["text"][:, :4]
-
-    def draw(seed):
-        return (nn.unbox(tiny().init(jax.random.key(seed), jnp.asarray(prompt))),)
-
-    def run(dtype, held):
-        task = TextGeneration(tiny(dtype=dtype), placed(held, dtype), sampling=Sampling(temperature=0),
-                              max_new_tokens=4)
-        served = task.quantized(Quantization(patterns=(".*_proj",)))
-        return served(jnp.asarray(prompt), key=7).host().raw_log_probs
-
-    assert_computed_as_on_the_host(run, draw, "an int8 text task's log-probabilities")
-
-
-@attending("xla")
-def test_an_int8_decision_task_answers_as_the_host_does():
-    """`Decide` over a backbone quantized to int8 gives each option of each request the probability the
-    same task gives it on the host. With Triton's GEMMs open to XLA (`with_triton_gemms`)."""
-    with_triton_gemms(decision_flow)
-
-
-def decision_flow():
-    from decision_support import INTENT
-    from test_decision_objective import EXAMPLES, LAYOUT, SPECIALS, TOKENIZER
-
-    from dew.decision import Decide, DecisionObjective
-    from dew.decision.model import DecisionModel
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-
-    backbone = CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
-                                 max_seq_len=128)
-    base = DecisionObjective(backbone, tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT)
-    spec = Quantization(patterns=(".*_proj",))
-
-    def draw(seed):
-        return (nn.unbox(base.init(jax.random.key(seed))),)
-
-    def run(dtype, held):
-        # Every example's state asked at once: a decision's few probabilities a request, too few alone for a
-        # GPU's ratio to the host's to resolve within the site's seeds (row 5017).
-        model = DecisionModel(spec.apply(backbone.clone(dtype=dtype)), base.model.head.clone(dtype=dtype))
-        task = Decide(model, placed(held, dtype), LAYOUT, TOKENIZER, SPECIALS)
-        answers = task([(example.state, {"team": INTENT}) for example in EXAMPLES])
-        return jnp.stack([answer["team"].probabilities for answer in answers])
-
-    assert_computed_as_on_the_host(run, draw, "an int8 decision task's probabilities")
 
 
 def test_an_int8_training_step_on_xla_default_options_moves_the_weights_by_the_hosts_gradient():

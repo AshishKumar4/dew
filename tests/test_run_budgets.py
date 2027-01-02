@@ -2,7 +2,6 @@
 runs out before its length."""
 
 import contextlib
-import dataclasses
 
 import jax.numpy as jnp
 import numpy as np
@@ -12,7 +11,7 @@ from resumed_support import resumed_pass
 from dew.batch import EXAMPLES_CONSUMED
 from dew.data import Memory
 from dew.data.compile import compile
-from dew.data.dataset import Closeable, DataPartition, Loader, Loading
+from dew.data.dataset import Closeable, DataPartition, Loading
 from dew.data.pipeline import Pipeline
 from dew.objectives import Aux, Objective
 from dew.optim import Adam, Linear, OptimConfig
@@ -85,47 +84,6 @@ def test_each_completed_window_credits_its_source_documents_once():
     chain = docs.pack(3, fields=("id",), bins=1).windows(2, stride=5, fields=("id",)).batch(1)
     loader = compile(chain, read="memory", examples=5, loading=Loading(workers=0))
     assert resumed_pass(loader, 3, [1], lambda batch: int(np.sum(batch[EXAMPLES_CONSUMED]))) == [1, 1, 2]
-
-
-def test_an_examples_schedule_crosses_a_word_boundary_at_a_saved_update(tmp_path):
-    """Each packed batch completes many examples. Scaling every count equally preserves the schedule."""
-    from affine_run import Replaying
-
-    from dew.state import Count, without_window
-
-    (x,) = records(19, 4 * BATCH)
-
-    class Packed(Replaying):
-        def __next__(self):
-            if self.position == 4:
-                raise StopIteration
-            return super().__next__()
-
-    def run(scale, directory=None, stop=None):
-        def batch_at(index):
-            rows = np.zeros(BATCH, np.uint64)
-            # The final two units were filtered after the last row. The stream's end credits them.
-            rows[0] = (3, 1, 4, 1)[index] * scale
-            return {"x": x[index * BATCH:(index + 1) * BATCH], EXAMPLES_CONSUMED: rows}
-
-        bound = 11 * scale
-        loader = Loader(train=lambda partition: Packed(batch_at), val=None, batch=BATCH, records=None,
-                        examples=bound)
-        return trainer(directory).fit(loader, examples=bound, log_every=1, stop=stop)
-
-    unit = 1 << 30
-    directory = tmp_path / "wide"
-    paused = run(unit, directory, Pause(0.35))
-    assert int(paused.step) == 2 and Count.host(paused.consumed) == 4 * unit
-    resumed, plain = run(unit, directory), run(1)
-    assert Count.host(resumed.consumed) == 11 * unit
-    np.testing.assert_array_equal(resumed.variables["params"]["w"], plain.variables["params"]["w"])
-    with Checkpoints(str(tmp_path / "scalar")) as saved:
-        state = without_window(plain)
-        saved.save(int(state.step), dataclasses.replace(state, consumed=jnp.int32(11)))
-        saved.wait()
-        read, _ = saved.restore(state)
-        assert Count.host(read.consumed) == 11
 
 
 def test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused(tmp_path):

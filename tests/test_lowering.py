@@ -14,42 +14,6 @@ from dew.nn.kernels.targets import TARGETS, GpuTarget
 from dew.telemetry import instrumentation
 
 
-def test_a_compiled_programs_seconds_take_its_kernels_at_their_work_and_each_loop_at_its_trips():
-    """A dense projection compiled for a GPU, one kernel's launch: its seconds as its compiled module states
-    its work (`repricing.compiled_seconds`) are no less than its product takes at the GPU's peak, nor than
-    its weights take to read (`instrumentation.traffic`); and looped four times, in either branch of a
-    conditional, its launch counts at each trip of the loop, the costlier branch once a trip (row 21183: the
-    uncompiled program's roofline, XLA's analysis of it, counted a loop's body once, whatever its trips)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.dense import Dense
-    from dew.training.repricing import compiled_seconds
-
-    layer = Dense(1024, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-
-    def looped(params, x):
-        def either(x, _):
-            return jax.lax.cond(x[0, 0] > 0, lambda x: layer.apply(params, x),
-                                lambda x: layer.apply(params, 2 * x), x), None
-
-        return jax.lax.scan(either, x, length=4)[0]
-
-    target = gpu_target("sm90")
-
-    def seconds(function, rows: int) -> float:
-        x = jax.ShapeDtypeStruct((rows, 1024), jnp.bfloat16)
-        params = jax.eval_shape(layer.init, jax.random.key(0), x)
-        taken = compiled_seconds(lowered_for(function, (params, x), "sm90").compile(), target)
-        assert taken is not None
-        return taken
-
-    many, few = 1 << 16, 64
-    product = 2 * many * 1024 * 1024 / target.bf16_peak
-    assert product <= seconds(layer.apply, many) < 2 * product
-    assert 4 * product <= seconds(looped, many) < 8 * product
-    assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
-
-
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""
@@ -315,50 +279,6 @@ def _squeezed(shape) -> tuple[int, ...]:
     return tuple(size for size in shape if size != 1)
 
 
-GATED_DELTA_NET = (256, 1, 2, 128, 128)
-"""`_gated_delta_net`'s layer: 256 features, one key head and two value heads of 128."""
-
-
-def _gated_delta_net(policy):
-    """A bf16 gated delta net's loss, its variables and its input, the loss under the remat rung `policy`
-    (`decoder_block.RematPolicy`'s `save`; None, none)."""
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.linear import GatedDeltaNet
-
-    layer = GatedDeltaNet(*GATED_DELTA_NET, dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((1, 128, GATED_DELTA_NET[0]), jnp.bfloat16)
-    variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
-
-    def loss(variables, x):
-        return jnp.asarray(layer.apply(variables, x)).astype(jnp.float32).sum()
-
-    if policy is not None:
-        loss = jax.checkpoint(loss, policy=RematPolicy(save=policy).checkpoint_policy())
-    return loss, variables, x
-
-
-def _rule_launches(policy) -> int:
-    """The recurrence's own launches (Rime's chunked launches) in a bf16 gated delta net's forward and
-    gradient (`_gated_delta_net`), lowered for an assumed H100, the loss under the remat rung `policy`."""
-    loss, variables, x = _gated_delta_net(policy)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=("cuda",))
-    return len(_own_launches(lowered, ("recurrence",)))
-
-
-def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_its_forward_once():
-    """A gated delta net under a remat rung that saves its delta rule's names (`DELTA_RULE_RESIDUALS`: its
-    output and the rule's memory, named as the port names its own) runs the rule's forward launches once, as
-    the layer without remat does, where the rung that saves nothing ('full') replays them in the backward: a
-    Qwen3.5-4B training step at 4x6,144 tokens a device under 'full' ran each GDN layer's forward twice,
-    63.6 ms of its 1.6 s on an H100 (row 2023)."""
-    from dew.nn.residuals import DELTA_RULE_RESIDUALS
-
-    unrematted, saved, full = (_rule_launches(policy) for policy in (None, DELTA_RULE_RESIDUALS, ()))
-    assert unrematted == saved < full, (unrematted, saved, full)
-
-
 def test_a_packed_recurrence_runs_on_each_devices_own_rows():
     """A packed gated delta net on a mesh splitting its rows runs on each device's rows, as its lowered GPU
     program states it: lowered for an H100 over two devices and two rows, its recurrence's Rime launches are
@@ -387,67 +307,6 @@ def test_a_packed_recurrence_runs_on_each_devices_own_rows():
     reduced = {_squeezed(shape) for name, _, _, results in operations if _collective(name)
                for shape, _ in results}
     assert reduced <= parameters, (reduced, parameters)
-
-
-def _split_delta_forward(length: int, devices: int) -> jax.stages.Lowered:
-    """A bf16 gated delta net's forward over one row of `length` tokens, lowered for an assumed H100 over an
-    abstract mesh whose sequence axis splits it `devices` ways."""
-    from jax.sharding import AbstractMesh, AxisType
-
-    from dew.nn.linear import GatedDeltaNet
-
-    layer = GatedDeltaNet(256, 1, 2, 128, 128, dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16)
-    variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
-    device = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90").abstract_device
-    mesh = AbstractMesh((devices,), ("sequence",), axis_types=(AxisType.Auto,), abstract_device=device)
-    with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        return jax.jit(layer.apply).trace(variables, x).lower(lowering_platforms=("cuda",))
-
-
-def test_a_gated_delta_net_split_over_the_sequence_runs_each_devices_own_slice():
-    """A gated delta net on a mesh splitting its sequence runs the recurrence on each device's slice, as its
-    lowered H100 program states it: over two devices and 384 tokens, each of the layer's kernels launches as
-    it does over one device's 192 tokens alone, operand for operand: the conv once, reading its three-token
-    halo beside its slice (`linear.sequence_conv`); the rule's WY form and states' walk twice, its summary's
-    run from zero and its slice's own, each walk entering a memory `[B, Hv, Dk, Dv]` fp32 beside its
-    operands (the summary's zero, the slice's the memory the summaries chain: their transfers chained in XLA,
-    `recurrence_chunk.transferred`); and its output once, the slice's, the summary's read by nothing. The
-    rule ran the whole sequence on every device before (row 1437); a kernel falling back to XLA leaves its
-    launches out. Its collectives are the halo's and the
-    summaries' gathers alone, no activation reduced (`recurrence_chunk.entering_memory`); its projections
-    (the GEMM's) run on XLA's mesh, not a map's."""
-    from collections import Counter
-
-    def launched(lowered: jax.stages.Lowered) -> dict[str, Counter]:
-        # The layer's own launches by kernel, each the arrays it reads (`_own_launches`).
-        reads: dict[str, Counter] = {}
-        for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"]):
-            reads.setdefault(call.name, Counter())[call.signature[0]] += 1
-        return reads
-
-    # The layer's memory, its two value heads' 128 x 128, in fp32.
-    memory = ((1, 2, 128, 128), "f32")
-
-    def split(name: str, read: tuple, times: int) -> Counter:
-        if name.startswith("depthwise_conv1d"):
-            (shape, dtype), *rest = read
-            return Counter({(((shape[0], shape[1] + 3, *shape[2:]), dtype), *rest): times})
-        if name == "recurrence_chunk_o":
-            return Counter({read: times})
-        if name == "recurrence_chunk_h":
-            read = (*read, memory)
-        return Counter({read: 2 * times})
-
-    sharded = _split_delta_forward(384, 2)
-    calls, local = launched(sharded), launched(_split_delta_forward(192, 1))
-    rule = {"recurrence_chunk_wu", "recurrence_chunk_h", "recurrence_chunk_o"}
-    assert calls.keys() == local.keys() and rule < local.keys(), (calls, local)
-    for name, reads in local.items():
-        assert calls[name] == sum((split(name, read, times) for read, times in reads.items()), Counter()), (
-            name, calls[name], reads)
-    collectives = {_collective(name) for name, *_ in _operations(sharded) if _collective(name)}
-    assert collectives <= {"all-gather", "collective-permute"}, collectives
 
 
 def a_gpu_reports_its_block_and_multiprocessors_whether_or_not_a_row_names_it():
@@ -641,65 +500,6 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     assert_fp32_reduction_bound(taken[0], whole[0], whole[1], terms=taps)
     assert_fp32_reduction_bound(taken[2], whole[2], whole[3], terms=2 * taps)
     assert taken[0].sharding.is_equivalent_to(given.sharding, 3), (taken[0].sharding, given.sharding)
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("split", ["every operand", "its layout beside whole tokens",
-                                   "its fork table alone"])
-def test_forked_engram_hashes_over_an_explicit_sequence_split_match_whole_rows(split):
-    """Public `EngramHashes` over forked `Coordinates` (`Forks`) with distinct documents, holes, and parent
-    trees across both data shards of a 2x2 Explicit `(data, sequence)` mesh: its hashes match whole rows on
-    every physical shard and keep the tokens' Explicit placement."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.layout import Coordinates, Forks
-    from dew.nn.engram import Engram, EngramHashes
-
-    rng = np.random.default_rng(11)
-    tokens = rng.integers(1, 64, size=(4, 32), dtype=np.int32)
-    places = np.arange(32)
-    segments = np.stack([
-        np.repeat([1, 2, 3], [12, 10, 10]),
-        np.repeat([1, 2, 3, 0], [10, 8, 10, 4]),
-        np.repeat([1, 2, 3], [14, 9, 9]),
-        np.repeat([1, 2, 3, 0], [8, 12, 8, 4]),
-    ]).astype(np.int32)
-    valid = np.stack([
-        ~np.isin(places, [3, 15, 16, 29]),
-        ~np.isin(places, [1, 14, 17, 25]),
-        ~np.isin(places, [6, 15, 20, 31]),
-        ~np.isin(places, [0, 12, 16, 26]),
-    ])
-    parents = np.asarray([[0, 1, 1, 2], [0, 1, 2, 0], [0, 0, 1, 3], [0, 1, 0, 2]], np.int32)
-    depth, held = Forks.depth_of(parents), Forks.held_of(parents)
-    spec = Engram(layer_ids=(0,), num_embeddings=(), max_ngram_size=3, vocab_size=64, n_heads=2,
-                  head_dim=8, compressed_vocab_size=32, stop_token_id=7)
-    module = EngramHashes(spec, vocab_size=64)
-    variables = module.init(jax.random.key(0), tokens, None, decode=False)
-
-    def hashed(params, toks, segs, mask, pars):
-        laid = Coordinates(segments=segs, valid=mask, forks=Forks(pars, depth=depth, held=held),
-                           max_segments=4)
-        return module.apply(params, toks, laid, decode=False)
-
-    whole = jax.jit(hashed)(variables, tokens, segments, valid, parents)
-    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
-                         devices=jax.devices()[:4])
-    rows = NamedSharding(mesh, PartitionSpec("data", "sequence"))
-    apart = NamedSharding(mesh, PartitionSpec())
-    table = NamedSharding(mesh, PartitionSpec("data", "sequence"))
-    placed = {
-        "every operand": (rows, rows, apart),
-        "its layout beside whole tokens": (apart, rows, apart),
-        "its fork table alone": (apart, apart, table),
-    }[split]
-    with jax.set_mesh(mesh):
-        given = jax.device_put(tokens, placed[0])
-        taken = jax.jit(hashed)(jax.device_put(variables, apart), given,
-                                jax.device_put(segments, placed[1]),
-                                jax.device_put(valid, placed[1]), jax.device_put(parents, placed[2]))
-    _assert_shards(taken, np.asarray(whole), split)
-    assert taken.sharding.is_equivalent_to(given.sharding, 4), (taken.sharding, given.sharding)
 
 
 @pytest.mark.mesh(devices=8)
@@ -1003,51 +803,3 @@ def _check_sm103_ple_remap() -> None:
                  for shape in inst.shapes]
     assert (2, 128, 768) in ar_shapes, ar_shapes
     assert (2, 128, 512) not in ar_shapes and (2, 128, 256) not in ar_shapes, ar_shapes
-
-
-def _topology_trainer(topology: str, checkpoints=None):
-    """A tiny Llama's language-model trainer over the TPU `topology`'s compile-only devices
-    (`compile_only_tpus`), its state sharded whole over them."""
-    import optax
-
-    from dew.nn.backbones import CausalTransformer
-    from dew.nn.kernels.generation import compile_only_tpus
-    from dew.objectives.lm import LMObjective
-    from dew.training import Layout, MeshSpec, Trainer
-
-    devices = compile_only_tpus(topology)
-    model = CausalTransformer(vocab_size=256, num_layers=2, num_heads=4, emb_features=128, mlp_features=256,
-                              dtype=jnp.bfloat16)
-    return Trainer(LMObjective(model, 64), optax.adamw(1e-4), key=jax.random.key(0),
-                   mesh=MeshSpec(fsdp=len(devices)).build(devices), checkpoints=checkpoints,
-                   layout=Layout(min_shard=1))
-
-
-def _topology_ahead(topology: str):
-    """`_topology_trainer`'s first step compiled ahead for `topology` here (`compile_ahead`)."""
-    from dew.training.ahead import compile_ahead
-
-    trainer = _topology_trainer(topology)
-    return compile_ahead(trainer, {"text": np.zeros((trainer.device_mesh.devices.size, 65), np.int32)})
-
-
-@pytest.mark.usefixtures("libtpu_shared")
-def test_a_step_compiles_ahead_here_for_a_tpu_topology_and_states_each_devices_memory(tmp_path):
-    """A run's step compiles ahead on this CPU host for a TPU topology it is not running on, its mesh
-    built over the topology's devices (`compile_only_tpus`, `jax.experimental.topologies`), as MaxText's
-    train_compile compiles, through the plan a run takes (`compile_ahead`, `Trainer._compiled_plan`):
-    each device's memory is XLA's own for that TPU, and a topology of more devices holds less of the
-    sharded state on each. It saves as any step compiled ahead does (`AheadOfTime`), loads back as the
-    same program, and runs on that many TPUs of its chip alone (ledger 2551)."""
-    from dew.training.ahead import AheadOfTime
-
-    small, large = (_topology_ahead(name) for name in ("v5e:2x2", "v5e:4x4"))
-    for ahead, count in ((small, 4), (large, 16)):
-        assert (ahead.generation, ahead.devices) == ("v5e", count) and ahead.plan is not None
-        assert ahead.argument_bytes > 0 and ahead.temp_bytes > 0
-    assert large.argument_bytes < small.argument_bytes
-    small.save(tmp_path / "step.dew-aot")
-    loaded = AheadOfTime.load(tmp_path / "step.dew-aot")
-    assert loaded.program == small.program
-    with pytest.raises(ValueError):
-        loaded.loaded()

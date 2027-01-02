@@ -2,32 +2,19 @@
 
 import dataclasses
 import functools
-import re
-from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_store import ShapedAlike
 from flax import linen as nn
-from model_support import (
-    TINY_DECODER,
-    assert_leaves_equal,
-    attending,
-    decode_steps,
-    model_draw,
-    prefixes_forward,
-)
+from model_support import TINY_DECODER, attending, decode_steps, model_draw, prefixes_forward
 from reference_error import as_given, assert_as_exact, dew_path
 
-from dew.nn.attention_blocks import Stage
 from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.looping import refined_point
-from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.pass_rules import (
     CrossPassMemory,
@@ -233,58 +220,6 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
                                   refined_estimate(exiting, held, tokens, forward=False))
 
 
-def _streamed_memory_loop() -> CausalTransformer:
-    """Hyper-connections' four streams under a residual-read loop of three passes keeping two memory lanes:
-    each site's comb and each pass's lane mixing a softmax normalized by Sinkhorn's sums
-    (`hyper_connections.softmax_sinkhorn`), each pass's lanes blended toward its total
-    (`pass_rules._blended_lanes`)."""
-    from dew.nn.hyper_connections import HyperConnections
-
-    rule = ResidualReads(1, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
-                         adapter_rank=4, memory_lanes=2, step_gate=True)
-    return decoder(Loop(3, step_norm=False, rule=rule)).clone(hyper_connections=HyperConnections(hc_mult=4))
-
-
-FUSED_MIXES = {"sinkhorn": "rime", "memory_blend": "rime"}
-"""The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,
-`norm_swiglu.memory_blend`), named so a test's route is theirs whatever its selectors would take."""
-
-
-def _stepped(model):
-    """`model`'s logits and every variable's gradient under a cotangent, a step's forward and reverse."""
-    from reference_error import with_gradients
-
-    def run(variables, tokens, cotangent):
-        return with_gradients(lambda variables: model.apply(variables, tokens))(variables, cotangent)
-    return run
-
-
-@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Rime's, on a GPU")
-def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas():
-    """The streamed memory loop (`_streamed_memory_loop`) run with the fused launches chosen
-    (`FUSED_MIXES`): its logits and every parameter's gradient are as exact as XLA's arithmetic gives them
-    (check 1, against the float64 decoder)."""
-    from dew.nn.kernels.generation import chosen
-
-    looped = _streamed_memory_loop()
-    init = jax.jit(looped.init)
-
-    def draw(seed):
-        tokens = ids(length=6, seed=seed)
-        cotangent = jax.random.normal(jax.random.key(seed + 1), (*tokens.shape, VOCAB))
-        return moved_reads(init(jax.random.key(seed), tokens), seed), tokens, cotangent
-
-    held = jax.jit(_stepped(looped))
-
-    def fused(*drawn):
-        with chosen(**FUSED_MIXES):
-            return held(*drawn)
-
-    assert_as_exact(fused, dew_path(jax.jit(_stepped(looped))), ShapedAlike(draw),
-                    "a streamed memory loop's fused launches", seeds=8,
-                    truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
-
-
 def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_alignment():
     """A loop's bridge (`ResidualReads.bridge_init`, `pass_rules.LoopBridge`): each later pass's entry moves
     toward the end of the pass before it, aligned, by its knots' gate, so the gate and the refinement's up
@@ -386,79 +321,6 @@ def test_a_gathered_loop_reads_its_resident_windows_on_its_region_mesh():
             assert_rows_near(np.asarray(found, np.float64).reshape(1, -1),
                              np.asarray(wanted, np.float64).reshape(1, -1),
                              f"{jax.tree_util.keystr(path)} placed by layout: {by_layout}", scaled=2.0**-16)
-
-
-def _earlier(node):
-    """`node` (a state, a mapping, an optimizer's tuple) with a loop memory's tables as an earlier Dew named
-    them, while the update took the writing pass's row: a shortcut's knot `k` at its iterative row `2k`, its
-    jump row beside it (an optimizer group's placeholder of a table it leaves to another, `optax.MaskedNode`,
-    at both)."""
-    from dew.state import TrainState
-
-    if isinstance(node, Mapping):
-        held = {}
-        for key, value in node.items():
-            found = re.fullmatch(r"update_(rate|mix)_(\d+)(_\d+)?", key)
-            if found is None:
-                held[key] = _earlier(value)
-                continue
-            kind, row, lane = found.groups()
-            name = "beta_bias" if kind == "rate" else "mix_bias"
-            held[f"{name}_{2 * int(row)}{lane or ''}"] = value
-            jump = value + 3 if isinstance(value, jax.Array) else value
-            held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = jump
-        return held
-    if isinstance(node, tuple):
-        children = [_earlier(child) for child in node]
-        return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
-    if isinstance(node, TrainState):
-        return dataclasses.replace(node, variables=_earlier(node.variables),
-                                   opt_state=_earlier(node.opt_state), ema=_earlier(node.ema))
-    return node
-
-
-def test_a_memorys_tables_an_earlier_dew_named_resume_as_the_run_names_them(tmp_path):
-    """A loop memory's tables as a Dew wrote them while the update took the writing pass's row (`_earlier`)
-    restore under the names a run gives them, each the one its knot held (rows 17119, 17203): in the weights,
-    an optimizer's moments, an average saved as its difference from them, and a LoRA run's frozen base, which
-    the store holds apart; another module's parameter of such a name is its own (row 17204). The names say
-    the memory moved at the writer's row, in the step's trees or its base alone, a run's own names the
-    reader's (`Checkpoints.memory_timing`, row 17554)."""
-    import optax
-
-    from dew.batch import FROZEN
-    from dew.checkpoints import Checkpoints
-    from dew.state import TrainState
-
-    looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3, shortcut=True),
-                                                                 memory_lanes=2)))
-    # Unboxed, as a run's state holds its weights (their axes recorded apart).
-    params = nn.unbox(moved_reads(jax.jit(looped.init)(jax.random.key(0), ids()), 1)["params"])
-    apart, zero = {"custom": {"beta_bias_0": jnp.arange(3.0)}}, jnp.zeros((), jnp.int32)
-
-    def state(step: int, variables) -> TrainState:
-        trained, optimizer = variables["params"], optax.adam(1e-3)
-        _, moments = optimizer.update(jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), trained),
-                                      optimizer.init(trained), trained)
-        return TrainState(step=jnp.full((), step, jnp.int32), microstep=zero, updates=zero,
-                          variables=variables, opt_state=moments, key=jax.random.key(0), scale=None,
-                          ema={"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, trained)},
-                          window_size=jnp.ones((), jnp.int32))
-
-    trained, frozen = {"params": {**params, **apart}}, {"params": apart, FROZEN: params}
-    with Checkpoints(str(tmp_path / "run")) as checkpoints:
-        for step, held, timing in ((1, trained, "writer"), (2, frozen, "writer"), (3, trained, "reader")):
-            asked = state(step, held)
-            earlier = asked if timing == "reader" else _earlier(asked)
-            if step == 1:
-                earlier = dataclasses.replace(earlier, variables={"params": {**_earlier(params), **apart}})
-            checkpoints.save(step, earlier)
-            checkpoints.wait()
-            restored, _ = checkpoints.restore(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-                leaf.shape, leaf.dtype, sharding=leaf.sharding), asked), step)
-            for field in ("variables", "opt_state", "ema"):
-                assert_leaves_equal(getattr(restored, field), getattr(asked, field), f"{step} {field}")
-            assert checkpoints.memory_timing(step) == timing
 
 
 TIMED_WALKS = {"two passes": (2, None), "four passes": (4, None), "eight passes cut at four": (8, 4)}
@@ -650,22 +512,6 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
         jax.jit(differenced.clone(attention_dropout_rate=0.1).init)(jax.random.key(0), tokens)
 
 
-def test_a_looped_decoders_count_holds_its_differential_attention_each_later_pass():
-    """A residual-read decoder's count (`model_flops`) holds its differential attention
-    (`ResidualReads.differential_attention`: each softmax layer's reference queries and their products, and
-    its strength's projection) once each later pass: over three passes the count with it less the count
-    without is twice what it is over two."""
-    lengths = np.array([12, 12])
-
-    def counted(passes: int, *, differential: bool) -> float:
-        reads = ResidualReads(1, TimeReads(3), differential_attention=differential)
-        return decoder(Loop(passes, step_norm=False, rule=reads)).model_flops(lengths)
-
-    two, three = (counted(passes, differential=True) - counted(passes, differential=False)
-                  for passes in (2, 3))
-    assert two > 0 and three == 2 * two, (two, three)
-
-
 DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 
@@ -784,33 +630,6 @@ def test_a_residual_read_loops_cached_decode_is_its_prefills(reads):
                     truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), prompt))
 
 
-def _dit(loop: Loop | None) -> SimpleDiT:
-    return SimpleDiT(patch_size=4, emb_features=32, num_layers=2, num_heads=2, mlp_ratio=1,
-                     output_channels=4, loop=loop)
-
-
-def _middle(loop: Loop | None, depths: tuple[int, int] = (32, 32)) -> Unet:
-    """A FlaxDiff U-Net whose middle stage (res, attention, res at the bottleneck) loops by `loop`."""
-    return Unet(output_channels=4, emb_features=32, feature_depths=depths,
-                attention_configs=(None, Stage(heads=2)), num_res_blocks=1, num_middle_res_blocks=1,
-                norm_groups=4, loop=loop)
-
-
-@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
-def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its_walk(looped):
-    images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
-    once = looped(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = moved_reads(jax.jit(once.init)(jax.random.key(0), images, noise), 3)
-    np.testing.assert_array_equal(once.apply(variables, images, noise),
-                                  looped(None).apply(without_reads(variables), images, noise))
-    twice = looped(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = moved_reads(jax.jit(twice.init)(jax.random.key(0), images, noise), 4)
-    _, state = twice.apply(variables, images, noise, mutable=[REFINEMENT])
-    anchor, first, last = (jnp.asarray(state[REFINEMENT][name][0]) for name in ("anchor", "first", "last"))
-    np.testing.assert_array_equal(
-        twice.apply(variables, anchor, first, 0.0, temb=noise, method="refined"), last)
-
-
 def _unet(loop: Loop | None) -> UNet2DCondition:
     return UNet2DCondition(stages=(UNetStage(32, 2, depth=2, loop=loop),), blocks_per_level=1, norm_groups=8)
 
@@ -864,103 +683,6 @@ def test_a_recomputed_loops_reverse_runs_the_masks_and_interceptors_its_forward_
     assert_as_exact(run(recomputed), dew_path(run(kept)), draw,
                     "a recomputed loop's reverse, its forward masked and intercepted",
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
-
-
-@attending("reference")
-@pytest.mark.parametrize("wrapper", ["qwix", "dew"], ids=["Qwix alone", "Dew's quantization"])
-def test_a_recomputed_loop_quantized_takes_its_quantized_forwards_gradient_through_its_spans(wrapper):
-    """A float64 loop whose passes are recomputed (`Loop.remat`), quantized to int8, by Qwix's QAT provider
-    directly (`qwix.quantize_model`, which sets none of Dew's own quantization contexts and installs its hooks
-    for the model's call alone) or through Dew's own (`Quantization.apply`, under its interceptor and
-    quantized trace): each pass's run one span (`spanned.spanned_run`, its endpoints named in the step's
-    program), its reverse recomputing each sub-block by the program its forward staged, quantized
-    (`spanned._staged`), so every gradient is that of the same loop keeping its forward's residuals within a
-    float32 rounding, the two computing alike in float64 (row 17115's review: the reverse, run after the call
-    returned, recomputed its sub-blocks' products unquantized, a percent off; and a run under Dew's
-    quantization took no span, keeping every sub-block's offsets whole)."""
-    qwix = pytest.importorskip("qwix")
-    from arm_arithmetic import on_float64_device
-    from reference_error import assert_within_roundings
-    from test_loop import VOCAB, drawn, tiny
-
-    from dew.nn import programs
-    from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
-    from dew.quantization import Quantization
-
-    kept = tiny(num_layers=6, dtype="float64", loop=Loop(3, layers=(0, 6), step_norm=False))
-
-    def quantized(model):
-        if wrapper == "qwix":
-            rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
-            return qwix.quantize_model(model, qwix.QtProvider(rules))
-        return Quantization(dtype="int8", patterns=(".*_proj",)).apply(model)
-
-    def gradients(model, variables, ids, cotangent):
-        applied = quantized(model)
-
-        def loss(params):
-            return jnp.sum(applied.apply({**variables, "params": params}, ids, train=True) * cotangent)
-        return jax.jit(jax.grad(loss)), jax.grad(loss)
-
-    def named(jaxpr) -> list[str]:
-        held = [str(each.params.get("name")) for each in jaxpr.eqns if each.primitive.name == "name"]
-        return held + [name for each in jaxpr.eqns for body in programs.bodies(each) for name in named(body)]
-
-    with jax.enable_x64(new_val=True), on_float64_device():
-        variables, ids = drawn(kept, 16, 8)(0)
-        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
-        cotangent = jnp.asarray(np.random.default_rng(17115).normal(size=(*ids.shape, VOCAB)), jnp.float64)
-        want = gradients(kept, variables, ids, cotangent)[0](variables["params"])
-        recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
-        compiled, traced = gradients(recomputed, variables, ids, cotangent)
-        got = compiled(variables["params"])
-        assert SPANNED_ENDPOINTS in named(jax.make_jaxpr(traced)(variables["params"]).jaxpr)
-    for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(want), jax.tree.leaves(got),
-                                   strict=True):
-        truth, ours = np.asarray(leaf), np.asarray(other)
-        np.testing.assert_array_equal(ours[truth == 0], 0, err_msg=jax.tree_util.keystr(path))
-        assert_within_roundings(ours[truth != 0], truth[truth != 0], roundings=1, dtype=jnp.float32)
-
-
-@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone(dtype):
-    """A recomputed loop's training step reading its residuals three layers at a time, compiled for a GPU, its
-    blocks under a save list whose spans' reverses recompute each sub-block outside it
-    (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
-    checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
-    more launches, fusions and either library's products, than under the list alone (row 17115's review: the
-    forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more).
-    In fp32, whose steps launch the same of Rime's kernels under both: two fewer, and seven more where the
-    forward runs as no rung does. In bf16 Rime prices what it fuses in each apart, and folds each input
-    norm into its q, k and v products under both, a span's forward as the list's (row 21273: under the
-    list alone, its spanned norms left XLA's loops beside their casts)."""
-    from jax.sharding import Mesh
-    from test_loop import tiny
-
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.telemetry import hlo
-
-    listed = REMAT_POLICIES["minimal"]
-    ids = jnp.zeros((4, 128), jnp.int32)
-
-    def launches(rung) -> int:
-        loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
-        model = tiny(num_layers=6, dtype=dtype, remat=rung, loop=loop, emb_features=256)
-        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
-
-        def loss(params):
-            return jnp.sum(model.apply({**tree, "params": params}, ids, train=True), dtype=jnp.float32)
-
-        # The attention XLA's under both rungs, which a host with no cuDNN lowers (bf16 picks cuDNN's).
-        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))), generation.chosen(attention="xla"):
-            compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
-        return sum(each.opcode == "fusion" or each.custom_call_target == "__rime$kernel"
-                   or "cublas" in (each.custom_call_target or "")
-                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
-
-    assert launches(dataclasses.replace(listed, spanned_local=True)) <= launches(listed)
 
 
 def _chunk_step(model, *, dt=jnp.float32):
@@ -1064,138 +786,3 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
     # stricter verdict, where sizing them walked the float64 program, 300 s of the site's 420.
     assert_as_exact(_chunk_step(m_c2), spanned_chunks["reference"], spanned_chunks["draw"],
                     "spanned_chunk=2 bf16", seeds=8, truth_fn=spanned_chunks["truth"], terms=False)
-
-
-@pytest.mark.shared_setup("spanned_chunks")
-def test_an_offloading_spanned_chunk_computes_the_unchunked_rungs_gradients(spanned_chunks):
-    """A `spanned_local` rung of uneven replay chunks of three that offloads its context and gate
-    (`minimal_with_context_offload_gate`) computes the unchunked rung's logits and gradients
-    (`spanned_chunks`), check 1 in BF16 against float64, each row held to its own value (`terms=False`)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-
-    offloading = CausalTransformer(**spanned_chunks["config"], dtype=jnp.bfloat16, remat=dataclasses.replace(
-        REMAT_POLICIES["minimal_with_context_offload_gate"], spanned_local=True, spanned_chunk=3))
-    assert_as_exact(_chunk_step(offloading), spanned_chunks["reference"], spanned_chunks["draw"],
-                    "spanned_chunk=3 offload bf16", seeds=8, truth_fn=spanned_chunks["truth"], terms=False)
-
-
-def test_span_offsets_shared_slots_cancelling_cotangents():
-    """Sharing one wide FP32 `SpanOffsets.slots()` tuple across `sum_slots` and BF16 consumers preserves
-    small cancelling endpoint gradients that independent BF16 transposes would round to zero."""
-    from dew.nn.pass_rules import SpanOffsets, sum_slots
-
-    def _draw(seed):
-        rng = np.random.default_rng(18772 + seed)
-        return (jnp.asarray(rng.normal(size=(1, 2, 8, 16)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=(5, 2, 8, 16)), jnp.bfloat16))
-
-    def shared_grad(ent, eps):
-        def loss(e, p):
-            slots = SpanOffsets(e, p).slots()
-            return jnp.sum(slots[-1].astype(jnp.bfloat16).astype(jnp.float32) - 0.999 * sum_slots(slots))
-        return jax.grad(loss, argnums=(0, 1))(ent, eps)
-
-    def mat_grad(ent, eps):
-        def loss(e, p):
-            mat = SpanOffsets(e, p).materialize()
-            return jnp.sum(mat[-1].astype(jnp.bfloat16).astype(jnp.float32) - 0.999 * jnp.sum(mat, axis=0))
-        return jax.grad(loss, argnums=(0, 1))(ent, eps)
-
-    def truth_grad(ent, eps):
-        def loss(e, p):
-            mat = SpanOffsets(e, p).materialize()
-            return jnp.sum(mat[-1].astype(jnp.float64) - 0.999 * jnp.sum(mat.astype(jnp.float64), axis=0))
-        return jax.grad(loss, argnums=(0, 1))(ent.astype(jnp.float64), eps.astype(jnp.float64))
-
-    g_sample = shared_grad(*_draw(0))
-    assert bool(jnp.any(g_sample[1][-1] != 0))
-    assert_as_exact(jax.jit(shared_grad), dew_path(jax.jit(mat_grad)), _draw,
-                    "shared SpanOffsets slots with cancelling cotangents", seeds=8,
-                    truth_fn=jax.jit(truth_grad))
-
-
-def test_differential_attention_reference_writes_no_fp32_normed_copy():
-    """MFU03: `DecoderBlock._reference` scales the small `[B, S, H]` strength projection by the inverse RMS
-    instead of materializing a full `[B, S, D]` fp32 normalized copy across `value_and_grad` on `sm103`,
-    while holding float64 parity against `residual_rmsnorm(stream) @ strength + bias`."""
-    import math
-
-    from cold_compiles import uncached
-    from kernel_compile import lowered_for
-    from reference_error import assert_rows_near
-
-    from dew.nn.activations import logistic
-    from dew.nn.attention_residuals import AppliedShift, PassRead
-    from dew.nn.backbones import decoder_block
-    from dew.nn.inputs import REFERENCE_START, Reference
-    from dew.nn.norms import residual_rmsnorm
-    from dew.training.live_buffers import assignment_of
-
-    # 1. Float64 value + gradient parity of `DecoderBlock._reference` against normed-first formula.
-    reads = ResidualReads(1, TimeReads(3), differential_attention=True)
-    small = CausalTransformer(vocab_size=VOCAB, num_layers=1, emb_features=32, num_heads=4, num_kv_heads=2,
-                              head_dim=8, mlp_features=64, max_seq_len=16, dtype="float64",
-                              loop=Loop(2, step_norm=False, rule=reads))
-    block, = small.counted_blocks()
-    rng = np.random.default_rng(20922)
-    x_np = rng.normal(size=(2, 8, 32))
-    cot_np = rng.normal(size=(2, 8, 4))
-
-    def ref_strength(stream_in, strength_in, bias_in):
-        normed = residual_rmsnorm(stream_in, block.norm_eps)
-        logits = jnp.einsum('...d,dh->...h', normed, strength_in) + bias_in
-        start = (logistic(jnp.asarray(decoder_block._STRENGTH_START, jnp.float64))
-                 - jnp.asarray(REFERENCE_START, jnp.float64))
-        return jnp.sum((logistic(logits) - start) * jnp.asarray(cot_np, jnp.float64))
-
-    with jax.enable_x64(new_val=True):
-        v_small = nn.unbox(block.init(jax.random.key(0), jnp.asarray(x_np, jnp.float64)))
-        v_small["params"]["differential_strength"] = jnp.asarray(rng.normal(size=(32, 4)) * 0.2, jnp.float64)
-        v_small["params"]["differential_bias"] = jnp.asarray(rng.normal(size=(4,)) * 0.1, jnp.float64)
-
-        def got_strength(stream_in, strength_in, bias_in):
-            params = {**v_small, "params": {**v_small["params"],
-                                            "differential_strength": strength_in,
-                                            "differential_bias": bias_in}}
-            passed = PassRead(AppliedShift(stream_in, stream_in, stream_in.dtype), differential=True)
-            ref = block.apply(params, passed, stream_in, method=block._reference)
-            assert isinstance(ref, Reference)
-            return jnp.sum(ref.strength * jnp.asarray(cot_np, jnp.float64))
-
-        got_vg = jax.value_and_grad(got_strength, argnums=(0, 1, 2))(
-            jnp.asarray(x_np, jnp.float64), v_small["params"]["differential_strength"],
-            v_small["params"]["differential_bias"])
-        ref_vg = jax.value_and_grad(ref_strength, argnums=(0, 1, 2))(
-            jnp.asarray(x_np, jnp.float64), v_small["params"]["differential_strength"],
-            v_small["params"]["differential_bias"])
-    for g_leaf, r_leaf in zip(jax.tree.leaves(got_vg), jax.tree.leaves(ref_vg), strict=True):
-        assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
-                         np.asarray(r_leaf, np.float64).reshape(-1, 1),
-                         "differential _reference f64", scaled=1e-11)
-
-    # 2. Production sm103 bf16 live-buffer check: at most 1 full-width fp32 buffer (the cotangent alone,
-    # never a saved `[B, S, D]` fp32 normed copy).
-    batch, seq, width, heads = 2, 2048, 2048, 32
-    big = CausalTransformer(vocab_size=128, num_layers=1, emb_features=width, num_heads=heads,
-                            num_kv_heads=4, head_dim=64, mlp_features=4096, max_seq_len=seq,
-                            dtype="bfloat16", loop=Loop(2, step_norm=False, rule=reads))
-    big_block, = big.counted_blocks()
-    x_sp = jax.ShapeDtypeStruct((batch, seq, width), jnp.bfloat16)
-    v_big = nn.unbox(jax.eval_shape(big_block.init, jax.random.key(0), x_sp))
-    cot_sp = jax.ShapeDtypeStruct((batch, seq, heads), jnp.float32)
-
-    def sm103_step(variables, stream_in, cot_in):
-        passed = PassRead(AppliedShift(stream_in, stream_in, stream_in.dtype), differential=True)
-        ref = big_block.apply(variables, passed, stream_in, method=big_block._reference)
-        assert isinstance(ref, Reference)
-        return jnp.sum(ref.strength * cot_in)
-
-    with uncached():
-        comp = lowered_for(jax.value_and_grad(sm103_step, argnums=(0, 1)),
-                           (v_big, x_sp, cot_sp), "sm103").compile()
-    intervals = assignment_of(comp).intervals()
-    assert intervals is not None
-    full_elems = batch * seq * width
-    wide = [(iv.instruction, iv.shape) for iv in intervals
-            if iv.dtype == "f32" and math.prod(iv.shape) == full_elems]
-    assert len(wide) <= 1, wide

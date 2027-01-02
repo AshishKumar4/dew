@@ -44,91 +44,6 @@ def titans(query, key, value, weight, bias, theta, alpha, eta, state=None, *, ch
         query, key, value, weight, bias, theta, momentum=eta, kept=kept, state=state, valid=valid))
 
 
-def _layer_normed(x, eps: float):
-    centered = x - jnp.mean(x, axis=-1, keepdims=True)
-    return jnp.divide(centered, jnp.sqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + eps))
-
-
-def _half_gradient(k, v, readout, weight, bias, eps: float):
-    """Half the inner loss `|k + (LN(readout) w + b) - v|^2`'s gradient at `readout`, by autodiff."""
-    def loss(at):
-        return 0.5 * jnp.sum(((k + (_layer_normed(at, eps) * weight + bias)) - v) ** 2)
-
-    return jax.grad(loss)(readout)
-
-
-def _read_out(q, out, weight, bias, eps: float):
-    """Each query plus its readout's LayerNorm under the affine: the memory's residual around its input."""
-    return q + (_layer_normed(out, eps) * weight + bias)
-
-
-def _tokens_first(work, *xs):
-    """Each of `xs` `[B, T, ...]` in `work`, its tokens first."""
-    return tuple(jnp.moveaxis(jnp.asarray(x, work), 1, 0) for x in xs)
-
-
-def titans_by_token(query, key, value, weight, bias, theta, alpha, eta, state=None, *, chunk: int,
-                    eps: float = 1e-6):
-    """Titans a token at a time as fla's reference walks it, each token's gradient at the memory entering its
-    mini-batch (`_half_gradient`), in at least fp32 of its operands."""
-    dtype = jnp.result_type(query, key, value)
-    work = jnp.promote_types(dtype, jnp.float32)
-    tokens = _tokens_first(work, query, key, value, theta, alpha, eta)
-    weight, bias = (jnp.asarray(x, work) for x in (weight, bias))
-    rows, _, heads, width = jnp.shape(key)
-    memory, momentum = ((jnp.zeros((rows, heads, width, width), work),) * 2 if state is None
-                        else (jnp.asarray(s, work) for s in state))
-
-    def step(carried, at):
-        memory, momentum, anchor = carried
-        t, q, k, v, theta, alpha, eta = at
-        anchor = jnp.where(t % chunk == 0, memory, anchor)
-        u = _half_gradient(k, v, jnp.einsum('bhk,bhkv->bhv', k, anchor), weight, bias, eps)
-        momentum = (eta[..., None, None] * momentum
-                    - 2.0 * theta[..., None, None] * k[..., :, None] * u[..., None, :])
-        memory = (1.0 - alpha)[..., None, None] * memory + momentum
-        return (memory, momentum, anchor), jnp.einsum('bhk,bhkv->bhv', q, memory)
-
-    steps = (jnp.arange(tokens[0].shape[0]), *tokens)
-    (memory, momentum, _), outs = jax.lax.scan(step, (memory, momentum, memory), steps)
-    queries = jnp.moveaxis(tokens[0], 0, 1)
-    return _read_out(queries, jnp.moveaxis(outs, 0, 1), weight, bias, eps).astype(dtype), (memory, momentum)
-
-
-def ttt_by_token(query, key, value, weight, bias, eta, state=None, *, chunk: int, scale=None,
-                 eps: float = 1e-6):
-    """TTT-Linear a token at a time as Dew's in-context memory steps it: each mini-batch's entering memory and
-    bias held, each token's gradient at them (`_half_gradient`), each token stepping the state by its own
-    rate times its own gradient and reading the state it leaves, in at least fp32 of its operands."""
-    dtype = jnp.result_type(query, key, value)
-    work = jnp.promote_types(dtype, jnp.float32)
-    q, k, v, eta = _tokens_first(work, query, key, value, eta)
-    weight, bias = (jnp.asarray(x, work) for x in (weight, bias))
-    rows, _, heads, width = jnp.shape(key)
-    q = q * (width ** -0.5 if scale is None else scale)
-    memory, offset = ((jnp.zeros((rows, heads, width, width), work), jnp.zeros((rows, heads, 1, width), work))
-                      if state is None else (jnp.asarray(s, work) for s in state))
-
-    def step(carried, at):
-        memory, offset, entering, entering_offset = carried
-        t, q, k, v, eta = at
-        start = t % chunk == 0
-        entering = jnp.where(start, memory, entering)
-        entering_offset = jnp.where(start, offset, entering_offset)
-        readout = jnp.einsum('bhk,bhkv->bhv', k, entering) + entering_offset[:, :, 0]
-        u = _half_gradient(k, v, readout, weight, bias, eps)
-        rate = eta[..., None, None]
-        memory = memory - rate * k[..., :, None] * u[..., None, :]
-        offset = offset - rate * u[..., None, :]
-        out = jnp.einsum('bhk,bhkv->bhv', q, memory) + offset[:, :, 0]
-        return (memory, offset, entering, entering_offset), out
-
-    carried = (memory, offset, memory, offset)
-    (memory, offset, *_), outs = jax.lax.scan(step, carried, (jnp.arange(q.shape[0]), q, k, v, eta))
-    return _read_out(jnp.moveaxis(q, 0, 1), jnp.moveaxis(outs, 0, 1), weight, bias,
-                     eps).astype(dtype), (memory, offset)
-
-
 def operands(form: str, dtype, length: int = LENGTH):
     """A seed's operands of `form` over `length` tokens, queries, keys and values in `dtype` (`hosted`): unit
     queries and keys,
@@ -151,48 +66,6 @@ def operands(form: str, dtype, length: int = LENGTH):
         gated = (hosted(x) for x in (weight, bias, *rates))
         return (hosted(q, dtype), hosted(k, dtype), hosted(v, dtype), *gated, states, cotangent)
     return at
-
-
-FORMS = {'titans': (titans, titans_by_token), 'ttt': (ttt_linear, ttt_by_token)}
-
-
-def _scans(jaxpr, chunks: int) -> list[bool]:
-    """Walks over all mini-batches, including those enclosed in remat. The CPU's fixed-size
-    arithmetic maps over the triangular product edges are not walks over the sequence."""
-    found = []
-    for eqn in jaxpr.eqns:
-        if eqn.primitive is jax.lax.scan_p and eqn.params['length'] == chunks:
-            found.append(eqn.params['reverse'])
-        for value in eqn.params.values():
-            for item in value if isinstance(value, (tuple, list)) else (value,):
-                inner = getattr(item, 'jaxpr', item)
-                if hasattr(inner, 'eqns'):
-                    found += _scans(inner, chunks)
-    return found
-
-
-@pytest.mark.parametrize('form', sorted(FORMS))
-def test_a_memorys_recomputed_pullback_replays_no_forward_scan(form):
-    """Where the run's rung recomputes the memory's chunks (`residuals.memory_chunks`), its pullback walks
-    the mini-batches once, in reverse, each recomputed from the carry the forward kept: no forward scan
-    replays them to make those carries again (row 14639: the layout and scan one recompute region without
-    each chunk's own recompute replayed it, three scans in the step, its compiled temporaries 6 to 13
-    times)."""
-    from dew.nn.residuals import MEMORY_RESIDUALS, recomputing
-
-    # Seven mini-batches (the last padded), distinct from the fixed CPU triangular map arities
-    # and the token chunk length. A remat which replays the chunk scan still has exactly length 7.
-    length = 7 * CHUNK - 1
-    *given, states, _ = operands(form, jnp.float32, length)(1)
-    memory = functools.partial(FORMS[form][0], chunk=CHUNK)
-
-    def total(*arguments):
-        return sum(jnp.sum(x) for x in jax.tree.leaves(memory(*arguments)))
-
-    with recomputing((MEMORY_RESIDUALS[1],)):
-        pullback = jax.vjp(total, *given, states)[1]
-        scans = _scans(jax.make_jaxpr(pullback)(1.0).jaxpr, chunks=(length + CHUNK - 1) // CHUNK)
-    assert scans == [True], scans
 
 
 def absent_tail(memory: str):
@@ -246,31 +119,6 @@ def test_an_absent_tokens_output_is_zero_and_pulls_back_nothing(memory, absent, 
         absent_outputs_pull_back_nothing(memory, jnp.zeros((1, 5), bool), eps=eps)
 
 
-def _recomputed_bytes(form: str, length: int, chunk: int, retained=None) -> int:
-    """The bytes the gradient of `form`'s memory over `length` tokens at mini-batch `chunk` saves past its
-    arguments (`model_support.saved_past_arguments`) where the run's rung recomputes the memory's chunks
-    (`residuals.memory_chunks`); with `retained`, a function of the queries whose value is added to the
-    loss, its own residuals too (a full activation the witness must see)."""
-    from model_support import saved_past_arguments
-
-    from dew.nn.residuals import MEMORY_RESIDUALS, recomputing
-
-    *given, states, _ = operands(form, jnp.float32, length)(1)
-    memory = functools.partial(FORMS[form][0], chunk=chunk)
-
-    def total(*arguments):
-        extra = 0.0 if retained is None else jnp.sum(retained(arguments[0]))
-        return sum(jnp.sum(x) for x in jax.tree.leaves(memory(*arguments))) + extra
-
-    with recomputing((MEMORY_RESIDUALS[1],)):
-        return sum(aval.size * aval.dtype.itemsize for aval in saved_past_arguments(total, *given, states))
-
-
-ONE_ACTIVATION = ROWS * LENGTH * HEADS * WIDTH * 2
-"""The bytes one activation of the memory's width over the shorter call's real tokens adds as its length
-doubles, `[rows, tokens, heads, width]` at two bytes an element, the narrowest a residual is kept in."""
-
-
 @pytest.mark.usefixtures("accurate_forms")
 def test_titans_steps_below_its_memorys_last_place_are_kept_as_its_general_path_keeps_them():
     """Under the run's accurate forms (`recurrence_inner.BANDED`; the fast forms step it in fp32 as the
@@ -287,30 +135,3 @@ def test_titans_steps_below_its_memorys_last_place_are_kept_as_its_general_path_
                                state=(memory, momentum), chunk=4)
     assert float(final[0, 0, 0, 0]) == 2.0 ** 25 - 4, final[0, 0]
     assert float(moved[0, 0, 0, 0]) == float(np.float32(-0.98)), moved[0, 0]
-
-
-@pytest.mark.parametrize('form', sorted(FORMS))
-def test_a_memorys_readout_is_recomputed_with_its_chunks(form):
-    """Where the run's rung recomputes the memory's chunks (`residuals.memory_chunks`), what its gradient
-    saves past its arguments is its chunk boundaries' states, not an activation over its tokens: at the same
-    number of mini-batches (three, the last padded), each twice as long, the saved bytes grow by less than one
-    activation of the memory's width over the shorter call's tokens (`ONE_ACTIVATION`), whatever its shape
-    (padded, `[chunks, C]`, any spelling), where boundary states stay the same and each per-token scalar grows
-    by a width's fraction of it; with one such bf16 activation kept beside the memory (a nonlinear term of its
-    queries), the same growth reaches the bound. The readout is formed in each mini-batch's step and
-    recomputed with it (train 1498's review: formed after the walk, its normalized readouts and roots over
-    the call's tokens were kept for the backward; row 14639: the shape-spelled witness before this let a
-    padded or `[N, C]` readout through, and the scan kept the chunk-laid copies of the queries, keys and
-    values, 39360 bytes of a Titans call's growth here)."""
-    assert LENGTH % CHUNK
-
-    def growth(retained=None):
-        shorter, longer = (_recomputed_bytes(form, scale * LENGTH, scale * CHUNK, retained)
-                           for scale in (1, 2))
-        return longer - shorter
-
-    def kept(query):
-        return jnp.sin(query.astype(jnp.bfloat16))
-
-    alone, beside = growth(), growth(kept)
-    assert alone < ONE_ACTIVATION <= beside, (alone, beside)

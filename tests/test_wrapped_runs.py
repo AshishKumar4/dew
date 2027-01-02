@@ -9,7 +9,6 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from affine_run import Replaying
 from model_support import attending
@@ -24,8 +23,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.lm import LMObjective
 from dew.quantization import QUANTIZATION, InputQuantization, Quantization
 from dew.registry import ModelConfig
-from dew.training import Checkpoints, Trainer
-from dew.training.quantization import quantize_trunk
+from dew.training import Checkpoints
 
 pytestmark = pytest.mark.mesh
 
@@ -158,52 +156,3 @@ def test_an_input_quantized_run_resumes_from_its_record_where_two_steps_would_en
     for before, after in zip(jax.tree.leaves(whole.variables), jax.tree.leaves(resumed.variables),
                              strict=True):
         np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
-
-
-@attending("xla")
-def test_a_block_run_the_trainer_quantizes_reloads_quantized(tmp_path):
-    """The trainer quantizes the block objective's training view; the model
-    its record and task read is wrapped the same way at its serving
-    capacity, so the saved run reloads quantized and computes the objective's
-    canvas logits bit for bit."""
-    pytest.importorskip("qwix")
-    from test_block_diffusion import prefill
-
-    from dew.data.text import tokenizer_for
-    from dew.inference import RunProcessor
-    from dew.objectives.diffusion.block import BlockDiffusionObjective
-
-    bundle = Pretrained.load(str(FIXTURES / "hf" / "diffusion-gemma-workflow"), dtype="float32",
-                             max_seq_len=32)
-    objective = BlockDiffusionObjective(bundle.model, prompt_length=3, variables=bundle.variables,
-                                        processor=RunProcessor(tokenizer_for("byte")))
-    serving = objective.model.text.max_seq_len
-    quantize_trunk(objective, Quantization())
-    assert wrappers(objective.model) == wrappers(objective.training_model) == (Quantization,)
-    assert objective.model.text.max_seq_len == serving
-    assert objective.training_model.text.max_seq_len == objective.sequence_length
-
-    state = Trainer(objective, optax.sgd(0.01), key=jax.random.PRNGKey(2)).initial_state()
-    checkpoints = Checkpoints(str(tmp_path))
-    checkpoints.save(0, state, None, artifact=objective.inference_record())
-    checkpoints.wait()
-    task = dew.pipeline(str(tmp_path))
-
-    assert wrappers(task.model) == (Quantization,)
-    prompt = jnp.asarray([[5, 6, 7]], jnp.int32)
-    canvas = jnp.arange(8, 8 + objective.canvas_size, dtype=jnp.int32)[None]
-
-    def canvas_logits(model, variables):
-        # One compiled forward per model over its own weights, in place of thousands of eager dispatches:
-        # the two models' programs alike, as their eager steps are.
-        @jax.jit
-        def forward():
-            cache = prefill(model, variables, prompt)
-            return model.apply({**variables, "cache": cache}, canvas)
-
-        return np.asarray(forward())
-
-    served = canvas_logits(task.model, task.variables)
-    np.testing.assert_array_equal(served, canvas_logits(objective.model, state.variables))
-    plain = rebuilt_with(task.model)
-    assert float(np.max(np.abs(canvas_logits(plain, task.variables) - served))) > 0

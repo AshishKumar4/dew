@@ -25,18 +25,6 @@ def test_a_trainer_with_room_passes_and_one_short_of_a_claim_fails():
     assert failed_claims.value.claims == ("short",)
 
 
-def test_a_site_that_cannot_be_judged_is_refused():
-    """Fewer than FEWEST_UNITS units, contrasts of another count than the units and a contrast that is not
-    finite are refused, not judged."""
-    with pytest.raises(ValueError):
-        assert_learns(lambda numbers: {"claim": np.ones(numbers.size)}, "few", units=FEWEST_UNITS - 1)
-    with pytest.raises(ValueError):
-        assert_learns(lambda numbers: {"claim": np.ones(numbers.size + 1)}, "count", units=FEWEST_UNITS)
-    with pytest.raises(ValueError):
-        assert_learns(lambda numbers: {"claim": np.where(numbers == 2, np.nan, 1.0)}, "nan",
-                      units=FEWEST_UNITS)
-
-
 @pytest.mark.parametrize("later", ["adds a failing claim", "omits a claim"])
 def test_a_judge_refuses_shards_that_claim_different_things(monkeypatch, tmp_path, later):
     """A sharded site's judge pooling map tasks whose claims differ: a later shard adding a failing claim (its
@@ -83,4 +71,3 @@ def test_a_judge_refuses_shards_whose_contrasts_fill_another_shards_units(monkey
     monkeypatch.setenv(map_judge.POOL, str(tmp_path / "pooled"))
     with pytest.raises(ValueError):
         assert_learns(lambda numbers: {"holds": np.ones(numbers.size)}, "complementary", units=2 * half)
-

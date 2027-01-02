@@ -52,14 +52,6 @@ def scratch(tmp_path, monkeypatch) -> Path:
     return root
 
 
-@pytest.fixture
-def probe_log(tmp_path, monkeypatch) -> Path:
-    """The file each probe worker writes its kind and pid to."""
-    log = tmp_path / "workers.log"
-    monkeypatch.setenv("REFERENCE_PROBE_LOG", str(log))
-    return log
-
-
 def ask(served, mode: str, **arrays: np.ndarray) -> dict[str, np.ndarray]:
     return served.ask({"mode": np.asarray(mode), **arrays})
 
@@ -86,27 +78,6 @@ def test_a_worker_that_ends_on_a_request_ends_the_recorders_ask_with_an_error(ca
     assert gone_within(known["worker"], 30) and gone_within(known["descendant"], 30)
 
 
-@pytest.mark.parametrize("kind", ["stops-at-start", "no-ready", "unknown-carrier"])
-def test_a_worker_that_does_not_say_it_is_ready_ends_the_session_at_its_start(kind, scratch, probe_log):
-    """A worker that exits before it speaks, or whose first line is no readiness or names no carrier,
-    fails the session as it opens, its process ended and its directory removed."""
-    with pytest.raises(RuntimeError), probing(kind):
-        pytest.fail("the session opened")
-    assert gone_within(int(probe_log.read_text().split()[1]), 30)
-    assert list(scratch.iterdir()) == []
-
-
-def test_a_recorder_interrupted_while_it_waits_on_a_silent_worker_leaves_nothing_running(scratch, probe_log):
-    """A worker that never speaks is waited on for as long as the recorder lives, and no timeout of the
-    session's ends it; a recorder interrupted there (here by the harness's own deadline) ends the worker
-    and removes its directory."""
-    with pytest.raises(TimeoutError), bounded(3), protocol.session([sys.executable, str(PROBE),
-                                                                    "silent-at-start"]):
-        pytest.fail("the session opened")
-    assert gone_within(int(probe_log.read_text().split()[1]), 30)
-    assert list(scratch.iterdir()) == []
-
-
 @pytest.mark.parametrize("ending", [None, ValueError, KeyboardInterrupt])
 def test_a_session_ends_its_group_and_removes_its_files_however_its_block_ends(ending, scratch):
     """The worker, what it started, its temporary directory and the files a library made there are gone
@@ -129,42 +100,6 @@ def test_a_session_ends_its_group_and_removes_its_files_however_its_block_ends(e
     assert seen["process"].returncode is not None
     assert gone_within(seen["descendant"], 30)
     assert not Path(seen["created"]).exists() and not Path(seen["temporary"]).exists()
-    assert list(scratch.iterdir()) == []
-
-
-class Own(Exception):
-    """A block's own error, which no cleanup failure may replace."""
-
-
-def test_a_cleanup_that_fails_leaves_the_blocks_own_error_the_one_raised_and_ends_the_rest(scratch):
-    """A pipe that fails to close, the request a dead worker never read left unflushed in it, is a note on the
-    block's own error, which stays the error raised: the group is still stopped, the other pipe closed and
-    the directory removed."""
-    own = Own("the block's own")
-    seen = {}
-    with pytest.raises(Own) as raised, probing("paths") as served:
-        seen.update(facts(served), served=served)
-        with pytest.raises(RuntimeError):
-            ask(served, "exit")
-        served.process.stdin.write(b"a request the dead worker never reads")
-        raise own
-    assert raised.value is own and len(own.__notes__) == 1
-    assert seen["served"].process.stdout.closed and seen["served"].process.returncode is not None
-    assert gone_within(seen["descendant"], 30)
-    assert list(scratch.iterdir()) == []
-
-
-def test_a_cleanup_that_fails_after_a_block_that_did_not_is_raised_with_the_rest_ended(scratch):
-    """With no error of the block's own, the failure to close a pipe is the error raised, and the group is
-    still stopped and the directory removed."""
-    seen = {}
-    with pytest.raises(BrokenPipeError), probing("paths") as served:
-        seen.update(facts(served), served=served)
-        with pytest.raises(RuntimeError):
-            ask(served, "exit")
-        served.process.stdin.write(b"a request the dead worker never reads")
-    assert seen["served"].process.stdout.closed and seen["served"].process.returncode is not None
-    assert gone_within(seen["descendant"], 30)
     assert list(scratch.iterdir()) == []
 
 

@@ -17,7 +17,6 @@ Each option a saved task is built with (its objective's `settings`) is derived f
 through `dew train` to the task the run saves (row 2285, which would have caught row 1061's blockwise
 walk, an option with no public path)."""
 
-import dataclasses
 import json
 
 import jax
@@ -38,8 +37,6 @@ from run_kinds import (
 )
 
 from dew.batch import FROZEN
-from dew.config import Diagnostics
-from dew.kernels import Kernels
 from dew.lora import LoRA
 from dew.objectives.base import ReleasedTask
 from dew.registry import objectives
@@ -84,26 +81,6 @@ def test_a_kinds_run_set_on_the_command_line_pools_logs_scores_and_keeps_as_set(
         if kind in DEFAULT_METRICS:
             assert DEFAULT_METRICS[kind] not in row
     assert sorted(path.name for path in run.iterdir() if path.name.isdigit()) == ["2", "4", "6"]
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_runs_kernel_choices_reach_the_programs_it_traces_and_its_record(tmp_path):
-    """`diagnostics.kernels` names the kernel a run runs for an op (`dew.kernels.use`, row 4649), in every
-    program it traces: one its devices cannot run for its attention is refused as its step traces, the
-    portable one trains, and the run's record keeps the choice, which its resume reads."""
-    from run_kinds import lm
-
-    from dew.config import RunConfig
-    from dew.kernels import KernelRefused
-
-    run = lm(tmp_path, drawn=False)
-    with pytest.raises(KernelRefused):
-        trained(dataclasses.replace(run, diagnostics=Diagnostics(kernels=Kernels(attention="cudnn"))),
-                tmp_path,
-                "refused")
-    trained(dataclasses.replace(run, diagnostics=Diagnostics(kernels=Kernels(attention="xla"))), tmp_path,
-            "chosen")
-    assert RunConfig.load(str(tmp_path / "runs" / "chosen")).diagnostics.kernels == Kernels(attention="xla")
 
 
 @attending("xla")

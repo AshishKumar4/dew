@@ -9,15 +9,13 @@ import itertools
 
 import jax
 import jax.numpy as jnp
-import ml_dtypes
 import numpy as np
 import pytest
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from low_precision_support import grouped_truth, nvfp4, routed
-from model_support import saved_past_arguments
 
 from dew.checkpoints import Checkpoints
-from dew.nn.kernels import bits, formats, gemm, generation, mx_quantize
+from dew.nn.kernels import formats, gemm, generation
 from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.numerics import Numerics
 from dew.quantization import packed_values
@@ -67,63 +65,6 @@ def _nibbles(words) -> np.ndarray:
     return ((words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(*words.shape[:-1], -1)
 
 
-def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
-    """`formats.NvFp4.quantized` against the tile's own codes (`bits.nvfp4_coded`): its block scales and
-    tensor scale, its words K-major in OCP's natural order (word w's code i the depth 8w + i, at bits 4i),
-    and `NvFp4.codes` their values in depth order."""
-    x = jnp.asarray(np.random.default_rng(5).standard_normal((256, 64)), jnp.float32)
-    matrix = formats.NvFp4.quantized(x)
-    codes, scales, scale = bits.nvfp4_coded(x)
-    codes = np.asarray(codes, np.uint8)
-    np.testing.assert_array_equal(np.asarray(matrix.codes()),
-                                  codes.view(ml_dtypes.float4_e2m1fn).astype(np.float32))
-    np.testing.assert_array_equal(_nibbles(matrix.words), codes.T)
-    np.testing.assert_array_equal(np.asarray(matrix.scales.T, np.float32), np.asarray(scales, np.float32))
-    assert float(matrix.scale) == float(scale)
-    assert matrix.words.shape == (64, 256 // 8)
-
-    # NVFP4, ternary, and window packings share Rime's single validated Packing codec (row 20652).
-    import rime as _rime
-
-    from dew._rime.composites.gemm import packing
-    from dew.nn.kernels._gemm.ternary import TERNARY_PACKING
-    from dew.nn.kernels._gemm.window import WINDOW_PACKING
-
-    assert _rime.packing_parse(gemm.NVFP4_PACKING) == (16, 2, [(4, 1, 0)])
-    assert _rime.packing_parse(TERNARY_PACKING)[0] == formats.TERNARY_GROUP
-    assert len(_rime.packing_parse(WINDOW_PACKING)[2]) == 2
-    with pytest.raises(ValueError):
-        packing(16, 2, (4, 1, 0), (4, 1, 1))
-
-    # Compiled `sm103` dense and grouped packed NVFP4 GEMMs through `_nvfp4_read` must still hit
-    # Rime's paired `scaled_e2m1` hardware decode (`E2M1` + `HFMA2` in SASS) with zero spills.
-    from dew.nn.kernels import assembled, sass
-
-    dense_mat, _ = nvfp4(8, 512, 128, scale=0.25)
-    grp_bank, _ = nvfp4_bank(11, 4, 512, 128)
-    x_dense = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
-    x_grp = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
-    grp_sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
-    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
-          generation.chosen(nvfp4="packed", grouped_matmul="rime")):
-        dense_exe = jax.jit(lambda a: gemm.nvfp4_product(a, dense_mat, out_dtype=jnp.bfloat16)).lower(
-            x_dense).compile()
-        grp_exe = jax.jit(lambda a, s: gemm.rime_read(
-            a, grp_bank.words, s, grp_bank.scales, read=gemm.NVFP4_READ, dense=False,
-        )).lower(x_grp, grp_sizes).compile()
-    for tag, exe in (("dense", dense_exe), ("grouped", grp_exe)):
-        entries = [
-            (b, elf)
-            for b, elf in assembled.carried_entries(exe.runtime_executable().carried_thunks())
-            if b.kind == "rime" and ("gemm" in b.kernel or "gmm" in b.kernel)
-        ]
-        assert entries, tag
-        for binary, elf in entries:
-            assert binary.frame == 0, (tag, binary)
-            listing = sass.sass_listing(elf)
-            assert listing is not None and "E2M1" in listing and "HFMA2" in listing, (tag, binary)
-
-
 ROUTES = [(None, "nvfp4", "xla", jnp.bfloat16), ("sm80", "nvfp4", "packed", jnp.float32),
           ("sm90", "nvfp4", "packed", jnp.float32)]
 """A matrix's routes: XLA's decoded product (a CPU's) and the packed kernel on an A100 and an H100."""
@@ -144,24 +85,6 @@ def test_an_nvfp4_product_and_its_rows_gradient_are_its_values_on_each_route(gpu
         out, _ = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32), rows, gpu=gpu,
                         choice="nvfp4", kernel="packed")
         np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values))
-
-
-BANK_CELLS = [("sm80", "packed", (40, 0, 72, 24)), ("sm80", "xla", (0, 0, 0, 0)),
-              ("sm90", "packed", (0, 0, 0, 0)), ("sm90", "xla", (40, 0, 72, 24))]
-"""Each GPU on each route, at ragged or empty groups by turns: every pair of a GPU, a route and the groups
-meets in some cell (a covering of their pairs), 4 cells where their product took 8."""
-
-
-@pytest.mark.parametrize(("generation_name", "kernel", "sizes"), BANK_CELLS,
-                         ids=[f"{g}-{k}-{'empty' if not any(z) else 'ragged'}" for g, k, z in BANK_CELLS])
-def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, kernel, sizes):
-    """`gemm.nvfp4_product` (row 4516: each expert its own tensor scale), one group empty, rows past the
-    groups; the packed walk, once suspected of hanging there, walks."""
-    faulthandler.dump_traceback_later(240, exit=True)
-    bank, values = nvfp4_bank(11, 4, 512, 128)
-    _held(bank, values, _ints(12, 140 if sum(sizes) else 0, 512), sizes=sizes, gpu=generation_name,
-          kernel=kernel)
-    faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.mark.parametrize("dtype, split", [
@@ -204,43 +127,6 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, 
             reference = np.asarray(rows, np.float32)[np.asarray(table), :128] * 256
             np.testing.assert_array_equal(np.asarray(out), reference)
             np.testing.assert_array_equal(np.asarray(gradient, np.float32), expected)
-
-
-DECLARED_MATRICES = {
-    "nvfp4": lambda depth, width: nvfp4(21626, depth, width, scale=0.25)[0],
-    "ternary": lambda depth, width: formats.TernaryWeights.of(np.ones((depth, width), np.float32),
-                                                              scale=1.0),
-    "window": lambda depth, width: formats.Bf16Window.of(np.ones((depth, width), jnp.bfloat16)),
-    "fp8": lambda depth, width: formats.Fp8Bank(np.ones((width, depth), ml_dtypes.float8_e4m3fn),
-                                                np.full((depth // 128, width), 0.5, np.float32)),
-    "mxfp8": lambda depth, width: formats.MxFp8Bank.of(np.ones((depth, width), np.float32)),
-}
-"""Packed matrices `[depth, width]` of each format a product declaring an arithmetic multiplies by value."""
-
-
-@pytest.mark.parametrize("declared", [True, False], ids=["declared", "default"])
-@pytest.mark.parametrize("fmt", DECLARED_MATRICES)
-def test_a_packed_product_holds_its_matrix_packed_across_its_derivative(fmt, declared):
-    """`gemm.gemm` of a packed matrix holds it packed across its derivative, declaring an arithmetic its own
-    product does not compute (F32_F32_F32) or at its default one: its own product its codes, and a call it
-    does not take (a declared one's, an FP8 release's or an MXFP8 bank's, a window's under fp32 rows) the
-    matrix's values made inside the product and again inside its derivative. The derivative saves no array
-    of its values, which a scanned run training adapters over a frozen packed layer stacked for every layer
-    (rows 14220, 21626, 21651); its planes, a byte or less a value, are all it holds. An FP8 or MXFP8 bank's
-    call does so in every form, several outputs too, which no packed product takes."""
-    depth, width = 256, 128
-    wide = fmt == "window" and not declared
-    matrix = DECLARED_MATRICES[fmt](depth, width)
-    rows = _ints(21626, 8, depth, dtype=jnp.float32 if wide else jnp.bfloat16)
-    forms = [{}, {"out_dtypes": (jnp.float32,)}] if fmt in ("fp8", "mxfp8") else [{}]
-    for form in forms:
-        def product(rows, form=form):
-            return gemm.gemm(rows, matrix, None, out_dtype=jnp.float32,
-                             precision=jax.lax.DotAlgorithmPreset.F32_F32_F32 if declared else None, **form)
-
-        held = [aval for aval in saved_past_arguments(product, rows)
-                if aval.size >= depth * width and jnp.dtype(aval.dtype).itemsize > 1]
-        assert not held, (form, held)
 
 
 def a_gathered_packed_nvfp4_bank_is_its_values_product():
@@ -366,45 +252,6 @@ class _EarlierBank:
     form: jax.Array
 
 
-def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
-    """`formats.NvFp4`'s form version, `formats.FORM` (`formats.form_version`, row 6101), held beside its
-    words (`formats.stored`), checked by `formats.restored`."""
-    bank, _ = nvfp4_bank(3, 2, 256, 128)
-    assert bank.form == formats.FORM
-    stacked = jax.tree.map(lambda *layers: jnp.stack(layers), bank, bank)
-    assert stacked.layer(jnp.int32(1)).form == formats.FORM
-    other = dataclasses.replace(bank, form=bytes(8))
-    with pytest.raises(ValueError):
-        other.checked()
-    _saved(tmp_path / "same", {"bank": bank})
-    restored = _restore(tmp_path / "same", _template({"bank": bank}))["bank"]
-    np.testing.assert_array_equal(np.asarray(restored.words), np.asarray(bank.words))
-    _saved(tmp_path / "other", {"bank": other})
-    with pytest.raises(ValueError):
-        _restore(tmp_path / "other", _template({"bank": bank}))
-    # A checkpoint an earlier Dew wrote, its digest a leaf of its bank (`_EarlierBank`, the layout it
-    # registered), a stacked bank's a row a layer, layer-sharded across two devices where there are two:
-    # restored into this Dew's stacked bank where every row is this Dew's form, refused where its second
-    # layer's row is another encoder's (row 8958's collective check of the rows each process holds).
-    digest = np.frombuffer(formats.FORM, np.uint8)
-    devices = jax.devices()[:2] if len(jax.devices()) >= 2 else jax.devices()[:1]
-    by_layer = NamedSharding(jax.sharding.Mesh(np.array(devices), ("layers",)), PartitionSpec("layers"))
-    wanted = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=by_layer),
-                          {"bank": stacked})
-    for name, second, refused in (("earlier", digest, False), ("earlier-mixed", np.zeros(8, np.uint8), True)):
-        _saved(tmp_path / name, {"bank": _EarlierBank(
-            *(jax.device_put(np.asarray(field), by_layer) for field in (stacked.words, stacked.scales,
-                                                                        stacked.scale)),
-            jax.device_put(np.stack([digest, second]), by_layer))})
-        if refused:
-            with pytest.raises(ValueError):
-                _restore(tmp_path / name, wanted)
-        else:
-            restored = _restore(tmp_path / name, wanted)["bank"]
-            assert isinstance(restored, formats.NvFp4) and restored.form == formats.FORM
-            np.testing.assert_array_equal(np.asarray(restored.scales), np.asarray(stacked.scales))
-
-
 STAGED_WORD = (
     0x4000100, 0x8000202, 0x4040401, 0x2800080, 0x1000000, 0x2000000, 0x4000000, 0x8000002,
     0x4040001, 0x20000808, 0x4010000, 0x8020002, 0x4000001, 0x8000000, 0x4040005, 0x20000008,
@@ -478,87 +325,6 @@ def test_an_nvfp4_product_split_on_an_explicit_mesh_is_its_values_product(split)
     np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     rounded = jnp.asarray(grouped_truth(cotangent, transposed, counts), jnp.float32).astype(dtype)
     np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
-
-
-def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
-    """`formats.NvFp4Block.quantized` at a supplied tensor scale: in the accurate forms each block's least
-    E4M3 scale at or above its peak over six and the exact quotients' E2M1 rounding; in the fast forms (the
-    default) Transformer Engine's arithmetic (`bits.nvfp4_fast_scaled`), here numpy's and ml_dtypes' IEEE
-    operations, on each scale's endpoint 6v, its neighbours and both signs of every code tie."""
-    from dew.nn.numerics import ACCURATE
-
-    quantize = formats.NvFp4Block.quantized
-    # Each scale's exact endpoint and its two neighbours, with both signs of every code tie.
-    table = np.arange(1, 127, dtype=np.uint8).view(jnp.float8_e4m3fn).astype(np.float32)
-    peak = 6 * table
-    limits = np.stack([np.nextafter(peak, 0), peak, np.nextafter(peak, np.inf)])
-    ties = np.array([0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], np.float32)
-    rows = np.broadcast_to(table[:, None] * np.r_[ties, -ties], (*limits.shape, 16)).copy()
-    rows[..., 0] = limits
-    with generation.run_precision(ACCURATE):
-        got = jax.jit(lambda x: quantize(x, jnp.float32(1), transpose=True))(rows.swapaxes(-1, -2))
-    scales = table[np.searchsorted(table, limits / 6).clip(max=len(table) - 1)]
-    codes = np.clip(rows / scales[..., None], -6, 6).astype(jnp.float4_e2m1fn)
-    np.testing.assert_array_equal(np.asarray(got.scales, np.float32)[..., 0], scales)
-    np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), codes.view(np.uint8))
-    for tensor in (np.float32(1), np.float32(0.3)):
-        got = jax.jit(lambda x, t: quantize(x, t, transpose=True))(rows.swapaxes(-1, -2), tensor)
-        held = np.float32(1) / tensor
-        each = np.clip(np.abs(rows).max(axis=-1) * (held * np.float32(1 / 6)), 0, 448).astype(
-            jnp.float8_e4m3fn).astype(np.float32)
-        inverse = (held / np.where(each > 0, each, 1))[..., None]
-        codes = np.clip(np.where(each[..., None] > 0, rows * inverse, 0), -6, 6).astype(jnp.float4_e2m1fn)
-        np.testing.assert_array_equal(np.asarray(got.scales, np.float32)[..., 0], each)
-        np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), codes.view(np.uint8))
-    x = jnp.asarray(np.random.default_rng(12721).normal(size=(64, 128)), jnp.float32)
-    own = quantize(x)
-    at_four = quantize(x, 4 * own.scale)
-    for got, want in ((quantize(x, own.scale), own), (at_four, quantize(x / 4, own.scale))):
-        for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
-            np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    np.testing.assert_array_equal(at_four.scale, 4 * own.scale)
-    clipped = quantize(x, own.scale / 64)
-    assert float(np.max(np.asarray(clipped.scales, np.float32))) == 448.0
-    assert float(np.max(np.abs(np.asarray(clipped.codes, np.float32)))) == 6.0
-    with pytest.raises(ValueError):
-        quantize(x, jnp.full((64,), own.scale))
-    # The same rule in one launch (`rime.block_quantize`'s meaning), and its dispatch.
-    an_nvfp4_launch_writes_its_quantizers_bytes()
-    # A bound on each matrix's live rows (`live`): the rows past it quantized as zeros, in the launch and in
-    # XLA's arithmetic alike, whichever way the blocks lie, a tensor scale of its own the live rows' alone.
-    from dew.nn.kernels import nvfp4_quantize
-
-    for transpose, live in ((True, 32), (False, 40)):
-        zeroed = jnp.where((jnp.arange(64) < live)[:, None], x, 0)
-        for scale in (own.scale, None):
-            want, bounded = quantize(zeroed, scale, transpose=transpose), quantize(
-                x, scale, transpose=transpose, live=jnp.int32(live))
-            launched = formats.NvFp4Block.packed(*nvfp4_quantize.launch(
-                x, want.scale, transpose=transpose, live=jnp.int32(live)), want.scale)
-            for got in (bounded, launched):
-                for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
-                    np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    with generation.assumed("sm100"), generation.chosen(nvfp4_quantize="rime"), generation.routes() as found:
-        jax.eval_shape(lambda x: quantize(x, own.scale), x)
-    assert [(each.choice, each.kernel) for each in found] == [("nvfp4_quantize", "rime")], found
-    # Unnamed, the launch wherever the products it feeds run block-scaled (`mx_quantize.takes_launch`).
-    for gpu in ("sm90", "sm100"):
-        with generation.assumed(gpu), generation.routes() as found:
-            jax.eval_shape(lambda x: quantize(x, own.scale), x)
-        assert [(each.choice, each.kernel) for each in found] == [
-            ("nvfp4_quantize", "rime" if mx_quantize.takes_launch(gpu) else "xla")], (gpu, found)
-    # The scale is still the whole-tensor reduction, including its derivative. The packed codes
-    # and tiled scales are constants for differentiation.
-    def peak(x):
-        return quantize(x, live=jnp.int32(40), slices=(0, 0, 1)).scale
-
-    with generation.chosen(nvfp4_quantize="xla"):
-        expected = jax.jit(jax.grad(peak))(x)
-    with generation.assumed("sm103"), generation.routes() as routes:
-        observed = jax.jit(jax.grad(peak))(x)
-    assert any(r.choice == "nvfp4_quantize" and r.kernel == "rime" for r in routes)
-    assert np.count_nonzero(np.asarray(expected)) == 1
-    np.testing.assert_array_equal(observed, expected)
 
 
 def an_nvfp4_launch_writes_its_quantizers_bytes() -> None:

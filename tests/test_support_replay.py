@@ -198,5 +198,3 @@ def _check_logits_support_paired_gather_sharded() -> None:
         assert_rows_near(np.asarray(got_grad, np.float64).reshape(-1, vocab),
                          np.asarray(ref_grad, np.float64).reshape(-1, vocab),
                          f"paired gather grad {names}", scaled=1e-5)
-
-

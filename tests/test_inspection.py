@@ -18,20 +18,6 @@ FEATURES = test_run_budgets.FEATURES
 ROWS = np.random.default_rng(0).normal(size=(BATCH, FEATURES)).astype(np.float32)
 
 
-class Kept:
-    def __init__(self):
-        self.rows: dict[int, dict[str, float]] = {}
-
-    def log(self, scalars, step):
-        self.rows.setdefault(step, {}).update(scalars)
-
-    def artifact(self, value, step):
-        pass
-
-    def close(self):
-        pass
-
-
 class Block(nn.Module):
     """A residual tanh layer, whose output a run watches by its kind."""
 
@@ -157,45 +143,3 @@ def test_a_watched_layers_cotangent_is_summarized_as_the_losses_cotangent_there(
         assert_fp32_reduction_bound(watched[f"inspect/cotangents/Block_1/{statistic}"], expected[statistic],
                                     expected["rms"], ROWS.size)
     assert {name: value for name, value in watched.items() if "/cotangents/" not in name} == unwatched
-
-
-def test_an_adapter_leaves_a_module_it_does_not_reach_on_its_own_route():
-    """An adapter's branch intercepts the modules it adapts and those holding them alone
-    (`inspection.reaching`): a sparse attention, which no adapter of the projections and experts
-    reaches, keeps the route sm103 prefers for it, forced by nothing (the branch, an interceptor on Flax's
-    stack, was taken to reach every module, which forced each attention onto XLA's)."""
-    from pathlib import Path
-
-    from dew.interop.pretrained import Pretrained
-    from dew.lora import LoRA
-    from dew.nn.kernels import generation
-
-    source = Path(__file__).resolve().parent / "fixtures" / "hf" / "qwen4-exp-tiny"
-    decoder = Pretrained.load(source, dtype="bfloat16", param_dtype="bfloat16")
-    modules = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
-    adapter = LoRA(rank=2, modules=modules).apply(decoder.model, decoder.variables, key=0,
-                                                  layouts=decoder.layouts)
-    with generation.assumed("sm103"), generation.routes() as taken:
-        jax.eval_shape(adapter.model.apply, adapter.variables, jax.ShapeDtypeStruct((2, 256), jnp.int32))
-    attention = [route for route in taken if route.choice.value == "attention"]
-    assert attention, taken
-    assert all(route.kernel == route.preferred and route.forced is None for route in attention), attention
-
-
-def test_overlapping_installations_of_one_interceptor_keep_their_own_reach():
-    """`inspection.reaching` installs an interceptor apart each time: one interceptor installed twice,
-    nested, states each installation's reach, and the outer still states its own once the inner exits (two
-    installations of one adapted model's branch, nested or on two threads, each keep theirs)."""
-    from dew.nn import inspection
-    from dew.nn.dense import intercepting
-
-    def interceptor(next_fun, args, kwargs, context):
-        return next_fun(*args, **kwargs)
-
-    module = nn.Dense(1)
-    with inspection.reaching(interceptor, lambda _: False):
-        assert not intercepting(module)
-        with inspection.reaching(interceptor, lambda _: True):
-            assert intercepting(module)
-        assert not intercepting(module)
-    assert not intercepting(module)

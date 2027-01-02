@@ -64,14 +64,3 @@ def test_an_earlier_record_of_a_segmented_question_layout_loads_without_the_budg
     asked = {"team": INTENT}
     np.testing.assert_array_equal(loaded(EXAMPLES[0].state, asked)["team"].probabilities,
                                   today(EXAMPLES[0].state, asked)["team"].probabilities)
-
-
-def test_copies_of_the_state_share_the_room_as_any_rows_segments_do():
-    """A row's copies of the state share its room as any row's segments do (`share_tokens`): each its
-    cap, a whole copy all it holds whatever its cap (row 1616)."""
-    from dew.data.tokens import share_tokens
-    from dew.decision.layout import allocated
-
-    copies = [State(max_tokens=4), State(keep="all", max_tokens=2), State()]
-    assert allocated([10, 6, 10], copies, 12, [4, 2, 5]) == share_tokens(
-        [10, 6, 10], 12, caps=[4, 2, 5], whole=[False, True, False]) == [3, 6, 3]

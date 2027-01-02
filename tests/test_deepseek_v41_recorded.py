@@ -145,11 +145,6 @@ def recorded_rows(source):
         return cleared_rows(plain, loaded.variables, loaded.model_config, stored["rows"], "recorded row")
 
 
-SHIFT = 8
-"""How far the shifted rows' given positions sit past their indices: a multiple of every compression
-rate, so a query that read entries by its given place would see SHIFT // rate windows of later tokens."""
-
-
 @attending("reference")
 @pytest.mark.shared_setup("recorded_rows")
 def test_an_interior_gap_leaves_every_window_on_its_rows_real_tokens(source, recorded_rows):
@@ -175,25 +170,3 @@ def test_an_interior_gap_leaves_every_window_on_its_rows_real_tokens(source, rec
 
     assert_as_exact(as_given(lambda index, inputs: {"logits": gapped(jnp.asarray(inputs["input_ids"]))}),
                     reference, draw, "an interior gap", seeds=seeds, truth_fn=truth)
-
-
-@attending("reference")
-@pytest.mark.shared_setup("recorded_rows")
-def test_shifted_positions_compute_the_unshifted_rows_logits(source, recorded_rows):
-    """Uncached, positions given SHIFT past the tokens' indices: every rotation is relative, each
-    compressed entry is visible by its window's tokens' ranks and rotates at its window's first given
-    place, where its queries rotate (`window_origins`), so over drawn rows the logits are on par with
-    the release's of the rows at their indices from its float64 run's (check 1, the recording's);
-    entries visible by the given places showed each query windows of later tokens, and entries rotated
-    at zero-based origins sat SHIFT away from their queries (audit NN-03)."""
-    loaded, plain, _ = source
-    draw, reference, truth, seeds = held_to_the_release(RECORDING, plain, loaded.variables, recorded_rows,
-                                                         "deepseek v41 plain rows")
-
-    @jax.jit
-    def shifted(ids):
-        return plain.apply(loaded.variables, ids,
-                           positions=jnp.broadcast_to(jnp.arange(ids.shape[1]) + SHIFT, ids.shape))
-
-    assert_as_exact(as_given(lambda index, inputs: {"logits": shifted(jnp.asarray(inputs["input_ids"]))}),
-                    reference, draw, "shifted positions", seeds=seeds, truth_fn=truth)

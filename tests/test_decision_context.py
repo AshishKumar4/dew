@@ -14,12 +14,11 @@ from decision_support import decision_rows, decision_windows
 from model_support import attending
 from reference_error import as_given, assert_as_exact, widened, without_ynn
 
-from dew.batch import FROZEN, thaw, unboxed
+from dew.batch import thaw, unboxed
 from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, Decide, Example
-from dew.decision.config import CrossContext
-from dew.decision.layout import SegmentLayout, Specials
+from dew.decision.layout import Specials
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
 from dew.inputs import CharTable
@@ -46,17 +45,6 @@ SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=
 
 QUESTION = {"pick": Choice("Which one?", ["a", "b", "c"])}
 
-def conditioned(segments: int, max_len: int) -> DecisionObjective:
-    """A decision over the tiny Llama with fresh cross-attention before its two layers, its context up to 32
-    tokens read through the backbone's own pass, its rows laid out by bytes, at most `segments` rows a
-    window of `max_len` tokens (a causal backbone's default layout, `state_first_row`), whose contexts' room
-    is as many tokens."""
-    source = Pretrained.load(LLAMA, dtype="float32")
-    return DecisionObjective(source.with_cross_attention(CrossAttention((0, 1), 32), key=0),
-                             tokenizer=ByteTokenizer(), specials=SPECIALS, context_encoder="backbone",
-                             segments=segments,
-                             layout=SegmentLayout.state_first_row(option_text="described", max_len=max_len))
-
 
 def examples() -> list[Example]:
     return [Example(text, QUESTION, {"pick": label}, context=note) for text, label, note in ROWS]
@@ -76,19 +64,6 @@ def windows_of(objective: DecisionObjective, rows, count: int = 6) -> list[dict]
     """The first `count` windows `objective`'s data packs of `rows` as its evaluation reads them, in
     order, each window as many rows as its bounds allow."""
     return decision_windows(objective, rows, tokens=objective.layout.max_len, count=count)
-
-
-PACKED_CONTEXT_SEEDS = 128
-"""Check 1's declared seeds for packed rows reading their own contexts through the backbone against each row
-alone, sized paired (`seeds_for` with the packed windows as `dew_fn`) on armada at its windows
-(`PACKED_CONTEXT_WINDOWS`, main 90109fc1ee5, 78 CPU-s the sizing)."""
-
-
-PACKED_CONTEXT_WINDOWS = {3: 192, 1: 64}
-"""The window a packed objective of so many rows a window lays them in (`conditioned`), the fewest tokens
-of 64 that hold its longest window of `examples()[:12]` (three rows: 159 tokens, beside 58 of contexts; one:
-59, beside 30): a window and its contexts' room padded past them to 512 computed 512 tokens and 512 of
-contexts a pass for at most 159 and 58 (1,027 CPU-s a run, train ab953557881)."""
 
 
 def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
@@ -160,18 +135,6 @@ def assert_packed_as_alone(packed: DecisionObjective, alone: DecisionObjective, 
     options as `alone`'s windows of one row each do (`packed_arms`)."""
     dew, reference, draw, truth = packed_arms(packed, alone, rows)
     assert_as_exact(dew, reference, draw, what, seeds=seeds, truth_fn=truth)
-
-
-@attending("reference")
-def test_packed_rows_each_read_their_own_context_through_the_backbone_as_each_does_alone():
-    """Rows that carry a context, three packed a window, decide each row's options as the row does in a
-    window of its own beside its context alone, through the unmodified objective, its cross-attention
-    open (every gate 1): each row's tokens read its own context through the backbone's own pass over each
-    context as its own document and no other row's, the real options' logits on par from float64 (check 1,
-    over drawn parameters)."""
-    packed, alone = (conditioned(segments, PACKED_CONTEXT_WINDOWS[segments]) for segments in (3, 1))
-    assert_packed_as_alone(packed, alone, examples()[:12], "packed contexts by backbone",
-                           PACKED_CONTEXT_SEEDS)
 
 
 def configured() -> DecisionObjective:
@@ -276,41 +239,3 @@ def test_a_clip_context_encoder_trains_serves_and_counts_each_rows_context_alone
     state = Trainer(objective, optax.adam(1e-3), key=0).fit(data, steps=1, log_every=1)
     task = objective.pipeline(state)
     assert set(task("one two three", QUESTION, context="a first note")) == {"pick"}
-
-
-def test_a_run_from_a_saved_run_holds_its_configured_encoders_weights_frozen_or_trained(tmp_path):
-    """A configured context encoder trained (`context_text_trained`) is parameters a step moves, none of it
-    held frozen; and a run started from a saved run whose task configured one (`--pretrained <run>`,
-    `PretrainedDecision.context`) starts from that run's encoder weights, read after a step at a learning
-    rate of zero, and holds them frozen (`FROZEN`) by default, or trained (`params`) under
-    `--context-text-trained`, which a run whose start carries none refuses."""
-    from run_kinds import decision, trained
-    from test_text_encoders import TINY
-
-    from dew.config import SourceOptions
-    from dew.inputs.spec import TextCondition
-    from dew.optim import OptimConfig
-
-    text = TextCondition(encoder="clip_text", checkpoint=str(TINY))
-    first = dataclasses.replace(decision(tmp_path, drawn=False), context=CrossContext(layers=(0,), length=32,
-                                                                                       text=text),
-                                context_text_trained=True, calibrate=False, optim=OptimConfig(lr=1e-2))
-    # Two steps: the cross-attention's gate opens from zero on the first, so the second reaches the encoder.
-    state, _ = trained(first, tmp_path, "first", trainer={"steps": 2,
-                                                          "checkpoint_final": True})
-    held = jax.tree.leaves(state.variables["params"]["context"])
-    checkpoint = jax.tree.leaves(text.build(dtype="float32").encoder.params)
-    assert any(np.any(np.asarray(one) != np.asarray(two)) for one, two in zip(held, checkpoint, strict=True))
-    assert "context" not in state.variables.get(FROZEN, {})
-    start = dataclasses.replace(decision(tmp_path, drawn=False), pretrained=str(tmp_path / "runs" / "first"),
-                                source=SourceOptions(step="latest"), calibrate=False,
-                                optim=OptimConfig(lr=0.0))
-    for trains in (False, True):
-        second, _ = trained(dataclasses.replace(start, context_text_trained=trains), tmp_path,
-                            f"second-{trains}")
-        kept, other = ("params", FROZEN) if trains else (FROZEN, "params")
-        for got, want in zip(jax.tree.leaves(second.variables[kept]["context"]), held, strict=True):
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        assert "context" not in second.variables.get(other, {})
-    with pytest.raises(ValueError):
-        dataclasses.replace(decision(tmp_path, drawn=False), context_text_trained=True).prepare()

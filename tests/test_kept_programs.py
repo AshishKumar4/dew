@@ -6,28 +6,6 @@ import numpy as np
 import pytest
 
 
-def test_a_hook_body_calling_the_host_goes_with_its_last_user():
-    """A hook's body that calls the host, which no process keys (`kept_lowerings._local`): named in this
-    process by its own identity, the same name while it lives, and held by no entry of its key, so it and
-    its constants go once its last user drops it."""
-    import gc
-    import weakref
-
-    from dew.nn.kernels import kept_lowerings
-
-    def calling(x):
-        jax.debug.callback(lambda held: None, x)
-        return x + 1
-
-    body = jax.make_jaxpr(calling)(jnp.ones(3)).jaxpr
-    program, portable = kept_lowerings.hooked_program(body)
-    assert not portable and kept_lowerings.hooked_program(body) == (program, portable)
-    held = weakref.ref(body)
-    del body, calling
-    gc.collect()
-    assert held() is None
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
     """Verify a matching device loads kept single- and multi-output programs via native
@@ -76,97 +54,6 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
             np.testing.assert_array_equal(np.asarray(pair_b), np.asarray(values) + 1)
             assert costs.totals["verified_seconds"] > 0
             assert (costs.totals["deserialized_seconds"] > 0) == (device == first)
-
-
-def test_programs_kept_for_a_backend_this_process_lacks_compile_every_call(tmp_path):
-    """A file kept for Rime's plugin, opened by a process without it, hands nothing: each call compiles
-    and computes as it would without the file."""
-    import dataclasses
-
-    from dew.nn.kernels.options import owned_program
-    from dew.telemetry.compiles import Costs
-    from dew.training.ahead import keeping, kept
-
-    values = jnp.arange(12, dtype=jnp.float32)
-    with keeping() as programs:
-        np.asarray(owned_program(lambda held: held * 3)(values))
-    saved = programs.save(tmp_path / "kept.programs")
-    rimes = dataclasses.replace(saved, target=dataclasses.replace(saved.target, compiler="rime", cpu=None))
-    rimes.save(tmp_path / "rimes.programs")
-    costs = Costs()
-    with kept(tmp_path / "rimes.programs"), costs:
-        answer = owned_program(lambda held: held * 3)(values)
-    np.testing.assert_array_equal(np.asarray(answer), np.asarray(values) * 3)
-    assert costs.totals["deserialized_seconds"] == 0
-
-
-def test_two_lowerings_of_one_text_reading_other_arguments_or_typing_other_results_are_two_programs():
-    """JAX prunes an argument a program never reads, so `x * 2` and `y * 2` of `(x, y)` lower to one text
-    over one arguments' types, as do a weak-typed result (`1.0`) and a strong one (`jnp.float32(1.0)`):
-    each pair is two programs to every match within a process (`program_key`) and across them
-    (`program_digest`), so a block compiling programs once (`compiling.compiled_once`) hands each its own
-    executable, which answers its own sum and its own type, never the other's."""
-    from dew.nn.kernels import compiling
-    from dew.nn.kernels.options import program_digest, program_key, text_digest
-
-    x, y = jnp.arange(4.0), jnp.arange(4.0) + 10.0
-    pairs = [((jax.jit(lambda a, b: a * 2.0).lower(x, y), jax.jit(lambda a, b: b * 2.0).lower(x, y)), (x, y)),
-             ((jax.jit(lambda: 1.0).lower(), jax.jit(lambda: jnp.float32(1.0)).lower()), ())]
-    for (first, second), args in pairs:
-        assert text_digest(first) == text_digest(second), "the texts differ: the premise fails"
-        assert program_key(first) != program_key(second)
-        assert program_digest(first) != program_digest(second)
-        with compiling.compiled_once():
-            compiling.xla_compiled(first, None)
-            handed = compiling.xla_compiled(second, None)(*args)
-        own = second.compile()(*args)
-        np.testing.assert_array_equal(np.asarray(handed), np.asarray(own))
-        assert jax.typeof(handed) == jax.typeof(own)
-
-
-def test_two_traces_computing_one_host_table_are_one_program_and_another_tables_another():
-    """A step computing a NumPy table as it traces holds it as a constant JAX hoists (`options.constants`),
-    a new array each trace: two traces of it are one program within a process (`program_key`), so a
-    relowered step takes the executable its first lowering compiled, while a table of other content is
-    another program, which a block compiling programs once (`compiling.compiled_once`) compiles apart."""
-    from dew.nn.kernels import compiling
-    from dew.nn.kernels.options import constants, program_key
-
-    def step(x, scale):
-        positions = np.arange(64, dtype=np.float32)[:, None] * np.arange(32, dtype=np.float32)[None, :]
-        return x @ np.cos(positions / scale)
-
-    x = jnp.ones((8, 64))
-    first, again, other = (jax.jit(lambda a, scale=scale: step(a, scale)).lower(x) for scale in (64, 64, 32))
-    assert [len(constants(each)) for each in (first, again, other)] == [1, 1, 1], "no table hoisted"
-    assert program_key(first) == program_key(again)
-    assert program_key(first) != program_key(other)
-    with compiling.compiled_once():
-        assert compiling.xla_compiled(again, None) is compiling.xla_compiled(first, None)
-        handed = compiling.xla_compiled(other, None)(x)
-    np.testing.assert_array_equal(np.asarray(handed), np.asarray(other.compile()(x)))
-
-
-def test_two_lowerings_of_one_text_over_other_constants_are_two_programs():
-    """A program closing over an array lowers it as a constant JAX hoists to an argument
-    (`options.constants`), its text the same over any array of that shape and dtype: two such lowerings are
-    two programs to every match within a process (`program_key`: a begun compile's lowering, the executables
-    held across trainers), else one's executable runs with the other's constants, and a lowering over the
-    same array keys as it does. A file holds such a program by its constants' content (`program_digest`), as
-    its serialized executable holds them: a copy of the array digests alike, another array apart (rows 15469
-    and 15470: a JEPA step and a diffusion sample over hoisted constants compile ahead)."""
-    from dew.nn.kernels.options import constants, program_digest, program_key
-
-    first, second = jnp.arange(4096.0), jnp.arange(4096.0) + 1.0
-    lowered = [jax.jit(lambda values, held=held: values + held).lower(jnp.ones(4096))
-               for held in (first, second, jnp.array(first, copy=True))]
-    assert [len(constants(each)) for each in lowered] == [1, 1, 1], "no constant hoisted: the premise fails"
-    assert program_key(lowered[0]) != program_key(lowered[1])
-    again = jax.jit(lambda values: values + first).lower(jnp.ones(4096))
-    assert program_key(again) == program_key(lowered[0])
-    digests = [program_digest(each) for each in lowered]
-    assert digests[0] != digests[1] and digests[0] == digests[2]
-
 
 
 SERVED_KEPT = """

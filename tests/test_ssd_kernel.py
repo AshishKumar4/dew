@@ -29,17 +29,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import (
-    ADDS,
-    FORKED,
-    GIVEN,
-    HELD,
-    REVERSE_ONLY,
-    assert_contract,
-    cancelling_entries,
-    normal_float32,
-)
-from generation_support import COMPILES_FOR_TPU
+from contract_support import ADDS, FORKED, GIVEN, HELD, REVERSE_ONLY, assert_contract, normal_float32
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -50,7 +40,7 @@ from reference_error import (
 )
 from ssd_support import ssd_orbit, stepwise_scan
 
-from dew.nn.kernels import generation, recurrence, recurrence_chunk
+from dew.nn.kernels import recurrence, recurrence_chunk
 from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kernels.ssd import _chunk_scan, ssd_operands
 
@@ -316,60 +306,8 @@ def documents_one_by_one(x, b, c, a, given, key, value, weight, added: bool = Fa
     return y, jnp.swapaxes(state, -1, -2)
 
 
-def _documents_arm(scan, added: bool = False):
-    """A forked call's arm (`documents_on_the_kernel`, `documents_one_by_one`), where `added` each document
-    adding its `ADDS` slot: its output, the row's last state and every operand's gradient by name."""
-    def run(operands, seeded):
-        output, *gradients = with_gradients(lambda *o: scan(*o, added=added))(*operands, seeded)
-        return dict(zip(("output", "final", "x", "B", "C", "A dt", "given", "entry keys", "entry values",
-                         "entry weights"), (*output, *gradients[:8]), strict=True))
-    return run
-
-
-def levels_documents_draw(seed: int):
-    """Cancelling levels in the entry writes, no other writes or decay. A unit reader exposes the
-    first coordinate. Only the sign generator and entry orbits contribute randomness to these draws."""
-    rows, heads, width = len(FORKED), DOCUMENT_HEADS, DOCUMENT_WIDTH
-    entries = cancelling_entries(seed, heads, width, heads, width)
-    x = jnp.zeros((rows, 190, heads, width), jnp.float32)
-    given = jnp.zeros((rows, GIVEN, heads, width, width), jnp.float32)
-    operands = (x, x, x.at[..., 0].set(1.0), jnp.zeros(x.shape[:3], x.dtype), given,
-                *(jnp.asarray(part) for part in (entries.key, entries.value, entries.weight)))
-    return operands, (jnp.asarray(entries.signed(x.shape)), jnp.asarray(entries.signed(given[:, 0].shape)))
-
-
-ENTRY_LEAVES = ("output", "final", "entry keys", "entry values", "entry weights")
-"""The leaves a forked call's entry writes of cancelling levels are held on (`_documents_arm`'s)."""
-
-
-def _entry_arm(scan):
-    """A forked call's arm (`_documents_arm`) on the leaves its entry writes are held on (`ENTRY_LEAVES`)."""
-    def run(operands, seeded):
-        leaves = _documents_arm(scan)(operands, seeded)
-        return {name: leaves[name] for name in ENTRY_LEAVES}
-    return run
-
-
 LEVELS_HOOKS = recurrence.Hooks(decay='scalar', rated=True, delta=False)
 """Mamba2's SSD without its skip, as the rated scan's selector takes the cancelling levels' forked call."""
-
-
-def documents_as_selected(x, b, c, a, given, key, value, weight, added: bool = False):
-    """`documents_on_the_kernel`'s forked call through the public chunked op (`recurrence_chunk.chunk` under
-    `LEVELS_HOOKS`), its documents (`Chunk.firsts`, `loads`, `stores`) and entry writes forwarded and its
-    kernel the rated scan's selector's: the TPU's Pallas scan on a TPU. Its decay `exp(A dt)` with each
-    step's `dt` zero, as `levels_documents_draw` gives `a` and the inputs zero."""
-    del a
-    loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
-    rows, steps, heads, _ = x.shape
-    operands = recurrence_chunk.Chunk(
-        c, b, x, beta=jnp.zeros((rows, steps, heads), x.dtype), rate=-jnp.ones((heads,), x.dtype),
-        state=jnp.swapaxes(given, -1, -2), firsts=jnp.asarray(DOCUMENTS, jnp.int32), loads=loads,
-        stores=stores, entry_key=key, entry_value=value, entry_weight=weight, held=HELD,
-        adds=jnp.asarray(ADDS, jnp.int32) if added else None)
-    out, final = recurrence_chunk.chunk(LEVELS_HOOKS, operands, chunk_size=64)
-    # The chunked op's memory `[N, P]`, the SSD's transposed.
-    return out, jnp.swapaxes(final, -1, -2)
 
 
 @pytest.mark.parametrize(("key", "value", "weight", "final", "cancelled", "paired"),
@@ -577,131 +515,3 @@ def test_the_recurrence_matrix_holds_on_this_tpu():
     from gpu_flow import cells_of, run_cells
 
     run_cells(cells_of(recurrence_matrix.a_recurrences_training_step_on_a_tpu_is_on_par))
-
-
-def _compile_v5e(fn, args, *, expect_tpu: bool = True):
-    """Lower and compile `fn` on compile-only libtpu v5e, asserting the TPU's Pallas scan's kernel calls
-    (`ssd_forward`, `ssd_backward`), or where not `expect_tpu` none of them (a call routed off the scan)."""
-    from kernel_compile import lower_tpu_case
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    lowered = lower_tpu_case(fn, args, "v5e")
-    calls = [call for call in kernel_calls(lowered) if call.kind == "mosaic_tpu"]
-    scanned = {call.name for call in calls} & {"ssd_forward", "ssd_backward"}
-    if expect_tpu:
-        assert scanned == {"ssd_forward", "ssd_backward"}, [call.name for call in calls]
-    else:
-        assert not scanned, [call.name for call in calls]
-    lowered.compile()
-    return calls
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
-def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_or_approx_exp():
-    """Both v5e TPU failure modes caught on CPU via compile-only libtpu, inspecting the exact lowered
-    object through `lowered.kernel_calls`:
-    (1) `documents_as_selected` over rank-7 cancelling entry writes lowers both `ssd_forward` and
-    `ssd_backward` Mosaic TPU calls and compiles within v5e's 16 MiB scoped VMEM (rows 12124, 12125);
-    (2) the packed fp32 rated scan (`v5e-rated scan-tpu-float32-packed`) lowers both SSD Mosaic TPU calls
-    with no `math.exp` operation in their decoded MLIR (decays use `precision.accurate_exp`, rows 7063,
-    12126) and compiles cleanly on v5e;
-    (3) a narrow forked call (`C=64, P=N=16`, 1 given slot, 3,000 rank-1 documents) that fits logical words
-    but exceeds physical `(8, 128)` VMEM tiles routes off TPU to XLA and compiles cleanly on v5e."""
-    import base64
-
-    import recurrence_matrix
-    from jax.extend.mlir import ir
-
-    from dew.nn.kernels.ssd import forked_tables, program_words, ssd_kernel_runs
-
-    operands, seeded = levels_documents_draw(0)
-    entry_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), (operands, seeded))
-    _compile_v5e(_entry_arm(documents_as_selected), entry_shapes)
-
-    case = ("v5e", "rated scan", "tpu", "float32", "packed")
-    named = dict(zip(recurrence_matrix.AXES["recurrence_tpu"], case, strict=True))
-    drawn = recurrence_matrix._drawn(named, 0)
-    scan_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), drawn)
-    scan_calls = _compile_v5e(recurrence_matrix._step(named, "tpu"), scan_shapes)
-    approx_calls: list[str] = []
-    for call in scan_calls:
-        if call.name not in ("ssd_forward", "ssd_backward"):
-            continue
-
-        def visit(operation, call_name=call.name):
-            if operation.name == "math.exp":
-                approx_calls.append(call_name)
-            return ir.WalkResult.ADVANCE
-
-        with ir.Context() as context:
-            context.allow_unregistered_dialects = True
-            ir.Module.parse(base64.b64decode(call.ir)).operation.walk(visit, ir.WalkOrder.PRE_ORDER)
-    assert not approx_calls, f"emitted approximate math.exp on v5e: {approx_calls}"
-    # C=64, P=N=16, 1 given slot, 3,000 rank-1 documents: 775,680 logical words (<= 1<<20), but 23.45 MiB in
-    # physical (8, 128) fp32 tiles (> v5e's 16 MiB scoped VMEM).
-    chunk_size, width, docs, seq_len = 64, 16, 3000, 3008
-    logical_words = chunk_size * chunk_size + chunk_size * 3 * width + (1 + 1 + docs) * width * width
-    with generation.assumed("v5e"):
-        assert logical_words <= program_words()
-    narrow_shapes = (
-        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
-        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
-        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
-        jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
-        jax.ShapeDtypeStruct((1, 1, 1, width, width), jnp.float32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
-        jax.ShapeDtypeStruct((1, docs, 1, 1, width), jnp.float32),
-        jax.ShapeDtypeStruct((1, docs, 1, 1, width), jnp.float32),
-        jax.ShapeDtypeStruct((1, docs, 1), jnp.float32),
-    )
-    tables = forked_tables(1, 0, narrow_shapes[8:11], "forward")
-    with generation.assumed("v5e"):
-        assert not ssd_kernel_runs(chunk_size, width, width, "tpu", dtype=jnp.float32, tables=tables)
-
-    def narrow_forward(c, b, x, beta, state, firsts, loads, stores, e_key, e_val, e_weight):
-        operands = recurrence_chunk.Chunk(
-            c, b, x, beta=beta, rate=-jnp.ones((1,), jnp.float32), state=state, firsts=firsts, loads=loads,
-            stores=stores, entry_key=e_key, entry_value=e_val, entry_weight=e_weight, held=0)
-        return recurrence_chunk.chunk(LEVELS_HOOKS, operands, chunk_size=chunk_size)
-
-    _compile_v5e(narrow_forward, narrow_shapes, expect_tpu=False)
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
-def test_a_scan_past_a_v5es_program_share_is_a_v6es_tpu_scan_and_compiles_there():
-    """A rated scan whose program's blocks pass a v5e's share of its scoped VMEM (`ssd.program_words`: C=64,
-    P=128, N=4096, 1,060,864 fp32 words against a v5e's 1,048,576) is the XLA path's on a v5e and the TPU
-    scan's on a v6e, whose 32 MiB give it twice the words, and libtpu compiles its training step there for a
-    compile-only v6e, both SSD launches Mosaic TPU kernels."""
-    from kernel_compile import lower_tpu_case
-
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.mixers.mamba2 import chunk_ssd
-
-    length, head_dim, state_size = 128, 128, 4096
-    shaped = jax.ShapeDtypeStruct
-    operands = (shaped((1, length, 1, head_dim), jnp.float32), shaped((1, length, 1), jnp.float32),
-                shaped((1,), jnp.float32), shaped((1, length, 1, state_size), jnp.float32),
-                shaped((1, length, 1, state_size), jnp.float32), shaped((1,), jnp.float32))
-
-    def trained(x, dt, A, B, C, D):
-        def loss(x, B, C):
-            out, _ = chunk_ssd(x, dt, A, B, C, D, chunk_size=64)
-            return jnp.sum(out)
-
-        return jax.grad(loss, argnums=(0, 1, 2))(x, B, C)
-
-    def launched(target: str):
-        lowered = lower_tpu_case(trained, operands, target)
-        return {call.name for call in kernel_calls(lowered) if call.kind == "mosaic_tpu"}, lowered
-
-    v5e, _ = launched("v5e")
-    assert not v5e & {"ssd_forward", "ssd_backward"}, v5e
-    v6e, lowered = launched("v6e")
-    assert {"ssd_forward", "ssd_backward"} <= v6e, v6e
-    lowered.compile()

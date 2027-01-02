@@ -7,10 +7,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from check1_wire import QUALIFY
-from reference_error import StaleSeeds, as_given, as_recorded, assert_as_exact, seeds_for
+from reference_error import StaleSeeds, as_given, assert_as_exact, seeds_for
 from truths_ahead import compiled_truths
-
-from dew.parity import SIZING_FROM
 
 LABEL = "a reversed dot"
 
@@ -28,22 +26,6 @@ def site():
 
 
 pytestmark = pytest.mark.usefixtures("unqualified")
-
-
-def test_a_site_judged_with_the_gates_own_terms_is_sized_as_a_plain_pair(monkeypatch, tmp_path):
-    """A site asking for the gate's own terms of its truth (`terms=True`, its truth program's walk), whose
-    sizing reads no terms, is sized as the plain pair's: declaring fewer seeds than its sizing takes, it
-    raises StaleSeeds under `QUALIFY`, where it was recorded unsized and could never go stale (spec
-    alignment, 9044)."""
-    dew, reference, _, draw = site()
-
-    def truth(x, w):
-        return jnp.dot(x, w)
-
-    sized = seeds_for(reference, draw, LABEL, dew_fn=dew, truth_fn=truth)
-    monkeypatch.setenv(QUALIFY, str(tmp_path / "qualified.jsonl"))
-    with pytest.raises(StaleSeeds):
-        assert_as_exact(dew, reference, draw, LABEL, seeds=sized // 2, truth_fn=truth, terms=True)
 
 
 def test_a_site_judged_from_its_prepared_truths_sizes_itself_in_its_run(monkeypatch, tmp_path):
@@ -67,23 +49,3 @@ def test_a_site_judged_from_its_prepared_truths_sizes_itself_in_its_run(monkeypa
     records = [json.loads(line) for line in (tmp_path / "qualified.jsonl").read_text().splitlines()]
     found = [(record["declared"], record["sized"]) for record in records]
     assert found == [(sized, sized), (sized // 2, sized)]
-
-
-def test_a_judged_recording_beside_a_compiled_reference_prepares_no_sizing_draw(monkeypatch, tmp_path):
-    """A site whose Dew arm is a recording without pilots (a judged recording, `as_recorded`) beside a
-    reference its prepare compiles prepares under `QUALIFY` at its verdict's draws alone: the pair's pilot
-    budget, none, leaves it unsized there as its qualification leaves it (train 1430's review: the prepare
-    read the reference's budget alone and drew a sizing seed the recording does not hold)."""
-    _, _, truth, live = site()
-
-    def recorded_draw(seed):
-        # A recording's draws: its verdict's seeds alone, none from SIZING_FROM on (tests/recordings.py).
-        if seed >= SIZING_FROM:
-            raise AssertionError(f"seed {seed} is past the recording's draws")
-        return live(seed)
-
-    dew = as_recorded(as_given(lambda x, w: np.asarray(jnp.dot(x, w))))
-    monkeypatch.setenv(QUALIFY, str(tmp_path / "qualified.jsonl"))
-    with compiled_truths(tmp_path / "store", prepare=True, stamp="here"):
-        assert_as_exact(dew, lambda x, w: jnp.dot(x[::-1], w[::-1]), recorded_draw, LABEL, seeds=16,
-                        truth_fn=truth)

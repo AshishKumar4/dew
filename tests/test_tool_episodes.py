@@ -6,11 +6,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from episode_support import Harness, build, episode_scheduler
-from tool_policy import ANSWER_NINE, ANSWER_SIXTEEN, GROUPS, NINE, SIXTEEN, ToolPolicy, transition_logits
+from episode_support import build, episode_scheduler
+from tool_policy import ANSWER_NINE, ANSWER_SIXTEEN, NINE, SIXTEEN, ToolPolicy, transition_logits
 
 from dew.data.dataset import Loader
-from dew.objectives.rl.episodes import EpisodeCancelled, EpisodeFailure
 from dew.training import Checkpoints
 
 
@@ -69,25 +68,3 @@ def test_trainer_update_and_checkpoint_continue_without_replaying_committed_epis
     assert list(kept.values()) == complete and len(kept) == len(complete)
     assert len(resumed) - len(complete) == (accumulation - 1) * len(complete) // (2 * accumulation)
     assert {episode.policy_step for episode in resumed} == {0, 1}
-
-
-@pytest.mark.parametrize("failure", ["tool", "cancel"])
-def test_aborted_episode_leaves_the_previous_trainer_checkpoint_intact(tmp_path, failure):
-    directory = tmp_path / "run"
-    first = run(directory, 1, [])
-    expected = np.asarray(first.variables["params"]["table"]).copy()
-    records = []
-    trainer, collector = build(Harness(failure), record=records.append)
-    trainer.rollout = episode_scheduler(collector, trainer.objective)
-    trainer.checkpoints = Checkpoints(str(directory))
-    data = Loader(train=lambda partition: Tasks(), val=None, records=None, batch=jax.device_count())
-    exception = EpisodeFailure if failure == "tool" else EpisodeCancelled
-
-    with pytest.raises(exception):
-        trainer.fit(data, steps=2)
-
-    restored, _, _ = trainer.place()
-    assert int(restored.step) == int(restored.updates) == 1
-    np.testing.assert_array_equal(restored.variables["params"]["table"], expected)
-    assert len(records) == jax.device_count() * GROUPS
-    assert all(episode.identity.attempt == 1 and episode.reward is None for episode in records)

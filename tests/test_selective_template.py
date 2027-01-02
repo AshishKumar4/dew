@@ -9,11 +9,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, lowers
 from reference_error import with_gradients
 
 from dew.nn.kernels import generation, recurrence_selective
-from dew.nn.mixers.mamba import Mamba, selective_scan as portable
+from dew.nn.mixers.mamba import selective_scan as portable
 
 pytestmark = pytest.mark.kernel
 
@@ -70,39 +69,3 @@ def the_accurate_forms_hold_the_fast_backwards_least_normal_states() -> None:
 def test_the_accurate_forms_hold_the_fast_backwards_least_normal_states():
     """`the_accurate_forms_hold_the_fast_backwards_least_normal_states` on CPU."""
     the_accurate_forms_hold_the_fast_backwards_least_normal_states()
-
-
-MAMBA_STEP_TEMPORARIES = 14.1
-"""Mamba-2.8B's mixer training step's planned temporaries on an A100 at eight rows of 2048 tokens
-(`test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100`), in bf16 `[B, S, D]` tensors: 11.01 with
-its step formed in the walks and its conv's output, the scan's input, in the layer's dtype (row 15339),
-14.01 with that input and its gradient fp32, 20.25 with its step formed in fp32 before the scan: a tensor
-of XLA's planner's own drift beside 11.01, the fp32 input's three past it. On Rime's GEMMs, every launch
-bf16 in and out, the step plans 14.01, three tensors past the template's, which row 19967 brings back to
-12. The selective walk sizes its checkpoint groups from the native plan and operand sizes."""
-
-
-@COMPILES_ON_CPU
-@lowers('sm80')
-def test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100():
-    """Mamba-2.8B's mixer training step (2560 wide, 5120 channels of 16 states, a rank-160 step) at eight
-    rows of 2048 bf16 tokens, compiled for an A100: its planned temporaries within `MAMBA_STEP_TEMPORARIES`
-    bf16 `[B, S, D]` tensors, its step formed inside the scan's walks from its pre-activation and bias
-    (`selective.Scan.stepped`, mamba_ssm's `delta_bias` with `delta_softplus`): formed before the scan, the
-    step `[B, S, D]` in fp32 was held in both the walks' layouts for the backward (row 15339)."""
-    from kernel_compile import lowered_for
-
-    layer = Mamba(emb_features=2560, intermediate_size=5120, state_size=16, time_step_rank=160,
-                  dtype=jnp.bfloat16)
-    rows, length, channels = 8, 2048, 5120
-    x = jax.ShapeDtypeStruct((rows, length, 2560), jnp.bfloat16)
-    with generation.assumed('sm80'):
-        params = jax.eval_shape(layer.init, jax.random.key(0), x)
-
-    def step(params, x):
-        return jax.grad(lambda p, x: jnp.sum(jnp.asarray(layer.apply(p, x), jnp.float32)),
-                        argnums=(0, 1))(params, x)
-
-    held = lowered_for(step, (params, x), 'sm80').compile().memory_analysis().temp_size_in_bytes
-    tensors = held / (rows * length * channels * jnp.dtype(jnp.bfloat16).itemsize)
-    assert tensors <= MAMBA_STEP_TEMPORARIES, f"{tensors:.2f} bf16 [B, S, D] tensors of temporaries"

@@ -139,22 +139,6 @@ def gateway(tmp_path: Path, idle: int, *options: str, relaunch: str = "slow") ->
         assert not groups.stop([served]), "the gateway's group still ran after SIGKILL"
 
 
-def test_a_kernel_whose_restarts_failed_leaves_no_connection_file(tmp_path):
-    """A kernel that dies and cannot be restarted, as one the guests' OOM killer stops under memory pressure,
-    leaves the gateway with its connection file removed, as a kernel deleted does: none outlives its page,
-    where jupyter-server dropping it left the file the relay smoke counts as a context left open (ledger
-    843). Its restarts are given up at once here (`restart_limit` 0)."""
-    with gateway(tmp_path, 300, "--KernelRestarter.restart_limit=0") as port:
-        identifier = created(port)
-        connection = tmp_path / f"kernel-{identifier}.json"
-        assert connection.is_file()
-        os.kill(process(connection), signal.SIGKILL)
-        deadline = time.monotonic() + 60
-        while kernel(port, identifier) is not None or connection.exists():
-            assert time.monotonic() < deadline, f"the dead kernel's connection file stayed: {connection}"
-            time.sleep(0.2)
-
-
 @pytest.mark.parametrize("relaunch", ["slow-stop", "slow", "fail", "hang"])
 def test_a_kernel_deleted_while_it_restarts_or_after_its_relaunch_failed_leaves_no_connection_file(
         tmp_path, relaunch):

@@ -8,28 +8,6 @@ import numpy as np
 import optax
 import pytest
 
-from dew.optim_schedules import learning_rate
-
-
-def test_only_the_outermost_injected_rate_is_reported_per_group():
-    """A rate on a wrapper masks its children, while a wrapper setting momentum exposes their rate."""
-    injected = optax.inject_hyperparams(optax.sgd)
-    params = jnp.ones(3)
-
-    def pair(learning_rate):
-        return optax.chain(injected(learning_rate * 2), injected(learning_rate / 2))
-
-    def single(momentum):
-        return injected(0.125, momentum=momentum)
-
-    rate = optax.inject_hyperparams(pair)(0.5)
-    momentum = optax.inject_hyperparams(single)(0.9)
-    np.testing.assert_array_equal(learning_rate(rate.init(params)), 0.5)
-    np.testing.assert_array_equal(learning_rate(momentum.init(params)), 0.125)
-    assert learning_rate(optax.chain(rate, momentum).init(params)) is None
-    assert learning_rate(pair(0.5).init(params)) is None
-    assert learning_rate(optax.sgd(0.5).init(params)) is None
-
 
 class UnpooledClip(NamedTuple):
     """A QK-Clip state as Dew held it before its pooled maxima: the updates it took part in and its

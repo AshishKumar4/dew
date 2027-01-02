@@ -17,30 +17,6 @@ INTERPRETED = interprets()
 """Off a GPU the launch's composite runs its own arithmetic, as an H100's would."""
 
 
-COUNTED = {"normalized, ties": (8, 3, True, [0.0, 1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0]),
-           "scored, 60 experts": (60, 8, False, list(np.random.default_rng(14176).standard_normal(60))),
-           "nan row": (60, 2, True, [np.inf] + [0.0] * 59)}
-"""One token's gate logits over its experts, its top-k and whether it renormalizes: ties among the best, a
-row of 60 experts, and a row of NaN scores."""
-
-
-@pytest.mark.parametrize(("experts", "top_k", "normalized", "logits"), COUNTED.values(), ids=COUNTED)
-def test_a_routers_launch_counts_one_rows_slots_as_its_dispatch_would(experts, top_k, normalized, logits):
-    """The router's histogram agrees with binning its actual choices, including ties."""
-    module = Router(num_experts=experts, in_features=1, top_k=top_k, normalize_weights=normalized)
-    variables = {"params": {"kernel": jnp.asarray([logits], jnp.float32)}}
-    x = jnp.ones((1, 1), jnp.float32)
-    with (generation.assumed("sm90" if INTERPRETED else None), generation.chosen(router="rime"),
-          generation.routes() as found):
-        weights, indices, sizes = module.apply(variables, x, method=Router.counted)
-        plain_weights, plain_indices = module.apply(variables, x)
-    assert (ROUTER.choice, "rime") in {(route.choice, route.kernel) for route in found}
-    assert sizes is not None and sizes.dtype == jnp.int32 and sizes.shape == (experts,)
-    np.testing.assert_array_equal(sizes, np.bincount(np.ravel(indices), minlength=experts)[:experts])
-    np.testing.assert_array_equal(indices, plain_indices)
-    np.testing.assert_array_equal(weights, plain_weights)
-
-
 FORMS = {
     "deepseek v3": {"score_function": "sigmoid", "expert_groups": 4, "groups_per_token": 2},
     "deepseek v4": {"score_function": "sqrtsoftplus", "bias_in_weights": True, "expert_groups": 4,

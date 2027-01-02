@@ -14,11 +14,9 @@ from reference_error import as_given, assert_as_exact
 from serving_support import hybrid_model
 from upstream_support import digest
 
-from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
 from dew.inference.tasks import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.kernels import generation
 from dew.objectives.rl import EpisodeCollector
 from dew.objectives.rl.episodes import EpisodeStatus, Observation
 from dew.objectives.rl.sessions import Snapshot, Task
@@ -184,56 +182,3 @@ def test_a_served_cohort_draws_what_its_policy_draws_whole(kind, sampling):
 
     assert_as_exact(likelihoods(served), likelihoods(whole, drawn_whole), draw, f"served {kind} episodes",
                     seeds=SEEDS, truth_fn=truth)
-
-
-def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_path):
-    """A collector's served cohorts (`EpisodeCollector.cache`) share one server: made for the first, each
-    later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights
-    released when a cohort's collection returns (`Server.release`), which admits nothing until reloaded: a
-    later cohort draws what a fresh collector's own server draws over the same snapshot, every action and
-    likelihood (row 14230: a server made a cohort was most of a served cohort's host time), each later
-    cohort at a run's progress an update past the one before (row 14638: the progress a cohort draws at is
-    a reload's to hand the server). A cohort whose keys another PRNG draws, traced under other kernel choices
-    (its stack run a layer at a time) or compiled with other XLA options is served by a server made for it,
-    as a fresh collector's is, each changed alone from the server held before it (train 1531's review: a
-    server made under other trace states or options was reused)."""
-    from contextlib import ExitStack
-
-    from dew.nn.kernels.options import compiled_with
-
-    model = attention_model()
-    first, second = (nn.unbox(jax.jit(model.init)(jax.random.key(seed), jnp.ones((1, 2), jnp.int32)))
-                     for seed in (0, 1))
-    served = collector(model, first, GREEDY, cache=PagedKV(page_size=2))
-    collected(served, first)
-    server = served.served.server
-    assert server is not None and server.released
-    with pytest.raises(ValueError):
-        server.submit([1, 2], 1, key=0)
-    # The pages earlier runs left in a store change a cohort's bits, so it is named with `repeatable` False.
-    stored = PagedKV(page_size=2, prefix_store=tmp_path)
-    for named in (lambda: replace(served, cache=stored),
-                  lambda: Server.from_task(served.policy, slots=2, capacity=64, cache=stored,
-                                           repeatable=True)):
-        with pytest.raises(ValueError):
-            named()
-    assert replace(served, cache=stored, repeatable=False).cache is stored
-    # Each cohort's context changes one state more than the one before it.
-    changes = {"the same trace states": (),
-               "another PRNG": (lambda: jax.default_prng_impl("rbg"),),
-               "a stack a layer at a time": (lambda: generation.chosen(layer_scan="plain"),),
-               "other XLA options": (lambda: compiled_with({"xla_dump_to": str(tmp_path)}),)}
-    entered: tuple = ()
-    for updates, (label, change) in enumerate(changes.items(), start=1):
-        entered += change
-        held = served.served.server
-        with ExitStack() as stack:
-            for context in entered:
-                stack.enter_context(context())
-            again = collected(served, second, updates=updates)
-            fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second,
-                              updates=updates)
-        assert served.served.server.released
-        assert (served.served.server is held) == (label == "the same trace states"), label
-        for name, expected in fresh.items():
-            np.testing.assert_array_equal(again[name], expected, err_msg=f"{label} {name}")

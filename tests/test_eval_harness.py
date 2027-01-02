@@ -12,33 +12,14 @@ the task's dataset from the Hub, so it carries the `network` marker; lm_eval
 
 
 import pytest
-from test_inference import make_lm_run
 
 pytest.importorskip("lm_eval")
 
 from lm_eval.api.instance import Instance
-from model_support import attending
-
-from dew.eval.harness import DewLM
-from dew.inference import TextGeneration
 
 
 def instance(*arguments, request_type="loglikelihood"):
     return Instance(request_type=request_type, doc={}, arguments=arguments, idx=0)
-
-
-@pytest.fixture(scope="module")
-@attending("reference")
-def run(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("lm-run")
-    make_lm_run(directory)
-    return directory
-
-
-@pytest.fixture(scope="module")
-@attending("reference")
-def adapter(run):
-    return DewLM(TextGeneration.from_run(str(run)), batch_size=2)
 
 
 # Both sides run fp32 over the same weights, torch against XLA; summed

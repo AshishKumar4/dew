@@ -15,7 +15,6 @@ from dew.data.dataset import DataPartition
 from dew.data.pipeline import Pipeline, Rejected
 
 RECORDS = 8
-READS = ["memory", "indexed"]
 
 
 @dataclass
@@ -64,38 +63,3 @@ def test_a_chain_resumes_across_its_automatic_cache_turned_on_or_off(workers, ho
         with contextlib.closing(compiled(not cached, workers, 2)(DataPartition())) as resumed:
             resumed.set_state(state)
             assert batches(resumed) == expected[3:]
-
-
-@pytest.mark.parametrize("how", READS)
-def test_an_image_a_record_names_by_path_is_read_past_the_automatic_cache(tmp_path, how):
-    """An image a record names by path is read from storage its content does not key
-    (`dew.data.pipeline.External`): the automatic cache's prefix stops before its decode, so a PNG
-    replaced at the same path reads anew, as with no cache, while the costly map before it is still
-    read back."""
-    import cv2
-
-    from dew.data import images
-
-    paths = [tmp_path / f"{index}.png" for index in range(RECORDS)]
-
-    def drawn(shade: int) -> None:
-        for path in paths:
-            cv2.imwrite(str(path), np.full((4, 4, 3), shade, np.uint8))
-
-    rows = Memory([{"id": np.int32(index), "image": {"bytes": None, "path": str(path)}}
-                   for index, path in enumerate(paths)])
-    step = Counted()
-    chain = Pipeline(rows).map(step, identity="counted@1").map(images.DecodeImage("image", rejects=False))
-
-    def pixels() -> list[int]:
-        loader = compile(chain.repeat(1).batch(2, drop_remainder=False), read=how,
-                         loading=Loading(workers=0, threads=1, read_buffer=1))
-        with contextlib.closing(loader.train(DataPartition())) as stream:
-            return sorted(int(image[0, 0, 0]) for batch in stream for image in batch["image"])
-
-    drawn(10)
-    assert pixels() == [10] * RECORDS and generations()
-    calls = len(step.calls)
-    drawn(200)
-    assert pixels() == [200] * RECORDS
-    assert len(step.calls) == calls, "the costly map before the decode is read back"

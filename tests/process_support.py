@@ -8,9 +8,6 @@ import http.server
 import io
 import json
 import os
-import queue
-import re
-import select
 import shutil
 import signal
 import socket
@@ -23,9 +20,8 @@ import warnings
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from pathlib import Path
-from types import CodeType, FrameType, TracebackType
+from types import TracebackType
 from typing import IO, NamedTuple
-from unittest import mock
 
 import pytest
 from lane_environment import MESH_DEVICES, without_deterministic_ops
@@ -38,9 +34,6 @@ POLL_SECONDS = 0.05
 groups = load("child_groups", "tools/armada")
 """The children's group ownership Dew's CI uses too."""
 
-
-READ_ONLY = "--xla_gpu_experimental_autotune_cache_mode=AUTOTUNE_CACHE_MODE_READ"
-"""The flag `gpu-run -n 0.5` adds beside other work on a GPU, under which no process measures."""
 
 def keeping_picks() -> str:
     """This process's XLA flags without the cuda lane's deterministic-ops flag: a process keeps and
@@ -1039,16 +1032,6 @@ def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float,
     return [json.loads(out.read_text()) for out in outs]
 
 
-def pool_outputs(pool: Sequence[Worker], outs: Sequence[Path], timeout: float = 600) -> list[str]:
-    """Each of `pool`'s workers' output once all have ended, whatever each exits with: a pool a failure
-    ends, one still running with no milestone of its own for `timeout` seconds (`Waited`) aborting the pool
-    for its stacks (`stuck`), as `pool_reports` waits, so a slow worker still starting or working is waited
-    on and a hung one fails within `timeout` (row 19281: a fixed bound on the pool's whole run counted a
-    slow runner's start against the ending it judged)."""
-    _ended(pool, outs, timeout, failing=False)
-    return [output(process, 60) for process in pool]
-
-
 def _ended(pool: Sequence[Worker], outs: Sequence[Path], timeout: float, *, failing: bool,
            on_armed: Callable[[], None] | None = None) -> None:
     """Wait until every worker of `pool` has ended (`pool_reports`, `pool_outputs`): with `failing`, the
@@ -1227,52 +1210,11 @@ def _let_go(pool: SharedPool) -> None:
         _SHARED.remove(pool)
 
 
-@atexit.register
-def _shared_ended() -> None:
-    """Every shared pool ended with this process."""
-    for pool in _SHARED:
-        pool.close()
-
-
-def assert_exits_cleanly(program: str) -> None:
-    """`program` runs to its end in a fresh CPU interpreter over this checkout's source and exits 0;
-    its output is the failure's message. A worker left running at exit aborts it in finalization."""
-    done = subprocess.run([sys.executable, "-c", program], cwd=REPO_ROOT, capture_output=True, text=True,
-                          timeout=300, env={**os.environ, "JAX_PLATFORMS": "cpu",
-                                            "PYTHONPATH": str(REPO_ROOT / "src")})
-    assert done.returncode == 0, done.stdout + done.stderr
-
-
 def dew_train(directory, environment: Mapping[str, str], *arguments: str) -> None:
     """`dew train *arguments` run from `directory` in `environment`, as a user types it; it must succeed."""
     finished = subprocess.run([sys.executable, "-m", "dew._cli.main", "train", *arguments],
                               cwd=directory, env=environment, capture_output=True, text=True, timeout=900)
     assert finished.returncode == 0, f"--- stdout ---\n{finished.stdout}\n--- stderr ---\n{finished.stderr}"
-
-
-def raised(done: subprocess.CompletedProcess) -> dict[str, list[str]]:
-    """The errors the processes of `done` ended with, by type, each with its messages: every traceback's
-    closing line (Python's `Type: message` after its frames, a chained error's cause among them), read from
-    stdout and stderr with a rank's `[N] ` prefix (`dew launch`'s) taken off; none where no traceback was
-    printed. A line another thread of the process wrote amid a traceback's frames, naming no error (a
-    coordination agent's log of its service gone, as a pool's process 0 that ended first leaves its peers),
-    is passed over, the traceback closing at the line that names one. A refusal's test reads its error here,
-    where its exit status alone a crash would pass."""
-    found: dict[str, list[str]] = {}
-    within: set[str] = set()
-    for raw in (done.stdout + "\n" + done.stderr).splitlines():
-        ranked = re.match(r"^\[(\d+)\] (.*)$", raw)
-        rank, line = ranked.groups() if ranked else ("", raw)
-        if line == "Traceback (most recent call last):":
-            within.add(rank)
-        elif rank in within and line and not line.startswith(" "):
-            # The traceback's closing line, past its frames: its error's type, any class's dotted name
-            # (`ValueError`, `socket.gaierror`, `grpc._channel._InactiveRpcError`), and its message.
-            named, _, message = line.partition(": ")
-            if re.fullmatch(r"(\w+\.)*\w+", named):
-                within.remove(rank)
-                found.setdefault(named, []).append(message)
-    return found
 
 
 def running(pid: int) -> bool:
@@ -1317,247 +1259,3 @@ def refusal(error: BaseException) -> dict:
     kind = type(error).__name__
     named = {"PeerFailure": "rank", "PoolDiffers": "process", "StreamsEnded": "ended"}.get(kind)
     return {"type": kind, "phase": getattr(error, "phase", None), "named": named and getattr(error, named)}
-
-
-SEEN_WITHIN = 60.0
-"""The seconds a sweep gives the main thread to block in a wait of Dew's, or to go on (`waits_told`)."""
-
-
-@contextlib.contextmanager
-def waits_told[T](seen: Callable[[threading.Condition], T | None]) -> Iterator[queue.SimpleQueue[T | None]]:
-    """A queue told what `seen` gives of the condition each wait of Dew's (`dew._waits`) within the block
-    waits on, where it gives anything, and None as the block ends. The main thread tells it itself, in the
-    call that blocks it (`select.poll`'s), so what `seen` reads there is all it ran before it blocked. A wait
-    of another kind, which no interrupt wakes as Dew's, tells nothing."""
-    from dew import _waits
-
-    told: queue.SimpleQueue[T | None] = queue.SimpleQueue()
-    polling = select.poll
-
-    class Told:
-        """A poll object whose blocking polls are told."""
-
-        def __init__(self):
-            self._poll = polling()
-            self.register = self._poll.register
-
-        def poll(self, timeout: float | None = None) -> list[tuple[int, int]]:
-            if timeout != 0:
-                for wake in _waits._WAKES[-1:]:
-                    if wake._on is not None and (found := seen(wake._on)) is not None:
-                        told.put(found)
-            return self._poll.poll(timeout)
-
-    with mock.patch.object(select, "poll", Told):
-        try:
-            yield told
-        finally:
-            told.put(None)
-
-
-def once_waiting(act: Callable[[], object], told: queue.SimpleQueue[threading.Condition | None],
-                 *past: threading.Condition) -> bool:
-    """`act()`, from another thread, once the main thread blocks on a condition other than `past`, or its
-    block ends without (`told`, a `waits_told` of the conditions): what a wait is for happens as it blocks,
-    and never where it is skipped. Whether it did either: where neither came in time, `act` ends a wait of
-    another kind, which its test fails."""
-    try:
-        while (on := told.get(timeout=SEEN_WITHIN)) is not None and on in past:
-            pass
-    except queue.Empty:
-        waited = False
-    else:
-        waited = True
-        if on is None:
-            told.put(None)  # The block has ended for whatever waits on it next too.
-    act()
-    return waited
-
-
-RESTED_AFTER = 1000
-"""The events of other functions' frames in a row past which `an_interrupt_at` rests its profile: about what
-resting it once costs, so a call that makes few is never slower for it and one that makes millions pays for
-these alone."""
-
-
-@contextlib.contextmanager
-def an_interrupt_at(landing: int, *functions: Callable[..., object],
-                    handler: Callable[[int, FrameType | None], None] = signal.default_int_handler,
-                    from_held: bool = False, once: bool = False) -> Iterator[list[int]]:
-    """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
-    where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
-    one pending runs, `signal.signal` among them) and returns, and on each backward jump, a loop's back edge
-    (`sys.monitoring`'s JUMP, raised as the jump's own). The events are counted in the list it gives, so a
-    block that saw no more than `landing` ran whole. The program's handler is `handler` within the block,
-    Python's own by default. With `from_held`, the events count from the first a hold keeps an interrupt at
-    (`dew._interrupts.interrupts_held`), none in work a hold lets them into (`interrupts_let`), where one
-    lands as it would outside any: one landing sooner is as one landing before the call (the review of the
-    swept reads' fix: a read of a local tier, its scope held and the read let in, counted its first events,
-    before any of its agreements, as held). `once`, each
-    place in the code counts the first time the block reaches it: a block that makes its calls over and over
-    is swept over what they are, not how many.
-
-    The calls are read off a profile, which Python runs at every call of the thread: a fit swept at its reads
-    ran it at each call of its traces and lowerings. It rests past `RESTED_AFTER` events of other frames,
-    until the call of `functions`' frames they run in ends or one of `functions` begins within it, before
-    either of which none of its events is theirs."""
-    from dew._interrupts import _Interrupts
-
-    codes = {function.__code__ for function in functions}
-    calls, counting = [0], not from_held
-    met: set[tuple[str, CodeType, int]] = set()
-    monitoring, on, thread = sys.monitoring, sys.monitoring.events, threading.get_ident()
-    others, dropped = 0, False
-    # The calls the profile rests in, by their frames' identities (each its frame's until it ends), a call
-    # that rests within another's last; and their codes, whose ends are watched for.
-    resting: list[int] = []
-    watched: set[CodeType] = set()
-
-    def counted(event: str, code: CodeType, offset: int) -> None:
-        nonlocal counting
-        standing = signal.getsignal(signal.SIGINT)
-        counting = counting or (isinstance(standing, _Interrupts) and standing.keeps)
-        if not counting or (once and (event, code, offset) in met):
-            return
-        met.add((event, code, offset))
-        calls[0] += 1
-        if calls[0] == landing + 1:
-            signal.raise_signal(signal.SIGINT)
-
-    def interrupting(frame: FrameType, event: str, _: object) -> None:
-        nonlocal others, dropped
-        if event not in ("call", "c_call", "c_return"):
-            return
-        caller = frame.f_back if event == "call" else frame
-        if caller is not None and caller.f_code in codes:
-            others = 0
-            try:
-                counted(event, caller.f_code, caller.f_lasti)
-            except BaseException:
-                dropped = True  # Python runs a profile that raised no more.
-                raise
-            return
-        others += 1
-        if others >= RESTED_AFTER and event != "c_return" and frame.f_code not in codes:
-            rested(frame)
-
-    def rested(frame: FrameType) -> None:
-        # The call of theirs this frame runs in, none where none of theirs is under way.
-        while frame.f_back is not None and frame.f_back.f_code not in codes:
-            frame = frame.f_back
-        if frame.f_back is not None and id(frame) not in resting:
-            resting.append(id(frame))
-            if frame.f_code not in watched:
-                watched.add(frame.f_code)
-                monitoring.set_local_events(tool, frame.f_code, on.PY_RETURN | on.PY_YIELD)
-        sys.setprofile(None)
-
-    def woken() -> None:
-        nonlocal others
-        others = 0
-        if not dropped and sys.getprofile() is None:
-            sys.setprofile(interrupting)
-
-    def began(code: CodeType, *_: object) -> None:
-        if code in codes and threading.get_ident() == thread:
-            woken()
-
-    def ended(*_: object) -> None:
-        if resting and threading.get_ident() == thread and id(sys._getframe(1)) == resting[-1]:
-            resting.pop()
-            woken()
-
-    def jumped(code: CodeType, offset: int, destination: int) -> None:
-        # A backward jump, where Python runs a signal's handler (`JUMP_BACKWARD`'s periodic check): raised
-        # here, the interrupt is the jump's own, whatever handler its offset has.
-        if destination < offset:
-            counted("jump", code, offset)
-
-    tool = next(each for each in range(6) if monitoring.get_tool(each) is None)
-    monitoring.use_tool_id(tool, "an interrupt sweep")
-    events = {on.JUMP: jumped, on.PY_START: began, on.PY_RESUME: began, on.PY_THROW: began,
-              on.PY_RETURN: ended, on.PY_YIELD: ended, on.PY_UNWIND: ended}
-    for event, called in events.items():
-        monitoring.register_callback(tool, event, called)
-    for code in codes:
-        monitoring.set_local_events(tool, code, on.JUMP | on.PY_START | on.PY_RESUME)
-    # A throw into a frame and a raise out of one are no code's own events, and each comes seldom.
-    monitoring.set_events(tool, on.PY_THROW | on.PY_UNWIND)
-    previous = signal.signal(signal.SIGINT, handler)
-    sys.setprofile(interrupting)
-    try:
-        yield calls
-    finally:
-        sys.setprofile(None)
-        monitoring.set_events(tool, 0)
-        for code in codes | watched:
-            monitoring.set_local_events(tool, code, 0)
-        for event in events:
-            monitoring.register_callback(tool, event, None)
-        monitoring.free_tool_id(tool)
-        signal.signal(signal.SIGINT, previous)
-
-
-def interrupted_at(landing: int, functions: Sequence[Callable[..., object]], called: Callable[..., object],
-                   *given, **named) -> bool:
-    """`called(*given, **named)`, an interrupt landing at the `landing`-th event of `functions`' own frames
-    (`an_interrupt_at`): whether it ended the call, as it does wherever it landed, and nothing else does."""
-    with an_interrupt_at(landing, *functions) as calls:
-        try:
-            called(*given, **named)
-        except KeyboardInterrupt:
-            interrupted = True
-        else:
-            interrupted = False
-    assert interrupted == (calls[0] > landing)
-    return interrupted
-
-
-def interrupted_wait(landing: int, functions: Sequence[Callable[..., object]], release: threading.Event,
-                     waited: Callable[[threading.Condition], bool], called: Callable[..., object],
-                     *given) -> bool:
-    """`interrupted_at` for a call that waits, on a condition `waited` holds of, for what comes once `release`
-    is set: whether the interrupt ended it. One landing before the wait blocks ends it there, `release` still
-    unset. So `release` is set, from another thread, as the wait blocks where none did, which nothing else
-    would end, and otherwise only once the call has ended, or once its wait is overdue (`SEEN_WITHIN`), which
-    is noted first and fails: an interrupt held through the wait, raised as what it waited for came, or a
-    wait Dew's wake never hears of. An uninterrupted call that goes on without waiting fails too."""
-    counted: list[list[int]] = []
-    blocked: list[tuple[int | None, bool]] = []
-
-    def let_go(told: queue.SimpleQueue[int | None]) -> None:
-        ends, at, overdue = time.monotonic() + SEEN_WITHIN, None, False
-        try:
-            # The event the wait blocked at, None where the call went on without.
-            at = told.get(timeout=SEEN_WITHIN)
-            ended = at is None or landing >= at
-            while not ended:
-                # Told again where the interrupt woke the wait and did not end it.
-                ended = told.get(timeout=max(0.0, ends - time.monotonic())) is None
-        except queue.Empty:
-            overdue = True
-        blocked.append((at, overdue))
-        release.set()
-
-    with waits_told(lambda on: counted[0][0] if waited(on) else None) as told:
-        # Started before the sweep, which may be over what a thread's start waits by.
-        letting = threading.Thread(target=let_go, args=(told,), daemon=True)
-        letting.start()
-        with an_interrupt_at(landing, *functions) as calls:
-            counted.append(calls)
-            try:
-                called(*given)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        unreleased = not release.is_set()
-    letting.join(SEEN_WITHIN)
-    ((at, overdue),) = blocked
-    assert not overdue, f"the wait at {landing} ended only as what it waited for came"
-    assert interrupted == (calls[0] > landing)
-    if at is not None and landing < at:
-        assert interrupted and unreleased, f"an interrupt at {landing} did not end the wait it landed before"
-    if not interrupted:
-        assert at is not None and not unreleased, "the call went on without waiting"
-    return interrupted

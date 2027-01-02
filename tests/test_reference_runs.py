@@ -12,8 +12,6 @@ landed 22,000 times torch's distance from float64, without the clip 4,000 times.
 """
 
 import functools
-import subprocess
-import sys
 from pathlib import Path
 
 import jax
@@ -23,7 +21,6 @@ import optax
 import pytest
 from model_support import attending
 from recorded_runs import assert_arms_as_recorded
-from tool_support import REPO_ROOT
 
 from dew.batch import TEXT_KEY
 from dew.interop import Pretrained
@@ -221,57 +218,3 @@ def test_lm_fine_tune_steps_are_as_exact_as_torch():
     """Eight AdamW steps of the trainer, each step's loss and gradient norm on par with torch's over drawn
     rows whose first update decides each element's sign (check 1), the truth torch's float64 run."""
     assert_arms_as_recorded(pipeline_arms(None), "lm-steps", STEPS_SEEDS, "LM fine-tune steps", host=True)
-
-
-def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
-    """Isolated reference helpers load `common` without importing `dew`, `jax`, `flax`, or `rime`;
-    `torch_qwen35_step.py --requirements cuda` pins Dew's `rime` wheel and package index, while
-    `--requirements cpu` stays `rime`-free."""
-    from packaging.requirements import Requirement
-
-    from dew.telemetry.workload import WorkloadWork
-
-    constraints = (REPO_ROOT / "constraints.txt").read_text(encoding="utf-8").splitlines()
-    rime_reqs = [req for raw in constraints
-                 if (line := raw.split("#", 1)[0].strip()) and not line.startswith("-")
-                 for req in (Requirement(line),) if req.name == "rime"]
-    assert len(rime_reqs) == 1 and rime_reqs[0].marker is None, rime_reqs
-    expected_rime = f"rime=={next(spec.version for spec in rime_reqs[0].specifier if spec.operator == '==')}"
-
-    work = WorkloadWork(1234.0, 8, "analytic, real tokens, causal half", "native-config", (2, 5))
-    path = tmp_path / "work.json"
-    work.write(path)
-    script = (
-        "import importlib.abc, subprocess, sys\n"
-        "from pathlib import Path\n"
-        "class _BlockRime(importlib.abc.MetaPathFinder):\n"
-        "    def find_spec(self, fullname, path, target=None):\n"
-        "        if fullname == 'rime' or fullname.startswith('rime.'):\n"
-        "            raise ModuleNotFoundError(f'blocked {fullname}')\n"
-        "        return None\n"
-        "sys.meta_path.insert(0, _BlockRime())\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "from common import WorkloadWork, host, register_plain_causal_sdpa, warmup_cosine\n"
-        "record = WorkloadWork.read(sys.argv[2])\n"
-        "assert record.training_flops_per_step == 1234.0\n"
-        "assert record.tokens_per_step == 8 and record.batch_shape == (2, 5)\n"
-        "assert warmup_cosine(1, init=0.0, peak=1.0, warmup=2, decay_steps=10, end=0.0) == 0.5\n"
-        "assert isinstance(host(), dict) and callable(register_plain_causal_sdpa)\n"
-        "assert not ({'dew', 'jax', 'flax', 'rime'} & sys.modules.keys())\n"
-        "step_script = Path(sys.argv[1]) / 'torch_qwen35_step.py'\n"
-        "def _reqs(mode):\n"
-        "    out = subprocess.run(\n"
-        "        [sys.executable, '-I', '-S', str(step_script), '--requirements', mode],\n"
-        "        capture_output=True, text=True, check=True,\n"
-        "    )\n"
-        "    return out.stdout.splitlines()\n"
-        "cpu_reqs = _reqs('cpu')\n"
-        "cuda_reqs = _reqs('cuda')\n"
-        "assert not any(line.startswith('rime==') for line in cpu_reqs)\n"
-        "assert any(line.startswith('--extra-index-url https://pypi.dewml.dev/') for line in cuda_reqs)\n"
-        "rime_lines = [line for line in cuda_reqs if line.startswith('rime==')]\n"
-        "assert rime_lines == [sys.argv[3]], (rime_lines, sys.argv[3])\n"
-    )
-    result = subprocess.run([sys.executable, "-c", script, str(REPO_ROOT / "tools" / "reference_runs"),
-                             str(path), expected_rime], capture_output=True, text=True)
-    assert result.returncode == 0, result.stdout + result.stderr

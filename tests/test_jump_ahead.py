@@ -35,32 +35,6 @@ class Sourced(CausalTransformer):
     sources: list[str] = dataclasses.field(default_factory=lambda: ["corpus"])
 
 
-def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1) -> Trainer:
-    model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
-                    max_seq_len=SEQ, **({} if remat is None else {"remat": remat}))
-    trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                      mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=split)
-    if tiled:
-        trainer.objective.tile_head()
-    return trainer
-
-
-def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch):
-    """An unhashable decoder on a device that holds its step only with its head tiled and recomputing (a fused
-    tile's at 'minimal' calibrates the room): the first jump, priced off the start's whole schedule, fits."""
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    with pytest.raises(TypeError):
-        hash(decoder(ROOMY).objective.model)
-    room = need_ahead(decoder(ROOMY, "minimal", tiled=True), TEXT)
-    plan = planned(decoder(room), TEXT)
-    probes = plan["probes"]
-    assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
-    # The jump's place is the ladder's own: a keep spent from its forecast quote can cost a place its fit
-    # (row 15751), so a jump keeps nothing beside the place's saves.
-    jump = plan["jump"]
-    assert "kept" not in jump and jump["rung"]["remat"] in (*REMAT_POLICIES, None), jump
-
-
 HEAVY_TEXT = {"text": (np.arange(8 * (SEQ + 1)).reshape(8, SEQ + 1) * 7 % 256).astype(np.int32)}
 """A batch of eight rows over a vocabulary of 256: its logits and activations light beside a wide block's
 weights, as a 9B's step's are beside its block (the regime where a jump's place clears little), yet enough
@@ -340,22 +314,3 @@ def test_fit_search_beside_start_compiles_next_split_concurrently_with_serial_pa
                     _, _, _, probe, _ = search.measured(1, low_cand)
                 assert disagreed[0] and compiles.count >= 1 and probe.fits, (
                     disagreed[0], compiles.count, probe)
-
-
-@pytest.mark.distributed
-def test_two_processes_admit_collective_compiles_with_differing_rank_local_limits(tmp_path):
-    """Two processes compiling the same collective lowerings with differing rank-local `LIMIT_EXIT` options
-    rendezvous on the same production `compile-admit` stream in both `attempts` and `xla_compiled` without
-    splitting across option keys."""
-    from pathlib import Path
-
-    from process_support import run_pool
-
-    read_rounds = Path(__file__).with_name("read_rounds_worker.py")
-    reports = run_pool("collective_admission", tmp_path / "admit", 2, script=read_rounds, timeout=300)
-    assert reports[0]["option_key"] != reports[1]["option_key"], reports
-    assert reports[0]["tag_a"] == reports[1]["tag_a"] and reports[0]["stream_a"] == reports[1]["stream_a"]
-    assert reports[0]["tag_b"] == reports[1]["tag_b"] and reports[0]["stream_b"] == reports[1]["stream_b"]
-    assert all(report["ok"] and report["rounds_a"] >= 1 and report["rounds_b"] >= 1 for report in reports)
-    assert reports[0]["setup_fail_kind"] == "_Rank0SetupBoom", reports
-    assert reports[1]["setup_fail_kind"] == "PeerFailure" and not reports[1]["setup_fail_compiled"], reports

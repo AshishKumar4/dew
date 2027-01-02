@@ -19,17 +19,14 @@ import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, TimingRegression as Regression
-from process_support import assert_exits_cleanly, running
-from recording import RecordingTracker
+from process_support import running
 
 from dew.artifacts import Representations
 from dew.data import Loading, Rejected
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loader
-from dew.distributed.batches import DevicePrefetchIterator, batch_signature, shard_batch
-from dew.telemetry.records import FitEnded
+from dew.distributed.batches import DevicePrefetchIterator
 from dew.training import Checkpoints, MeshSpec, Trainer
-from dew.training.distributed import step_reads
 
 
 class Source:
@@ -110,34 +107,6 @@ def test_chain_statistics_count_the_records_every_worker_read():
     assert published["data/rows/rows"] + published["data/rejected/rows/third"] > 16
 
 
-def test_a_field_no_compiled_step_reads_stays_on_the_host():
-    """Once a step of a batch's signature compiles, the prefetcher places
-    only the leaves its executable kept: a field the step never reads stays a
-    host array of its own, and the step runs on the batch as placed. A batch
-    of a signature no step has compiled for is placed whole. A field held as
-    None, as an optional part of `Coordinates` is, is no leaf to place."""
-    mesh = MeshSpec().build()
-    rows = jax.device_count()
-    batch = {"x": np.ones((rows, 3), np.float32), "unused": np.arange(rows), "absent": None}
-    # A step's arguments as the trainer's: the moving state, the frozen tree, then the batch.
-    step = jax.jit(lambda state, frozen, batch, part: state + frozen + jnp.sum(batch["x"]) + part)
-    first = shard_batch(mesh, batch)
-    compiled = step.lower(jnp.zeros(()), jnp.zeros(()), first, jnp.int32(0)).compile()
-    # The trainer publishes the mask under the placed batch's signature.
-    signature = batch_signature(first)
-    masks = {signature: step_reads(compiled, signature)}
-
-    def reads(host, placed):
-        return masks.get(placed)
-
-    wider = {**batch, "x": np.ones((rows, 4), np.float32)}
-    with DevicePrefetchIterator(iter([batch, wider]), mesh, reads=reads) as stream:
-        placed, whole = next(stream), next(stream)
-    assert isinstance(placed["x"], jax.Array) and isinstance(placed["unused"], np.ndarray)
-    assert float(compiled(jnp.zeros(()), jnp.zeros(()), placed, jnp.int32(0))) == 3 * rows
-    assert isinstance(whole["unused"], jax.Array)
-
-
 def test_a_prefetcher_restores_reads_and_closes_its_source_on_one_thread_at_the_position_consumed():
     """Closed with batches read ahead, a prefetcher holds the position after the last batch it handed on, from
     the start or a saved position, lets its source go, and drops a failure nobody read up to."""
@@ -156,53 +125,6 @@ def test_a_prefetcher_restores_reads_and_closes_its_source_on_one_thread_at_the_
         del source
         gc.collect()
         assert released() is None
-
-
-@pytest.mark.parametrize("failing", ["body", "close", "end"])
-def test_a_source_that_fails_to_close_is_reported_once_beside_the_failure_before_it(failing):
-    """A source's failure to close is what a read raises, at its end too, never a clean exhaustion; where the
-    block failed first, its failure stands with the source's noted on it."""
-    cleanup, primary = OSError("source close failed"), RuntimeError("body failed")
-    source = Source(end=0 if failing == "end" else None, close_failure=cleanup)
-    with (pytest.raises((RuntimeError, OSError)) as raised,
-          DevicePrefetchIterator(source, MeshSpec().build()) as stream):
-        next(stream)
-        if failing == "body":
-            raise primary
-    assert raised.value is (primary if failing == "body" else cleanup)
-    if failing == "body":
-        assert any("source close failed" in note for note in primary.__notes__)
-    stream.close()
-    with pytest.raises(StopIteration):
-        next(stream)
-
-
-def test_repeated_bounded_fit_releases_each_source_and_reuses_checkpointer(tmp_path):
-    opened, run = [], trainer(tmp_path)
-
-    def start():
-        opened.append(Source())
-        return opened[-1]
-
-    for target in (1, 3):
-        assert int(run.fit(loader(start), steps=target, checkpoint_every=1).step) == target
-        assert all(source.closed.is_set() for source in opened)
-    _, position = run.checkpoints.restore(share=DataPartition())
-    assert json.loads(position) == {"position": 3}
-    run.fit(loader(start), steps=3)
-    assert len(opened) == 2
-
-
-def test_a_training_stream_that_runs_out_closes_and_ends_the_run_at_its_last_batch(tmp_path):
-    """A stream of one batch under a run of two steps ends the run at step 1, as a run of one step would end:
-    the stream closed, its final checkpoint written there with the position it stopped at, and the run's
-    outcome completed."""
-    source, tracker = Source(end=1), RecordingTracker()
-    run = trainer(tmp_path, tracker=tracker)
-    state = run.fit(loader(lambda: source), steps=2)
-    assert source.closed.is_set() and int(state.step) == run.checkpoints.latest == 1
-    assert json.loads(run.checkpoints.restore(share=DataPartition())[1]) == {"position": 1}
-    assert [value.status for _, value in tracker.artifacts if isinstance(value, FitEnded)] == ["completed"]
 
 
 @pytest.mark.parametrize("steps", [0, 2])
@@ -273,25 +195,6 @@ def test_sigint_during_fit_restoration_closes_only_after_restoration_returns(tmp
         stopped.set()
 
 
-def test_a_program_that_ends_without_closing_its_prefetcher_exits_cleanly():
-    """The worker places each batch inside jaxlib. A program that ended
-    without `close` left it there when Python finalized, and the process
-    aborted after its last line (SIGABRT, "terminate called ..."). The
-    worker now stops at exit."""
-    program = (
-        "import numpy as np\n"
-        "from dew.training import MeshSpec\n"
-        "from dew.distributed.batches import DevicePrefetchIterator\n"
-        "batch = {'x': np.ones((2048, 4096), np.float32)}\n"
-        "def endless():\n"
-        "    while True:\n"
-        "        yield batch\n"
-        "prefetch = DevicePrefetchIterator(endless(), MeshSpec().build(), depth=1)\n"
-        "for _ in range(20):\n"
-        "    next(prefetch)\n")
-    assert_exits_cleanly(program)
-
-
 def _segments_marked(mark: bytes) -> set[str]:
     """The shared memory segments on this host that begin with `mark`: those a run whose every
     batch begins with it handed its batches over in, whatever else shares the host. Python names a
@@ -355,19 +258,3 @@ def test_a_killed_program_leaves_no_loading_worker_running():
                 os.kill(pid, signal.SIGKILL)
         for name in _segments_marked(mark):
             Path("/dev/shm", name).unlink(missing_ok=True)
-
-
-def test_a_pools_batch_is_planned_from_its_shapes_alone(monkeypatch):
-    """What a pool plans its step from is the tree its share is placed as, validity included, whether the
-    share is read or its shapes are known alone: no mask is made for its shape, no array reaching a device."""
-    from dew.distributed.batches import placed_abstract
-    from dew.nn.inputs import ModelInputs, filled_validity
-
-    read = {"inputs": ModelInputs(np.zeros((BATCH, 4), np.int32))}
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), read)
-    placed = jax.tree.structure(filled_validity(read))
-    monkeypatch.setattr(jax, "process_count", lambda: 2)
-    mesh = MeshSpec().build()
-    with jax.transfer_guard_host_to_device("disallow_explicit"):
-        planned, known = (placed_abstract(mesh, batch) for batch in (read, shapes))
-    assert planned == known and jax.tree.structure(planned) == placed

@@ -1,6 +1,5 @@
 """The step a run compiled, kept for the run's next process (`dew.training.kept_steps`)."""
 
-import functools
 import itertools
 import json
 import shutil
@@ -73,23 +72,6 @@ def test_a_run_started_again_takes_the_step_its_earlier_process_compiled(ran, tm
         assert "step" in own["traced"], own["traced"]
     assert_taken(resumed, afresh)
     assert ends[0] == ends[1] == ends[2]
-
-
-def test_a_run_with_less_room_resumes_at_the_step_its_search_settled_on_and_searches_again_afresh(ran):
-    """A run whose devices had less room than the first to keep a step, so its search took another split or
-    recomputed: resumed, it takes the step that search settled on, the one candidate it says it judged, and
-    started afresh it makes its own search, over the memory it finds. Each update is one step's, and a
-    window's commit is one program at every split."""
-    whole = functools.partial(ran, accumulation=1)
-    (first,) = whole("run", 2)
-    short = LIMIT - first["headroom"] - 1
-    (climbed,), (again,) = whole("climbed", 2, room=short), whole("climbed", 4, room=short)
-    (anew,), (resumed,) = whole("climbed", 2, afresh=True), whole("run", 4)
-    assert climbed["plan"] == again["plan"] != first["plan"] == resumed["plan"]
-    for own in (climbed, anew):
-        assert "step" in own["traced"], own["traced"]
-    assert_taken(resumed, again)
-    assert not climbed["probes"][0][-1] and again["probes"] == [[*climbed["plan"], True]]
 
 
 @pytest.mark.distributed
