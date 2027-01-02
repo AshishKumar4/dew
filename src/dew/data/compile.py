@@ -89,7 +89,7 @@ from dew.data.dataset import (
     StepPhases,
     closed,
 )
-from dew.data.epochs import epoch_records, held_records, order_records, tail
+from dew.data.epochs import carries, epoch_records, held_records, order_records, tail
 from dew.data.explained import Chooser, TrainingRead
 from dew.data.facts import laid_out, merge_facts, row_lengths
 from dew.data.handed import Handed, native_loader
@@ -1213,6 +1213,7 @@ def _compiled(
         fields=_fixed_fields(original, train_host),
         widths=_bound_widths(original),
         tail=tail(train, build),
+        carries=carries(train, build),
         order_records=ordered,
         # As a reader of each share is built (`_Build.pool_stages`): a whole-file corpus's pool bounded by its
         # shards over the run's shares, which are read here, once (`_Build.whole_files_of`).

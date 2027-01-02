@@ -82,6 +82,29 @@ def assert_averaged_release(runs, directory):
 
 
 @attending("xla")
+@pytest.mark.mesh(devices=8)
+def test_a_native_release_keeps_its_backbones_token_table_in_host_memory(decide, tmp_path):
+    """A decision task's native release nests its decoder beside its head, and its weights are placed under the
+    decoder's axes there: the token table a layout names at that path stays in host memory, every value as
+    the task held it."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.inference.loading import pipeline
+    from dew.training import Layout, MeshSpec
+
+    decide.native_plan("no head's files hold it").write(tmp_path / "release")
+    layout = Layout(min_shard=1, tolerance=1.0, host_parameters=("params/backbone/embed_tokens/embedding",))
+    served = pipeline(str(tmp_path / "release"), mesh=MeshSpec(), layout=layout)
+    assert isinstance(served, Decide)
+    held = flatten_dict(served.variables["params"])
+    assert [path for path, leaf in held.items() if leaf.sharding.memory_kind == "pinned_host"] == [
+        ("backbone", "embed_tokens", "embedding")]
+    table = held["backbone", "embed_tokens", "embedding"]
+    np.testing.assert_array_equal(table, flatten_dict(decide.variables["params"])[
+        "backbone", "embed_tokens", "embedding"])
+
+
+@attending("xla")
 def test_an_averaged_task_of_any_layout_saves_reloads_and_serves_as_it_was(decide, tmp_path):
     from dew.checkpoints import NotOneModel
     from dew.inference.tasks import SavedRun

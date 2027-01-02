@@ -8,9 +8,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 ## Unreleased
 
 - `Trainer.fit` takes `eval_every="epoch"` and `checkpoint_every="epoch"` (and `"passes"`), as a recipe's
-  `TrainerConfig` does, a suite's `every` too. It refused them. Under a batch ramp, whose first passes take
-  more steps than the rest, both fall where each pass ends: a recipe counted its first pass's steps over and
-  over.
+  `TrainerConfig` does, a suite's `every` too. It refused them. Both fall where each pass ends, a recipe's
+  too, which counted its first pass's steps over and over: a batch ramp makes the first passes longer, and a
+  pass of 80 rows in batches of 32 reads its last rows with the next pass's first.
 - A run that checkpoints on no cadence keeps the best model its evaluations scored, beside its final state, so
   `restore_best=True` returns it. It kept the final model alone, and returned that.
 - `RunConfig.load` of a run's directory that was moved or copied whole resumes and writes there, as
@@ -21,7 +21,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A resumed sweep goes on by the search and the order of fields it started with: a grid asked for again with
   its fields in another order trained one point twice and missed another. A ledger names its search, a
   caller's by its code and what it was given, and another search is refused, as is a value of another type
-  (`1` for `1.0`). An earlier ledger still resumes.
+  (`1` for `1.0`). A search nothing can state, such as one of a class a function made, runs and is refused
+  on resume. An earlier ledger still resumes.
 - A world-model dynamics run resumed by the same command reads the tokenizer step it started over, whatever
   the tokenizer's run has trained since. It was refused once that run saved a newer step.
 - An LM run's `tokenizer` is its data's unless it states one, so a run over ids an HF tokenizer wrote need not

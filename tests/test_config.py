@@ -270,8 +270,8 @@ class Turning:
 def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
     """A caller's own search is the one that started the sweep only where its code and all it was given are:
     a partial's function and arguments, a callable object's state. One whose class a function made, which no
-    later process can tell from another, goes on. A value is the one the sweep drew only in its own type: the
-    sweep's 1 is neither the 1.0 nor the True a rerun asks."""
+    later process can tell from another, runs and resumes nothing. A value is the one the sweep drew only in
+    its own type: the sweep's 1 is neither the 1.0 nor the True a rerun asks."""
     import functools
 
     from recording import RecordingTracker
@@ -291,13 +291,16 @@ def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
     values, bound = [0.01, 0.02, 0.03], functools.partial
     for name, started, others in (("bound", bound(turning, start=1), (bound(turning, start=2),
                                                                      bound(staying, start=1))),
-                                  ("held", Turning(1), (Turning(2),)),
-                                  ("made", Made(1), ())):
+                                  ("held", Turning(1), (Turning(2),))):
         assert swept(name, values, 1, started) == [0.02]
         for other in others:
             with pytest.raises(ValueError):
                 swept(name, values, 2, other)
         assert swept(name, values, 2, started) == [0.02, 0.03]
+    assert swept("made", values, 1, Made(1)) == [0.02]
+    for other in (Made(1), Made(2), Turning(1)):
+        with pytest.raises(ValueError):
+            swept("made", values, 2, other)
     only = bound(staying, start=0)
     assert swept("typed", [1], 1, only) == [1]
     for other in ([1.0], [True]):

@@ -813,6 +813,9 @@ class Loader:
     """What becomes of the records an epoch leaves short of a whole batch: read, carried into the
     next epoch by an order that reads on or kept and filled by one that keeps them, so an epoch's
     steps count their batch; or dropped, so they count none (`Tail`)."""
+    carries: bool = False
+    """Whether the records a pass leaves short of a batch lead the next pass's first batch, its order
+    repeating before its batch; else each pass ends with its own last batch, kept or dropped (`tail`)."""
     order_records: int | None = None
     """The records a training read of a global order that ends hands out over all its passes, the
     same on every share, by which a batch ramp ends its last step (`RampedStream`); None where the

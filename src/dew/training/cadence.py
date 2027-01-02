@@ -8,6 +8,8 @@ import dataclasses
 from collections.abc import Mapping
 from typing import Literal
 
+from dew.data.staging import Stage, Tail, records_through, steps_through
+
 type Clock = Literal["tokens", "examples"]
 """A run's counted clocks: its committed updates' real tokens, and the source examples its batches
 consumed (`dew.state.TrainState.consumed`)."""
@@ -106,19 +108,32 @@ def parse_step_list(value: str) -> AtSteps | None:
 
 @dataclasses.dataclass(frozen=True)
 class PassEnds:
-    """The ends of a run's passes over its data where a batch ramp grows its first records' steps, which so
-    take more steps a pass than the rest (`dew.training.budget.pass_point`): due at each of the run's steps
-    `ends`, the passes the ramp grows in, then every `every` steps past the last of them."""
+    """The ends of a run's passes over its data where they take no one count of steps each
+    (`dew.training.budget.pass_point`): a batch ramp grows its first steps, or a pass's `records` are no whole
+    number of batches and its last short one leads the next pass's first. Each pass ends at the step a run of
+    that many epochs ends at (`dew.data.dataset.Loader.epoch_steps`), its steps reading their batches through
+    `stages`, a last one short of its batch counted by `tail`."""
 
-    ends: tuple[int, ...]
-    every: int
+    records: int
+    stages: tuple[Stage, ...]
+    tail: Tail
 
     def due(self, step: int) -> bool:
         """Whether a pass ends at the run's step `step`, a resumed run's counted from its start as well."""
-        past = step - self.ends[-1]
-        return step in self.ends or (past > 0 and past % self.every == 0)
+        return self._ended(step) > self._ended(step - 1)
+
+    def _ended(self, step: int) -> int:
+        """The passes the run's first `step` steps end: those whose every record they read, or where a short
+        last batch is dropped, those the next step's whole batch would reach past."""
+        if self.tail == "read":
+            return records_through(self.stages, step) // self.records
+        return (records_through(self.stages, step + 1) - 1) // self.records
+
+    def before(self, limit: int | None) -> bool:
+        """Whether the first pass ends before the run's last step, `limit` (none bounds it)."""
+        return limit is None or steps_through(self.stages, self.records, self.tail) < limit
 
 
 type Cadence = int | Counted | AtSteps | PassEnds | None
 """When something recurs in a run: every that many steps, on a counted clock, at explicit steps, at each
-pass's end of a ramped read, or never."""
+pass's end where passes differ in steps, or never."""

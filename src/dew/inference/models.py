@@ -237,7 +237,9 @@ class ReleasedRun(SavedRun):
 
     def _axes(self, variables: Variables):
         """A decoder's weights, a packed one's planes among them, placed under the axes its model declares,
-        as its run's checkpoint places them, including when serving places the host tree after loading it.
+        as its run's checkpoint places them, including when serving places the host tree after loading it:
+        at the part its objective nests the recorded model under (`Objective._recorded_part`, a decision's
+        backbone), beside its others.
         """
         from dew.interop.decoder_parts import decoder_axes
         from dew.nn.protocols import ReplacesTokens, TokenModel
@@ -245,7 +247,10 @@ class ReleasedRun(SavedRun):
 
         model = saved_model(self.record, None).build()
         if isinstance(model, TokenModel | ReplacesTokens):
-            return bank_axes(decoder_axes(model), variables)
+            nested = self.objective._recorded_part
+            table = {(collection, *(() if nested is None else (nested,)), *path): axes
+                     for (collection, *path), axes in decoder_axes(model).items()}
+            return bank_axes(table, variables)
         return {}
 
 

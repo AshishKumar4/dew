@@ -340,7 +340,7 @@ class FitPlan:
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
         if isinstance(every, PassEnds):
-            return self.steps is None or every.ends[0] < self.steps
+            return every.before(self.steps)
         return bool(every) and (self.steps is None or not isinstance(every, int) or every < self.steps)
 
     @staticmethod
@@ -349,7 +349,7 @@ class FitPlan:
               checkpoint_due: bool = False) -> bool:
         """Whether a cadence of steps (`int`), an explicit step list (`AtSteps`, on the clock `counts` holds
         the step's count of: its committed updates or its steps), a counted clock (`Counted`), the ends
-        of a ramped read's passes (`PassEnds`), or `eval_every='checkpoint'` falls on `step`; a duration or
+        of passes of unlike steps (`PassEnds`), or `eval_every='checkpoint'` falls on `step`; a duration or
         none never does here."""
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due

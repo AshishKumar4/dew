@@ -837,7 +837,8 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
     count of passes before its first draw, each draw reporting it; puts both to sleep once a rollout is
     admitted (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw
     an engine says two versions drew, at another count of passes than it was sent for, or with a lost
-    log-probability (-9999) is refused."""
+    log-probability (-9999) is refused. A draw at another count of passes waits for the sessions ended before it
+    to be let go, as it does for their draws."""
     from dew.inference.rollouts import VLLMGenerateServer
     from dew.sampling.text import Sampling
 
@@ -853,6 +854,8 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
         drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2, session_id="session-7"
                                ).result(timeout=30) for key in (1, 2)]
         assert [(draw.version, draw.loop_passes, draw.tokens) for draw in drawn] == [(1, 2, (5, 2))] * 2
+        for engine in fleet:
+            engine.state["slow"] = 0.2
         server.close_session("session-7")
         fleet[1].state["refuse"] = True
         with pytest.raises(RuntimeError):
@@ -885,6 +888,9 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
         paths = [path for path, _, _ in engine.calls]
         assert engine.state["passes"] == 4
         assert paths.count("/close_session") == paths.count("/sleep?level=1&mode=wait") == 1
+        # No engine turns to the next draw's passes before it has let the session go.
+        assert [path for path in paths if path in ("/set_loop_passes", "released")][:3] == [
+            "/set_loop_passes", "released", "/set_loop_passes"]
         assert (paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")
                 < paths.index("/wake_up?tags=kv_cache"))
 

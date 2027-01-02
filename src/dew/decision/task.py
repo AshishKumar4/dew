@@ -1216,7 +1216,9 @@ class Decide(SavedRunTask, InItsForm):
             whole_blocks=whole_blocks_of(self.layout))
         held = self.variables if variables is None else variables
         media = Images.joined(self.processor, seen)
-        return encoded, self._forward(held, staged(inputs), media=staged(media),
+        # On the default device, uncommitted: an image's patches are no rows a mesh splits by.
+        alone = RowPlan.over(None, len(encoded))
+        return encoded, self._forward(held, alone.place(staged(inputs)), media=alone.place(staged(media)),
                                       confidence_exit=confidence_exit, depths=depths)
 
     @property

@@ -154,20 +154,25 @@ class Ledger:
         """The sweep `path` holds, or a new one over `space` by `search`. A held sweep goes on over the space
         as it started it, in its own order of fields: a grid's point is its place in that order, so another
         order would train one point twice and miss another. One of another space or another search is
-        refused. A ledger written before ledgers named their search goes on by the one given, which its next
-        trial records, and so does one whose search nothing could state, which is said."""
+        refused, and so is a search nothing could state, which no process can tell from another: a sweep
+        by one says as it starts that it does not resume. A ledger written before ledgers named their search
+        goes on by the one given, which its next trial records."""
         held = cls(path, _recorded(space), _searched(search))
         if not path.exists():
+            if "unstated" in held.search:
+                _log.warning("the sweep %s records cannot be resumed once it stops: %s", path,
+                             held.search["unstated"])
             return held
         ledger = json.loads(path.read_text())
         if not _alike(ledger["space"], held.space):
             raise ValueError(f"{path} holds a sweep over {sorted(ledger['space'])}, not this space; "
                              "a resumed sweep continues the space it started")
         drawn = ledger.get("search", held.search)
-        if "unstated" in drawn and "unstated" in held.search:
-            _log.warning("%s goes on by the search given: whether it started the sweep cannot be told (%s)",
-                         path, held.search["unstated"])
-        elif not _alike(drawn, held.search):
+        if "unstated" in drawn or "unstated" in held.search:
+            raise ValueError(f"{path} cannot be resumed: whether the search given started it cannot be told "
+                             f"({drawn.get('unstated') or held.search['unstated']}); a search is known again "
+                             "as a function or a class a module defines, holding plain values")
+        if not _alike(drawn, held.search):
             raise ValueError(f"{path} holds a sweep drawn by {ledger['search']}, not by {held.search}; a "
                              "resumed sweep continues the search it started")
         return dataclasses.replace(held, space=ledger["space"],

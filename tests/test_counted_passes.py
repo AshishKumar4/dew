@@ -57,23 +57,38 @@ def test_a_direct_fit_evaluates_and_checkpoints_at_each_pass(tmp_path, read, eve
     assert [*Checkpoints(str(tmp_path / "run")).committed()] == [2, 4, 5]
 
 
-def test_a_ramped_reads_cadences_fall_where_its_passes_end(tmp_path):
-    """A batch ramp's first pass over 64 rows takes three steps (16, 16 and 32) and every later one two, so a
-    pass ends at steps 3, 5 and 7: a fit, and one stopped at step 4 and resumed, evaluates and saves there and
-    at its end."""
-    x = np.random.default_rng(0).normal(size=(64, 3)).astype(np.float32)
-    rows = Memory({"x": x, "y": 2 * x[:, :2], "index": np.arange(64, dtype=np.int32)})
+PASSES = {
+    "a ramp": (64, True, "before", 4, [3, 5, 7, 8]),
+    "a ramp over passes of no whole batch": (80, True, "before", 5, [4, 6, 9, 11]),
+    "passes of no whole batch": (80, False, "before", 4, [3, 5, 8]),
+    "a ramp, each pass dropping its short batch": (80, True, "after", 4, [3, 5, 7, 8]),
+    "each pass dropping its short batch": (80, False, "after", 3, [2, 4, 6, 8]),
+}
+"""Reads of rows in batches of 32: how many rows, whether a ramp reads the first 32 in batches of 16, whether the
+order repeats before its batch, its leftover rows leading the next pass, or after it, the step a run of it stops
+at, and the steps its passes, then the run, end at."""
+
+
+@pytest.mark.parametrize("case", PASSES)
+def test_a_reads_cadences_fall_where_its_passes_end(tmp_path, case):
+    """A fit whose cadences are its data's passes evaluates and saves where each pass's own rows are read,
+    however unlike the passes' steps, and at its end; so does one stopped and resumed."""
+    count, ramps, repeats, stop, ends = PASSES[case]
+    x = np.random.default_rng(0).normal(size=(count, 3)).astype(np.float32)
+    rows = Memory({"x": x, "y": 2 * x[:, :2], "index": np.arange(count, dtype=np.int32)})
+    chain = rows.repeat().batch(32) if repeats == "before" else rows.batch(32).repeat()
 
     def fitted(name: str, steps: int) -> list[int]:
         """The steps one fit of the run `name` to `steps` evaluated at."""
-        tracker = RecordingTracker()
+        tracker, read = RecordingTracker(), compile(chain)
         Trainer(Answering(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker,
                 checkpoints=Checkpoints(str(tmp_path / name), keep=10)).fit(
-                    ramped(compile(rows.repeat().batch(32)), Ramp(16, 16, 32)), steps=steps, log_every=1,
+                    ramped(read, Ramp(16, 16, 32)) if ramps else read, steps=steps, log_every=1,
                     eval_every="epoch", checkpoint_every="epoch", validation=rows.batch(32))
         return sorted({step for step, scalars in tracker.scalars if "val/loss" in scalars})
 
-    assert fitted("whole", 8) == [3, 5, 7, 8]
-    assert fitted("resumed", 4) + fitted("resumed", 8) == [3, 4, 5, 7, 8]
-    assert [*Checkpoints(str(tmp_path / "whole")).committed()] == [3, 5, 7, 8]
-    assert [*Checkpoints(str(tmp_path / "resumed")).committed()] == [3, 4, 5, 7, 8]
+    resumed = sorted({*ends, stop})
+    assert fitted("whole", ends[-1]) == ends
+    assert fitted("resumed", stop) + fitted("resumed", ends[-1]) == resumed
+    for name, steps in (("whole", ends), ("resumed", resumed)):
+        assert [*Checkpoints(str(tmp_path / name)).committed()] == steps

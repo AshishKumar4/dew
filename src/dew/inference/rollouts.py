@@ -1333,7 +1333,8 @@ class _RequestServer:
             return False
         for older in self._outstanding.values():
             if older is request:
-                return True
+                # A switch reaches every engine, so the sessions ended before it are let go first.
+                return request.passes == self._running or not self._releases()
             if older.passes != request.passes:
                 return False
         return False
@@ -1396,7 +1397,11 @@ class _RequestServer:
 
     def _unfinished(self) -> dict[str, int]:
         """What the server's engines still have to finish (`_drained`), counted by kind."""
-        return {"rollout draws": len(self._outstanding)}
+        return {"rollout draws": len(self._outstanding), "sessions' releases": self._releases()}
+
+    def _releases(self) -> int:
+        """The sessions ended whose release some engine has still to answer: none, where none keeps one."""
+        return 0
 
     def _drained(self, timeout: float | None) -> None:
         """`drain`, for a caller that holds `_changed`, which it takes no second time: the wait gives it back
@@ -1962,8 +1967,8 @@ class VLLMGenerateServer(_RequestServer):
                 self._letting_go = True
                 threading.Thread(target=self._let_go, name="dew-session-release").start()
 
-    def _unfinished(self) -> dict[str, int]:
-        return {**super()._unfinished(), "sessions' releases": len(self._ended)}
+    def _releases(self) -> int:
+        return len(self._ended)
 
     def _let_go(self) -> None:
         """Release every session ended (`_ended`) in turn, until none is left."""
