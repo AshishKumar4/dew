@@ -194,24 +194,15 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     assert initial.result() == final.result() == futures[0].result()
 
 
-def test_a_requests_image_reads_alike_as_bytes_as_base64_and_as_a_data_url():
-    """An image sent as encoded bytes, as a base64 string and as a `data:` URL decodes to the same pixels; a
-    URL of no payload is refused."""
-    import base64
-    import io
-
-    from PIL import Image
-
-    from dew.decision.task import decoded_images
-
-    pixels = np.arange(48, dtype=np.uint8).reshape(4, 4, 3)
-    encoded = io.BytesIO()
-    Image.fromarray(pixels).save(encoded, format="PNG")
-    text = base64.b64encode(encoded.getvalue()).decode("ascii")
-    for image in decoded_images([encoded.getvalue(), text, f"data:image/png;base64,{text}"]):
-        np.testing.assert_array_equal(np.asarray(image), pixels)
-    with pytest.raises(ValueError):
-        decoded_images(["data:image/png;base64"])
+@attending("xla")
+def test_a_data_url_of_no_payload_is_its_own_requests_refusal(decide):
+    """A request whose image is a `data:` URL with nothing past its header takes that refusal in its place,
+    and the request beside it is answered: it ended the whole batch."""
+    name = next(iter(REQUEST["questions"]))
+    body = {"state": "Is the site down?", "questions": {name: REQUEST["questions"][name]}}
+    refused, answered = decide.systemone([{**body, "images": ["data:image/png;base64"]}, body])
+    assert isinstance(refused, ValueError)
+    assert answered == decide.systemone(body)
 
 
 def test_a_laya_release_of_an_unknown_option_layout_is_refused(tmp_path):

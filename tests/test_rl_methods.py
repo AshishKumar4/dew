@@ -233,10 +233,13 @@ def test_closing_a_prompt_source_finishes_the_running_reward_and_cancels_the_res
     from dew.data.prompts import PromptRecord
     from dew.inference.rollouts import Draw
     from dew.objectives.rl.sources import PromptSource
+    from dew.sampling.text import Sampling
 
     draws, scoring, release = [], threading.Event(), threading.Event()
 
     class Drawing:
+        sampling = Sampling(eos_token_ids=(4,))
+
         def submit(self, prompt, budget, **named):
             del prompt, budget, named
             draws.append(Future())

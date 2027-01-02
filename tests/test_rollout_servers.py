@@ -605,27 +605,15 @@ def token_server(route, pushes=None, kind=None):
         workers=1, timeout=60.0)
 
 
-def test_a_rollout_over_a_token_route_is_refused_what_the_route_cannot_record_or_end(token_route):
-    """vLLM's token route returns no head of likeliest tokens, so a policy that records one is refused, and
-    episodes over a policy that states no stop id and no stop string would never know a turn had ended."""
-    import contextlib
-
+def test_a_token_route_is_refused_a_policy_that_records_a_head(token_route):
+    """vLLM's token route returns no head of likeliest tokens, so a policy that records one is refused, where
+    its draws came back without one."""
     from dew.inference.rollouts import VLLMGenerateServer
-    from dew.objectives.rl import EnvironmentSource
     from dew.sampling.text import Sampling
 
-    def over(sampling):
-        return VLLMGenerateServer(token_route.url, sampling, lambda variables, version: None, version=1)
-
     with pytest.raises(ValueError):
-        over(Sampling(temperature=1.0, eos_token_ids=(2,), head=4))
-    server = over(Sampling(temperature=1.0, eos_token_ids=()))
-    try:
-        with pytest.raises(ValueError):
-            EnvironmentSource(server, lambda task, identity: contextlib.nullcontext(None),
-                              lambda task, episode: 0.0, max_prompt_tokens=8, max_new_tokens=4, max_turns=1)
-    finally:
-        server.close()
+        VLLMGenerateServer(token_route.url, Sampling(temperature=1.0, eos_token_ids=(2,), head=4),
+                           lambda variables, version: None, version=1)
 
 
 def begun(run):

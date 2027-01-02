@@ -386,6 +386,7 @@ def test_a_runs_media_processor_reloads_once_its_source_is_gone(tmp_path):
 
     from dew.checkpoints import Checkpoints
     from dew.inference.tasks import TextGeneration
+    from dew.interop.processors import Processor as SourceProcessor
     from dew.objectives.lm import LMObjective
     from dew.training import Trainer
 
@@ -393,16 +394,17 @@ def test_a_runs_media_processor_reloads_once_its_source_is_gone(tmp_path):
     shutil.copytree(FIXTURE, directory)
     source = Pretrained.load(directory, dtype="float32")
     processor = source.processor
-    asked = [processor.tokenizer.decode([5, 6, 7])]
+    assert isinstance(processor, SourceProcessor)
+    asked = processor.decode(np.array([[5, 6, 7]], np.int32))[0]
     objective = LMObjective(source.model, 8, variables=source.variables, processor=processor)
     checkpoints = Checkpoints(str(tmp_path / "run"))
     checkpoints.save(0, Trainer(objective, optax.sgd(0.0), key=jax.random.key(0)).initial_state(), None,
                      artifact=objective.inference_record())
     checkpoints.wait()
-    read = processor.encode(asked)
+    read = processor(asked)
     shutil.rmtree(directory)
     again = TextGeneration.from_run(str(tmp_path / "run"), ema=False).processor
-    for one, other in zip(jax.tree.leaves(again.encode(asked)), jax.tree.leaves(read), strict=True):
+    for one, other in zip(jax.tree.leaves(again(asked)), jax.tree.leaves(read), strict=True):
         np.testing.assert_array_equal(one, other)
 
 

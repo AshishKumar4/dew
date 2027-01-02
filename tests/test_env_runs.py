@@ -129,7 +129,7 @@ def test_a_dreamers_restore_template_is_its_starts_own_state_at_the_runs_width()
                                  capacity=32, batch=8, length=4, train_ratio=16.0, prefill=4,
                                  checkpointed_replay=True)
         shapes = rollout.saved_shapes()
-    assert shapes["returns"].dtype == np.float64 and shapes["returns"].shape == (4,)
+    assert shapes["returns"] == jax.ShapeDtypeStruct((4,), np.float64)
     assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes))
 
 

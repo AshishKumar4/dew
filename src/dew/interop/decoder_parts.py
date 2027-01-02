@@ -396,12 +396,6 @@ def kinds_of(config: DecoderFields) -> dict[str, KindFields]:
     return parsed
 
 
-def kind_role(name: str) -> str:
-    """The role of the layer kind `name` among its family's (`'full_attention'`): a family whose layers of one
-    role differ in geometry names each geometry past its first by it (`'full_attention:256x4'`)."""
-    return name.partition(':')[0]
-
-
 _LLAMA3_FIELDS = tuple(field.name for field in dataclasses.fields(RopeScaling)
                        if field.name != 'rope_type')
 

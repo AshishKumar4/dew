@@ -317,18 +317,24 @@ def test_the_torchax_forward_runs_a_sources_own_code_only_where_the_load_allows_
 
     directory = tmp_path / "renamed"
     write_source(directory, "renamed")
-    with pytest.raises(Exception, match="trust_remote_code"):
+    with pytest.raises(ValueError):
         Pretrained.load(directory, dtype="float32", fallback="torchax")
     shapes = Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True,
                              weights=False)
     loaded = Pretrained.load(directory, dtype="float32", fallback="torchax", trust_remote_code=True)
     assert jax.tree.map(jnp.shape, shapes.variables) == jax.tree.map(jnp.shape, loaded.variables)
-    reference = AutoModelForCausalLM.from_pretrained(directory, trust_remote_code=True, dtype=torch.float32)
-    ids = np.arange(1, 9)[None]
-    with torch.no_grad():
-        expected = reference(torch.from_numpy(ids)).logits.numpy()
-    np.testing.assert_allclose(np.asarray(loaded.model.apply(loaded.variables, jnp.asarray(ids))), expected,
-                               atol=1e-4)
+
+    def built(dtype):
+        return AutoModelForCausalLM.from_pretrained(directory, trust_remote_code=True, dtype=dtype,
+                                                    attn_implementation="eager").eval()
+
+    reference = built(torch.float32)
+    wide = float64_twin(reference, lambda: built(torch.float64)).eval()
+    forward = jax.jit(loaded.model.apply)
+    assert_as_exact(as_given(lambda ids: np.asarray(forward(loaded.variables, ids), np.float64)),
+                    torch_logits(reference), token_draw(0x1608, TINY["vocab_size"], (4, 24)),
+                    "a remote source's torchax logits", seeds=SEEDS["renamed"],
+                    truth_fn=torch_logits(wide, float64))
 
 
 @attending("reference")

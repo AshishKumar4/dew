@@ -311,10 +311,9 @@ def test_a_step_read_in_two_microbatches_trains_and_logs_its_reward_and_policy_t
     shows and its policy gradient, KL and clipped share, each pooled over its rows or transitions, which a
     split step once refused (train 800's F2); a run whose rollout writes its batches steps it whole."""
 
+    from dew.batch import VALID_ROWS
     from dew.data.dataset import Loader
     from dew.nn.backbones.dit import SimpleDiT
-
-    from dew.batch import VALID_ROWS
 
     count = 2 * jax.device_count()
     model = SimpleDiT(output_channels=1, patch_size=2, emb_features=8, num_layers=1, num_heads=2, mlp_ratio=2)
@@ -341,4 +340,6 @@ def test_a_step_read_in_two_microbatches_trains_and_logs_its_reward_and_policy_t
     (logged,) = [scalars for _, scalars in tracker.scalars if "train/reward" in scalars]
     for name in ("train/reward", "train/pg", "train/transition_kl", "train/actor/clipfrac"):
         assert np.isfinite(logged[name]), name
-    np.testing.assert_allclose(logged["train/reward"], np.mean(np.arange(2 * count - 2)), rtol=1e-6)
+    # The whole numbers the real samples were paid, summed exactly and divided once.
+    paid = np.arange(2 * count - 2, dtype=np.float32)
+    assert logged["train/reward"] == np.sum(paid) / np.float32(len(paid))

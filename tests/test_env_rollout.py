@@ -177,7 +177,7 @@ def test_a_run_validates_on_its_own_simulator_only_where_that_rewinds(walks):
     from dew.objectives.rl.run import flights
     from dew.training import Trainer
 
-    def collected(validates: bool):
+    def collected(*, validates: bool):
         objective = ControlPPOObjective(ActorCritic(1, (16, 16), (32, 32)), 1, discount=0.9,
                                         entropy_cost=1e-3)
         simulator = walks(4)
@@ -191,9 +191,10 @@ def test_a_run_validates_on_its_own_simulator_only_where_that_rewinds(walks):
 
     if walks is HostWalks:
         with pytest.raises(ValueError):
-            collected(True)
+            collected(validates=True)
         return
-    for one, other in zip(jax.tree.leaves(collected(False)), jax.tree.leaves(collected(True)), strict=True):
+    for one, other in zip(*(jax.tree.leaves(collected(validates=validates)) for validates in (False, True)),
+                          strict=True):
         np.testing.assert_array_equal(one, other)
 
 

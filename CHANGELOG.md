@@ -9,7 +9,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   layout's `max_len` whatever `Budget.tokens` is above it.
 - A decision task whose head no release format holds, a loaded GLiDE among them, saves with `save_pretrained`
   as Dew's own release, which `dew.pipeline` reads back whole. It was refused.
-- An image string in a request may be a `data:` URL, as chat clients send one.
+- A request whose image is a `data:` URL with no payload is refused alone. It raised `IndexError`, and the
+  batch's other requests went unanswered.
 - A server an `Engine` steps compiles the programs its budget declares behind its first pass. It did only under
   `run()`.
 - An image server refuses a request of more prompts than a pass holds (`TextToImage.scoring(images=...)`) as it
@@ -17,7 +18,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Autoguidance` and `prepare(conditions={})` need no unconditional branch.
 - `VLLMGenerateServer` refuses a policy that records a head of likeliest tokens, which its route does not
   return, and `NativeRolloutServer` a task of `n` above 1. Both lost them silently.
-- Tool episodes refuse `eos_token_ids=()` with no stop string, which told no ended turn from a cut one.
+- `EpisodeCollector` takes a sampling that names no EOS over a task that does, as it always drew. It was
+  refused.
 - `PromptSource.close` cancels the rollouts whose reward has not started and withdraws their draws. A draw that
   landed later raised, and a waiter on its rollout never returned.
 - `FlowRollout` marks the samples of filler rows, as `NFTRollout` does, so the reward a step logs leaves them
@@ -34,8 +36,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   gone, and a run saved with a user's subclass of a run tokenizer's or a source's processor says, as it loads,
   that it reads the base in its place.
 - A masked-diffusion run over a model that names no mask token reloads, under its process's.
-- `Pretrained.load` reads each Gemma 4 layer's head geometry from its own `per_layer_config` entry. Every full
-  layer took the last entry's. An entry of a layer the model lacks is refused.
+- `Pretrained.load` reads a Gemma 4 config's `per_layer_config` by layer. An override of the sliding layers'
+  heads was read as the full layers'. Layers of one kind that differ are refused, as transformers refuses them.
 - A MiMo-V2.6 bundle's audio tokenizer loads without the key bias its release stores none of. A load drew a
   trainable zero there that no export could write. A run saved with one keeps it. A release that lacks a bias
   its audio encoder does store is refused.

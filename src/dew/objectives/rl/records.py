@@ -3,10 +3,10 @@
 import functools
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 
-from dew._records import finite, listed, record as section
+from dew._records import JSON, finite, listed, record as section
 from dew.inference.rollouts import Draw, routing_json
 from dew.registry import from_record, to_record
 from dew.sampling.text import Sampling
@@ -37,7 +37,7 @@ def _heads(draw: Mapping, held: Mapping[str, float | None], written: Mapping[str
                        for name in _ABSENT if (rows := draw.get(name)) is not None}}
 
 
-def _plain(value) -> Mapping[str, object] | Sequence:
+def _plain(value) -> JSON | Mapping[str, object]:
     """What JSON writes of a record's value it has no form for: a policy as the registry records it (a
     function by its import path), another dataclass its fields, a draw's absent head entries null, and an
     array, a draw's routing, as `routing_json` does (nested lists, an object of them by site)."""

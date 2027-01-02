@@ -69,6 +69,20 @@ def collector(model, variables, sampling, *, n: int = 1, **changes) -> EpisodeCo
                             RESPONSE, TURNS, sampling=sampling, **changes)
 
 
+def test_a_collector_overriding_the_temperature_alone_ends_its_turns_on_its_tasks_eos():
+    """A collector given a plain temperature over a task that names its EOS collects under the two together,
+    where it was refused for naming no EOS of its own; one whose task names none either is refused."""
+    model = attention_model()
+    variables = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 2), jnp.int32)))
+    warmer = Sampling(temperature=0.7)
+    over = EpisodeCollector(TextGeneration(model, variables, sampling=SAMPLED), conversations,
+                            lambda episode: 1.0, PROMPT, RESPONSE, TURNS, sampling=warmer)
+    episodes = over.episodes(Snapshot(variables, 0, 0, jax.random.key(23)), [Task("31")], GROUPS)
+    assert {episode.sampling.stops for episode in episodes} == {(EOS,)}
+    with pytest.raises(ValueError):
+        collector(model, variables, warmer)
+
+
 def collected(collector: EpisodeCollector, variables, key: int = 23, updates: int = 0
               ) -> dict[str, np.ndarray]:
     """One cohort of `GROUPS` episodes of one task, its snapshot after `updates` updates: every turn's

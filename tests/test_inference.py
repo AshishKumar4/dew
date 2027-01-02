@@ -365,16 +365,16 @@ def test_an_image_server_answers_each_request_as_its_own_call_whatever_it_is_ser
     server.run()
     for key, future in zip(keys, futures, strict=True):
         alone = pipe(["a bird"], key=key, steps=2).host().images
-        np.testing.assert_allclose(np.asarray(future.result().images), alone, atol=2e-2)
+        np.testing.assert_array_equal(np.asarray(future.result().images), alone)
     assert not np.array_equal(futures[0].result().images, futures[1].result().images)
 
     prepared = dataclasses.replace(pipe.prepare(["a bird"], key=1, steps=2), unconditional=None)
     guided = dataclasses.replace(pipe, variables={**pipe.variables, "guide": {
         "params": pipe.variables["params"]}})
     alone = pipe(prepared, key=2, steps=2, guidance=None).host().images
-    # The guide is the model itself, so the walk it guides is the model's own.
-    np.testing.assert_allclose(guided(prepared, key=2, steps=2,
-                                      guidance=Autoguidance(2.0, pipe.model)).host().images, alone, atol=2e-2)
+    # The guide is the model itself, so nothing parts them to scale and the walk it guides is the model's own.
+    np.testing.assert_array_equal(
+        guided(prepared, key=2, steps=2, guidance=Autoguidance(2.0, pipe.model)).host().images, alone)
 
 
 def saved_clip_run(directory):
