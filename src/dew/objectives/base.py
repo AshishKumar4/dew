@@ -1867,15 +1867,14 @@ class Objective(ABC, Generic[Loss, Effects]):
     def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
         """Move a head that keeps its whole logits for the backward pass to a bounded tile.
 
-        The tile is `tile`, or the objective's own when that is None. The return value describes it, or is None
-        where nothing moved, as for an objective with no such head. The fit ladder's first rung, to which a
-        resumed run moves again (`training.memory.recompute_more`, `training.planning.FitSearch.ladder`)."""
+        The tile is `tile`, or the objective's own when that is None. The return value describes it, or is
+        None where nothing moved, as with no such head. The fit ladder's first rung, which a resumed run moves
+        to again (`training.memory.recompute_more`, `training.planning.FitSearch.ladder`)."""
         return None
 
     def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool, itemsize: int, *,
                      product: jax.lax.PrecisionLike | None) -> int | None:
-        """The bytes of logits its one head holds at once, tiled (`HeadedObjective.tiled_logits`): None for an
-        objective of no such head, or of two, which prices no move of them."""
+        """The bytes of logits its one head holds tiled (`HeadedObjective`), None with no head or two."""
         return None
 
     def tiles_first(self, templated: Callable[[], bool]) -> bool:
