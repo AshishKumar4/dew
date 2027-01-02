@@ -874,18 +874,23 @@ def layer_normed(x, weight, bias, eps: float, live=None):
     """`x`'s LayerNorm over its last axis under the affine `weight` and `bias`, `(x - mean x) / sqrt(var +
     eps) w + b`: its rows less their shift first (`norms.row_shift`, Dew's layer norm's own, which the
     memory's general path reads: `[2^24, 2^24 + 2]` normalized unshifted to `[0, 1.15]`
-    where it is `[-1, 1] / 1.41` at an epsilon of one), then the scaled quotient `_scaled_ratio` over the
-    centered rows, weight and root so the forward overflows or underflows no intermediate product where the
-    value stays in range (row 14200: `g = 2^110` over centered `2^32` and root `2^50` reads `2^92`,
-    `w = 2^-101` over root `2^50` reads `2^-119`, centered `2^-100` under `w = 2^100` reads `2^-50`), its
-    derivatives the written quotient's. A row `live` (`[..., 1]`, where given) marks absent takes a root of
-    one: its zero row's root, `sqrt(eps)`, is zero or NaN at an epsilon of zero or below (the layer's own,
-    `ResidualMemory(epsilon=...)`), which its caller's masked result's zero cotangent met as NaN."""
+    where it is `[-1, 1] / 1.41` at an epsilon of one), then the centered rows under the reciprocal root and
+    the weight: under the fast forms (the default) as written, at their speed; under the accurate ones
+    (`Numerics.accurate`) the scaled quotient `_scaled_ratio`, so the forward overflows or underflows no
+    intermediate product where the value stays in range (row 14200: `g = 2^110` over centered `2^32` and
+    root `2^50` reads `2^92`, `w = 2^-101` over root `2^50` reads `2^-119`, centered `2^-100` under
+    `w = 2^100` reads `2^-50`), its derivatives the written quotient's. A row `live` (`[..., 1]`, where
+    given) marks absent takes a root of one: its zero row's root, `sqrt(eps)`, is zero or NaN at an epsilon
+    of zero or below (the layer's own, `ResidualMemory(epsilon=...)`), which its caller's masked result's
+    zero cotangent met as NaN."""
     shifted = x - row_shift(x, -1)
     centered = shifted - jnp.mean(shifted, axis=-1, keepdims=True)
     variance = jnp.mean(centered * centered, axis=-1, keepdims=True) + eps
-    root = jnp.sqrt(variance if live is None else jnp.where(live, variance, jnp.ones((), variance.dtype)))
-    return _scaled_ratio(1, root, centered, jnp.asarray(weight, root.dtype)) + bias
+    variance = variance if live is None else jnp.where(live, variance, jnp.ones((), variance.dtype))
+    weight = jnp.asarray(weight, variance.dtype)
+    if not generation.numerics().accurate:
+        return centered * jax.lax.rsqrt(variance) * weight + bias
+    return _scaled_ratio(1, jnp.sqrt(variance), centered, weight) + bias
 
 def inner_gradient(k, v, km, weight, bias, eps: float, live=None):
     """Half the inner loss's gradient at the memory's readout `km` (`k M`), `[..., D]`: the memory's output

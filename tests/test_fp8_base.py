@@ -156,6 +156,15 @@ def test_a_merged_fp8_base_computes_the_kernels_its_training_moved():
     assert not np.array_equal(expected, np.asarray(model.apply({"params": base}, ids()), np.float32))
 
 
+def test_a_resumed_fp8_base_run_trains_what_an_uninterrupted_one_does(tmp_path):
+    _, fp8 = adapters()
+    whole = fit(fp8, 4)
+    fit(fp8, 2, tmp_path)
+    resumed = fit(fp8, 4, tmp_path)
+    for got, want in zip(jax.tree.leaves(resumed.variables), jax.tree.leaves(whole.variables), strict=True):
+        np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+
 FP8_CORES = fp8_tensor_cores(device_generation())
 
 

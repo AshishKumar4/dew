@@ -34,7 +34,8 @@ class MuseGlimmerVision(ViTTower):
     CLIP-style blocks (layer norms at 1e-5, biased query, key and value maps, an ungated
     feed-forward) rotated by the patch grid, columns then rows, each counted from one. The tokens run
     window by window, `pos_emb_height` patches square; a `window_attention` layer attends within its
-    window, a `full_attention` one over its frame.
+    window, a `full_attention` one over its frame, each layer's kind its `layer_types`', or where that names
+    none, the release's cadence over the depth (`default_layer_types`).
     """
 
     num_hidden_layers: int = 50
@@ -49,9 +50,16 @@ class MuseGlimmerVision(ViTTower):
     pos_emb_width: int = 32
     layer_norm_eps: float = 1e-5
     rope_theta: float = 10000.0
-    layer_types: tuple[str, ...] = default_layer_types(50)
+    layer_types: tuple[str, ...] = ()
 
     def __post_init__(self):
+        # The release's cadence over the depth where the tower names no kind, one tuple the tower holds, as
+        # its import and export read it.
+        if not self.layer_types:
+            object.__setattr__(self, "layer_types", default_layer_types(self.num_hidden_layers))
+        unknown = sorted(set(self.layer_types) - {"window_attention", "full_attention"})
+        if unknown:
+            raise ValueError(f"layer_types {unknown} are neither window_attention nor full_attention")
         if len(self.layer_types) != self.num_hidden_layers:
             raise ValueError(f"layer_types names {len(self.layer_types)} layers of {self.num_hidden_layers}")
         if self.pos_emb_height != self.pos_emb_width:

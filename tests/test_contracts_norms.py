@@ -312,6 +312,31 @@ def test_a_loops_gradient_taps_hold_every_order(tap):
                     plain_fn=plain, without=REVERSE_ONLY if tap == "_tapped" else ())
 
 
+def test_a_host_parameters_gradient_tap_lies_in_host_memory_as_its_tangent_does():
+    """A parameter a layout keeps in host memory (`Layout(host=("variables",))`) through a loop's gradient
+    taps, traced under `jax.jvp`: its tap, a read through it and its relay each in host memory, value and
+    tangent alike, where the tap's zero lay in device memory beside its parameter's host tangent and JAX
+    refused the rule."""
+    from dew.nn import pass_rules
+
+    leaf = jax.device_put(jnp.ones(32, jnp.float32), jax.devices()[0])
+    hosted = jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host"))
+
+    def tapped(value):
+        tap = pass_rules._tap(value)
+        return pass_rules._tapped(value, tap), pass_rules._relayed(tap)
+
+    spaces = []
+
+    def differentiated(value):
+        outputs = jax.jvp(tapped, (value,), (value,))
+        spaces.extend(jax.typeof(leaf).memory_space for leaf in jax.tree.leaves(outputs))
+        return outputs
+
+    jax.make_jaxpr(differentiated)(hosted)
+    assert len(spaces) == 4 and all(space is jax.memory.Space.Host for space in spaces), spaces
+
+
 @pytest.mark.parametrize("mode", ["alone", "reads", "differentiated"],
                          ids=["its meaning alone", "its meaning reading its value", "its meaning's value"])
 def test_a_bound_meaning_holds_every_order(mode):

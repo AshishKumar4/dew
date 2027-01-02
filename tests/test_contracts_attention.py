@@ -22,6 +22,7 @@ from reference_error import (
     FEWEST_SEEDS,
     as_given,
     assert_as_exact,
+    assert_rows_near,
     assert_within_roundings,
     dew_path,
     with_gradients,
@@ -74,6 +75,103 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group)
     assert_drawn_contract(fused, attention_inputs(2657, shape), 1.0,
                           f"{implementation} attention", truth_fn=plain_attention,
                           plain_fn=plain_attention, seeds=seeds, taking=taking)
+
+
+def _pulled_back(attended):
+    """`attended(query, key, value, *ids)`'s output beside its pullback of that output to the query, key and
+    value, over the same arguments."""
+    def pulled(*arguments):
+        out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
+        return out, *pull(out)
+
+    return pulled
+
+
+_EXPLICIT_READS = {"documents every row shares beside each row's bits along data": ("data",),
+                   "causal cross documents along data and sequence beside their runs": ("data", "sequence"),
+                   "windowed places beside documents along sequence": ("sequence",),
+                   "windowed places every row's beside rows along data by their lengths": ("data",)}
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("read", list(_EXPLICIT_READS))
+def test_an_explicit_calls_documents_are_read_on_each_devices_own_rows_as_off_any_mesh(read):
+    """An xla attention call on an Explicit mesh, its ids split as its tokens are or given whole: 64 queries
+    of four rows along data, over documents `[1, K]` every row shares beside each row's own packed bits
+    `[B, W, Q]` (a window of 8 (r + 1) keys behind each query of row r), which each device reads at its own
+    rows, the shared documents laid out to them there (`sharding.row_shards`); 32 queries of one head over 64
+    keys of two rows along data and sequence, causal, of cross documents (`segment_ids` beside
+    `key_segment_ids`, each query's place among its document's keys read off the ids it lays,
+    `attention_masks.spans`) and runs of keys `[B, Q, R, 2]`; a causal window over places `[B, S]` beside
+    documents along sequence; and one over places given whole beside rows along data by their key lengths.
+    A call's key side, its documents, its places and its keys' order without documents, is read whole over
+    the keys at the queries' rows, where its sorts, searches and gathers in document order read along it
+    (`attention_masks._sides_laid`, `_runs`). It computes what the call off any mesh does, forward and
+    back."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(21466)
+    axes = _EXPLICIT_READS[read]
+    rows, queries, keys, heads = ((2, 32, 64, 1) if read.startswith("causal") else
+                                  (4 if axes == ("data",) else 2, 64, 64, 2))
+    query = jnp.asarray(rng.normal(size=(rows, queries, heads, 16)), jnp.float32)
+    key, value = (jnp.asarray(rng.normal(size=(rows, keys, heads, 16)), jnp.float32) for _ in range(2))
+    places = np.arange(keys)
+    key_documents = np.where(places < 40, 1, 2)
+    laid = PartitionSpec("data" if "data" in axes else None, *(("sequence",) if "sequence" in axes else ()))
+    whole = PartitionSpec()
+    named = {"causal": True}
+    if read.startswith("documents"):
+        # Bit b of word w of row r whether query q sees key 32 w + b: its own and the 8 (r + 1) - 1 before.
+        behind = places[:, None] - places[None, :]
+        seen = np.stack([(behind >= 0) & (behind < 8 * (r + 1)) for r in range(rows)])
+        bits = np.sum(seen.reshape(rows, queries, 2, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64),
+                      axis=-1)
+        ids = {"segment_ids": (key_documents[None], whole),
+               "key_runs": (np.swapaxes(bits, 1, 2).astype(np.uint32).view(np.int32), laid)}
+        named = {}
+    elif read.startswith("causal"):
+        query_documents = np.where(np.arange(queries) < 20, 1, 2)
+        first = query_documents == 1
+        bounds = np.stack([np.where(first, 0, 40), np.where(first, 40, keys)], -1)
+        ids = {"segment_ids": (np.broadcast_to(query_documents, (rows, queries)), laid),
+               "key_segment_ids": (np.broadcast_to(key_documents, (rows, keys)), laid),
+               "key_runs": (np.broadcast_to(bounds[None, :, None], (rows, queries, 1, 2)), laid)}
+    elif read.startswith("windowed places beside"):
+        # Places two apart, so a window of eight places holds a query's own key and the three before it.
+        ids = {"segment_ids": (np.broadcast_to(key_documents, (rows, keys)), laid),
+               "query_places": (np.broadcast_to(2 * places, (rows, keys)), laid),
+               "key_places": (np.broadcast_to(2 * places, (rows, keys)), laid)}
+        named["sliding_window"] = 8
+    else:
+        # A window of 16 places past each row's last key still holds a key of it.
+        ids = {"key_value_seq_lengths": (np.asarray([64, 62, 60, 58]), laid),
+               "query_places": (np.broadcast_to(100 + places, (rows, keys)), whole),
+               "key_places": (np.broadcast_to(100 + places, (rows, keys)), whole)}
+        named["sliding_window"] = 16
+    names = tuple(ids)
+
+    def attended(query, key, value, *given):
+        given = dict(zip(names, given, strict=True))
+        if read.startswith("documents"):
+            given["key_runs"] = attention_masks.KeyBits(given["key_runs"])
+        if "query_places" in given:
+            given["places"] = given.pop("query_places"), given.pop("key_places")
+        return attention.scaled_dot_product_attention(query, key, value, **given, **named,
+                                                      implementation="xla")
+
+    pulled = _pulled_back(attended)
+    arrays = tuple(jnp.asarray(each, jnp.int32) for each, _ in ids.values())
+    alone = jax.jit(pulled)(query, key, value, *arrays)
+    mesh = Mesh(np.asarray(jax.devices()[:2 ** len(axes)]).reshape((2,) * len(axes)), axes,
+                axis_types=(AxisType.Explicit,) * len(axes))
+    with jax.set_mesh(mesh):
+        held = (*(jax.device_put(each, NamedSharding(mesh, laid)) for each in (query, key, value)),
+                *(jax.device_put(each, NamedSharding(mesh, spec))
+                  for each, (_, spec) in zip(arrays, ids.values(), strict=True)))
+        found = jax.jit(pulled)(*held)
+    for got, expected in zip(found, alone, strict=True):
+        assert_rows_near(got, expected, read, scaled=2e-6)
 
 
 def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16: bool = False):
@@ -340,6 +438,34 @@ def _composites(program, *, include_decode=False) -> list[dict]:
     return launches
 
 
+def test_only_visible_keys_contribute_to_each_grouped_query_head():
+    """Four query heads share two key heads and two selected columns. They see 1, 2, 1 and 0 keys."""
+    from kernel_compile import lowered_for
+
+    from dew.telemetry.instrumentation import declined_launches
+
+    def step(q, k, v, valid, dy):
+        bits = jnp.broadcast_to(jnp.array([1 << 5, 1 << 3], jnp.int32)[None, :, None], (1, 2, 64))
+        call = functools.partial(attention.scaled_dot_product_attention, implementation="rime",
+                                 key_valid=valid, key_runs=attention_masks.KeyBits(bits, reads=2))
+        return with_gradients(call)(q, k, v, dy)
+
+    q = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
+    k = jnp.zeros((1, 64, 2, 64), q.dtype).at[:, 35].set(1)
+    v = (3 * k).at[:, 5].set(1)
+    valid = jnp.zeros((1, 4, 64), bool).at[:, :2, 35].set(True).at[:, 1:3, 5].set(True)
+    inputs = q, k, v, valid, jnp.zeros_like(q).at[..., 0].set(1)
+    compiled = lowered_for(step, jax.tree.map(jax.ShapeDtypeStruct.like, inputs), "sm103").compile()
+    assert not declined_launches(compiled)
+    out, dq, dk, dv = jax.jit(step)(*inputs)
+    expected_dv = np.zeros(k.shape, np.float32)
+    expected_dv[0, 5, :, 0], expected_dv[0, 35, :, 0] = (32, 64), (96, 0)
+    np.testing.assert_array_equal(out, np.broadcast_to(np.array([3, 2, 1, 0])[:, None], q.shape))
+    np.testing.assert_array_equal(dq, np.broadcast_to(np.array([0, 0.0625, 0, 0])[:, None], q.shape))
+    np.testing.assert_array_equal(dk, 0)
+    np.testing.assert_array_equal(dv, expected_dv)
+
+
 @pytest.mark.parametrize(("heads", "kv_heads"), [(2, 2), (32, 8), (48, 1)],
                          ids=["heads", "grouped heads", "one key head"])
 def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys(heads, kv_heads):
@@ -444,6 +570,26 @@ def test_a_prologued_mixer_on_rimes_route_is_on_par_with_its_heads_taken_before_
                                 for k in jax.random.split(jax.random.key(seed)))),
         f"a prologued {family} mixer, rime and xla", seeds=8,
         truth_fn=lambda *args: dict.fromkeys(routes, truth(*args)))
+
+
+def test_a_prologued_mixer_whose_run_names_its_norm_kernel_runs_that_norm_before_rimes_launch():
+    """Gemma's prologued mixer on Rime's attention under a run naming XLA's norm
+    (`dew.kernels.use(rms_norm="xla")`): Rime's launch rotates the queries alone, its prologue normalizing
+    none, the norms each their own call on XLA, where the launch normed the queries whatever the run named;
+    naming none, the launch norms them."""
+    from model_support import under_kernels
+
+    layer = MIXER_LAYERS["gemma"]()
+    x = jnp.zeros((2, MIXER_TOKENS, 128), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+
+    def launched(**kernels):
+        traced = under_kernels(attention="rime", **kernels)(jax.make_jaxpr(layer.apply))(params, x)
+        (forward,) = [each for each in _composites(traced) if each["direction"] == "forward"]
+        return bool(forward.get("query_norm")), bool(forward.get("query_rope"))
+
+    assert launched(rms_norm="xla") == (False, True)
+    assert launched() == (True, True)
 
 
 def test_a_meanflow_step_differentiates_through_rimes_attention_as_through_the_references():

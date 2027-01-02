@@ -279,6 +279,50 @@ def _squeezed(shape) -> tuple[int, ...]:
     return tuple(size for size in shape if size != 1)
 
 
+GATED_DELTA_NET = (256, 1, 2, 128, 128)
+"""`_gated_delta_net`'s layer: 256 features, one key head and two value heads of 128."""
+
+
+def _gated_delta_net(policy):
+    """A bf16 gated delta net's loss, its variables and its input, the loss under the remat rung `policy`
+    (`decoder_block.RematPolicy`'s `save`; None, none)."""
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.linear import GatedDeltaNet
+
+    layer = GatedDeltaNet(*GATED_DELTA_NET, dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((1, 128, GATED_DELTA_NET[0]), jnp.bfloat16)
+    variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
+
+    def loss(variables, x):
+        return jnp.asarray(layer.apply(variables, x)).astype(jnp.float32).sum()
+
+    if policy is not None:
+        loss = jax.checkpoint(loss, policy=RematPolicy(save=policy).checkpoint_policy())
+    return loss, variables, x
+
+
+def _rule_launches(policy) -> int:
+    """The recurrence's own launches (Rime's chunked launches) in a bf16 gated delta net's forward and
+    gradient (`_gated_delta_net`), lowered for an assumed H100, the loss under the remat rung `policy`."""
+    loss, variables, x = _gated_delta_net(policy)
+    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        lowered = jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=("cuda",))
+    return len(_own_launches(lowered, ("recurrence",)))
+
+
+def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_its_forward_once():
+    """A gated delta net under a remat rung that saves its delta rule's names (`DELTA_RULE_RESIDUALS`: its
+    output and the rule's memory, named as the port names its own) runs the rule's forward launches once, as
+    the layer without remat does, where the rung that saves nothing ('full') replays them in the backward: a
+    Qwen3.5-4B training step at 4x6,144 tokens a device under 'full' ran each GDN layer's forward twice,
+    63.6 ms of its 1.6 s on an H100 (row 2023)."""
+    from dew.nn.residuals import DELTA_RULE_RESIDUALS
+
+    unrematted, saved, full = (_rule_launches(policy) for policy in (None, DELTA_RULE_RESIDUALS, ()))
+    assert unrematted == saved < full, (unrematted, saved, full)
+
+
 def test_a_packed_recurrence_runs_on_each_devices_own_rows():
     """A packed gated delta net on a mesh splitting its rows runs on each device's rows, as its lowered GPU
     program states it: lowered for an H100 over two devices and two rows, its recurrence's Rime launches are
@@ -307,6 +351,67 @@ def test_a_packed_recurrence_runs_on_each_devices_own_rows():
     reduced = {_squeezed(shape) for name, _, _, results in operations if _collective(name)
                for shape, _ in results}
     assert reduced <= parameters, (reduced, parameters)
+
+
+def _split_delta_forward(length: int, devices: int) -> jax.stages.Lowered:
+    """A bf16 gated delta net's forward over one row of `length` tokens, lowered for an assumed H100 over an
+    abstract mesh whose sequence axis splits it `devices` ways."""
+    from jax.sharding import AbstractMesh, AxisType
+
+    from dew.nn.linear import GatedDeltaNet
+
+    layer = GatedDeltaNet(256, 1, 2, 128, 128, dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16)
+    variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
+    device = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90").abstract_device
+    mesh = AbstractMesh((devices,), ("sequence",), axis_types=(AxisType.Auto,), abstract_device=device)
+    with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        return jax.jit(layer.apply).trace(variables, x).lower(lowering_platforms=("cuda",))
+
+
+def test_a_gated_delta_net_split_over_the_sequence_runs_each_devices_own_slice():
+    """A gated delta net on a mesh splitting its sequence runs the recurrence on each device's slice, as its
+    lowered H100 program states it: over two devices and 384 tokens, each of the layer's kernels launches as
+    it does over one device's 192 tokens alone, operand for operand: the conv once, reading its three-token
+    halo beside its slice (`linear.sequence_conv`); the rule's WY form and states' walk twice, its summary's
+    run from zero and its slice's own, each walk entering a memory `[B, Hv, Dk, Dv]` fp32 beside its
+    operands (the summary's zero, the slice's the memory the summaries chain: their transfers chained in XLA,
+    `recurrence_chunk.transferred`); and its output once, the slice's, the summary's read by nothing. The
+    rule ran the whole sequence on every device before (row 1437); a kernel falling back to XLA leaves its
+    launches out. Its collectives are the halo's and the
+    summaries' gathers alone, no activation reduced (`recurrence_chunk.entering_memory`); its projections
+    (the GEMM's) run on XLA's mesh, not a map's."""
+    from collections import Counter
+
+    def launched(lowered: jax.stages.Lowered) -> dict[str, Counter]:
+        # The layer's own launches by kernel, each the arrays it reads (`_own_launches`).
+        reads: dict[str, Counter] = {}
+        for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"]):
+            reads.setdefault(call.name, Counter())[call.signature[0]] += 1
+        return reads
+
+    # The layer's memory, its two value heads' 128 x 128, in fp32.
+    memory = ((1, 2, 128, 128), "f32")
+
+    def split(name: str, read: tuple, times: int) -> Counter:
+        if name.startswith("depthwise_conv1d"):
+            (shape, dtype), *rest = read
+            return Counter({(((shape[0], shape[1] + 3, *shape[2:]), dtype), *rest): times})
+        if name == "recurrence_chunk_o":
+            return Counter({read: times})
+        if name == "recurrence_chunk_h":
+            read = (*read, memory)
+        return Counter({read: 2 * times})
+
+    sharded = _split_delta_forward(384, 2)
+    calls, local = launched(sharded), launched(_split_delta_forward(192, 1))
+    rule = {"recurrence_chunk_wu", "recurrence_chunk_h", "recurrence_chunk_o"}
+    assert calls.keys() == local.keys() and rule < local.keys(), (calls, local)
+    for name, reads in local.items():
+        assert calls[name] == sum((split(name, read, times) for read, times in reads.items()), Counter()), (
+            name, calls[name], reads)
+    collectives = {_collective(name) for name, *_ in _operations(sharded) if _collective(name)}
+    assert collectives <= {"all-gather", "collective-permute"}, collectives
 
 
 def a_gpu_reports_its_block_and_multiprocessors_whether_or_not_a_row_names_it():

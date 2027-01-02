@@ -9,13 +9,14 @@ import functools
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
-from dew.batch import merge
+from dew.batch import FROZEN, merge
 from dew.mesh import STAGE_AXIS
 
 from ..sharding import constrained, with_stacked_axes, with_unstacked_axes
@@ -28,6 +29,24 @@ dimensions they fill; arrays, their shapes or their shardings."""
 
 type RowCut[Leaf] = Callable[[tuple, Leaf, tuple[int, ...]], Sequence[Leaf]]
 """How a stacked leaf at a path becomes its rows (`StackView.layer_form`), `RowStack`'s inverse."""
+
+type Holding = Literal["bank", "rows"]
+"""How a collection holds a run of a one-stage state: stacked under `stages` (a bank), or on its stored
+layers, which the scan reads a row an iteration where they lie (`LAYER_ROWS`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class RunRows:
+    """Who holds one scanned run of a one-stage state (`StackView.run_rows`): each collection's holdings
+    of it, the layers each of its slots holds (its period's positions, one for a run of single layers),
+    where its norms lie inside it (`dew.nn.in_backward.NORMS`: under its period's first position), and the
+    leaves `FROZEN` holds of it, read-only (their paths inside the run, a periodic run's under its
+    position's key): the rows `thaw` joins into `LAYER_ROWS["params"]` where `params` holds none itself."""
+
+    held: Mapping[str, frozenset[Holding]]
+    period: int
+    norms: tuple[str, ...]
+    frozen: frozenset[tuple[str, ...]]
 
 
 def _one_stage(leaf: jax.Array) -> jax.Array:
@@ -268,6 +287,32 @@ class StackView:
     def staged_keys(self, layer: str) -> tuple[str, ...] | None:
         row = self._by_layer.get(layer)
         return None if row is None else row[0].keys
+
+    def run_rows(self, collections: Mapping[str, Mapping]) -> dict[str, RunRows]:
+        """Each run of this view on one stage, by its name inside, in the scan's order, as `collections` hold
+        it (`RunRows`), each the tree at this view's stack within its collection (`params` beside `FROZEN`,
+        before `thaw`)."""
+        named: dict[str, list[_Stacked]] = {}
+        for group in self._groups:
+            named.setdefault(group.keys[0], []).append(group)
+        found = {}
+        for name, groups in named.items():
+            positions = [group.keys[1:] for group in groups]
+            held: dict[str, frozenset[Holding]] = {}
+            for collection, tree in collections.items():
+                ways: tuple[tuple[Holding, bool], ...] = (
+                    ("bank", name in tree.get('stages', {})),
+                    ("rows", any(layer in tree for group in groups for layer in group.layers)))
+                held[collection] = frozenset(holding for holding, holds in ways if holds)
+            frozen = collections.get(FROZEN, {})
+            leaves = ({path for path, _ in mapped_leaves(frozen['stages'][name])}
+                      if name in frozen.get('stages', {}) else set())
+            for group, position in zip(groups, positions, strict=True):
+                if group.layers[0] in frozen:
+                    leaves |= {(*position, *path) for path, _ in mapped_leaves(frozen[group.layers[0]])}
+            found[name] = RunRows({collection: holds for collection, holds in held.items() if holds},
+                                  len(groups), positions[0], frozenset(leaves))
+        return found
 
     def bank_names(self) -> list[str]:
         """Return every run's stored name, in order. A banked store uses these names as keys."""

@@ -1484,13 +1484,13 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def visits(self) -> tuple[int, ...]:
-        """The layer each run of a forward runs, in order: a looped block's once a pass (`Loop.steps`), the
-        layers before and after it once; what a Markov block drafter's taps index (`MarkovBlockDraft`)."""
+        """The layer each run of a forward runs, in order: a looped block's once a pass (`Loop.steps`), a
+        prelude visit's once a lap (`Loop.laid`), the others once; a Markov block drafter's taps' index."""
         if self.loop is None:
             return tuple(range(self.num_layers))
         visits, following = [], 0
         for first, end in self.loop.schedule(self.num_layers):
-            visits += [*range(following, first), *tuple(range(first, end)) * self.loop.steps]
+            visits += [*self.loop.laid((following, first)), *tuple(range(first, end)) * self.loop.steps]
             following = end
         return (*visits, *range(following, self.num_layers))
 
@@ -1869,14 +1869,13 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def loop_spans(self) -> tuple[tuple[int, int], ...]:
-        """No scan crosses a loop, a message boundary or an individual residual read."""
+        """No scan crosses a loop, a prelude's visit, a message boundary or an individual residual read."""
         if self.loop is None:
             return ((0, self.num_layers),)
         spans = []
         previous = 0
         for start, end in self.loop.schedule(self.num_layers):
-            if previous < start:
-                spans.append((previous, start))
+            spans.extend(self.loop.parted((previous, start)))
             if self.loop.messages is not None:
                 spans.extend(self.loop.messages.blocks(start, end))
             elif residual_reads(self.loop) is not None:
@@ -2188,7 +2187,7 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
-                    backprop_steps: int | None = None, remat: bool | Literal["auto"] | None = None,
+                    backprop_steps: int | None = None, remat: bool | int | Literal["auto"] | None = None,
                     implicit: bool | None = None, exit_gate: bool | None = None,
                     exit_threshold: float | None = None, exits: bool | tuple[int, ...] | None = None,
                     theta_passes: int | None = None, messages: CrossPass | None = None) -> Self | None:

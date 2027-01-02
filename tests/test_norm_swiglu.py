@@ -407,6 +407,29 @@ def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_o
     assert {device for value in (*eager, *jitted) for device in value.devices()} == {cpu}
 
 
+
+
+
+def test_a_norm_naming_rime_for_statistics_it_refuses_raises_unless_a_block_names_xla():
+    """`rms_normalized(implementation="rime")` over statistics in the input's dtype, which Rime's norm does
+    not keep: the call's named kernel refuses it (`KernelRefused`), where it ran XLA's in silence; a block
+    naming XLA for the op (`dew.kernels.use`) takes the call, whatever it names."""
+    import dew
+    from dew.nn.kernels.selection import KernelRefused
+
+    x = jnp.ones((4, 64), jnp.bfloat16)
+
+    def normed():
+        with generation.routes() as routes:
+            rms_normalized(x, jnp.ones((64,), jnp.bfloat16), 1e-6, jnp.bfloat16, *(False,) * 3,
+                           implementation="rime")
+        return {route.kernel for route in routes if route.choice == generation.Choice.RMS_NORM}
+
+    with rime_routes("sm90"):
+        with pytest.raises(KernelRefused):
+            normed()
+        with dew.kernels.use(rms_norm="xla"):
+            assert normed() == {"xla"}
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused

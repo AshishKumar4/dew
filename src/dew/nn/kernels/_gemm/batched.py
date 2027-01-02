@@ -17,7 +17,6 @@ import numpy as np
 
 from dew.nn.kernels import xla_products
 from dew.nn.kernels._gemm.hooks import LogicalTraced
-from dew.nn.kernels.hooks import Prepared
 
 
 def _with_committed(fn: Callable, *operands):
@@ -97,9 +96,8 @@ def _wrap_folded_domain(hook: Callable, expanded: tuple[bool, ...], folded_axes:
 
     if any(form is not None for form in (stated_forms(hook) or ())):
         return None
-    inner = hook.source if isinstance(hook, Prepared) else hook
-    stated = inner if isinstance(inner, StatedEpilogue) else None
-    col_local = stated.fn if stated is not None else inner
+    stated = hook if isinstance(hook, StatedEpilogue) else None
+    col_local = stated.fn if stated is not None else hook
     if not (isinstance(col_local, ColumnLocal) and col_local.rows_local):
         return None
     folded = _FoldedLogicalHook(col_local.hook, axis_size, rows_each, expanded, folded_axes, lanes)
@@ -121,7 +119,7 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
 
     if hook is None:
         return None, arrays, axes_of
-    source = hook.source if isinstance(hook, Prepared) else hook
+    source = hook
     if isinstance(source, StatedEpilogue):
         source = source.fn
     if not (isinstance(source, ColumnLocal) and source.rows_local):

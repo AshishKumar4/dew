@@ -123,8 +123,7 @@ def _through(program: str | None, rows: jax.Array) -> jax.Array:
         return rows
     from dew._rime import hooks
 
-    (made,) = hooks.apply(program, [rows], [], rows=jnp.arange(rows.shape[0], dtype=jnp.int32)[:, None],
-                          cols=jnp.arange(rows.shape[1], dtype=jnp.int32)[None, :])
+    (made,) = hooks.apply(program, [rows], [], rows=rows.shape[0], cols=rows.shape[1])
     return made
 
 
@@ -773,8 +772,7 @@ def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None,
     del aliases, accurate, uses_pdl
     rows, cols = hooks.extent(program, sides)
     made = iter(each.astype(dtype) for each, dtype in zip(
-        hooks.apply(program, [], sides, rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
-                    cols=jnp.arange(cols, dtype=jnp.int32)[None, :]),
+        hooks.apply(program, [], sides, rows=rows, cols=cols),
         hooks.output_dtypes(program), strict=True))
     if outputs is None:
         return tuple(made)
@@ -868,9 +866,8 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
     kept: jax.Array | None = None
     if prologue is not None:
         rows, cols = xf.shape[-2], xf.shape[-1] // input_parts
-        (made,) = hooks.apply(prologue, jnp.split(xf, input_parts, axis=-1), operands[at:],
-                              rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
-                              cols=jnp.arange(cols, dtype=jnp.int32)[None, :])
+        (made,) = hooks.apply(prologue, jnp.split(xf, input_parts, axis=-1), operands[at:], rows=rows,
+                              cols=cols)
         stored = made.astype(hooks.output_dtypes(prologue)[0])
         kept = None if kept_dtype is None else stored.astype(_dtype_from_tag(kept_dtype))
         src = stored.astype(jnp.float32)

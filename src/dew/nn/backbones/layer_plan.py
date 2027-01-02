@@ -10,6 +10,7 @@ run into one group.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from collections.abc import Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -277,3 +278,11 @@ def layer_streams(hyper_connections: HyperConnections | None, index: int, num_la
         return False, False
     first, end = hyper_connections.hc_layers
     return index == first, index == end - 1 and not hyper_connections.ends_stack(num_layers, looped)
+
+
+def pass_segments(passes: range, bounds: Sequence[int | None]) -> tuple[range, ...]:
+    """`passes` parted at each of `bounds` within it (a cut's, a count of recomputed passes'), in order,
+    each part one scan's: `passes` whole where none falls inside it."""
+    cuts = sorted({bound for bound in bounds if bound is not None and passes.start < bound < passes.stop})
+    edges = (passes.start, *cuts, passes.stop)
+    return tuple(range(start, stop) for start, stop in itertools.pairwise(edges))

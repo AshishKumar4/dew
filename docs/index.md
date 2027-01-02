@@ -63,11 +63,12 @@ The pages assume you know Python, NumPy and the basics of training with gradient
 | JEPA encoders | [JEPA](guides/representation-learning.md) |
 | Meshes, sharding rules and several hosts | [Distributed training](concepts/distributed.md), [Multiple hosts](guides/multi-node.md), [Cloud TPUs](tpu.md) |
 | Profiling a run, MFU and step times | [Performance](guides/performance.md) |
+| Underlying compiler, algebra engine, cost model, and Rime | [Compiler, algebra, and Rime](concepts/compiler-engine.md) |
 | Checkpoints Dew can load | [Supported models](models.md) |
 | Every public class and function | [API reference](reference/core-api.md) |
 
 ## Status
 
-Dew is research software before version 1.0, so the API and checkpoint formats can change between versions. It has run on CPUs, single GPUs, pools of processes, hosts with up to eight GPUs and a TPU v6e chip. It has not yet run across two physical nodes; [Multiple hosts](guides/multi-node.md) says what has been tested. The [roadmap](roadmap.md) lists the work ahead.
+Dew runs on CPUs, single GPUs, process pools, multi-GPU nodes up to eight GPUs, and Cloud TPU v6e chips. Multi-node training across separate physical hosts is in progress; [Multiple hosts](guides/multi-node.md) details what has been tested, and the [roadmap](roadmap.md) tracks upcoming work.
 
 [Papers and attribution](references.md) lists the papers and upstream code behind the models and methods. [How Dew works](design/architecture.md) follows one training run from a model to kernels on the GPU, and holds the shared contracts. The binding [training](design/training.md), [data](design/data.md), [post-training](design/post-training.md), [testing](design/testing.md), [algebraic optimization](design/algebra.md) and [kernel templates](design/kernel-templates.md) specs stay in the repository under `docs/design`. Research notes stay under `docs/research`.

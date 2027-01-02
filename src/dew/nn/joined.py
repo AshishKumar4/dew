@@ -860,11 +860,16 @@ def gated_site_seam(
         if jnp.result_type(streams, b_inj) != streams.dtype:
             b_inj = rounded_to(b_inj, streams.dtype).astype(streams.dtype)
     seam_axes = None if axes is None else (*axes, None)
-    if norm_swiglu.rms_kernel(
+    # Whether the norm's kernel takes the fused site: a kernel named for the norm that refuses it leaves the
+    # site unfused, the norm to its own call, which the name then holds.
+    try:
+        fused = norm_swiglu.rms_kernel(
             hc_norm.implementation, streams, scale_g, norm_dtype, hc_norm.fp32_statistics,
             branch=b_out, inject=b_inj, axes=seam_axes, weight_offset=hc_norm.scale_offset,
-            after_cast=False, weight_first=False, epsilon=epsilon,
-            stream_out=branch is None) != 'rime':
+            after_cast=False, weight_first=False, epsilon=epsilon, stream_out=branch is None)
+    except KernelRefused:
+        fused = None
+    if fused != 'rime':
         return None
     flat_probe = streams.reshape(batch, length, hc * width)
     if jnp.dtype(norm_dtype) != flat_probe.dtype:

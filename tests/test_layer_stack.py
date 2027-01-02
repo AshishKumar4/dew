@@ -21,7 +21,15 @@ import selection_margins
 from arm_arithmetic import float64_held, unrewritten
 from flax import linen as nn
 from model_support import attending, flat_tree, stepped_decode, steps_from, unrolled
-from reference_error import as_given, assert_as_exact, dew_path, widened, without_ynn
+from reference_error import (
+    FEWEST_SEEDS,
+    GateFailure,
+    as_given,
+    assert_as_exact,
+    dew_path,
+    widened,
+    without_ynn,
+)
 from rounding_bound import rounding_scale
 from sharded import assert_sharded
 
@@ -329,6 +337,20 @@ def test_gemma3ns_runs_of_like_layers_scan_as_its_loop():
     scans_as_the_loop("gemma3n")
 
 
+@attending("reference")
+def test_a_scanned_gate_at_another_sparsity_fails_check_1():
+    """A Gemma 3n scanned stack whose sparse layers cut at 0.951 in place of 0.95 moves each cutoff about
+    0.0035 of its row's deviation, far past the draws' margin: on the rows that clear it, it keeps other
+    units than the plain loop and float64 do, and check 1 fails it over the fewest seeds it judges, a
+    fault this large failing as surely there as over the site's declared ones."""
+    case = ScanCase("gemma3n", activation_sparsity_pattern=(0.951,) * 5 + (0.0,) * 5)
+    scanned, plain, truth = case.arms()
+    with pytest.raises(AssertionError) as raised:
+        assert_as_exact(scanned, plain, case.draw, "gemma3n scanned stack at 0.951",
+                        seeds=FEWEST_SEEDS, truth_fn=truth)
+    assert raised.type is GateFailure
+
+
 def gemma3n_training_variables(variables):
     """Reference initializer scale, with the per-layer input branch active.
 
@@ -499,6 +521,12 @@ def routed(**overrides):
     return tiny(mixture={"experts": 4, "top_k": 2, "bias": True}, **overrides)
 
 
+# A pipeline of four microbatches over two stages beside a row axis of four
+# shards (data2 x fsdp2 on the eight devices) needs a multiple of sixteen
+# rows, so each microbatch takes a share of every device's.
+PIPELINED_ROWS = 16
+
+
 def stepping(objective, spec, variables, devices=None, microbatches=None):
     """A batch's loss, metrics and gradients on `spec`'s mesh over `devices` (every device by default), with
     the pipeline's schedule of `microbatches` in context the way the trainer's compiled step puts it there,
@@ -604,6 +632,23 @@ PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage
 sized by `seeds_for` paired with the plain step on the CPU, which every lane keeps for float64."""
 
 
+@mesh_lane
+def test_a_pipeline_trains_an_exchange_dispatch():
+    """Experts traded over the expert axis inside two stages, against the same
+    exchange unpipelined: the dispatch's kernels, read as stored when nothing
+    differentiates them, are widened for a pipeline, whose stages trace the
+    dispatch inside their own manual axes. Its loss and gradients are on par with the unpipelined step's
+    against the plain layout's float64 twin (check 1)."""
+    model = tiny(mixture={"experts": 4, "top_k": 2, "dispatch": "exchange"})
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
+    objective = LMObjective(model, SEQ_LEN)
+    assert_as_exact(stepped(objective, variables, MeshSpec(expert=2, stage=2), microbatches=4),
+                    dew_path(stepped(objective, variables, MeshSpec(expert=2, fsdp=2))),
+                    token_rows_draw(PIPELINED_ROWS, SEQ_LEN + 1, 0xE7C), "an exchange dispatch piped",
+                    seeds=PIPELINE_SEEDS["exchange"],
+                    truth_fn=stepped_twin(model, variables, SEQ_LEN, spec=MeshSpec(expert=2, fsdp=2)))
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 @mesh_lane
 def test_a_scanned_pipeline_has_the_loss_and_gradient_of_the_plain_loop():
@@ -622,6 +667,40 @@ def test_a_scanned_pipeline_has_the_loss_and_gradient_of_the_plain_loop():
 GLM5_SCAN_SEEDS = 8
 """GLM-5-Next's scanned forward's declared draws of tokens for check 1 against the unrolled one's, sized by
 `seeds_for` paired with the unrolled forward on the CPU."""
+
+FUSED_DELTA_STACK = {"layer_types": ("linear_attention",) * 4, "kinds": {
+    "linear_attention": {"mixer": {"class": "gated_delta_net", "fields": {
+        "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 8,
+        "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4, "fused_in_proj": True}}}}}
+"""Four gated delta nets on Qwen3-Next's fused projections at a tiny width: no attention layer, whose query a
+rule giving the heads the stage axis places on it, which a stage's vmap refuses."""
+
+PIPED_DELTA_SEEDS = 512
+"""The piped delta nets' declared draws of token rows for check 1 against the plain step's, sized by
+`seeds_for` paired with the plain step on the CPU (its sizing, run at each call, was three quarters of the
+test's time)."""
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_to_its_vmap():
+    """Two stages beside a sequence axis of two, under rules giving the heads the stage axis, train a stack of
+    gated delta nets (their fused projections, which place no heads) split over the sequence as the plain
+    step does: the split places their heads over the axes the rows, the sequence and the stage's
+    vmap leave (`linear.sequence_delta_rule`), where a placement naming the stage axis is one the stage's
+    vmapped map refuses (row 1437 link 2's head review). Loss and gradients check 1's against the plain step
+    from float64 on the host (no accelerator's emulated float64)."""
+    from dew.mesh import DEFAULT_RULES
+
+    model = tiny(max_seq_len=16, **FUSED_DELTA_STACK)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
+    four, objective = jax.devices()[:4], LMObjective(model, 16)
+    draw = token_rows_draw(BATCH, 17, 0x5EA)
+    piped = stepped(objective, variables, MeshSpec(stage=2, sequence=2), microbatches=4, devices=four)
+    plain = dew_path(stepped(objective, variables, MeshSpec(), devices=four))
+    truth = stepped_twin(model, variables, 16)
+    label = "delta nets piped over the sequence"
+    with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
+        assert_as_exact(piped, plain, draw, label, seeds=PIPED_DELTA_SEEDS, truth_fn=truth)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -743,3 +822,68 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
     assert_as_exact(dew_fn, dew_path(reference_fn), draw, "host-resident scanned stack",
                     seeds=HOST_STACK_SEEDS,
                     truth_fn=truth_fn)
+
+
+def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_back_by_layer(tmp_path):
+    """A run under a trainer's default scan, its step's state holding its runs stacked
+    (`decoder_stages.stored_scanned`), resumes a checkpoint a run saved on its layers (an unrolled run's, as
+    every run saved before the default) and trains on as that run does, to two programs' rounding, the state
+    it returns on its layers (`Trainer.stored`, what an export writes) that run's tree; and an unrolled run
+    resumes the checkpoint it saves to the same state."""
+    import optax
+    from model_support import stacked
+    from reference_error import assert_rows_near
+
+    from dew.checkpoints import Checkpoints
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.training import Trainer
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1, dtype="float32")
+    batch = {"text": np.tile(np.arange(1, SEQ_LEN + 2, dtype=np.int32), (BATCH, 1))}
+
+    def run(directory=None) -> Trainer:
+        trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
+                          checkpoints=None if directory is None else Checkpoints(str(directory)))
+        trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
+        return trainer
+
+    with stacked(scanned=False):
+        run(tmp_path / "run").fit(batch, steps=1, checkpoint_every=1, log_every=100)
+        laid = run().fit(batch, steps=2, log_every=100)
+    resumed = run(tmp_path / "run")
+    state = resumed.fit(batch, steps=2, resume="require", checkpoint_every=1, log_every=100)
+    assert int(state.step) == 2 and "stages" in resumed._as_step(state).variables["params"]
+    with stacked(scanned=False):
+        back = run(tmp_path / "run").fit(batch, steps=2, resume="require", log_every=100)
+    stored = state.variables["params"]
+    for read in (laid, back):
+        assert jax.tree.structure(stored) == jax.tree.structure(read.variables["params"])
+        for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(stored),
+                                     jax.tree.leaves(read.variables["params"]), strict=True):
+            assert_rows_near(np.atleast_2d(np.asarray(got)), np.atleast_2d(np.asarray(want)),
+                             jax.tree_util.keystr(path), scaled=2.0 ** -14)
+
+
+def test_a_one_stage_states_runs_name_who_holds_them():
+    """Each scanned run of a one-stage state by its path in `params` (`decoder_stages.row_owners`): a run of
+    four layers repeating a period of two, its period two and its norms under its first position, its
+    trained leaves a bank under `stages` and its frozen base the rows `FROZEN` keeps on its stored layers,
+    each frozen leaf's path inside the run under its position; an unrolled stack's runs none."""
+    from dew.batch import FROZEN
+    from dew.nn.backbones.decoder_stack import DecoderBank
+    from dew.nn.backbones.decoder_stages import row_owners
+    from dew.nn.backbones.stack_view import RunRows, StackView
+    from dew.nn.sharding import held_by_stage
+
+    view = StackView(((0, 4),), periods=(2,))
+    (run,) = view.bank_names()
+    adapter = {"lora": {"a": jnp.zeros((1, 2, 3))}}
+    stacked = {"stages": {run: {"layers_0": adapter, "layers_1": adapter}}}
+    base = {f"layers_{index}": {"kernel": jnp.zeros((3, 3))} for index in range(4)}
+    variables = {"params": {"decoder": stacked, "head": stacked}, FROZEN: {"decoder": base, "head": base}}
+    with held_by_stage((DecoderBank(("decoder",), view), DecoderBank(("head",), view, scanned=False))):
+        owners = row_owners(variables)
+    assert owners == {("decoder", "stages", run): RunRows(
+        {"params": frozenset({"bank"}), FROZEN: frozenset({"rows"})}, 2, ("layers_0",),
+        frozenset({("layers_0", "kernel"), ("layers_1", "kernel")}))}

@@ -207,9 +207,8 @@ def _identity(op, arguments: BoundArguments, target: targets.GpuTarget | None, *
               context: KernelContext | None = None) -> str:
     """A launch's identity apart from its config, portable where its caller is: its op as its picks name it
     (`tuning._identity`) and its arguments exactly, its arrays by shape, dtype and a host one's values (no key
-    bucket's: two launches a key shares compile two kernels), its hooks, the op's and its arguments', by what
-    they compute (`tuning.KernelOp.identified`: every launch reads it, so it traces nothing), and the
-    capacities of the `target` it is for that size its generated program (None for no GPU's). Clock rates
+    bucket's: two launches a key shares compile two kernels), and the capacities of the `target` it is for
+    that size its generated program (None for no GPU's). Clock rates
     are not code inputs once its config is chosen: an attached device and its compile-only target may
     report different rates while emitting exactly that config. Built once a kernel call's making for the
     op and the arguments (`call_scope.once_a_call`: a derivation reads it at each config it weighs, under each
@@ -217,9 +216,7 @@ def _identity(op, arguments: BoundArguments, target: targets.GpuTarget | None, *
     reference where the bound arguments take none (slots): its tracers held no longer than the trace. Each
     read described the arguments and printed them before the call's table was read: a cold MLA step's
     derivations described 1.1M arguments (23 s of its 194 s)."""
-    def described(name, value):
-        if name in op.HOOKS:
-            return op.identified(name, value)
+    def described(value):
         # A host constant (stated group sizes) by its values too: its tile's legality and walks read them.
         return jax.tree.map(lambda leaf: tuning.Stated.of(leaf) if isinstance(leaf, np.ndarray)
                             else (tuple(leaf.shape), str(leaf.dtype)) if hasattr(leaf, "dtype")
@@ -232,7 +229,7 @@ def _identity(op, arguments: BoundArguments, target: targets.GpuTarget | None, *
     hardware = _hardware(target)
     given = arguments.arguments
     return once_a_call(given, ("launch identity", id(op), hardware, key), lambda: repr((
-        hardware, tuning._identity(op), tuple((name, described(name, value)) for name, value in sorted(
+        hardware, tuning._identity(op), tuple((name, described(value)) for name, value in sorted(
             given.items())), key)), recorded=False)
 
 

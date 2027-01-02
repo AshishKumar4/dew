@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_arithmetic import ahead_on_the_host
+from arm_arithmetic import ahead_on_the_host, float64_held
 from float64_terms import float64_forward
 from interop_support import token_draw
 from model_support import as_stepped, attending
@@ -305,6 +305,38 @@ def test_the_gradient_of_each_tensor_is_the_references(name, loops, backprop_ste
     dew, reference = jax.jit(dew), jax.jit(reference)
     label = f'Dory {name} gradients'
     assert_as_exact(dew, reference, draw, label, seeds=DORY_GRADIENT_SEEDS[name])
+
+
+@attending("xla")
+@pytest.mark.compiles_at_run(
+    reason="float64 logits and gradients against the transcription's float64, no check-1 site")
+def test_a_float64_model_computes_in_float64():
+    """A float64 Dory computes its logits and gradients in float64 end to end, its nGPT attention
+    included: each within float64's rounding of the torch reference's own float64 run, an
+    independent implementation of the same tensors (`assert_computes_the_oracle`), where one fp32
+    rounding point on the path would sit many orders further."""
+    loaded = load()
+    tensors = tensors_of(loaded)
+    with jax.enable_x64(new_val=True):
+        model = loaded.model.clone(dtype=jnp.float64)
+        variables = float64_held(loaded.variables)
+        ids, cotangent = REFERENCE['input_ids'], REFERENCE['cotangent'].astype(np.float64)
+
+        def loss(params):
+            return jnp.sum(model.apply({**variables, 'params': params}, ids) * cotangent)
+
+        logits = np.asarray(model.apply(variables, ids))
+        written = loaded.export({'params': jax.grad(loss)(variables['params'])})
+        forward = chain_roundings(jax.make_jaxpr(lambda variables: model.apply(variables, ids))(variables))
+        backward = chain_roundings(jax.make_jaxpr(jax.grad(loss))(variables['params']))
+    reference = TOOL.DoryReference(loaded.config, tensors, TOOL.torch.float64)
+    expected = reference.forward(ids)
+    gradients = reference.gradients(np.array(ids), np.array(cotangent), tuple(tensors))
+    assert logits.dtype == np.float64
+    assert_computes_the_oracle(logits, expected, 'float64 logits', roundings=forward)
+    for tensor in tensors:
+        assert_computes_the_oracle(np.asarray(written[tensor]), gradients[tensor], f'float64 {tensor}',
+                                   roundings=backward)
 
 
 # Each parameter a symmetry reorders, by its name in an attention or a feed-forward layer: the map

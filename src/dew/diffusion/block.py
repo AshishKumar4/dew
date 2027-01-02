@@ -219,7 +219,14 @@ class BlockProcess:
                 finished=state.finished | stop,
                 decoder_steps=state.decoder_steps + active.astype(jnp.int32))
 
-        return jax.lax.fori_loop(0, self.max_steps, step, initial)
+        # Refinement stops once every row has: a step of no active row leaves the state as it was, so the
+        # loop's bound is the batch's, agreed as the whole `finished` array is (`jnp.any` over it).
+        def refining(carried: tuple[jax.Array, CanvasState]) -> jax.Array:
+            index, state = carried
+            return (index < self.max_steps) & jnp.any(~state.finished)
+
+        return jax.lax.while_loop(refining, lambda carried: (carried[0] + 1, step(*carried)),
+                                  (jnp.asarray(0, jnp.int32), initial))[1]
 
 
     def generate(self, model: nn.Module, variables: Variables,
@@ -434,10 +441,13 @@ def _generate(model: nn.Module, variables: Variables, inputs: ModelInputs,
         if plan.blocks == 0:
             return _materialize(initial, prompt_length, plan.max_new_tokens), initial.undefined
 
-        def step(_, state):
-            return _advance(model, variables, state, canvas_key, plan)
+        # A canvas after every row has ended commits nothing and refines nothing (`_advance`): the loop
+        # stops there, its bound the batch's, agreed as the whole `terminated` array is.
+        def running(state: CanvasDecodeState) -> jax.Array:
+            return (state.index < plan.blocks) & jnp.any(~state.result.terminated)
 
-        final = jax.lax.fori_loop(0, plan.blocks, step, initial)
+        final = jax.lax.while_loop(running, lambda state: _advance(model, variables, state, canvas_key, plan),
+                                   initial)
         return _materialize(final, prompt_length, plan.max_new_tokens), final.undefined
 
     if n == 1:

@@ -391,3 +391,54 @@ def test_a_trained_wan_step_exports_and_reloads(pipeline, walk, tmp_path):
 
     assert_trained_exports(pipeline, objective, clip_batch(objective, walk[1]["prompts"]), tmp_path,
                            forward=forward, call=call, draw=draw, label="trained Wan")
+
+
+@attending("xla")
+def test_a_wan_lora_starts_as_the_source_and_trains_its_factors_alone(pipeline, walk, sources):
+    """An adapter binds the transformer's self- and cross-attention projections,
+    never UMT5's; with B at zero it follows the source within its float64 rule, and
+    a step moves every B while the base, the text encoder and the VAE stay
+    bitwise where they were."""
+    import optax
+
+    from dew.batch import FROZEN
+    from dew.lora import LoRA
+    from dew.training import Trainer
+
+    _, record, _ = walk
+    prompts = record["prompts"]
+    tuned = pipeline.adapt(LoRA(rank=2, modules=("attn1.to_q", "attn1.to_v", "attn2.to_k", "attn2.to_out.0")),
+                           key=0)
+    assert {path[1] for path in tuned.adapter.targets} == {f"blocks_{index}" for index in range(2)}
+    assert all(path[0] == "params" for path in tuned.adapter.targets)
+
+    def walked(task):
+        def prepare(first, second, initial):
+            return task.prepare(prompts_of(record, first, second), initial=initial, key=0,
+                                steps=record["steps"])
+        return dew_walked(task, prepare)
+
+    # With B at zero the adapted walk is on par with the plain one over drawn prompts and latents (check 1),
+    # the source pipeline's float64 walk the truth.
+    _, truth = source_arms(sources, source_walked(record))
+    assert_as_exact(walked(tuned.text_to_image()), walked(pipeline.text_to_image()), walk_draw(record),
+                    "zero-adapter Wan walk", seeds=SEEDS, truth_fn=truth)
+    objective = DiffusionObjective(tuned, ema_decay=None, unconditional_prob=0.0)
+    batch = clip_batch(objective, prompts)
+    trainer = Trainer(objective, optax.sgd(1e-1), key=jax.random.key(3))
+    initial = trainer.initial_state()
+    # The step donates the state it is given, so what it is compared with is read first; the
+    # source it started from still reads as loaded after it.
+    held, loaded = jax.device_get(initial), jax.device_get(tuned.variables)
+    state, _, _, _, accepted, _ = trainer.compile(initial, batch)(initial, batch)
+    assert bool(accepted)
+    for leaf, before in zip(jax.tree.leaves(tuned.variables), jax.tree.leaves(loaded), strict=True):
+        np.testing.assert_array_equal(np.asarray(leaf), before)
+    initial = held
+    factors = jax.tree_util.tree_leaves_with_path(state.variables["params"])
+    assert factors and all(path[-1].key in ("lora_A", "lora_B") for path, _ in factors)
+    assert all(bool(jnp.any(leaf)) for path, leaf in factors if path[-1].key == "lora_B")
+    for collection in (FROZEN, "encoders", "autoencoder"):
+        for before, after in zip(jax.tree.leaves(initial.variables[collection]),
+                                 jax.tree.leaves(state.variables[collection]), strict=True):
+            np.testing.assert_array_equal(np.asarray(before), np.asarray(after), err_msg=collection)

@@ -220,6 +220,33 @@ def test_eos_finishes_rows_independently_and_padding_is_not_a_token(system):
 
 
 @attending("xla")
+def test_rows_that_stop_refining_run_no_further_denoiser_passes(system):
+    """Transformers' stopping run (confidence 10, stability 0: each row stops after a canvas's first step):
+    the tokens and the one step each canvas counts are its, and the denoiser runs those two passes alone,
+    where a canvas ran its four steps whatever the rows' stops."""
+    import dataclasses
+
+    from flax import linen as nn
+
+    model, variables, process, reference, _ = system
+    stopping = dataclasses.replace(process, confidence_threshold=10.0, stability_threshold=0)
+    passes = []
+
+    def counted(next_fun, args, kwargs, context):
+        if context.method_name == "__call__" and context.module.scope.path == ():
+            jax.debug.callback(lambda: passes.append(1))
+        return next_fun(*args, **kwargs)
+
+    with nn.intercept_methods(counted):
+        result = stopping.generate(model, variables, ModelInputs(jnp.asarray(reference["prompt"])), 7,
+                                   key=jax.random.key(11))
+    jax.effects_barrier()
+    np.testing.assert_array_equal(result.tokens, reference["stopped"][:, :12])
+    np.testing.assert_array_equal(result.decoder_steps, reference["stopped_steps"])
+    assert len(passes) == 2, len(passes)
+
+
+@attending("xla")
 def test_checkpoint_export_keeps_updated_weights_and_generation(system):
     model, variables, process, reference, config = system
     changed = jax.tree.map(lambda value: value + jnp.asarray(0.001, value.dtype), variables)

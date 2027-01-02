@@ -14,6 +14,7 @@ call takes is the model's choice (`CausalTransformer.stack`).
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Concatenate, Literal, NamedTuple
@@ -249,6 +250,15 @@ THETA_RANGE = float(np.finfo(np.float32).max)
 """The largest start a θ holds (`Loop.theta_init`): float32's, its storage's."""
 
 
+class Visit(NamedTuple):
+    """A span `[first, end)` of a loop's prelude run `laps` times over (`Loop.prelude`): each lap a damped
+    step of the span, `x + (F(x) - x) / laps` in at least fp32 (`looping.damped`), each lap after the first
+    keeping its own cache and routing entries (`looping.prelude_offset`). One lap is the span run once."""
+
+    span: tuple[int, int]
+    laps: int
+
+
 @dataclasses.dataclass(frozen=True)
 class Loop:
     """A block of a layer stack that runs `steps` times over its own output,
@@ -332,7 +342,13 @@ class Loop:
     (`RematPolicy.spanned_local`: each replayed once, outside its layers'
     checkpoint) where its layers recompute their own, then recomputes each pass
     whole, before its rungs climb (`decoder_recompute.more`, `planned_remat`;
-    row 17771); unsearched, an `auto` loop keeps its passes whole.
+    row 17771); unsearched, an `auto` loop keeps its passes whole. A count
+    `remat=k` recomputes the first `k` passes alone (`recomputed`), the later
+    ones keeping their residuals, each pass's draws the same wherever its
+    passes' scans part (keyed by its place, `looping._Passes.opened`); under a
+    cut window of a count of passes given per call (`loop_passes`), which
+    places the window's passes by a traced count, a count above one recomputes
+    every later pass.
 
     With `reinject`, every pass reads the block's input added to the last
     pass's state under the step norm, the first pass's state that input
@@ -424,7 +440,7 @@ class Loop:
     backprop_steps: int | None = None
     exit_gate: bool = False
     layers: tuple[int, int] | None = None
-    remat: bool | Literal["auto"] = dataclasses.field(default=False, metadata={RUNS: True})
+    remat: bool | int | Literal["auto"] = dataclasses.field(default=False, metadata={RUNS: True})
     planned_remat: Literal["spanned", "whole"] | None = dataclasses.field(
         default=None, repr=False, kw_only=True, metadata={RUNS: True})
     """An `auto` `remat`'s resolution, its run's fit search's (`decoder_recompute.more`): each pass
@@ -447,6 +463,9 @@ class Loop:
     are refused. Its passes keep no decode cache (`looping.pass_entries` keeps one block's) and exit at the
     last pass alone, and its blocks take no message bank, implicit step, cut or gathered copy, each of
     which is one block's."""
+    prelude: tuple[Visit, ...] = ()
+    """Spans of the layers before its first block each run as a `Visit` says (LoopRes+'s repeated prelude
+    laps): in order and apart, each of a layer at least; every other layer before the block runs once."""
     euler: bool = False
     """Damped Euler passes: every pass, the first among them, moves the block's state toward its output by
     a pass's share, `x + (block(x) - x) / steps` in at least fp32 and cast back to the state's dtype
@@ -562,10 +581,18 @@ class Loop:
         return self.gathered is False
 
     @property
+    def recomputed(self) -> int:
+        """How many of its passes, from the first, a training step recomputes whole
+        (`spanned.recomputed_pass`): every one where its `remat` says so or an `auto` one's resolution
+        (`planned_remat`) does, the first `remat` where it counts them, none else."""
+        if self.remat is True or (self.remat == "auto" and self.planned_remat is not None):
+            return self.steps
+        return min(self.remat, self.steps) if type(self.remat) is int else 0
+
+    @property
     def checkpoints(self) -> bool:
-        """Whether a training step recomputes each pass whole (`spanned.recomputed_pass`): its `remat` says
-        so, or an `auto` one's resolution (`planned_remat`) does."""
-        return self.remat is True or (self.remat == "auto" and self.planned_remat is not None)
+        """Whether a training step recomputes each pass whole (`recomputed`)."""
+        return self.recomputed == self.steps
 
     @property
     def counted_per_call(self) -> bool:
@@ -584,6 +611,26 @@ class Loop:
         """The blocks the loop repeats over a stack of `num_layers` layers, in order: its `blocks`, or its
         one block (`layers`, the whole stack where None)."""
         return self.blocks if self.blocks is not None else (self.layers or (0, num_layers),)
+
+    def parted(self, span: tuple[int, int]) -> tuple[tuple[int, int], ...]:
+        """The layers `span` of a stack's outside its blocks, parted where its prelude's visits begin and end
+        (`prelude`): no scan crosses a visit, whose laps run its span alone."""
+        first, end = span
+        edges = sorted({first, end, *(edge for visit in self.prelude for edge in visit.span
+                                      if first < edge < end)})
+        return tuple((low, high) for low, high in itertools.pairwise(edges) if low < high)
+
+    def laid(self, span: tuple[int, int]) -> tuple[int, ...]:
+        """The layers a forward runs over `span`, outside its blocks, in order: each of a visit's once a lap
+        (`prelude`), every other once."""
+        laps = {layer: visit.laps for visit in self.prelude for layer in range(*visit.span)}
+        return tuple(layer for first, end in self.parted(span)
+                     for layer in tuple(range(first, end)) * laps.get(first, 1))
+
+    def prelude_slots(self) -> int:
+        """The entries its prelude's laps keep beyond the stack's own: each lap after a visit's first, its
+        span's layers' (`looping.prelude_offset`)."""
+        return sum((visit.laps - 1) * (visit.span[1] - visit.span[0]) for visit in self.prelude)
 
     def repeats(self, index: int, num_layers: int) -> bool:
         """Whether layer `index` of a stack of `num_layers` layers lies in a block the loop repeats
@@ -667,11 +714,30 @@ class Loop:
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
                              f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
+    def _check_prelude(self) -> None:
+        """Normalize `prelude` to `Visit`s and refuse one that is not a prelude's: visits in order and
+        apart, each a layer and a lap at least, all before the loop's first block (`layers` or `blocks`)."""
+        visits = tuple(Visit((int(first), int(end)), int(laps)) for (first, end), laps in self.prelude)
+        opening = (self.blocks or (self.layers,))[0]
+        opening = None if opening is None else opening[0]
+        following = 0
+        for (first, end), laps in visits:
+            if not following <= first < end or laps < 1:
+                raise ValueError(f"a loop's prelude visits spans in order, apart, each a layer and a lap at "
+                                 f"least, got {visits}")
+            following = end
+        if opening is None or following > opening:
+            raise ValueError(f"a loop's prelude visits layers before its first block, which starts at "
+                             f"{opening if opening is not None else 'the stack (layers=None)'}; got {visits}")
+        object.__setattr__(self, "prelude", visits)
+
     def _refuse_unknown_remat(self) -> None:
         """Refuse a pass recomputation other than a bool or 'auto', and a resolution (`planned_remat`) other
         than an `auto` one's 'spanned' or 'whole'."""
-        if self.remat not in (False, True, "auto"):
-            raise ValueError(f"a loop's remat is a bool or 'auto', got {self.remat!r}")
+        if not (self.remat == "auto" or type(self.remat) is bool
+                or (type(self.remat) is int and self.remat >= 0)):
+            raise ValueError(f"a loop's remat is a bool, 'auto' or a count of its first passes to recompute, "
+                             f"got {self.remat!r}")
         if self.planned_remat not in (None, "spanned", "whole"):
             raise ValueError(f"a loop's planned_remat is 'spanned', 'whole' or None, got "
                              f"{self.planned_remat!r}")
@@ -750,6 +816,8 @@ class Loop:
                              f"{self.layers} holds no layer")
         if self.blocks is not None:
             self._check_blocks()
+        if self.prelude:
+            self._check_prelude()
         if self.euler and (self.step_norm or self.reinject or self.implicit or self.messages is not None
                            or self.exiting):
             raise ValueError("an Euler loop moves the state each pass reads as it is, and exits at its last "

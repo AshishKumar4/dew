@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -43,6 +44,7 @@ from dew.nn.backbones.layer_names import group_layers
 from dew.nn.cross_pass import CrossPass
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.inspection import QK
+from dew.nn.kernels import generation
 from dew.nn.numerics import Dtypes, Numerics
 from dew.nn.pass_rules import Matrix, ResidualReads, TimeReads
 from dew.nn.programs import equations, scan_body, scan_counts, shape_of
@@ -991,6 +993,44 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, counts):
     _steps_as_one_device(case, counts, gathered=True)
 
 
+def test_a_skipped_window_step_copies_nothing_on_eight_b300s():
+    """A recomputed loop of eight passes over fourteen layers, its gradient cut to its last four, reading its
+    block where eight B300s' FSDP splits it, compiled at a count given per call: no switch's skipped branch
+    copies an array (row 17146)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
+
+    model = tiny(num_layers=14, loop=Loop(8, layers=(4, 12), backprop_steps=4, remat=True), dtype="bfloat16",
+                 emb_features=64, num_heads=4, mlp_features=128)
+    mesh, layout = MeshSpec(fsdp=8).build(generation.compile_only_gpus("sm103", 8)), Layout(min_shard=1)
+    ids = jax.ShapeDtypeStruct((8, 16), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec("fsdp", None)))
+    count = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
+    tree = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((8, 16), jnp.int32))
+    shapes = nn.unbox(tree)
+
+    def loss(tree, ids, count):
+        return jnp.sum(model.apply(tree, ids, train=True, loop_passes=count), dtype=jnp.float32)
+
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout),
+          generation.chosen(attention="rime")):
+        placed = jax.tree.map(lambda leaf, held: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=held),
+                              shapes, layout.shardings(mesh, tree))
+        compiled = jax.jit(jax.value_and_grad(loss)).lower(placed, ids, count).compile()
+    branches, copies = 0, []
+    for module in hlo.compiled_modules(compiled):
+        held = collections.defaultdict(list)
+        for instruction in hlo.instructions(module):
+            held[instruction.computation].append(instruction)
+        skipped = [each.called[0] for body in held.values() for each in body
+                   if each.opcode == "conditional" and each.called]
+        branches += len(skipped)
+        copies += [(name, op.name) for name in skipped for op in held[name]
+                   if op.opcode == "copy" and math.prod(op.proto.shape.dimensions) >= 1024]
+    assert branches and not copies, (branches, copies)
+
+
 def _steps_as_one_device(case: str, counts: tuple[int | None, ...], *, gathered: bool) -> None:
     """`GATHERED[case]`, its block read gathered or where it lies, steps on four devices on par with one
     device at each of `counts` passes, one program a layout; and a count within its window of passes skips the
@@ -1102,3 +1142,90 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int, *, seeds: in
             sum(r for k, *_, r in g_ran if k == "reduce-scatter")) == (3, 3), g_ran
     if jax.default_backend() == "gpu":
         assert {el for k, _, el, _ in g_ran if k == "all-gather"} == {"bf16"}, g_ran
+
+
+def test_a_loop_recomputing_its_first_passes_draws_each_pass_as_wherever_its_scans_part():
+    """A loop of five passes over a block dropping masks (`dropout_rate`) that recomputes its first two or
+    its first three (`Loop.remat` a count): its scans part where the count falls, each pass's masks drawn by
+    its place among the passes, so both train on the same loss and, recomputation moving where the backward
+    finds a pass's values and not what they are, the same gradients on par (check 1) with the float64
+    step's."""
+    model = tiny(num_layers=3, dropout_rate=0.25, loop=Loop(5, layers=(1, 2)))
+
+    def trained(remat, dtype=jnp.float32):
+        looped = model.clone(dtype=dtype, loop=dataclasses.replace(model.loop, remat=remat))
+
+        def step(variables, ids):
+            def loss(params):
+                logits = looped.apply({**variables, "params": params}, ids, train=True,
+                                      rngs={"dropout": jax.random.key(2)})
+                assert isinstance(logits, jax.Array)
+                return jnp.mean(logits.astype(jnp.promote_types(logits.dtype, jnp.float32)) ** 2)
+            return jax.value_and_grad(loss)(variables["params"])
+        return jax.jit(step)
+
+    draw = model_draw(model, (2, 12), VOCAB)
+    variables, ids = draw(0)
+    assert float(trained(2)(variables, ids)[0]) == float(trained(3)(variables, ids)[0])
+    assert_as_exact(lambda variables, ids: trained(2)(variables, ids)[1],
+                    dew_path(lambda variables, ids: trained(3)(variables, ids)[1]), draw,
+                    "a loop recomputing a count of its passes", seeds=EXITING_SEEDS["decode"],
+                    truth_fn=lambda variables, ids: trained(2, jnp.float64)(variables, ids)[1])
+
+
+def test_a_loop_recomputes_the_count_of_passes_its_remat_names_and_no_other():
+    """A loop of five passes drawing nothing, its later passes each a call of one traced program
+    (`_Passes.once`), recomputing its first two (`Loop.remat=2`): its training step holds two of its five
+    passes' share of the recomputation a loop recomputing every pass holds, each later pass's program
+    recomputed as its place says, where every later pass took the first one's."""
+    from dew.nn.programs import equations
+
+    model = tiny(num_layers=3, loop=Loop(5, layers=(1, 2)))
+    ids = tokens(jax.random.key(0))
+    params = nn.unbox(model.init(jax.random.key(1), ids))["params"]
+
+    def recomputed(remat: bool | int) -> int:
+        looped = model.clone(loop=dataclasses.replace(model.loop, remat=remat))
+
+        def loss(params):
+            logits = looped.apply({"params": params}, ids, train=True)
+            assert isinstance(logits, jax.Array)
+            return jnp.mean(logits.astype(jnp.float32) ** 2)
+
+        step = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
+        return sum(equation.primitive.name in ("checkpoint", "remat", "remat2")
+                   for equation in equations(step))
+
+    # Each recomputed pass holds its program's checkpoints: two of the five passes' share of every one's.
+    none, two, every = map(recomputed, (False, 2, True))
+    assert every > none and (two - none) * model.loop.steps == (every - none) * 2, (none, two, every)
+
+
+@attending("reference")
+@pytest.mark.parametrize("window", [None, 4], ids=["own caches", "later passes windowed"])
+def test_a_loops_prelude_visit_decodes_as_its_prefill_each_lap_in_its_own_entries(window):
+    """A four-layer stack whose layers 1 and 2 loop twice, its prelude's layer 0 visited in two damped laps
+    (`Loop.prelude`), decoded a token at a time, is on par with its prefills (check 1), its later passes
+    reading their own caches or a window of theirs beside the first pass's (`pass_kv_window`): the second lap
+    reads and writes entries of its own, a first pass's, after the stack's and before the block's later
+    pass's, as the routing record and the count of runs name them; a visit of one lap is the layer run
+    once."""
+    from dew.nn.backbones.decoder_counts import layer_passes
+    from dew.nn.backbones.decoder_stack import Visit
+    from dew.nn.backbones.looping import routed_physical
+
+    plain = tiny(num_layers=4, loop=Loop(2, layers=(1, 3), pass_kv_window=window))
+    visited = plain.clone(loop=dataclasses.replace(plain.loop, prelude=(Visit((0, 1), 2),)))
+    draw = model_draw(visited, (2, 12), VOCAB)
+    prompt = 8
+    assert_as_exact(lambda params, ids: decoded(visited, params, ids, prompt)[0],
+                    dew_path(prefixes_forward(visited, prompt)), draw, "a prelude visit's decode",
+                    seeds=EXITING_SEEDS["decode"], truth_fn=jax.jit(visited.clone(dtype=jnp.float64).apply))
+    variables, ids = draw(0)
+    _, cache = decoded(visited, variables, ids, prompt)
+    assert cached_layers(cache) == list(range(4 + 1 + 2))
+    assert routed_physical(visited.loop, 4) == (0, 1, 2, 3, 0, 1, 2)
+    assert [layer_passes(visited, layer) for layer in range(4)] == [2, 2, 2, 1]
+    once = plain.clone(loop=dataclasses.replace(plain.loop, prelude=(Visit((0, 1), 1),)))
+    np.testing.assert_array_equal(np.asarray(jax.jit(once.apply)(variables, ids)),
+                                  np.asarray(jax.jit(plain.apply)(variables, ids)))

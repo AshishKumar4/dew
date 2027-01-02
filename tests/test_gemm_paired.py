@@ -292,7 +292,6 @@ def _assert_explicit_joined_dx(step, counts, sizes, explicit_cpu, c_x, c_w, c_d,
 
 def _assert_2d_explicit_sm103(step, explicit_gpu, s_rep, s_d, s_w, s_x_fsdp, s_x_red,
                               rows: int, groups: int, depth: int, hidden: int, *, require_k_parts: bool):
-    from dew._rime.composites import gemm as rime_gemm
     from dew.nn.kernels.lowered import kernel_calls
 
     for x_sh, want_spec in (
@@ -310,7 +309,7 @@ def _assert_2d_explicit_sm103(step, explicit_gpu, s_rep, s_d, s_w, s_x_fsdp, s_x
         gmm_calls = [c for c in kernel_calls(low, unrun=True)
                      if c.kind == "rime" and c.name == "grouped_gmm"]
         assert len(gmm_calls) == 1 and 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls
-        if require_k_parts and rime_gemm.K_PARTS:
+        if require_k_parts:
             assert 'k_parts = 2' in gmm_calls[0].config, gmm_calls[0]
             in_shapes = [shape for shape, _ in gmm_calls[0].signature[0]]
             assert sum(shape == (rows // 2, hidden // 2) for shape in in_shapes) == 2, in_shapes

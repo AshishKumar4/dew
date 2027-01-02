@@ -32,12 +32,14 @@ import torch
 import transformers
 from interop_support import token_draw
 from jax.sharding import PartitionSpec as P
+from model_support import attending
 from reference_error import as_given, assert_as_exact, dew_path, torch_with_gradients, with_gradients
 
 from _dew_torch.precision import float64, float64_twin
 from dew.data.dataset import Loader
 from dew.distributed.placement import Layout
 from dew.interop import Pretrained
+from dew.interop.pretrained import PretrainedFallback
 from dew.interop.torchax_fallback import TransformersTierWarning
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
@@ -183,6 +185,14 @@ COHERE = {**TINY, "num_key_value_heads": 2}
 """A tiny Cohere: parallel attention and feed-forward under one bias-free layer norm, rotary pairs
 interleaved and a scaled head, a type Dew registers no family for and no registered family's
 convention computes."""
+
+
+def saved_cohere(directory):
+    """A tiny Cohere saved to `directory`, and the torch model it holds."""
+    torch.manual_seed(0)
+    model = transformers.CohereForCausalLM(transformers.CohereConfig(**COHERE)).eval()
+    model.save_pretrained(directory)
+    return model
 
 
 @pytest.mark.parametrize("family", ["llama", "neox"])
@@ -443,6 +453,21 @@ def test_a_rotary_that_recomputes_its_tables_decodes_as_transformers_generates(r
                     truth_fn=theirs(wide, float64))
 
 
+def torch_arm(source, precision=contextlib.nullcontext):
+    """`source`'s float64 logits over drawn ids (`as_given`, `torch_logits`) run under `precision`: a
+    check-1 reference or truth arm of a torch model."""
+    def run(ids):
+        with precision():
+            return torch_logits(source, ids)
+    return as_given(run)
+
+
+GEMMA3 = {**TINY, "num_key_value_heads": 2, "head_dim": 16, "sliding_window": 4,
+          "layer_types": ["sliding_attention", "full_attention"], "intermediate_size": 64}
+"""A tiny Gemma 3 text decoder of one sliding and one full layer, whose masks and rotary tables differ by
+layer."""
+
+
 COUNTED_SEEDS = 8
 """A counted tier 3 loop against the loop of that many passes: one function in two programs, whose errors
 from float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
@@ -520,3 +545,144 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
         state, loss, *_ = step(state, batch)
         assert np.isfinite(float(loss)), (index, counts)
     assert len(set(counts)) > 1, counts
+
+
+def test_a_looped_source_on_dews_attention_decodes_each_prefix_as_its_repeated_layers_run_it(tmp_path):
+    """An unregistered source on Dew's attention (`dew_attention`) looping its first layer (Cohere's, all
+    full layers) opens a decode cache whose later pass keeps entries of its own (row 13142), and decodes
+    through it: a prompt prefilled whole, then a token a call, each step's logits holding check 1 against
+    transformers' decoder of those layers repeated running that prefix whole, its float64 twin's one forward
+    the truth; its greedy generation (`TextGeneration`, as a run's preview and a saved run's task draw) is the
+    looped forward's argmax at each step. Its loop exits no pass but its last, so a loss weighing each
+    pass's exit is refused as it is built, where a native looped decoder's is taken."""
+    from test_pass_weights import looped as native_looped
+
+    from dew.inference import TextGeneration
+    from dew.objectives.lm import LMObjective
+    from dew.sampling import Sampling
+
+    model = saved_cohere(tmp_path)
+    with pytest.warns(TransformersTierWarning):
+        loaded = Pretrained.load(tmp_path, dtype="float32", max_seq_len=16)
+    assert isinstance(loaded, PretrainedFallback) and loaded.model.graph.dew_attention
+    looped = loaded.model.with_loop(Loop(steps=2, layers=(0, 1), step_norm=False))
+    with pytest.raises(ValueError):
+        LMObjective(dataclasses.replace(loaded, model=looped), SEQ, pass_weights="mean")
+    # Weights on the last pass alone are its own loss, which reads no earlier exit.
+    LMObjective(dataclasses.replace(loaded, model=looped), SEQ, pass_weights=(0.0, 1.0))
+    LMObjective(native_looped(), 16, pass_weights="mean")
+    state = model.state_dict()
+
+    def repeated(dtype):
+        config = transformers.CohereConfig(**{**COHERE, "num_hidden_layers": 3})
+        built = transformers.CohereForCausalLM(config)
+        weights = {name: value for name, value in state.items() if not name.startswith("model.layers.")}
+        for index, layer in enumerate((0, 0, 1)):
+            prefix = f"model.layers.{layer}."
+            weights |= {f"model.layers.{index}.{name.removeprefix(prefix)}": value
+                        for name, value in state.items() if name.startswith(prefix)}
+        built.load_state_dict(weights)
+        built.set_attn_implementation("eager")
+        return built.to(dtype).eval()
+
+    steps, vocab = 4, COHERE["vocab_size"]
+
+    @jax.jit
+    def decoded(variables, prompt, continued):
+        state = looped.apply(variables, prompt.shape[0], method="init_cache", mutable=["cache"])[1]
+        logits, state = looped.apply({**variables, **state}, prompt, decode=True, mutable=["cache"])
+        stepped = [logits[:, -1]]
+        for step in range(steps):
+            logits, state = looped.apply({**variables, **state}, continued[:, step:step + 1], decode=True,
+                                         mutable=["cache"])
+            stepped.append(logits[:, 0])
+        return jnp.stack(stepped, axis=1)
+
+    def draw(seed):
+        rng = np.random.default_rng([0x13142, seed])
+        return (rng.integers(0, vocab, (2, 6)).astype(np.int32),
+                rng.integers(0, vocab, (2, steps)).astype(np.int32))
+
+    def theirs(source, precision=contextlib.nullcontext, *, stepped: bool = True):
+        def forward(ids):
+            with precision(), torch.no_grad():
+                return source(torch.from_numpy(ids).long()).logits.double().numpy()
+
+        def run(prompt, continued):
+            ids = np.concatenate([prompt, continued], axis=1)
+            if stepped:
+                return np.stack([forward(ids[:, :6 + step])[:, -1] for step in range(steps + 1)], axis=1)
+            return forward(ids)[:, 5:6 + steps]
+        return as_given(run)
+
+    with float64():
+        wide = repeated(torch.float64)
+    assert_as_exact(as_given(lambda prompt, continued: np.asarray(
+        decoded(loaded.variables, prompt, continued), np.float64)), theirs(repeated(torch.float32)), draw,
+        "looped tier 3 cached logits", seeds=8, truth_fn=theirs(wide, float64, stepped=False))
+    prompt, _ = draw(0)
+    task = TextGeneration(looped, loaded.variables, sampling=Sampling(temperature=0.0))
+    generated = np.asarray(task(prompt.tolist(), steps, key=0).tokens)
+    full = np.asarray(looped.apply(loaded.variables, jnp.asarray(generated)))
+    np.testing.assert_array_equal(generated[:, 6:], full[:, 5:-1].argmax(-1))
+
+
+@attending("reference")
+@pytest.mark.parametrize(("family", "order", "loop"), [
+    ("llama", (0, 0, 0, 1), Loop(steps=3, layers=(0, 1), step_norm=False)),
+    ("gemma3_text", (0, 1, 0, 1), Loop(steps=2, layers=(0, 2), step_norm=False)),
+], ids=["llama-one-layer", "gemma3-sliding-and-full"])
+def test_a_looped_tier_three_source_runs_its_block_as_a_decoder_repeating_its_layers(tmp_path, family, order,
+                                                                                     loop):
+    """A source taken to tier 3 looping a block of its layers (`TorchCausalLM.loop`, no step norm): its logits
+    over drawn ids hold check 1 against transformers' own decoder of those layers repeated in `order`, each
+    the source's, its float64 twin the truth; each repeated layer reads its own masks and rotary tables (a
+    Gemma 3 block of a sliding and a full layer). A run's configuration sets the loop
+    (`DecoderRunConfig.looped`), the source's parameters its own; a count alone over no loop, a loop stating
+    an exit gate, and a release of the looped source (whose config records no loop) are refused."""
+    config = LLAMA if family == "llama" else GEMMA3
+    torch.manual_seed(0)
+    model = transformers.AutoModelForCausalLM.from_config(
+        transformers.AutoConfig.for_model(family, **config)).eval()
+    model.save_pretrained(tmp_path)
+    loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
+    assert isinstance(loaded, PretrainedFallback)
+    # A run's loop (`DecoderRunConfig.looped`): the source's own parameters, none drawn; a run's pass count
+    # restates it, and alone, over a source with no loop, is refused.
+    from dew.config import DecoderRunConfig
+
+    held = DecoderRunConfig(loop=dataclasses.replace(loop, steps=loop.steps + 1),
+                            passes=loop.steps).looped(loaded)
+    looped = held.model
+    assert looped.loop == loop and held.variables is loaded.variables and not held.fresh
+    with pytest.raises(ValueError):
+        DecoderRunConfig(passes=2).looped(loaded)
+    with pytest.raises(ValueError):
+        held.export()
+    draw = token_draw(0x13046, config["vocab_size"], (2, 12))
+    with pytest.raises(ValueError):
+        loaded.model.clone(loop=dataclasses.replace(loop, exit_gate=True)).apply(loaded.variables, *draw(0))
+    assert loaded.model.with_passes(loop.steps, loop.layers, exit_gate=True) is None
+    forward = jax.jit(looped.apply)
+    state = model.state_dict()
+
+    def repeated(dtype):
+        stated = {**config, "num_hidden_layers": len(order)}
+        if family != "llama":
+            stated["layer_types"] = [config["layer_types"][layer] for layer in order]
+        built = transformers.AutoModelForCausalLM.from_config(
+            transformers.AutoConfig.for_model(family, **stated)).to(dtype).eval()
+        weights = {name: value for name, value in state.items() if not name.startswith("model.layers.")}
+        for index, layer in enumerate(order):
+            prefix = f"model.layers.{layer}."
+            weights |= {f"model.layers.{index}.{name.removeprefix(prefix)}": value
+                        for name, value in state.items() if name.startswith(prefix)}
+        built.load_state_dict(weights)
+        built.set_attn_implementation("eager")
+        return built
+
+    with float64():
+        wide = repeated(torch.float64)
+    assert_as_exact(as_given(lambda ids: np.asarray(forward(loaded.variables, ids), np.float64)),
+                    torch_arm(repeated(torch.float32)), draw, f"looped tier 3 {family} logits", seeds=8,
+                    truth_fn=torch_arm(wide, float64))

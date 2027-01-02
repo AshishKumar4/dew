@@ -140,7 +140,7 @@ def offloads(model: nn.Module) -> bool:
     of its passes' endpoints each pass's inputs beside them (`loop_window._dedup_window_passes`)."""
     if not (isinstance(model, Rematted) and isinstance(model.remat, RematPolicy)):
         return False
-    passes = isinstance(model, LoopRematted) and model.loop is not None and model.loop.checkpoints
+    passes = isinstance(model, LoopRematted) and model.loop is not None and model.loop.recomputed > 0
     return bool(model.remat.offload) or (model.remat.spanned_offload and passes)
 
 
