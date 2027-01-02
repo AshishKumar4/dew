@@ -1726,14 +1726,16 @@ WHOLE_DECODER = ("text_only takes a media wrapper's language model; DiffusionGem
 
 
 def decoder_config(config: Mapping[str, object],
-                   inventory: Callable[[], Collection[str] | None] = lambda: None) -> Mapping[str, object]:
+                   inventory: Callable[[], Collection[str] | None] = lambda: None,
+                   record: WrapperFields | None = None) -> Mapping[str, object]:
     """A checkpoint's config as its decoder reads it, the one routing a load of its language model reads
     (`Pretrained.load(..., text_only=True)`) and a tool that builds a checkpoint's decoder (ledger 3006,
     3138): a media bundle its own family reads whole, without its vision_config (`bundle_text_config`);
     another wrapper's language model as its text family states it, the wrapper's head policy, dtype and
     overrides over its text_config (`language_model_config`), a quantized wrapper's module selection
-    renamed with its tensors (`language_model_quantization`, over `inventory`'s tensor names); and any
-    other config, a registered family's that reads its whole record among them (kimi_k25's), as it is.
+    renamed with its tensors (`language_model_quantization`, over `inventory`'s tensor names and the wrapper's
+    `record`, translated here where a caller holds none); and any other config, a registered family's that
+    reads its whole record among them (kimi_k25's), as it is.
     DiffusionGemma's decoder is its whole model, refused (`WHOLE_DECODER`). A release of a verified lineage
     is read as its candidate first (`_lineage.read_as`), the config whole being the one its lineage admits."""
     from dew.interop.codecs import source_quantization
@@ -1748,7 +1750,7 @@ def decoder_config(config: Mapping[str, object],
     text = language_model_config(config)
     if source_quantization(config) is None:
         return text
-    quantization = language_model_quantization(config, translate_wrapper_config(config), inventory)
+    quantization = language_model_quantization(config, record or translate_wrapper_config(config), inventory)
     text = {key: value for key, value in text.items() if key != "quantization_config"}
     return text if quantization is None else {**text, "quantization_config": quantization}
 
