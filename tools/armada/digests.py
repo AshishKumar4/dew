@@ -785,7 +785,8 @@ class _TopLevel:
         if not all(map(purity.pure, [*arguments.defaults, *arguments.kw_defaults])):
             return False
         standing = purity.standing
-        purity.standing = standing | {parameter.name for parameter in node.type_params}
+        purity.standing = standing | {parameter.name for parameter in node.type_params
+                                      if isinstance(parameter, ast.TypeVar | ast.ParamSpec | ast.TypeVarTuple)}
         try:
             return all(map(purity.pure, annotations))
         finally:
