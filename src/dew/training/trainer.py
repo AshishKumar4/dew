@@ -193,7 +193,7 @@ from dew.training.restoring import (
 )
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
 from dew.training.run_numerics import Stated, numerics_read
-from dew.training.runtime import PreemptionNotice, signal_wake, waited
+from dew.training.runtime import PreemptionNotice, StartupPreempted, signal_wake, starting, waited
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, preflighted, resumed_step, run_data
@@ -1299,6 +1299,7 @@ class Trainer(Generic[Loss, Effects]):
             profile, profiler = self.profile, owned_capture(self.profile)
             def best() -> None:
                 nonlocal trained
+                assert trained is not None, "a run whose start stopped ranks no best (`reported_outcome`)"
                 trained = self._best_model(trained, run)
 
             # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
@@ -1322,9 +1323,11 @@ class Trainer(Generic[Loss, Effects]):
             with run.stopping_together(), self._taking():
                 # Its plans' work drained as its loop ends, its own (`kept_after`), before it closes.
                 with exited(closing), streaming.noting(self):
-                    trained = dataclasses.replace(self._compiler.kept_after(lambda: self._training_loop(
-                        plan, run, profiler, profile, scope, state)), compute=None)
+                    looped = self._compiler.kept_after(lambda: self._training_loop(
+                        plan, run, profiler, profile, scope, state))
+                    trained = None if looped is None else dataclasses.replace(looped, compute=None)
                 def returning() -> TrainState:
+                    assert trained is not None, "a run whose start stopped ends preempted (`FitRun.over`)"
                     returned = (trained if self._staging.stages > 1 else
                                 self._staging.unstacked(trained, consumed=True))
                     if self.phase_passes.sampled is not None:
@@ -1441,9 +1444,18 @@ class Trainer(Generic[Loss, Effects]):
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
                        profile: ProfileWindow | None, scope: contextlib.ExitStack,
-                       initial: TrainState | None) -> TrainState:
-        """Dispatch the steps with a single owner of the state each step donates."""
-        interval, position, (state, shardings, complete) = self._started_fit(plan, run, scope, initial)
+                       initial: TrainState | None) -> TrainState | None:
+        """Dispatch the steps with a single owner of the state each step donates; None where a preemption
+        notice stopped its start (`stopping_point`)."""
+        run.notice = PreemptionNotice()
+        try:
+            with starting(run.notice):
+                interval, position, (state, shardings, complete) = self._started_fit(plan, run, scope, initial)
+        except StartupPreempted:
+            # Stopped between the programs its start compiled: it trained nothing, and the checkpoint it started
+            # from is its latest complete state, which it ends on (`FitRun.over`).
+            run.preempted = run.current
+            return None
         if complete:
             return state
         # A rollout drawing its batches at the run's sampled pass count reads the run's draw (`PassDrawing`).
@@ -1456,7 +1468,6 @@ class Trainer(Generic[Loss, Effects]):
                 run.update_flops = self._config.update_flops(state.variables["params"])
         compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]] = run.compiled
         seen = 0
-        run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
         run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.decided or 1)
         run.rolls_back = self._rolls_back

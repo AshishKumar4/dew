@@ -120,6 +120,7 @@ from dew.training.repricing import (
     staged,
 )
 from dew.training.rollout import rows_split
+from dew.training.runtime import stopping_point
 from dew.training.stages import gathering_planned
 
 if TYPE_CHECKING:
@@ -1103,6 +1104,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return (None if compiled is None else Companion(lowered, compiled)), admission
 
     def fits_here(self, split: int) -> bool:
+        stopping_point()
         if self.ruled_out(split):
             # Its arguments alone are past the devices' room at every rung: no compile asks it again.
             return False

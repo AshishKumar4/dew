@@ -9,6 +9,7 @@ variables that wandb and the tokenizers read. So the library does it in
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import logging
 import os
@@ -44,6 +45,7 @@ from dew._devices import (
     xla_flag,
 )
 from dew._interrupts import interrupts_held, interrupts_let
+from dew._records import scoped
 from dew._pool import (
     PREEMPTED_EXIT,
     joins_pool,
@@ -366,6 +368,31 @@ class PreemptionNotice:
             self._asked += 1
             self._reached = multihost_utils.reached_preemption_sync_point(self._asked)
         return self._reached
+
+
+_STARTING: contextvars.ContextVar[PreemptionNotice | None] = contextvars.ContextVar(
+    "dew_starting_notice", default=None)
+"""The preemption notice of the fit whose start is planning and compiling its programs (`starting`)."""
+
+
+class StartupPreempted(Exception):
+    """A fit's start stopped at its preemption notice between two programs it plans (`stopping_point`)."""
+
+
+def starting(notice: PreemptionNotice) -> contextlib.AbstractContextManager[None]:
+    """Within the block, a fit's start, whose planning stops at `notice` (`stopping_point`)."""
+    return scoped(_STARTING, notice)
+
+
+def stopping_point() -> None:
+    """A point between the programs a fit's start plans and compiles (each candidate its search asks, before
+    it compiles), which every process of its pool passes alike: raises `StartupPreempted` where the fit's
+    preemption notice stops it here (`PreemptionNotice.reached`, agreed over the pool), its compiles' programs
+    dropped and nothing trained, so the checkpoint it started from is its latest complete state; nothing
+    outside a fit's start. A start held past its grace period compiled candidates nobody would run."""
+    notice = _STARTING.get()
+    if notice is not None and notice.reached():
+        raise StartupPreempted
 
 
 @contextlib.contextmanager

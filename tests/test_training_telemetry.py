@@ -138,3 +138,54 @@ def test_complex_weights_descend_and_resume_where_the_whole_run_lands(tmp_path, 
     assert stopped.value.step == accumulation
     resumed = fit(4, directory=tmp_path).variables['params']['weight']
     np.testing.assert_array_equal(np.asarray(resumed), weight)
+
+
+STOPPED_AT_START = """import signal
+import sys
+
+import numpy as np
+import optax
+
+from dew.data import Loading, Memory
+from dew.data.compile import compile
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.objectives.lm import LMObjective
+from dew.training import Checkpoints, Trainer
+from dew.training.runtime import Preempted
+
+
+def noticed(row):
+    if row["at"] == 0:
+        signal.raise_signal(signal.SIGTERM)  # the scheduler's notice, as the start reads its first batch
+    return {"text": row["text"]}
+
+
+rows = [{"at": index, "text": (np.arange(9, dtype=np.int32) + index) % 16} for index in range(8)]
+model = CausalTransformer(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
+                          max_seq_len=16)
+checkpoints = Checkpoints(sys.argv[1])
+chain = Memory(rows).map(noticed).repeat().batch(8)
+try:
+    Trainer(LMObjective(model, seq_len=8), optax.sgd(0.1), key=0, checkpoints=checkpoints).fit(
+        compile(chain, read="streamed", loading=Loading(workers=0, threads=1, read_buffer=1)), steps=2,
+        checkpoint_every=1, log_every=100)
+except Preempted as stopped:
+    print(stopped.step, checkpoints.latest)
+    raise
+"""
+
+
+def test_a_notice_reaching_a_run_as_it_plans_stops_it_there_with_nothing_trained(tmp_path):
+    """A scheduler's notice that reaches a run while its start plans and compiles its programs stops it at the
+    next program it would plan, every process alike: it ends preempted at the step it started from, with no
+    update and no checkpoint written, where it went on compiling until its first step (a pool) or died of the
+    signal (one process)."""
+    import subprocess
+    import sys
+
+    from dew._pool import PREEMPTED_EXIT
+
+    ran = subprocess.run([sys.executable, "-c", STOPPED_AT_START, str(tmp_path / "run")], capture_output=True,
+                         text=True, check=False, timeout=600)
+    assert ran.returncode == PREEMPTED_EXIT, (ran.returncode, ran.stderr[-3000:])
+    assert ran.stdout.split() == ["0", "None"]
