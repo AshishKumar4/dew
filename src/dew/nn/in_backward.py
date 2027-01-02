@@ -483,15 +483,18 @@ def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: 
 
 def _registered(current: InBackward, path: tuple[str, ...], called: tuple) -> None:
     """Record a run's `path` as the model traces it in the plan (`InBackward.handled`), with the shapes of
-    what its call reads as the trace sees them (`InBackward.shapes`)."""
+    what its call reads as the trace sees them (`InBackward.shapes`) and where each of its operands lies in
+    the run (`InBackward.sources`): its norms where the plan lays them (`InBackward.norms_at`)."""
     current.handled.append(path)
     current.shapes[path] = tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(called))
     weights, masters, moments, norms, *rest = called
 
-    def sourced(collection: str, tree) -> list[tuple[str, tuple[str, ...]]]:
-        return [(collection, tuple(str(key.key) for key in leaf if isinstance(key, jax.tree_util.DictKey)))
+    def sourced(collection: str, tree, within: tuple[str, ...] = ()) -> list[tuple[str, tuple[str, ...]]]:
+        return [(collection, (*within, *(str(key.key) for key in leaf
+                                         if isinstance(key, jax.tree_util.DictKey))))
                 for leaf, _ in jax.tree_util.tree_flatten_with_path(tree)[0]]
 
     current.sources[path] = (*sourced("params", weights), *sourced(MASTERS, masters),
                              *(source for name in sorted(moments) for source in sourced(name, moments[name])),
-                             *sourced(NORMS, norms), *([None] * len(jax.tree.leaves(rest))))
+                             *sourced(NORMS, norms, current.norms_at(path)),
+                             *([None] * len(jax.tree.leaves(rest))))

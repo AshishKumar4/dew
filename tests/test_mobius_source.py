@@ -32,9 +32,10 @@ TEMPLATE = ("{%- for message in messages -%}<|im_start|>{{ message['role'] }}\n{
             "{%- endif -%}{%- endif -%}")
 
 
-def release(directory: Path, decision: dict) -> dict[str, int]:
-    """A release over the tiny multimodal wrapper (its vision tower among its weights) whose tokenizer
-    writes a character a token, its readout's rows drawn, and `decision` its sidecar, its codes' ids
+def release(directory: Path, decision: dict, wrapper: Path = WRAPPER, tower: str = "model.visual."
+            ) -> dict[str, int]:
+    """A release over a tiny multimodal `wrapper` (its vision tower among its weights, under `tower`) whose
+    tokenizer writes a character a token, its readout's rows drawn, and `decision` its sidecar, its codes' ids
     filled in; the vocabulary back."""
     directory.mkdir(parents=True)
     vocab = {"<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "\n": 3, "\t": 4}
@@ -45,12 +46,12 @@ def release(directory: Path, decision: dict) -> dict[str, int]:
     PreTrainedTokenizerFast(tokenizer_object=characters, unk_token="<unk>", eos_token="<|im_end|>",
                             pad_token="<|im_end|>", additional_special_tokens=["<|im_start|>", "<|im_end|>"],
                             chat_template=TEMPLATE).save_pretrained(directory)
-    config = json.loads((WRAPPER / "config.json").read_text())
+    config = json.loads((wrapper / "config.json").read_text())
     config["text_config"]["max_position_embeddings"] = 1024
     (directory / "config.json").write_text(json.dumps(config))
-    weights = load_file(str(WRAPPER / "model.safetensors"))
-    assert any(name.startswith("model.visual.") for name in weights)
-    save_file({name: held for name, held in weights.items() if name != "lm_head.weight"},
+    weights = load_file(str(wrapper / "model.safetensors"))
+    assert any(name.startswith(tower) for name in weights)
+    save_file({name: held for name, held in weights.items() if not name.endswith("lm_head.weight")},
               str(directory / "model.safetensors"))
     rows = np.random.default_rng(7).standard_normal((len(CODES), config["text_config"]["hidden_size"]))
     save_file({"readout": (0.25 * rows).astype(np.float32)}, str(directory / "readout.safetensors"))
@@ -175,6 +176,36 @@ def test_a_release_on_the_hub_carrying_adapters_is_refused_before_any_of_its_wei
     assert ran.returncode == 0, ran.stderr[-3000:]
     assert ran.stdout.split()[-1:] == ["refused"]
     assert not any(request.sent for request in hub.served if (request.file or "").endswith(".safetensors"))
+
+
+@attending("xla")
+def test_a_release_over_a_bundle_taken_text_only_is_read_lazily_as_its_text_decoder_and_streamed(tmp_path):
+    """A MOBIUS release over a media bundle its family reads whole (Kimi K2.5's), its native component taken
+    text_only, is read one tensor at a time as the text decoder its component resolves to (`native_backbone`:
+    the route `_component_route` gave, not the media wrapper its config names), no tower among its
+    variables, and its layers streamed from disk (`SafetensorsBanks.stream`) score as the resident ones."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.inference.banks import HeldBanks, SafetensorsBanks
+    from dew.interop.hf_decoders import translate_config
+    from dew.interop.pretrained import native_backbone
+    from dew.registry import models
+    from dew.training import Layout, MeshSpec
+
+    kimi = tmp_path / "kimi"
+    release(kimi, D4, wrapper=WRAPPER.parent / "kimi-k25-tiny", tower="vision_tower.")
+    config, lazy = native_backbone(kimi, param_dtype="float32")
+    assert not any("vision" in str(part) for path in flatten_dict(lazy["params"]) for part in path)
+    model = models.build("causal_transformer", {**translate_config(config), "dtype": "float32",
+                                                "bank_layers": 1})
+    mesh, layout = MeshSpec().build([jax.devices()[0]]), Layout(min_shard=1, tolerance=1.0)
+    resident = HeldBanks(jax.tree.map(np.asarray, lazy)).place(model, mesh=mesh, layout=layout)
+    tokens = jnp.asarray(np.arange(8, dtype=np.int32)[None] % 64)
+    with SafetensorsBanks(kimi, param_dtype="float32") as source:
+        streamed = source.stream(model, mesh=mesh, layout=layout)
+        assert_rows_near(np.asarray(model.apply(streamed, tokens))[0],
+                         np.asarray(model.apply(resident, tokens))[0], "streamed", scaled=1e-5)
 
 
 def test_a_component_taken_text_only_that_wraps_no_language_model_is_refused():

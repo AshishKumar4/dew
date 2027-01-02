@@ -2303,11 +2303,12 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
     if component is None:
         raise ValueError(f"{folder} holds a standalone readout and no native backbone")
     config, tensors = component.config, component.own_tensors(read_weights(folder / component.weights_folder))
+    route = None
     if component.text_only:
         routed = _component_route(component, str(folder), remote=None, pinned=None, overrides=None)
-        config = routed.config
+        config, route = routed.config, routed.route
         tensors = tensors if routed.language is None else _language_model_tensors(tensors, routed.language)
-    translated = _translated(config, lazy_route(config), tensors, folder,
+    translated = _translated(config, lazy_route(config, route), tensors, folder,
                              _Options("float32", param_dtype, _as_read, streaming=True))
     return config, translated.built.variables
 

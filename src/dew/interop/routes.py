@@ -133,10 +133,11 @@ def native_route(config: Mapping[str, object]) -> DecoderRoute | WrapperRoute | 
     return DecoderRoute(decoders.translate_config(config))
 
 
-def lazy_route(config: Mapping[str, object]) -> DecoderRoute | WrapperRoute:
+def lazy_route(config: Mapping[str, object], route: SourceRoute | None = None) -> DecoderRoute | WrapperRoute:
     """The route of a source read one tensor at a time (`native_backbone`): an unquantized registered
     decoder or its media wrapper, of a family whose preparation leaves its tensors as they are stored, or
-    splits a packed one into views of it (`Packed.viewed`).
+    splits a packed one into views of it (`Packed.viewed`); `route` the one a load resolved where it takes
+    part of the source (a bundle's text decoder, `routed_source`'s text_only), else the source's own.
     Any other source is refused on its config, before any weight is read or any verification runs. A
     residual-read loop stated beside its decoder's fields routes the decoder it repeats (`loop_release`)."""
     from dew.interop import loop_release
@@ -145,7 +146,7 @@ def lazy_route(config: Mapping[str, object]) -> DecoderRoute | WrapperRoute:
     if source_quantization(config) is not None:
         raise ValueError("a lazy read takes unquantized safetensors; a whole-model codec is not bounded")
     decoder_parts.refuse_drafter(config)
-    match native_route(config):
+    match native_route(config) if route is None else route:
         case DecoderRoute() | WrapperRoute() as route:
             text = _records.text(route.wrapper["text_model_type"] if isinstance(route, WrapperRoute)
                                  else config["model_type"], "model_type")

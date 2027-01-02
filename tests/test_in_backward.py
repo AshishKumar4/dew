@@ -232,6 +232,40 @@ def test_a_steps_plan_takes_a_run_reading_its_frozen_base_as_rows_and_none_holdi
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("accumulation", [1, 2], ids=["update", "pool"])
+def test_a_step_over_a_period_with_a_frozen_base_reads_its_runs_once_and_takes_its_plan(accumulation):
+    """A step of a decoder repeating a period, a leaf of each layer frozen on its stored layer
+    (`_frozen_stage`), updating its run in its backward (a window of one) or pooling its gradient there (a
+    window of two) keeps its plan past its check that the loss reads each run once (`Transaction._read_once`):
+    each operand of the run's rule read where the plan laid it, its norms under its period's first position
+    (`InBackward.norms_at`), as `RunRows.norms` lays them."""
+    from dew.batch import FROZEN
+    from dew.nn.sharding import held_by_stage
+    from dew.objectives.base import Aux, Ratio, Step
+    from dew.state import Accumulation, TrainState
+    from dew.training.transaction import Transaction
+
+    scanned, site, run, trained, rows = _frozen_stage(**PERIODIC)
+    optimizer = optax.adamw(1e-2, weight_decay=0.1)
+    stats = Ratio(jax.ShapeDtypeStruct((), jnp.float32), jax.ShapeDtypeStruct((), jnp.float32))
+    transaction = Transaction(LMObjective(scanned, SEQ, ema_decay=None), optimizer, accumulation,
+                              (stats, Aux({})))
+    zero = jnp.zeros((), jnp.int32)
+    window = None if accumulation == 1 else Accumulation(
+        gradient=jax.tree.map(jnp.zeros_like, trained), mass=jnp.zeros(()), statistics=(), effects=(),
+        qk_stats=None, batches=None, variables=None, attempts=None)
+    state = TrainState(step=zero, microstep=zero, updates=zero, variables={"params": trained, FROZEN: rows},
+                       opt_state=optimizer.init(trained), ema=None, key=jax.random.key(0), scale=None,
+                       window_size=jnp.full((), accumulation, jnp.int32), accumulation=window)
+    batch = jax.tree.map(jnp.asarray, token_rows(VOCAB, 2, SEQ + 1))
+    with held_by_stage([site]):
+        taken = transaction.planned(state)
+        assert taken is not None and set(taken.runs) == {("stages", run)}, taken
+        assert transaction._read_once(taken, state.variables, batch, Step(zero, jax.random.key(1), None),
+                                      jnp.ones((), jnp.float32))
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("generation, dtype, width", [("sm80", "bfloat16", None), ("sm80", "bfloat16", 512)])
 def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, width):
     """The scanned step that updates in its backward (row 4098), compiled for a GPU (`compile_ahead`), under

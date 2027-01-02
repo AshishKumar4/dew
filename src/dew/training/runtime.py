@@ -26,7 +26,7 @@ import jax
 from jax.experimental import multihost_utils
 
 from dew import _faults, communicators
-from dew._cache import enable_compilation_cache
+from dew._cache import enable_compilation_cache, untraced
 from dew._coordination import (
     broadcast_from_process_zero,
     end_pool_on_failure,
@@ -370,9 +370,11 @@ class PreemptionNotice:
         return self._reached
 
 
-_STARTING: contextvars.ContextVar[PreemptionNotice | None] = contextvars.ContextVar(
-    "dew_starting_notice", default=None)
-"""The preemption notice of the fit whose start is planning and compiling its programs (`starting`)."""
+_STARTING: contextvars.ContextVar[PreemptionNotice | None] = untraced(contextvars.ContextVar(
+    "dew_starting_notice", default=None))
+"""The preemption notice of the fit whose start is planning and compiling its programs (`starting`), which no
+trace reads to make its program (`dew._cache.untraced`): held in a trace's key, each process's notice made
+every step its start traces another, and none a pool's first process kept was taken."""
 
 
 class StartupPreempted(Exception):
