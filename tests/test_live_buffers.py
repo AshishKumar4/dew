@@ -19,6 +19,8 @@ allocation's peak and each over its heap simulation, each by what made it, the `
 carries and its dimensions' provenance among the call's arguments; on every backend whose compile states an
 assignment (XLA:CPU's, and XLA:GPU's, tests/test_gpu_live_buffers.py)."""
 
+from typing import cast
+
 import jax
 import jax.numpy as jnp
 from cold_compiles import uncached
@@ -271,3 +273,33 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     joined = LiveProfile.of(read_of(plan).intervals(), frozenset())
     assert joined.most == 1888 + 128
     assert joined.frees(lambda op_name, names: "stack" in names) == 0
+
+
+def test_a_wrapped_computation_reads_a_parameter_its_async_caller_states_no_operand_for_as_unknown():
+    """An async op whose wrapped computation declares a parameter the op states no operand for, as TPU's
+    compiled modules hold, is read with that parameter's provenance unknown and what descends from it unknown
+    too; a compile-time out-of-memory report read it and failed (`KeyError: 0`)."""
+    from dew.training.live_buffers import provenance
+
+    def shaped(*dims, element=11, tuple_shapes=()):
+        made = hlo.message_class("xla.ShapeProto")(element_type=element, dimensions=list(dims))
+        made.tuple_shapes.extend(tuple_shapes)
+        return made
+
+    def instruction(number, opcode, shape, *, operands=(), called=(), parameter=0):
+        return hlo.message_class("xla.HloInstructionProto")(
+            id=number, name=f"{opcode}.{number}", opcode=opcode, shape=shape, operand_ids=list(operands),
+            called_computation_ids=list(called), parameter_number=parameter)
+
+    rows = shaped(4)
+    wrapped = hlo.Computation(1, "wrapped", 11, (instruction(10, "parameter", rows),
+                                                  instruction(11, "negate", rows, operands=(10,))))
+    started = shaped(element=13, tuple_shapes=(shaped(element=13), rows, shaped(element=8)))
+    entry = hlo.Computation(0, "main", 3, (instruction(1, "parameter", rows),
+                                           instruction(2, "async-start", started, called=(1,)),
+                                           instruction(3, "async-done", rows, operands=(2,))))
+    # A module of these protos, read by its computations alone (no bindings of XLA's behind it).
+    module = hlo.Module("main", (wrapped, entry), 0, "main", {}, None, cast(hlo.NativeModule, None))
+    found = provenance(module)
+    assert found[1] == (frozenset({(0, 0)}),)
+    assert found[11] == found[3] == (None,)
