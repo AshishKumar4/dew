@@ -400,12 +400,12 @@ def stated_class(kind: type) -> bool:
     return _path(kind.__module__) is not None and "<locals>" not in kind.__qualname__
 
 
-def op_provenance(op, arguments: Mapping[str, object]) -> frozenset[str] | None:
-    """A kernel launch's provenance (`provenance`): its op's class, its fields' values and the hooks among its
-    `arguments` (`op.HOOKS`), which a certification's verdict and an attention choice key on."""
+def op_provenance(op) -> frozenset[str] | None:
+    """A kernel launch's provenance (`provenance`): its op's class and its fields' values, which a
+    certification's verdict and an attention choice key on."""
     fields = ([getattr(op, field.name) for field in dataclasses.fields(type(op))]
               if dataclasses.is_dataclass(type(op)) else [])
-    return provenance([type(op), *fields, *(value for name, value in arguments.items() if name in op.HOOKS)])
+    return provenance([type(op), *fields])
 
 
 def scoped_code(root: str, modules: Collection[str]) -> list[str]:

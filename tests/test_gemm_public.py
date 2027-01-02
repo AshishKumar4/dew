@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from generation_support import COMPILES_ON_CPU
 
 from dew.nn.kernels import gemm, generation
 
@@ -77,6 +78,29 @@ def test_a_grouped_product_and_its_kernel_gradient_are_each_groups_own(route, ca
     wide = [np.asarray(each, np.float64) for each in (rows, matrices, cotangent)]
     np.testing.assert_array_equal(np.asarray(product), _grouped(wide[0], wide[1], sizes))
     np.testing.assert_array_equal(np.asarray(kernel), _kernel_gradients(wide[0], wide[2], sizes))
+
+
+@COMPILES_ON_CPU
+def test_an_fp8_product_declaring_a_dot_algorithm_reaches_xla_under_it():
+    """FP8 rows and matrices declared with a fast-accumulation algorithm, lowered for an H100: XLA's product
+    takes the codes under it, where it widened them to bfloat16 and dropped it; with no algorithm it stays
+    the widened reference."""
+    from kernel_compile import lowered_for
+
+    rows = jax.ShapeDtypeStruct((64, 128), jnp.float8_e4m3fn)
+    matrices = jax.ShapeDtypeStruct((2, 128, 32), jnp.float8_e4m3fn)
+    sizes = np.asarray((40, 24), np.int32)
+    fast = jax.lax.DotAlgorithmPreset.ANY_F8_ANY_F8_F32_FAST_ACCUM
+
+    def lowered(route, precision):
+        def product(rows, matrices):
+            return gemm.gemm(rows, matrices, jnp.asarray(sizes), out_dtype=jnp.float32, precision=precision)
+
+        with _routed(route):
+            return lowered_for(product, (rows, matrices), "sm90").as_text()
+
+    assert "allow_imprecise_accumulation = true" in lowered("xla", fast)
+    assert "allow_imprecise_accumulation" not in lowered("xla", None)
 
 
 # Rime's GEMMs take no pair of products yet (`_rime_unfit`), refused rather than dropped: XLA's carries it.

@@ -16,7 +16,6 @@ from dew._devices import deterministic_ops_requested
 from dew.nn.sharding import concatenated, rows_taken
 
 from .common import (
-    SCHEMA,
     AttrInput,
     CompositeOut,
     Work,
@@ -29,15 +28,6 @@ from .common import (
     _take_optional,
     zero_work,
 )
-
-ROUTED_PROLOGUE_A: bool = any(
-    attr["name"] == "routed_prologue_a" for attr in SCHEMA["composites"]["rime.grouped_gmm"]["attrs"])
-"""Whether the installed Rime wheel supports `routed_prologue_a` on `rime.grouped_gmm`, indexing
-`prologue_a` side operands by routed slot `[0, M_out)` rather than source row `[0, M_src)`."""
-
-K_PARTS: bool = any(
-    attr["name"] == "k_parts" for attr in SCHEMA["composites"]["rime.grouped_gmm"]["attrs"])
-"""Whether the installed Rime wheel supports `k_parts=2` on `rime.grouped_gmm`."""
 
 
 def _lanes(acc: jax.Array, epilogue: str) -> list[jax.Array]:

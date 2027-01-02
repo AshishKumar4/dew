@@ -22,7 +22,7 @@ from dew.nn.attention_masks import KeySpans, dense, spans
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import with_documents
 from dew.nn.kernels import generation
-from dew.nn.kernels.selection import Refusal
+from dew.nn.kernels.selection import KernelRefused, Refusal, forced
 from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, float32_einsum
 
 CHUNK = 64
@@ -90,18 +90,28 @@ def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, ja
     """`attention_rime.attend` of DeltaFormer's attention: on Rime's launches where Rime's planner takes them
     at these operands, forward and reverse, else their meaning walked in XLA both ways (`rime_common.meaning`,
     the attention's `blockwise` route), the route it takes reported either way (`generation.route`): an fp32
-    prefill's reverse, every DeltaFormer call's, Rime's attention declines on every GPU."""
+    prefill's reverse, every DeltaFormer call's, Rime's attention declines on every GPU. A run naming the
+    attention's kernel (`dew.kernels.use(attention=...)`) takes it: Rime's, its planner's refusal raised
+    (`KernelRefused`), any other the meaning in XLA."""
     launch = functools.partial(attention_rime.attend, **options)
+    named = forced(generation.Choice.ATTENTION)
 
     def step(query, key, value, seen):
         out, pull = jax.vjp(lambda *operands: launch(*operands, seen), query, key, value)
         return out, pull(out)
 
+    if named not in (None, 'auto', 'rime'):
+        generation.route(generation.Choice.ATTENTION, kernel=named)
+        with rime_common.meaning():
+            return launch(query, key, value, seen)
     # Asked of the launches traced on no mesh, as a device runs them, on the call's GPU (`attention_rime`'s
     # planner's question).
     reason = generation.unplaced(lambda: rime_common.declined_here(step, query, key, value, seen))
+    refusal = None if reason is None else Refusal('plan', reason)
+    if named == 'rime' and refusal is not None:
+        raise KernelRefused(generation.Choice.ATTENTION, named, refusal)
     generation.route(generation.Choice.ATTENTION, kernel='rime' if reason is None else 'blockwise',
-                     preferred='rime', refusal=None if reason is None else Refusal('plan', reason))
+                     preferred='rime', refusal=refusal)
     if reason is None:
         return launch(query, key, value, seen)
     with rime_common.meaning():

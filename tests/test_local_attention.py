@@ -180,3 +180,80 @@ def test_gradients_match_the_dense_masked_kernel():
         assert_as_exact(jax.jit(lambda *xs, arms=arms: {impl: fn(*xs) for impl, fn in arms.items()}),
                         jax.jit(lambda *xs, r=ref_g: dict.fromkeys(("xla", "rime"), r(*xs))),
                         draw, f"local gradients {span}", seeds=SEEDS)
+
+
+@pytest.mark.parametrize("padded", [False, True], ids=["whole rows", "padding among the tokens"])
+def test_a_querys_own_sinks_band_with_it_as_the_dense_masked_call_takes_them(padded):
+    """Projected sinks, a query's own `[B, S, H]` (`AttentionMixer(projected_sinks=True)`), through the
+    banded window and chunk over 40 tokens, rows compacted where padding lies among their tokens: output and
+    gradients, the sinks' too, on par with the dense masked call taking the same sinks (check 1), where a
+    local layer holding them took the dense call."""
+    length = 40
+    rows = np.arange(length)
+    valid = np.ones((2, length), bool)
+    if padded:
+        valid[:, 7:11] = False
+    places = np.cumsum(valid, axis=1) - 1
+
+    def draw(seed):
+        q, k, v = _inputs(length, seed=seed)
+        stream = jax.random.fold_in(jax.random.key(0x51C), seed)
+        sinks, cotangent = (jax.random.normal(key, shape) for key, shape in
+                            zip(jax.random.split(stream), ((2, length, 4), q.shape), strict=True))
+        return q, k, v, sinks, cotangent
+
+    for span in ({"window": 6}, {"chunk": 8}):
+        near = (places[:, :, None] - places[:, None, :] < span["window"] if "window" in span
+                else places[:, :, None] // span["chunk"] == places[:, None, :] // span["chunk"])
+        keep = (rows[None, None, :] <= rows[None, :, None]) & near & valid[:, None, :] & valid[:, :, None]
+
+        def dense(q, k, v, sinks, keep=keep):
+            out = scaled_dot_product_attention(q, k, v, implementation="reference",
+                                               mask=jnp.asarray(keep)[:, None], sinks=sinks)
+            return _on_rows(out, valid)
+
+        def banded(q, k, v, sinks, span=span):
+            return _on_rows(local_attention(q, k, v, **span, valid=jnp.asarray(valid),
+                                            places=jnp.asarray(places) if "chunk" in span else None,
+                                            sinks=sinks, implementation="xla"), valid)
+
+        assert_as_exact(jax.jit(with_gradients(banded)), jax.jit(with_gradients(dense)), draw,
+                        f"local sinks {span}, padded={padded}", seeds=SEEDS)
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_window_wider_than_a_sequence_shard_bands_over_the_shards_before_it():
+    """A window of 24 over 64 tokens split eight ways (8 a shard): each shard's first block reads the 24 keys
+    before it from the three shards holding them, on par with the dense masked call (check 1), and a window
+    of 1536 over 8192 tokens split so (1024 a shard, each one block against the 1536 keys before it) keeps
+    its temporaries at least half below dense, where a window wider than a shard's slice took the dense
+    call."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(sequence=8).build(jax.devices()[:8])
+    rows = np.arange(64)
+    keep = (rows[None, :] <= rows[:, None]) & (rows[:, None] - rows[None, :] < 24)
+
+    def placed(*xs):
+        return [jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, "sequence"))) for x in xs]
+
+    def draw(seed):
+        q, k, v = _inputs(64, seed=seed)
+        return (*placed(q, k, v), *placed(jax.random.normal(jax.random.fold_in(jax.random.key(0x5A), seed),
+                                                            q.shape)))
+
+    with jax.set_mesh(mesh):
+        banded = jax.jit(with_gradients(lambda q, k, v: local_attention(q, k, v, window=24,
+                                                                        implementation="xla")))
+        assert_as_exact(banded, jax.jit(with_gradients(_masked(np.broadcast_to(keep, (2, 64, 64))))), draw,
+                        "a window past its shard", seeds=SEEDS)
+        wide = placed(*_inputs(8192, heads=4, kv_heads=4, batch=1))
+
+        def temps(fn):
+            return jax.jit(fn).lower(*wide).compile().memory_analysis().temp_size_in_bytes
+
+        dense = temps(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=True, sliding_window=1536,
+                                                                   implementation="xla"))
+        assert temps(lambda q, k, v: local_attention(q, k, v, window=1536, implementation="xla")) * 2 < dense

@@ -37,6 +37,10 @@ class MiMoVision(ViTTower):
     visual_token_window_size: int = 64
 
     def __post_init__(self):
+        unknown = sorted(set(self.vit_window_attn_types) - {-1, 0, 1})
+        if unknown:
+            raise ValueError(f"vit_window_attn_types {unknown} name no attention of the release's: -1 "
+                             "(full), 0 (by patches) or 1 (by columns)")
         if len(self.vit_window_attn_types) != self.depth:
             raise ValueError(f"vit_window_attn_types names {len(self.vit_window_attn_types)} layers of "
                              f"{self.depth}")

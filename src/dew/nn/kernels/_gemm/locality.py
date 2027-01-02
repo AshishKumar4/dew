@@ -21,7 +21,6 @@ from dew.nn import programs
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.kernels.axes import blocks_of
 from dew.nn.kernels.call_scope import once_a_call
-from dew.nn.kernels.hooks import Prepared
 
 _log = logging.getLogger(__name__)
 
@@ -105,8 +104,7 @@ def _declared_local(hook) -> bool:
     Dew's gated products, `activations.gated_hook`)."""
     from .hooks import ColumnLocal
 
-    source = hook.source if isinstance(hook, Prepared) else hook
-    return isinstance(source, ColumnLocal) and source.rows_local
+    return isinstance(hook, ColumnLocal) and hook.rows_local
 
 
 def local_basis(
@@ -130,10 +128,9 @@ def local_basis(
         return (hook, hook.row_unit, hook.col_unit)
     if _declared_local(hook):
         return (hook, 1, local_unit(hook) or 1)
-    source = hook.source if isinstance(hook, Prepared) else hook
-    if isinstance(source, QuantizedRows):
-        if source.activation is None or _declared_local(source.activation):
-            return (hook, 1, source.unit)
+    if isinstance(hook, QuantizedRows):
+        if hook.activation is None or _declared_local(hook.activation):
+            return (hook, 1, hook.unit)
         return None
     row_name, col_name = tile_axes
     is_prologue = col_name == "depth"

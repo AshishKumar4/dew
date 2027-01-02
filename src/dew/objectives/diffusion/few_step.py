@@ -357,20 +357,33 @@ class ShortcutObjective(DiffusionObjective):
     @staticmethod
     def _bootstrapped(taught, given, bootstrap, rows, count, total, x, sigma, step_size) -> jax.Array:
         """The self-consistency target of every row the update bootstraps (`bootstrap`), any value
-        elsewhere, `taught(conditions)` the teacher's velocity. A batch that is its whole update, on a
-        mesh with no Explicit axis, holds exactly the `rows` such rows, which the teacher reads alone,
-        gathered; a part of an update holds a number its layout sets, so the teacher reads every row and
-        the loss keeps the bootstrapping ones', at the cost of the teacher's two half steps on them all."""
-        if count != total or explicit_spec(x) is not None:
-            return shortcut_target(taught(given), x, sigma, step_size)
-        held = jnp.nonzero(bootstrap, size=rows)[0]
+        elsewhere, `taught(conditions)` the teacher's velocity. The teacher reads no more rows than the batch
+        holds of the update's `rows` bootstrapping ones, gathered where the batch is split by no Explicit
+        axis (JAX's gather of one takes its output's placement, which a count of them sets none of), and
+        none where a part of an update holds none of them (`lax.cond`, its batch's rows read alike on every
+        rank)."""
+        size = min(count, rows)
+        if not size:
+            return jnp.zeros_like(x)
 
-        def picked(value):
-            return jnp.take(value, held, axis=0)
+        def target():
+            if size == count or explicit_spec(x) is not None:
+                return shortcut_target(taught(given), x, sigma, step_size)
+            # Past the batch's bootstrapping rows, an index no row holds: read as its last row, set nowhere.
+            held = jnp.nonzero(bootstrap, size=size, fill_value=count)[0]
 
-        target = shortcut_target(taught(jax.tree.map(picked, given)), picked(x), picked(sigma),
-                                 picked(step_size))
-        return jnp.zeros_like(x).at[held].set(target)
+            def picked(value):
+                return jnp.take(value, held, axis=0, mode="clip")
+
+            found = shortcut_target(taught(jax.tree.map(picked, given)), picked(x), picked(sigma),
+                                    picked(step_size))
+            return jnp.zeros_like(x).at[held].set(found, mode="drop")
+
+        if count == total:
+            return target()
+        # The teacher's target type, its velocity's dtype, placed as the rows are.
+        dtype = jax.eval_shape(target).dtype
+        return jax.lax.cond(jnp.any(bootstrap), target, lambda: jnp.zeros_like(x, dtype=dtype))
 
 
 __all__ = ["MeanFlowObjective", "ShortcutObjective", "adaptive_loss", "guided_velocity", "intervals",

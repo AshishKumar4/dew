@@ -15,7 +15,7 @@ from flax import linen as nn
 
 from dew.nn.backbones.decoder_block import ReadsMixing
 from dew.nn.flops import counted_flops, parameter_flops
-from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase
+from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase, Reference
 from dew.nn.kv_cache import CacheSpec, cache_of
 from dew.nn.kv_rings import later_cache_of
 from dew.nn.mixer_base import MixerBase, MixerContext, joined_lane_states
@@ -24,6 +24,7 @@ from dew.nn.precision import scaled
 from dew.nn.protocols import (
     AttendsPassWindow,
     ProjectionGroup,
+    ReadsReference,
     ReadsTrain,
     Routes,
     declared_groups,
@@ -143,17 +144,46 @@ class ParallelMixers(nn.Module):
                  routes: Routes | tuple[Mapping[str, jax.Array], jax.Array | None] | None = None):
         records, covered = (None, None) if routes is None else routes
         parts = partitioned_routes(self._routed(), records, covered)
-        total = None
+        total, head = None, 0
         for mixer, (name, _, into, out, phased) in zip(self.mixers, self.branches, strict=True):
             options = {
                 **({'train': train} if isinstance(mixer, ReadsTrain) and mixer.reads_train else {}),
                 **({'prediction_phase': prediction_phase} if phased and prediction_phase != 'ordinary'
                    else {}),
                 **({'routes': parts[name]} if name in parts else {})}
-            branch = functools.partial(mixer, scaled(x, into), call, **options)
+            # A looped pass's reference (`ReadsReference`) reaches the branches that difference against it,
+            # each its own heads' strengths in turn and its input scaled as the branch's own.
+            given = call.reference
+            if given is not None and isinstance(mixer, ReadsReference):
+                heads, head = head, head + mixer.reference_heads
+                given = Reference(scaled(given.x, into), given.strength[..., heads:head])
+            branched_call = dataclasses.replace(call, reference=given if isinstance(mixer, ReadsReference)
+                                                else None)
+            branch = functools.partial(mixer, scaled(x, into), branched_call, **options)
             output = scaled(in_branch(call.kv_store, name, branch), out)
             total = output if total is None else total + output
         return total
+
+
+class ReferencedParallelMixers(ParallelMixers):
+    """A parallel layer with a branch that differences its attention against a looped pass's reference
+    (`ReadsReference`, `ResidualReads.differential_attention`): its reference's heads each such branch's in
+    the branches' order, which its call hands each its own (`ParallelMixers.__call__`), its reference's
+    work theirs."""
+
+    @property
+    def reference_heads(self) -> int:
+        return sum(mixer.reference_heads for mixer in self._referenced())
+
+    @nn.nowrap
+    def reference_flops(self, lengths, *, trained: bool = False) -> float:
+        return sum(mixer.reference_flops(lengths, trained=trained) for mixer in self._referenced())
+
+    @nn.nowrap
+    def _referenced(self) -> tuple[ReadsReference, ...]:
+        """Its branches' mixers, unbound, that difference against the reference."""
+        return tuple(mixer for _, factory, *_ in self.branches
+                     if isinstance(mixer := factory(parent=None), ReadsReference))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,7 +318,9 @@ class ParallelMixer(MixerBase):
                            float(branch.input_multiplier), float(branch.output_multiplier),
                            branch.mixer.reads_phase)
                           for branch in self.branches)
-        return functools.partial(ParallelMixers, branches=factories)
+        referenced = any(isinstance(factory(parent=None), ReadsReference) for _, factory, *_ in factories)
+        layer = ReferencedParallelMixers if referenced else ParallelMixers
+        return functools.partial(layer, branches=factories)
 
 
 def branched(name: str, branch: str) -> str:

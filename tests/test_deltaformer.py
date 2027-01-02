@@ -56,3 +56,22 @@ def test_deltaformer_on_the_template_trains_as_the_recurrence(packed, dtype):
         for out in (ours(hidden, hidden, values, gates, hidden)[0],
                     run(deltaformer.recurrent_deltaformer)(hidden, hidden, values, gates, hidden)[0]):
             assert float(out[0, 2, 0, 0]) != 0.0, out[0, :3, 0, 0]
+
+
+def test_a_deltaformer_under_a_named_attention_kernel_takes_it_or_refuses():
+    """DeltaFormer's attention reads under a run naming the attention's kernel (`dew.kernels.use`): XLA's,
+    reported so; Rime's, whose planner declines its fp32 reverse on every device, refused
+    (`KernelRefused`), where either took the blockwise walk."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.selection import KernelRefused
+
+    operands = [jax.ShapeDtypeStruct((1, 16, 2, 16), jnp.float32)] * 3
+
+    def read():
+        return jax.eval_shape(functools.partial(deltaformer.deltaformer, chunk=16), *operands)
+
+    with generation.routes() as found, generation.chosen(attention="xla"):
+        read()
+    assert {route.kernel for route in found if route.choice == generation.Choice.ATTENTION} == {"xla"}
+    with generation.chosen(attention="rime"), pytest.raises(KernelRefused):
+        read()

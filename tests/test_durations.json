@@ -43037,24 +43037,6 @@ null,
 4111925248,
 "task"
 ],
-"tests/test_tuning_store.py::test_a_hook_is_traced_once_while_it_lives_under_one_configuration": [
-0.112,
-null,
-423878656,
-"task"
-],
-"tests/test_tuning_store.py::test_a_hooked_launch_keys_by_what_its_hooks_compute": [
-0.104,
-null,
-423878656,
-"task"
-],
-"tests/test_tuning_store.py::test_two_hooks_share_an_identity_only_where_they_lower_to_one_program": [
-0.518,
-0.731,
-423878656,
-"task"
-],
 "tests/test_turned_template.py::test_a_16_bit_turned_calls_gradient_traces_on_an_explicit_row_axis[one]": [
 1.139,
 1.12,

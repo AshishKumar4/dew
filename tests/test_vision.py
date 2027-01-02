@@ -8,6 +8,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from interop_support import torch_arms
 from reference_error import assert_as_exact, assert_moves
 from safetensors.numpy import load_file
@@ -74,3 +75,17 @@ def test_qwen35_tower_matches_the_reference_implementation():
         lambda path, leaf: jnp.zeros_like(leaf) if path[-1].key == "embedding" else leaf, variables)
     assert_moves(trunk(variables), trunk(unpositioned), draw, "the Qwen 3.5 trunk without its position table",
                  seeds=QWEN35_SEEDS, truth_fn=truth)
+
+
+def test_a_muse_glimmer_tower_of_another_depth_takes_the_releases_cadence_over_it():
+    """A Muse Glimmer trunk 24 layers deep naming no layer kinds takes the release's cadence over them, full
+    attention every fourth layer and at the last, where it held the 50-layer default and refused; a
+    misspelled kind is refused, where it ran as full attention."""
+    from dew.nn.vision.muse_glimmer import MuseGlimmerVision, default_layer_types
+
+    tower = MuseGlimmerVision(num_hidden_layers=24)
+    assert tower.layer_types == default_layer_types(24)
+    assert tower.layout().attention == tuple("full" if (i + 1) % 4 == 0 or i == 23 else "window"
+                                             for i in range(24))
+    with pytest.raises(ValueError):
+        MuseGlimmerVision(num_hidden_layers=2, layer_types=("window_attention", "ful_attention"))

@@ -189,3 +189,20 @@ def test_a_masked_task_packs_its_projections_as_a_decoder_does(masked_source, tm
                                   held_apart(prompt, 8, key=7, steps=4).host().tokens)
 
 
+
+
+def test_a_block_walk_holds_only_the_slots_its_last_block_holds_past_its_response():
+    """A masked walk of blocks of 4 over a bidirectional model of 6 places, after 2-token prompts: a 2-token
+    response ends on its block's end and generates in the 4 places, where the walk reserved a whole block's 3
+    slots past any response and refused it; a 3-token response, whose block runs 3 slots past it to 8, is
+    refused."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2, mlp_features=16,
+                              max_seq_len=6, causal=False)
+    variables = model.init(jax.random.key(0), jnp.zeros((1, 6), jnp.int32))
+    process, prompt = MDLM(mask_id=15)(), np.arange(4, dtype=np.int32).reshape(2, 2)
+    fits = process.generate(model, variables, prompt, 2, key=0, steps=2, block=4)
+    assert np.asarray(fits.tokens).shape == (2, 4)
+    with pytest.raises(ValueError):
+        process.generate(model, variables, prompt, 3, key=0, steps=2, block=4)

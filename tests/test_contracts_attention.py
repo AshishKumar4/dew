@@ -594,6 +594,26 @@ def test_a_prologued_mixer_on_rimes_route_is_on_par_with_its_heads_taken_before_
         truth_fn=lambda *args: dict.fromkeys(routes, truth(*args)))
 
 
+def test_a_prologued_mixer_whose_run_names_its_norm_kernel_runs_that_norm_before_rimes_launch():
+    """Gemma's prologued mixer on Rime's attention under a run naming XLA's norm
+    (`dew.kernels.use(rms_norm="xla")`): Rime's launch rotates the queries alone, its prologue normalizing
+    none, the norms each their own call on XLA, where the launch normed the queries whatever the run named;
+    naming none, the launch norms them."""
+    from model_support import under_kernels
+
+    layer = MIXER_LAYERS["gemma"]()
+    x = jnp.zeros((2, MIXER_TOKENS, 128), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+
+    def launched(**kernels):
+        traced = under_kernels(attention="rime", **kernels)(jax.make_jaxpr(layer.apply))(params, x)
+        (forward,) = [each for each in _composites(traced) if each["direction"] == "forward"]
+        return bool(forward.get("query_norm")), bool(forward.get("query_rope"))
+
+    assert launched(rms_norm="xla") == (False, True)
+    assert launched() == (True, True)
+
+
 def test_a_meanflow_step_differentiates_through_rimes_attention_as_through_the_references():
     """A MeanFlow step (`jax.jvp` inside `value_and_grad`) through Rime's attention, whose tangent its
     composite's decomposition declares, on par with the same step through the reference's attention (check 1,

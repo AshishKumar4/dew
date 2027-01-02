@@ -168,6 +168,33 @@ def text_run(source):
 
 
 @attending("xla")
+def test_an_objective_that_never_self_conditions_runs_one_denoiser_pass(source):
+    """`self_cond_prob=0`: every row reads the zero signal, so the denoiser runs once, where its discarded
+    conditioning pass and head ran too, and its loss is the loss of an objective that does condition, at
+    the same draws, whose rows all read the zero signal."""
+    loaded, batch, _, reference = source
+    variables = jax.tree.map(jnp.asarray, nn.unbox(objective(loaded).init(jax.random.key(0))))
+    key = jax.random.wrap_key_data(reference["step_key"])
+
+    def passes_and_loss(probability, tape):
+        passes = []
+
+        def counted(next_fun, args, kwargs, context):
+            if context.method_name == "__call__" and context.module.scope.path == ():
+                passes.append(1)
+            return next_fun(*args, **kwargs)
+
+        step = Step(step=jnp.asarray(0, jnp.int32), key=key, ema=None, tape=tape)
+        with nn.intercept_methods(counted):
+            loss, _ = objective(loaded, self_cond_prob=probability).loss(variables, batch, step)
+        return len(passes), loss
+
+    never, off = passes_and_loss(0.0, None), passes_and_loss(0.5, {"self conditioning": jnp.zeros(2, bool)})
+    assert (never[0], off[0]) == (1, 2)
+    assert_tree_equal(never[1], off[1])
+
+
+@attending("xla")
 def test_a_text_sft_trainers_gradient_is_the_objectives(source):
     """The text SFT trainer's update is the objective's gradient at the step's draws over drawn weights and
     batches (`varied`), both over the loaded fixture's float64 twin (`assert_the_objectives_gradient`)."""

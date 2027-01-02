@@ -506,18 +506,23 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
         zero_logits = jnp.zeros((*response.shape, self.model.vocab_size), at_least_fp32(encoder_states.dtype))
         # The conditioning pass carries no gradient, so its states stop it before the head and nothing of
         # that pass is kept for the backward. Its maxima still count: it runs the trained projections, so
-        # its logits are the trained weights' too, and the clip bounds them with the other passes'.
-        first_states, first_sown = denoise(zero_logits, None)
-        first = jax.lax.stop_gradient(constrain(model_logits(
-            model, params, jax.lax.stop_gradient(first_states)), LOGITS))
-        sc_logits = jnp.where(use_sc[:, None, None], first, placed_like(zero_logits, first))
+        # its logits are the trained weights' too, and the clip bounds them with the other passes'. An
+        # objective that never conditions (`self_cond_prob` 0) runs no such pass: every row reads the zero
+        # signal.
+        passes: list[Mapping] = [mutated]
+        sc_logits = zero_logits
+        if self.self_cond_prob:
+            first_states, first_sown = denoise(zero_logits, None)
+            first = jax.lax.stop_gradient(constrain(model_logits(
+                model, params, jax.lax.stop_gradient(first_states)), LOGITS))
+            sc_logits = jnp.where(use_sc[:, None, None], first, placed_like(zero_logits, first))
+            passes.append(first_sown)
         states, second_sown = denoise(sc_logits, "denoiser")
-        qk = None
-        if step.qk_stats:
-            qk = sows_appended(sows_appended(mutated[QK], first_sown[QK]), second_sown[QK])
+        passes.append(second_sown)
+        qk = functools.reduce(sows_appended, [held[QK] for held in passes]) if step.qk_stats else None
         # The projections' largest magnitudes over every pass that ran them, the conditioning pass's among
         # them, as the maxima are (row 12721).
-        records: list[Mapping] = [held.get(NVFP4_AMAX) or {} for held in (mutated, first_sown, second_sown)]
+        records: list[Mapping] = [held.get(NVFP4_AMAX) or {} for held in passes]
         amax = functools.reduce(sows_appended, records, {}) if step.amax else None
         # The encoder's pass and the denoiser's that carries the gradient, as the step watches them.
         inspected = None if step.watched is None else {

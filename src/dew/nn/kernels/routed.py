@@ -63,17 +63,16 @@ def _preferred(case: RoutedCase) -> str:
     takes one CTA a token on sm80+ at any width (unweighted or weighted, with or
     without `initial`). Weight-gradient dots (`against` set, `sum_tokens is None`)
     stay on XLA by default on XLA lowering while Rime's own compiler selects
-    `rime.gather_row` for all planned shapes."""
-    if not case.placed or not case.whole or not case.matching_dtypes:
+    `rime.gather_row` for every shape. What Rime's launches take of a call (its
+    placement, dtypes and planner) is `ROUTED_SUPPORTS`', which the selector asks
+    of the kernel preferred, its refusal reported on the route."""
+    if not case.placed:
         return 'xla'
     if not generation.xla_lowers():
-        return 'rime' if _rime_rows.rime_planned(case, _rime_rows.launch_declined) else 'xla'
-    if case.sum_tokens is None:
-        return 'xla'
+        return 'rime'
     target = generation.gpu_target()
     tokens = case.sum_tokens
-    if (not target.multiprocessors or not tokens
-            or not _rime_rows.rime_planned(case, _rime_rows.launch_declined)):
+    if not tokens or not target.multiprocessors:
         return 'xla'
     scheduled = -(-tokens // target.multiprocessors) * target.multiprocessors
     return 'rime' if scheduled <= generation.PARITY * tokens else 'xla'

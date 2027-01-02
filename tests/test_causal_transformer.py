@@ -395,3 +395,18 @@ def test_learned_positions_continue_from_the_models_own_count_whatever_its_first
     cached step read position 0 off a first layer with no cursor (audit NN-A5)."""
     model = hybrid(position_embedding='learned', partial_rotary_factor=None)
     decoded_against_full(model, 4, "learned hybrid decode", SEEDS['learned hybrid decode'], batch=16)
+
+
+def test_a_deltaproduct_decoder_states_it_reads_no_forks_before_a_call_over_them():
+    """A DeltaProduct decoder (`GatedDeltaNetMixer(num_householder=2)`), whose chunked op takes a call's rows
+    whole, says so (`fork_refusal`) before a call over forks reaches it, where it admitted one that raised
+    inside the layer; the gated delta net of one update a token reads them."""
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+
+    def model(householders: int) -> CausalTransformer:
+        return CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, mixer=GatedDeltaNetMixer(
+            linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=8,
+            num_householder=householders))
+
+    assert model(1).fork_refusal() is None
+    assert model(2).fork_refusal() is not None

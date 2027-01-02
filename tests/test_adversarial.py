@@ -33,6 +33,38 @@ from dew.sampling import Consistency, Euler
 HEAD = np.load(Path(__file__).resolve().parent / "fixtures" / "stylegan_t" / "head.npz")
 
 
+def test_a_teachers_tokens_lie_on_the_images_own_patch_grid():
+    """LADD reads a teacher's tokens on the image's patch grid, row by row: a 16x36 latent at patch 2 is
+    8 rows of 18, where its 144 tokens were laid 12x12; a square image's grid stays square, and tokens no
+    grid of square patches holds are refused."""
+    from dew.objectives.diffusion.adversarial import patch_grid
+
+    assert patch_grid((2, 16, 36, 4), 144) == (8, 18)
+    assert patch_grid((2, 16, 16, 4), 64) == (8, 8)
+    with pytest.raises(ValueError):
+        patch_grid((2, 16, 36, 4), 100)
+
+
+def test_a_consistency_walk_calls_its_student_at_the_steps_it_runs_alone():
+    """rCM's backward simulation calls the student once a step it runs (`live`) and once for its sample,
+    none at a step it does not, where every step ran it and discarded what it made."""
+    from dew.objectives.diffusion.consistency import backward_simulation
+
+    calls = []
+
+    def student(x, t):
+        jax.debug.callback(lambda: calls.append(1))
+        return 0.5 * x + t[:, None]
+
+    x_T = jax.random.normal(jax.random.key(0), (2, 3))
+    times = jnp.asarray([[1.0, 0.5], [0.7, 0.9], [0.2, 0.1]])
+    noises = jax.random.normal(jax.random.key(1), (3, 2, 3))
+    walked = jax.jit(backward_simulation, static_argnums=0)(student, x_T, times, noises,
+                                                            jnp.asarray([True, False, False]))
+    jax.effects_barrier()
+    assert len(calls) == 2 and walked.shape == x_T.shape
+
+
 def test_a_head_is_stylegan_ts_at_grid_height_one():
     """StyleGAN-T's DiscHead in training mode (tools/stylegan_t_reference.py)
     on 16 sequences of 12 tokens: LADD's 2D head over a grid of height one,

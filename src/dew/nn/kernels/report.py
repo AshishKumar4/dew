@@ -251,12 +251,11 @@ def _certifying_key(op, arguments: "BoundArguments", config: Hashable
     return _Certificate(identity, config, (shared, device.id, device.device_kind), context.portable), device
 
 
-def _stored_certification(op, arguments: "BoundArguments", key: _Certificate, device) -> tuple:
+def _stored_certification(op, key: _Certificate, device) -> tuple:
     """The key the launch certified as `key` keeps its verdict under for `device`'s generation, and that
     verdict where its store holds one (`verdict_store.stored_verdict`), else None."""
     target = verdict_target(device)
-    stored = _verdict_key(key.identity, key.config, key.context, op_provenance(op, arguments.arguments),
-                           target)
+    stored = _verdict_key(key.identity, key.config, key.context, op_provenance(op), target)
     return stored, None if stored is None else verdict_store.stored_verdict(target, stored)
 
 
@@ -283,7 +282,7 @@ def certified(op, arguments: "BoundArguments", config: Hashable, *,
                 return ()
     if held is not None:
         return _outcome(key, held)
-    stored, verdict = _stored_certification(op, arguments, key, device)
+    stored, verdict = _stored_certification(op, key, device)
     if verdict is not None:
         return _kept_certification(key, op, verdict, (), device, read=True)
 

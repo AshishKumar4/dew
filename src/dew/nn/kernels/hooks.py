@@ -27,8 +27,7 @@ class Side:
 class Hook:
     """A hook: `fn` (static), a JAX function of its site's tile, the site's own arguments (attention's
     indices) and a tile of each of its side operands (`sides`, in their order), traced into the kernel's
-    body; `fn` None, no hook (`NO_HOOK`), whatever its site. Its identity is what it computes
-    (`tuning.program`), never the function object."""
+    body; `fn` None, no hook (`NO_HOOK`), whatever its site."""
 
     fn: Callable | None = dataclasses.field(default=None, metadata={"static": True})
     sides: tuple[Side, ...] = ()
@@ -40,30 +39,6 @@ class Hook:
 
 NO_HOOK = Hook()
 """No hook at a site."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Prepared:
-    """A template hook as every launch takes it (`tuning.KernelOp.prepared`): its `source`, a function of a
-    tile and its side tiles. Equal, hashed, keyed (`tuning.program`, `value_json.held_key`) and stored
-    (`value_json.encoded`) as its source, so an op holding it compares, keys and stores as one holding the
-    source. Pickled as its source (`__reduce__`): a stored truth holds no closure."""
-
-    source: Callable
-
-    def __call__(self, *args, **kwargs):
-        return self.source(*args, **kwargs)
-
-    def __reduce__(self):
-        return (prepared, (self.source,))
-
-
-def prepared(hook):
-    """`hook` as every template launch takes it, explicit or inferred (`tuning.KernelOp.prepared`): a prepared
-    hook as it is, None as None."""
-    if hook is None or isinstance(hook, Prepared):
-        return hook
-    return Prepared(hook)
 
 
 class Kind(tuple, enum.Enum):
@@ -228,7 +203,5 @@ def epilogue_hook[F: Callable](fn: F) -> F:
 
 
 def declared_entrywise(fn: Callable | None) -> bool:
-    """Whether `fn`, an output hook's function (or a prepared one's source, `Prepared`), is declared
-    entrywise at every extent (`epilogue_hook`)."""
-    fn = fn.source if isinstance(fn, Prepared) else fn
+    """Whether `fn`, an output hook's function, is declared entrywise at every extent (`epilogue_hook`)."""
     return fn is not None and _EPILOGUE_HOOKS.get(id(fn)) is fn

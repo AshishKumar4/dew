@@ -514,6 +514,29 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes, preset):
         np.testing.assert_array_equal(np.asarray(seen), np.asarray(theirs))
 
 
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_a_gated_expert_chain_lands_its_rows_where_its_scatter_says(preset):
+    """`projections.recipe_chain`'s `scatter`, a permutation of its rows, on a call no mesh splits: each
+    row lands at its entry's row, value and gradients bitwise the chain's own rows placed there, where it
+    returned them in expert order."""
+    sizes = jnp.asarray((100, 156), jnp.int32)
+    (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
+    scatter = jnp.asarray(np.random.default_rng(30).permutation(rows.shape[0]), jnp.int32)
+
+    def chained(rows, gate, up, down, scatter=None):
+        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
+                                        group_sizes=sizes, scatter=scatter)
+
+    def landed(rows, gate, up, down):
+        return jnp.zeros_like(chained(rows, gate, up, down)).at[scatter].set(chained(rows, gate, up, down))
+
+    with generation.run_precision(preset), projection_role("experts"):
+        ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent)
+               for form in (lambda *operands: chained(*operands, scatter=scatter), landed)]
+    for mine, theirs in zip(*ran, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
+
+
 def _wide_concatenations(lowered) -> list:
     """A lowered program's concatenations of 16-bit or wider floats a run makes (`reached_operations`: none of
     a Rime launch's decomposition, which its launch runs in place of; each one's operands' shapes and types):

@@ -49,6 +49,7 @@ from .derivatives import (
     with_cotangent_arrived,
     with_gradients_formed_at,
 )
+from .host_memory import placed_like
 from .kernels.norm_swiglu import streaming_row_chunk, streaming_working_bytes
 from .precision import accumulated, at_least_fp32, rms_statistics, widened
 from .sharding import (
@@ -2291,7 +2292,9 @@ def exits_filled(buffers: tuple, exits: tuple, index) -> tuple:
 
 
 def _zero(value: jax.Array) -> jax.Array:
-    return jnp.zeros_like(value)
+    # In the value's own memory (`host_memory.placed_like`): a host parameter's tap lies where its tangent
+    # does, and a read through it hands the value on where it lies.
+    return placed_like(value, jnp.zeros_like(value))
 
 
 def _tap_tangent(primals, tangents):

@@ -220,16 +220,17 @@ class _DistillLayout:
         """One table + columns tile of width `local_w` at `local_start`, the table cast to `gather` and
         gathered over `axes` (its `(group, widths)`): where the other side shards the stream (`strided`, a
         `stream_mode`), the group's strided slices of it, gathered over its widths alone."""
-        from .chunked import _gather_axes, _gather_columns
+        from .chunked import _gather_columns, _TableGather
 
         group, widths = axes
         if self.stream_mode == strided:
             shard = _slice_strided_table(table, self.stream_group_size, self.local_vocab, local_start,
                                          local_w)
-            return _gather_axes(shard.astype(gather), ((), widths)), _slice_strided_columns(
+            return _TableGather.of((), widths).gather(shard.astype(gather)), _slice_strided_columns(
                 columns, self.stream_group_size, self.local_vocab, local_start, local_w)
         shard = jax.lax.dynamic_slice_in_dim(table, local_start, local_w, axis=0).astype(gather)
-        return _gather_axes(shard, axes), _gather_columns(columns.sliced(local_start, local_w), group)
+        sliced = columns.sliced(local_start, local_w)
+        return _TableGather.of(group, widths).gather(shard), _gather_columns(sliced, group)
 
     def tile_coords(self, local_start, local_w: int, excluded):
         """Coordinate mapping `(first_col, map_labels, tile_excluded, to_global_col)` for a vocab tile."""
@@ -397,12 +398,12 @@ def _finalize_distill_summary(summary, ran_mask, k_flat, excluded, global_vocab:
 
 def _normalize_ref_sharding(table_axes, ref_axes, ref_group_size: int, ref_table, ref_columns):
     """Reduce mismatched non-empty `(s_group, r_group)` to replicated teacher so student still streams."""
-    from .chunked import _gather_axes, _gather_columns
+    from .chunked import _gather_columns, _TableGather
 
     s_group, _ = table_axes
     r_group, r_widths = ref_axes
     if s_group and r_group and s_group != r_group:
-        return (((), r_widths), 1, _gather_axes(ref_table, (r_group, ())),
+        return (((), r_widths), 1, _TableGather.of(r_group, ()).gather(ref_table),
                 _gather_columns(ref_columns, r_group))
     return ref_axes, ref_group_size, ref_table, ref_columns
 
@@ -579,7 +580,7 @@ def _distill_bwd_vocab_tile(
     d_loss, d_part, d_div, has_div: bool, cap, ref_cap, excluded,
     s_prec, t_prec, s_gather, t_gather, s_op, t_op, work, t_work, kl_work, unit_temp: bool, fused: bool,
 ):
-    from .chunked import _accumulate_vocab_tile_bwd, _scatter_axes, _tile_logits
+    from .chunked import _accumulate_vocab_tile_bwd, _TableGather, _tile_logits
 
     s_tile, s_cols_tile = layout.slice_student(table, columns, local_start, local_w, s_gather)
     first_col, map_labels, tile_excluded, _ = layout.tile_coords(local_start, local_w, excluded)
@@ -620,7 +621,7 @@ def _distill_bwd_vocab_tile(
     write_table: Callable | None = None
     write_columns: Callable | None = None
     if layout.stream_mode == "teacher_sharded":
-        scatter_table = (lambda part: _scatter_axes(part, ((), s_widths))) if s_widths else None
+        scatter_table = _TableGather.of((), s_widths).scatter if s_widths else None
         scatter_columns = None
         groups = layout.stream_group_size
 
@@ -636,8 +637,7 @@ def _distill_bwd_vocab_tile(
 
         write_table, write_columns = _write_table, _write_columns
     else:
-        scatter_table = ((lambda part: _scatter_axes(part, layout.table_axes))
-                         if (s_group or s_widths) else None)
+        scatter_table = _TableGather.of(*layout.table_axes).scatter if (s_group or s_widths) else None
         scatter_columns = (
             (lambda cols: jax.tree.map(
                 lambda p: jax.lax.psum_scatter(p, s_group, scatter_dimension=0, tiled=True), cols))

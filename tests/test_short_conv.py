@@ -345,3 +345,17 @@ def test_a_convolution_sites_ring_continues_each_row_as_its_whole_sequence(heads
     label = f"a convolution site's cached calls{', packed' if packed else ''}"
     assert_as_exact(cached(site), whole(site), draw, label, seeds=SHARDED_SEEDS,
                     truth_fn=whole(site.clone(dtype=jnp.float64)))
+
+
+def test_a_gpu_conv_rimes_kernels_refuse_takes_xlas_with_their_refusal_on_its_route():
+    """A float64 conv on an assumed H100, whose dtype Rime's kernels refuse (`short_conv.SUPPORTS`): the
+    selector prefers Rime's kernels and takes XLA's conv, Rime's refusal reported on the route, where the
+    preference asked the requirements itself and reported none."""
+    from dew.nn.linear import causal_conv1d
+
+    x = jax.ShapeDtypeStruct((2, 16, 8), jnp.float64)
+    taps = jax.ShapeDtypeStruct((8, 1, 4), jnp.float64)
+    with jax.enable_x64(new_val=True), generation.assumed("sm90"), generation.routes() as found:
+        jax.eval_shape(causal_conv1d, x, taps)
+    (route,) = [route for route in found if route.choice == short_conv.CONV.choice]
+    assert (route.kernel, route.preferred, route.refusal.code) == ("xla", "rime", "dtype"), route

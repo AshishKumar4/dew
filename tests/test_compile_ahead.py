@@ -76,6 +76,19 @@ def gpus(generation: str, count: int = 1, limit: int = 2**36) -> tuple:
     return compile_only_gpus(generation, count, memory_limited_to(limit))
 
 
+def test_a_compile_only_gpu_of_a_named_part_holds_that_parts_multiprocessors():
+    """Compile-only H100s named a PCIe part, no count stated, hold its 114 multiprocessors, where the
+    generation's canonical 132 replaced them; stating the canonical count for the part holds that."""
+    from dew.nn.kernels.generation import built_target, compile_only_gpus
+
+    part, canonical = built_target("sm90", device_kind="NVIDIA H100 PCIe"), built_target("sm90")
+    assert part.multiprocessors != canonical.multiprocessors
+    counts = canonical.multiprocessors
+    for stated, held in ((None, part.multiprocessors), (counts, counts)):
+        device, = compile_only_gpus("sm90", multiprocessors=stated, device_kind="NVIDIA H100 PCIe")
+        assert device.core_count == held, (stated, device.core_count)
+
+
 def fine_tune(mesh, *, ahead=None, width: int | None = None, split=1, remat=None, inspection=None,
               tracker=None, dtype: str | None = None, vocab: int = VOCAB, links=None, samples=None,
               checkpoints=None):

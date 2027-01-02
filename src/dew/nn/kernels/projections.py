@@ -539,7 +539,7 @@ def _selected_chain(chained, rows, up, down, activation, *, out_dtype, gate=None
 
             out = split_map(grouped_each, spec, (plain_rows, up, down, gate, group_sizes),
                             whole=(1, 2, 3, 4))
-            return out if scatter is None else _scattered(out, scatter)
+            return _scattered(out, scatter)
 
         def each(rows, up, down, gate, *scales):
             return _selected_chain(chained, rows, up, down, activation, out_dtype=out_dtype,
@@ -564,10 +564,12 @@ def _selected_chain(chained, rows, up, down, activation, *, out_dtype, gate=None
 def _grouped_chain(recipe, rows, up, down, gate, activation, group_sizes, *, out_dtype, names, rounded,
                    scatter=None):
     """A gated expert MLP's chain, with its rows laid in each group's whole blocks (`_group_layout`), the
-    chain run over them (`_chained`, its groups' blocks), its output's rows read back from their places or
-    combined straight into tokens when `scatter` is `Combined`. When `rows` is an unscaled `Gathered` under
-    MXFP8, quantizes unique tokens once and gathers rows inside the grouped GEMM and backward quantizer."""
-    from dew.nn.expert_routes import Gathered, _combined_padded_with, gathered
+    chain run over them (`_chained`, its groups' blocks), its output's rows read back from their places and
+    landed as `scatter` says (`expert_routes._scattered`: each at its permutation's row), or combined
+    straight into tokens from the padded blocks when `scatter` is `Combined`. When `rows` is an unscaled
+    `Gathered` under MXFP8, quantizes unique tokens once and gathers rows inside the grouped GEMM and backward
+    quantizer."""
+    from dew.nn.expert_routes import Gathered, _combined_padded_with, _scattered, gathered
     from dew.nn.kernels.combined import Combined
 
     if (recipe == "mxfp8" and isinstance(rows, Gathered)
@@ -586,8 +588,9 @@ def _grouped_chain(recipe, rows, up, down, gate, activation, group_sizes, *, out
     out = _chained(recipe, arg, up, down, activation, out_dtype=out_dtype, gate=gate,
                    live=layout.source.size, interpret=False, names=names, group_blocks=layout.blocks,
                    rounded=rounded, grouped=True, **extra)
-    return (_combined_padded_with(out, scatter, layout.source, layout.place)
-            if isinstance(scatter, Combined) else layout.restored(out))
+    if isinstance(scatter, Combined):
+        return _combined_padded_with(out, scatter, layout.source, layout.place)
+    return _scattered(layout.restored(out), scatter)
 
 
 def local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:

@@ -430,6 +430,28 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
             SEEDS[(2, 3, 31)])
 
 
+def test_a_norm_naming_rime_for_statistics_it_refuses_raises_unless_a_block_names_xla():
+    """`rms_normalized(implementation="rime")` over statistics in the input's dtype, which Rime's norm does
+    not keep: the call's named kernel refuses it (`KernelRefused`), where it ran XLA's in silence; a block
+    naming XLA for the op (`dew.kernels.use`) takes the call, whatever it names."""
+    import dew
+    from dew.nn.kernels.selection import KernelRefused
+
+    x = jnp.ones((4, 64), jnp.bfloat16)
+
+    def normed():
+        with generation.routes() as routes:
+            rms_normalized(x, jnp.ones((64,), jnp.bfloat16), 1e-6, jnp.bfloat16, *(False,) * 3,
+                           implementation="rime")
+        return {route.kernel for route in routes if route.choice == generation.Choice.RMS_NORM}
+
+    with rime_routes("sm90"):
+        with pytest.raises(KernelRefused):
+            normed()
+        with dew.kernels.use(rms_norm="xla"):
+            assert normed() == {"xla"}
+
+
 def test_a_norm_activation_reused_across_numerics_takes_each_runs_own_programs():
     """Dew's silu after the norm under the fast forms, then the same callable under the accurate ones,
     whose logistic's slope its numerics state: the second norm reads the accurate forms' epilogue programs
@@ -451,10 +473,11 @@ def test_a_norm_activation_reused_across_numerics_takes_each_runs_own_programs()
         out, pull = jax.vjp(normed, x, scale)
         return out, *pull(jnp.ones_like(out))
 
-    with generation.run_precision(Numerics(forms="fast")):
+    # On Rime's norm as an H100 takes it, the one whose epilogue reads the programs.
+    with rime_routes("sm90"), generation.run_precision(Numerics(forms="fast")):
         fast = rows_dispatch.epilogue_programs(activations.silu, shape=shape)
         pulled(activations.silu)
-    with generation.run_precision(Numerics(forms="accurate")):
+    with rime_routes("sm90"), generation.run_precision(Numerics(forms="accurate")):
         assert rows_dispatch.epilogue_programs(activations.silu, shape=shape) != fast
         reused, fresh = pulled(activations.silu), pulled(lambda y: activations.silu(y))
     for one, other in zip(reused, fresh, strict=True):
