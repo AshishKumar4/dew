@@ -248,7 +248,7 @@ class ExportManifest:
         """Its fields with each file where it is placed (`export_place`), not where its writer put it, so two
         exports of the same rows hold the same content, which the manifest's order, places, sizes and hashes
         say alike."""
-        def placed(entry: Mapping[str, object]) -> dict[str, object]:
+        def placed(entry: Mapping[str, object]) -> Mapping[str, object]:
             """`entry` with its path, and its length index's, where the export places them."""
             return {key: (export_place(fact) if key == "path" and isinstance(fact, str)
                           else placed(fact) if key == "lengths" and isinstance(fact, Mapping) else fact)

@@ -165,10 +165,11 @@ def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
     from dew.interop.hf_decoders import families
 
     def read(config, family):
+        """The record `config` reads as, or why it is refused."""
         try:
             return dict(translate_family_config(config, family)[0])
-        except (ValueError, KeyError, TypeError):
-            return None
+        except (ValueError, KeyError, TypeError) as error:
+            return repr(error)
 
     compared, apart = set(), {}
     for model_type, family in families().items():
@@ -182,12 +183,12 @@ def test_a_config_that_omits_its_classs_default_reads_as_one_that_states_it():
                 whole = json.loads(json.dumps(CONFIG_MAPPING[model_type](**sizes).to_dict()))
             except StrictDataclassClassValidationError:
                 continue  # A class whose defaults allow no such sizes.
-            if (expected := read(whole, family)) is None:
+            if isinstance(expected := read(whole, family), str):
                 continue
             compared.add(model_type)
             for omitted in {*whole} - {"model_type"}:
                 held = read({key: value for key, value in whole.items() if key != omitted}, family)
-                if held is not None and held != expected:
+                if not isinstance(held, str) and held != expected:
                     apart[model_type, omitted] = {key: (expected.get(key), held.get(key)) for key in
                                                   {*expected, *held} if expected.get(key) != held.get(key)}
     assert {"gemma", "gptj", "deepseek_v3", "qwen3"} <= compared and not apart, apart
