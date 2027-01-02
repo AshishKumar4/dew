@@ -65,13 +65,13 @@ When a training `Transaction` compiles for a new batch shape, `FitSearch` (`dew.
 
 Standard reverse-mode autodiff materializes a full-stack gradient tree `grads` (equal in size to all trainable parameters) before calling `optax.apply_updates`, holding weights, optimizer moments, and the entire gradient buffer simultaneously in HBM.
 
-`dew.nn.in_backward` eliminates the full-stack gradient buffer for scanned decoder stacks by wrapping `scanned_run` in a custom VJP:
+`dew.nn.in_backward` eliminates the full-stack gradient buffer for scanned decoder stacks on eligible leaf-local single-microbatch updates (`consumed_where_made` and `leaf_local` in `dew.training.transaction`: device-resident state, no dynamic loss scaling or `frozen` split, and an optimizer whose update reads each gradient leaf independently without cross-leaf reductions) by wrapping `scanned_run` in a custom VJP:
 
 1. During the forward scan, layers run identically to a standard scanned stack.
 2. During the reverse scan (walking top-down from layer $L - 1$ to $0$), as soon as layer $l$'s parameter gradients $g_l$ finish computing, the custom VJP immediately invokes the optimizer transform on layer $l$ alone, updates layer $l$'s weights, `MASTERS`, and optimizer `MOMENTS` in place, and drops $g_l$ before stepping to layer $l - 1$.
-3. Global gradient-norm monitoring and clipping stay exact without keeping $g_0 \dots g_{L-1}$ alive: each layer writes its scalar squared norm and non-finite flag into an `[L]` `NORMS` summary array.
+3. Global gradient-norm monitoring stays exact inside `in_backward` without keeping $g_0 \dots g_{L-1}$ alive: each layer records its scalar squared norm and non-finite flag into an `[L]` `NORMS` summary array. Global gradient clipping (such as `OptimConfig(clip=1.0)`) depends on the global norm across every leaf before any parameter can update, so `leaf_local` returns `False`, the step falls off leaf-local `in_backward`, and full-stack gradients are retained until the commit step.
 
-Peak HBM drops by nearly a full parameter copy on deep decoders while keeping the exact same single-layer weight updates.
+For eligible leaf-local updates, peak HBM drops by nearly a full parameter copy on deep decoders while keeping the exact same single-layer weight updates.
 
 ![Left, a fit ladder: the first compile misses the device's memory and the search jumps to in_backward, the first rung forecast to fit. Right, memory through a backward pass: standard autodiff holds every layer's gradient until the update, in_backward updates and frees each in turn.](https://raw.githubusercontent.com/AshishKumar4/dew/main/docs/assets/perf-fitsearch-inbackward.svg)
 
