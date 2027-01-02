@@ -474,7 +474,7 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
     return any(rung_of(entry) is not None for entry in (record if isinstance(record, list) else [record]))
 
 
-def refuse_two_remats[LossT, EffectsT](objective: Objective[LossT, EffectsT], remat: "Remat") -> None:
+def refuse_two_remats[LossT, EffectsT](objective: Objective[LossT, EffectsT], remat: Remat) -> None:
     """Refuse a run's `remat` (`dew.training.policy.FitPolicy.remat`) beside a model that states its own
     (`remat_stated`), as configured, before any climb: one states the step's recomputation, which a later
     phase's planner then takes as climbed."""
