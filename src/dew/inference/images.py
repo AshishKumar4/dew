@@ -10,7 +10,7 @@ import os
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Generic
+from typing import TYPE_CHECKING, Generic, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,11 +30,11 @@ from dew.inference.tasks import InItsForm, SavedRun, SavedRunTask, saved_compone
 from dew.inputs import InputSpec, encode_conditions, unit_range
 from dew.nn.autoencoders import AutoEncoder
 from dew.nn.inputs import RowPlan, generation_signature, host_rows, local_rows, mesh_of, request_key
-from dew.nn.kernels.options import answering as program
+from dew.nn.kernels.options import answering as program, collected, collecting, shapes_of
 from dew.nn.programs import on_host
 from dew.objectives.base import OMITTED, Omitted
 from dew.registry import dtype_name, resolve_dtype
-from dew.sampling.guidance import CFG, Guidance
+from dew.sampling.guidance import CFG, Autoguidance, Guidance
 from dew.sampling.solvers import DDIM, Solver
 from dew.sampling.walks import walk_and_decode
 from dew.telemetry.profile import region
@@ -368,9 +368,10 @@ class TextToImage(SavedRunTask, InItsForm):
         leaves = jax.tree.leaves(tokens)
         if leaves and leaves[0].shape[0] != 1:
             encode = _encoder(plan.sharding)
-            return encode(self.inputs.encoders, self.variables, plan.place(plan.pad(tokens)))
+            return encode(self.inputs.encoders, self.variables, plan.place(plan.pad(_operands(tokens))))
         # Host tokens, which reach the encoders' devices as the call places them.
-        return _encoder(None)(self.inputs.encoders, self.variables, jax.tree.map(np.asarray, tokens))
+        return _encoder(None)(self.inputs.encoders, self.variables,
+                              _operands(jax.tree.map(np.asarray, tokens)))
 
 
     def prepare(
@@ -469,7 +470,8 @@ class TextToImage(SavedRunTask, InItsForm):
         omitted. A request is answered with the `Images` its lone call `task(prompts, key=key, ...)` draws
         with its settings: its noise and its walk's draws are its key's, whatever requests share its pass.
         A pass holds requests alike (as many prompts and negatives, the same settings) up to `images`
-        images, and walks them as one program mapped over the requests, each request's walk its own. The
+        images, and walks them as one program mapped over the requests, each request's walk its own; a
+        request of more prompts than that is refused. The
         scoring task holds no weights: a server holds them resident and swaps both whole on a reload
         (`ScoringServer.reload`)."""
         if type(decode) is not bool:
@@ -487,11 +489,29 @@ class TextToImage(SavedRunTask, InItsForm):
         """One served pass over `requests`, alike (`_Drawn.alike`): each request's conditions and noise
         prepared as its lone call prepares them, and the walks run as one program mapped over the
         requests, each with its own key (`TextToImage.scoring`)."""
+        prepared = self._prepared(requests)
+        with _streams(requests, [inputs.rows for inputs in prepared]) as streams:
+            generated = self._walked(prepared, requests[0].walking, [each.key for each in requests], streams)
+        if len(requests) == 1:
+            return [generated]
+        return [replace(jax.tree.map(lambda leaf, index=index: leaf[index], generated), rows=inputs.rows)
+                for index, inputs in enumerate(prepared)]
+
+    @traced_in_its_form
+    def _served_ahead(self, requests: Sequence[_Drawn]) -> None:
+        """Compile the programs `_served` runs over `requests`, over their operands' shapes (`collecting`):
+        nothing encoded or drawn, and no step streamed."""
+        with collecting():
+            prepared = self._prepared(requests)
+            streams = (None if all(each.on_step is None for each in requests) else
+                       jax.ShapeDtypeStruct((len(requests),), jnp.int32))
+            self._walked(prepared, requests[0].walking, [_operands(each.key) for each in requests], streams)
+
+    def _prepared(self, requests: Sequence[_Drawn]) -> list[DenoisingInputs]:
+        """Each request's noise and conditions, as `prepare` prepares them for its own key and steps."""
         mesh = mesh_of(self.variables)
-        walking = requests[0].walking
 
         def inputs(request: _Drawn) -> DenoisingInputs:
-            """The request's noise and conditions as `prepare` prepares them for its own key and steps."""
             process, times = self.prepared_process(request.preparing)
             return self._inputs(self._resolved(
                 mesh, list(request.prompts), None, request=request.prepared, count=request.preparing,
@@ -500,18 +520,17 @@ class TextToImage(SavedRunTask, InItsForm):
                 image_latents=None, mask=None, noise=None, initial=None, encode_key=None),
                 owns_grid=self.grid is not None)
 
-        prepared = [inputs(request) for request in requests]
-        with _streams(requests, [inputs.rows for inputs in prepared]) as streams:
-            return self._walked(prepared, walking, [request.key for request in requests], streams)
+        return [inputs(request) for request in requests]
 
     def _walked(self, prepared: Sequence[DenoisingInputs], walking: _Walking, requests: Sequence[jax.Array],
-                streams: jax.Array | None = None) -> list[Images]:
+                streams: jax.Array | None = None) -> Images:
         """The walks of `prepared` inputs under `walking`, each drawing its request's: the solver's state
         built on the grid, then the walk, each step's clean prediction sent to its request's stream where
         `streams` names them (`ImageRequest.on_step`). One request walks through a lone call's own
         programs, so a served request alone draws its lone call's pixels; several through those programs
-        mapped over the requests (`_initials`, `_walks`), the weights and the grid shared."""
-        walks = [jax.random.fold_in(request, 1) for request in requests]
+        mapped over the requests (`_initials`, `_walks`), the weights and the grid shared, their images
+        stacked a request a row."""
+        walks = [_walk_key(request) for request in requests]
         grid = _default_grid(walking.process, walking.count) if walking.times is None else walking.times
         statics = (self.model, walking.process, self.autoencoder, self.finish, self.final_denoise,
                    walking.decode)
@@ -529,20 +548,16 @@ class TextToImage(SavedRunTask, InItsForm):
                                  out_shardings=plan.sharding)
                 generated = walked(*statics, walking.solver, walking.guidance, times, initial, self.variables,
                                    inputs.conditions, inputs.unconditional, inputs.noise, walk,
-                                   None if streams is None else streams[0])
-                return [replace(generated, rows=plan.rows)]
-            noise, conditions, unconditional = (jax.tree.map(lambda *leaves: jnp.stack(leaves), *branch)
-                                                for branch in zip(*((inputs.noise, dict(inputs.conditions),
-                                                                     dict(inputs.unconditional))
-                                                                    for inputs in prepared), strict=True))
-            keys = jnp.stack(walks)
+                                   None if streams is None else _first(streams))
+                return replace(generated, rows=plan.rows)
+            noise, conditions, unconditional, keys = program(_stacked)([
+                (inputs.noise, dict(inputs.conditions), dict(inputs.unconditional), walk)
+                for inputs, walk in zip(prepared, walks, strict=True)])
             initial = program(_initials, static_argnums=(0, 1, 2))(walking.solver, walking.process, grid,
                                                                    noise, keys)
-            generated = program(_walks, static_argnums=(0, 1, 2, 3, 4, 5))(
+            return program(_walks, static_argnums=(0, 1, 2, 3, 4, 5))(
                 *statics, walking.solver, walking.guidance, times, initial, self.variables, conditions,
                 unconditional, noise, keys, streams)
-        return [replace(jax.tree.map(lambda leaf, index=index: leaf[index], generated), rows=inputs.rows)
-                for index, inputs in enumerate(prepared)]
 
     def _settings(self, mesh, prompts, *, steps, guidance, solver, key, decode):
         """Everything one call settles on the host before it runs the model.
@@ -568,7 +583,9 @@ class TextToImage(SavedRunTask, InItsForm):
         solver = self.solver if solver is None else solver
         if prepared is not None:
             prepared = self._checked_inputs(prepared, mesh, count)
-            if chosen is not None and prepared.conditions and not prepared.unconditional:
+            # Autoguidance's two networks read one condition; every other guidance reads the branch.
+            if (chosen is not None and not isinstance(chosen, Autoguidance) and prepared.conditions
+                    and not prepared.unconditional):
                 raise ValueError("guidance reads the unconditional branch, which these inputs lack; prepare "
                                  "them with an encoded unconditional= too, or call with guidance=None")
         controls = (count, times, solver, chosen, self.final_denoise, decode,
@@ -621,7 +638,10 @@ class TextToImage(SavedRunTask, InItsForm):
                 raise ValueError("prompts must be a non-empty sequence of strings or conditioning records")
             samples_count = len(given)
         elif conditions is not None and prompts is None:
-            given, samples_count = conditions, _encoded_rows(conditions)
+            # A task of no conditions has as many samples as the arrays beside them have rows.
+            given, samples_count = conditions, _encoded_rows(conditions) if conditions else max(
+                (np.shape(rows)[0] for rows in (image, image_latents, noise, initial) if rows is not None),
+                default=1)
         else:
             raise ValueError("pass the prompts or their encoded conditions, one of the two")
         plan = RowPlan.over(mesh, samples_count)
@@ -743,10 +763,10 @@ class TextToImage(SavedRunTask, InItsForm):
         batch first because its single row would not carry the mask.
         """
         plan, process = settled.plan, settled.process
-        given = plan.place(plan.pad(settled.tokens))
+        given = plan.place(plan.pad(_operands(settled.tokens)))
         if "given" not in settled.encoded:
             given = _encoder(plan.sharding)(self.inputs.encoders, self.variables, given)
-        if settled.null_tokens is None:
+        if not settled.null_tokens:  # None encoded, or a task of no conditions.
             null = {}
         elif "null" in settled.encoded:
             single = jax.tree.leaves(settled.null_tokens)[0].shape[0] == 1
@@ -757,7 +777,7 @@ class TextToImage(SavedRunTask, InItsForm):
         if not settled.samples:
             noise = program(_noised, static_argnums=(0, 2), in_shardings=(plan.sharding,),
                             out_shardings=plan.sharding)
-            return given, null, noise(process, plan.keys(settled.request), settled.shape)
+            return given, null, noise(process, plan.keys(_operands(settled.request)), settled.shape)
         start = process.times(settled.count)[0] if settled.times is None else settled.times[0]
         starting = program(_image_start,
                            static_argnums=(0, 1, 2),
@@ -815,7 +835,7 @@ class TextToImage(SavedRunTask, InItsForm):
         if prepared is None:
             assert settled is not None, "prompts are resolved in the agreement above"
             prepared = self._inputs(settled, owns_grid=self.grid is not None)
-        return self._walked([prepared], _Walking(count, process, times, chosen, solver, decode), [request])[0]
+        return self._walked([prepared], _Walking(count, process, times, chosen, solver, decode), [request])
 
 
 @dataclass(frozen=True)
@@ -914,9 +934,10 @@ class _Drawn:
     on_step: Callable[[int, np.ndarray], None] | None = None
 
     def alike(self, other: _Drawn) -> bool:
-        """Whether `other` walks in one program beside this one: as many prompts and negatives, and the
-        same settings."""
+        """Whether `other` walks in one program beside this one: as many prompts and negatives, keys of one
+        kind (a typed key's implementation), and the same settings."""
         return (len(self.prompts) == len(other.prompts) and self.walking == other.walking
+                and self.key.dtype == other.key.dtype
                 and (self.negative is None) == (other.negative is None)
                 and (self.negative is None or len(self.negative) == len(other.negative or ())))
 
@@ -944,6 +965,17 @@ class _ImagePass:
         return self.requests
 
 
+class ImagePassShape(NamedTuple):
+    """One warmed pass of an image server (`ImageScoring.compile_passes`): its requests, each one's prompts
+    and negatives (None for the task's blank), its walk's steps, and whether it streams them."""
+
+    requests: int
+    prompts: int
+    negatives: int | None
+    steps: int
+    streamed: bool
+
+
 @dataclass(frozen=True, eq=False)
 class ImageScoring:
     """A text-to-image task served by a `ScoringServer` (`TextToImage.scoring`): each `ImageRequest` one
@@ -966,6 +998,11 @@ class ImageScoring:
             raise ValueError("an image request holds a prompt or more, each a string, and its negatives too")
         if negative is not None and len(negative) not in (1, len(prompts)):
             raise ValueError("an image request's negatives are one or one a prompt")
+        if len(prompts) > self.images:
+            # A walk draws its rows' noise as one array, so two passes' draws are not one's.
+            raise ValueError(f"an image request of {len(prompts)} prompts is past the {self.images} images a "
+                             "pass holds; ask them in several requests, or serve more a pass "
+                             "(TextToImage.scoring(images=...))")
         count = self.steps if request.steps is None else request.steps
         preparing = count if request.prepare_steps is None else request.prepare_steps
         if task.grid is not None and preparing != count:
@@ -991,7 +1028,7 @@ class ImageScoring:
             any(row.on_step is not None for row in rows),
             [(len(row.prompts), None if row.negative is None else len(row.negative), row.preparing,
               row.walking.count, row.walking.times, row.walking.solver, row.walking.guidance,
-              row.walking.decode, *(tuple(jax.device_get(jax.random.key_data(key)))
+              row.walking.decode, *((str(key.dtype), *jax.device_get(jax.random.key_data(key)))
                                     for key in (row.prepared, row.key))) for row in rows]))
 
     def forward(self, variables: Variables, rows: Sequence[_Drawn]) -> list[Images]:
@@ -1006,8 +1043,14 @@ class ImageScoring:
         return ()
 
     def compile_passes(self, variables: Variables, passes: Sequence[Sequence[_Drawn]]) -> Sequence[object]:
-        """Nothing ahead, as `compile`: a walk's programs compile at its first settings."""
-        return ()
+        """Compile what each of `passes` runs, its encoders, its noise and its walk at its own settings
+        (`TextToImage._served_ahead`): the passes, as their plan grew them, one program each."""
+        with jax.set_mesh(None):
+            for rows in passes:
+                self.task.bind(variables)._served_ahead(rows)
+        return tuple(ImagePassShape(
+            len(rows), len(rows[0].prompts), None if rows[0].negative is None else len(rows[0].negative),
+            rows[0].walking.count, any(row.on_step is not None for row in rows)) for rows in passes)
 
     def answer(self, payload: None, outputs: Sequence[Images]) -> Images:
         (images,) = outputs
@@ -1109,6 +1152,31 @@ def _image_start(autoencoder, process, shape, params, samples, keys, encode_key,
     return value, spatial
 
 
+
+
+def _operands(tree):
+    """`tree`'s arrays as a program takes them, or under `collecting` their shapes alone."""
+    if not collected():
+        return tree
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                        if isinstance(leaf, np.ndarray) else shapes_of(leaf), tree)
+
+
+def _walk_key(key):
+    """The key a walk draws under, folded from its request's `key`, or the shape of one's."""
+    fold = functools.partial(jax.random.fold_in, data=1)
+    return jax.eval_shape(fold, key) if isinstance(key, jax.ShapeDtypeStruct) else fold(key)
+
+
+def _first(streams):
+    """A pass's first stream number, or its shape."""
+    return (jax.ShapeDtypeStruct((), streams.dtype) if isinstance(streams, jax.ShapeDtypeStruct)
+            else streams[0])
+
+
+def _stacked(trees):
+    """Alike requests' operands, stacked a request a row."""
+    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *trees)
 
 
 def _encoded(encoders, params, tokens):

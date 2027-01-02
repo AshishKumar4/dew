@@ -186,6 +186,7 @@ from dew.nn.kernels.options import owned_program, shapes_of
 from dew.nn.kernels.selection import forced
 from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, leaf_name, pooled_in
 from dew.nn.numerics import Numerics
+from dew.nn.precision import at_least_fp32
 from dew.nn.progress import END, Progress
 from dew.nn.projections import Members, pack_projections, packed_layout
 from dew.nn.protocols import (
@@ -390,6 +391,8 @@ class Server:
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
             self.programs.open(model, shapes, self._handed)
+            self._scored = np.dtype(at_least_fp32(shapes.decoder.logits.dtype))
+            """The dtype a draw's raw likelihood is computed at (`sampling.strategies.draw`)."""
             self._open()
             self.programs.open_movers(self._state_shapes)
 
@@ -1511,8 +1514,10 @@ class Server:
                 self._stopped(retired)
             self._moved_down([tuple(pair) for held in said for pair in held["moves"]])
             if not self.sizes.repeatable:
-                steps = held_by_all(held["decodes"] for held in said)
-                self.programs.narrowest = min((step.rows for step in steps), default=self.sizes.group)
+                counted, steps = (any(held["counted"] for held in said),
+                                  held_by_all(held["decodes"] for held in said))
+                self.programs.narrowest = min((step.rows for step in steps if step.counted == counted),
+                                              default=self.sizes.group)
             if not any(held["busy"] for held in said):
                 # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows
                 # withdrawn are free for the next seating (row 17650: held until a step that ran, an empty
@@ -2447,7 +2452,7 @@ class Server:
         budget = row.budget
         drawn = np.full((1, budget), self.pad_id, np.int32)
         behavior = np.zeros((1, budget), np.float32)
-        raw = np.zeros((1, budget), np.float32)
+        raw = np.zeros((1, budget), self._scored)
         count = len(row.tokens)
         drawn[0, :count] = row.tokens
         behavior[0, :count] = row.behavior

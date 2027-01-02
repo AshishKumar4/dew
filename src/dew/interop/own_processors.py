@@ -32,13 +32,22 @@ URL_SECONDS = 60.0
 """The time an image a URL names is read within, from connecting to its last byte (`bounded_read`)."""
 
 
+def inline_bytes(image: str) -> bytes:
+    """The bytes an image string carries inline: base64, bare or a `data:` URL's payload, which a comma ends
+    the header of. A ValueError for a URL of no payload, or a character base64 has none of."""
+    import base64
+
+    header, comma, payload = image.partition(",") if image.startswith("data:") else ("", ",", image)
+    if not comma:
+        raise ValueError(f"a data URL holds its bytes past a comma, and {header[:64]!r} holds none")
+    return base64.b64decode(payload, validate=True)
+
+
 def opened(image: str | Path | bytes | bytearray, *, url_bytes: int = URL_BYTES):
     """An encoded image as PIL opens it, in its own mode, from each form transformers' `load_image` reads:
     a URL's bytes fetched within a deadline and a size (`URL_SECONDS`, `URL_BYTES`, `bounded_read`), a
     file's path, a base64 string or data URI
     (`data:image/...;base64,...`) decoded, and bytes as given."""
-    import base64
-    import binascii
     import io
     import os
 
@@ -57,10 +66,9 @@ def opened(image: str | Path | bytes | bytearray, *, url_bytes: int = URL_BYTES)
         # Inline before any path probe (a long data URI is no path, `os.path.isfile` False where
         # `Path.is_file` raises), decoded as transformers' `base64.decodebytes` decodes one: line-wrapped
         # base64 too, any other character refused.
-        encoded = "".join((image.split(",", 1)[1] if image.startswith("data:image/") else image).split())
         try:
-            image = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError) as error:
+            image = inline_bytes("".join(image.split()))
+        except ValueError as error:
             raise ValueError(f"an image string is a URL, a file's path, base64 or a data URI: {image[:64]!r}"
                              ) from error
     return Image.open(io.BytesIO(image) if isinstance(image, bytes | bytearray) else Path(image))

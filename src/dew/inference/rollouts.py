@@ -59,6 +59,7 @@ from dew.sampling.text import Generation, Sampling
 
 from .clients import (
     ENGINE_PROVIDERS,
+    UNMATCHED,
     EngineProvider,
     OpenAICompletion,
     _engine_stops,
@@ -508,8 +509,12 @@ class NativeRolloutServer:
 
     @staticmethod
     def _checked(server: Server, version: int) -> Server:
-        """`server`, its weights at `version`, refused where its draws would end on a criterion no draw's
-        policy names or would draw a model that reads the run's progress at the run's end."""
+        """`server`, its weights at `version`, refused where a request draws several continuations, which one
+        draw holds one of, where its draws would end on a criterion no draw's policy names, or where it would
+        draw a model that reads the run's progress at the run's end."""
+        if server.n != 1:
+            raise ValueError("a rollout server answers a request with one draw, and this server's task draws "
+                             f"{server.n} a prompt (TextGeneration.n); serve it at n=1, a request a draw")
         ending, sampling = server.programs.stopping.ending, server.sampling
         eos = [criterion for criterion in ending if isinstance(criterion, EndOfSequence)]
         strings = [criterion for criterion in ending if isinstance(criterion, StopStrings)]
@@ -1823,12 +1828,10 @@ class VLLMGenerateServer(_RequestServer):
                  control_engines: Sequence[str] = (), colocated_sleep: bool = False, sleep_level: int = 1):
         if sampling.top_k is None:
             raise ValueError("vLLM returns a sampling mask only under a finite top-k")
-        unmatched = sampling.active(("repetition_penalty", "presence_penalty", "frequency_penalty",
-                                     "no_repeat_ngram_size", "min_new_tokens", "typical_p", "stop",
-                                     "logits", "stopping", "strategy"))
+        unmatched = sampling.active(UNMATCHED)
         if unmatched:
             raise ValueError(f"the token route draws under temperature, top-k, top-p and min-p alone; "
-                             f"{unmatched} would not shape its draws")
+                             f"{unmatched} would neither shape its draws nor be recorded with them")
         if sleep_level not in (1, 2):
             raise ValueError(f"vLLM sleeps at level 1 or 2, got {sleep_level!r}")
         roots = tuple(url.rstrip("/") for url in ((base_url,) if isinstance(base_url, str) else base_url))

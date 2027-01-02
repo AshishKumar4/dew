@@ -161,6 +161,13 @@ def _ollama_request_names(kind: Literal["generate", "chat"]) -> frozenset[str]:
     return frozenset(inspect.signature(getattr(Client, kind)).parameters) - {"self"}
 
 
+UNMATCHED = ("repetition_penalty", "presence_penalty", "frequency_penalty", "no_repeat_ngram_size",
+             "min_new_tokens", "typical_p", "stop", "logits", "stopping", "strategy", *RECORDED_BY_DEW)
+"""The controls an engine's own sampler shapes or records unlike Dew's, which a route that runs temperature,
+top-k, top-p and min-p alone refuses: Ollama's completions, and vLLM's token route
+(`dew.inference.rollouts.VLLMGenerateServer`)."""
+
+
 def _ollama_budget(options: object, budget: int, seed: int | None,
                    sampling: object = None) -> Mapping[str, object]:
     from ollama import Options
@@ -179,9 +186,7 @@ def _ollama_budget(options: object, budget: int, seed: int | None,
         # The pad id only shapes Dew's padded rows; a remote completion comes back unpadded.
         if sampling.eos_token_ids is not None:
             raise ValueError("Ollama text completion cannot implement native EOS-token IDs")
-        unmatched = sampling.active(("repetition_penalty", "presence_penalty", "frequency_penalty",
-                                     "no_repeat_ngram_size", "min_new_tokens", "typical_p", "stop",
-                                     "logits", "stopping", "strategy", *RECORDED_BY_DEW))
+        unmatched = sampling.active(UNMATCHED)
         if unmatched:
             raise ValueError(f"Ollama text completion cannot implement {unmatched} as Dew does: its "
                              "penalties read a window of recent tokens, and it strips stop strings "

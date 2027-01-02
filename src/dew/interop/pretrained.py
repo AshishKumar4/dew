@@ -441,7 +441,8 @@ class Pretrained(decoders.ReleaseRecord):
             task.tokenizer, files=task.tokenizer_files, held=run.directory)
         tokenizer = read.name if isinstance(read, ByteTokenizer) else read
         # A run over a source's own processor records its source, and the bundle writes its files.
-        processor = None if task is None or task.processor is None else load_processor(task.processor, model)
+        processor = None if task is None or task.processor is None else load_processor(
+            task.processor, model, run=run.directory, files=task.processor_files)
         if laid.decoder is not None:
             # A wrapper's bundle is its family's release layout, a decoder's its family's. A run's
             # cross-attention is its source's extension, which no family writes: the bundle is its

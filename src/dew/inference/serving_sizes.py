@@ -12,7 +12,6 @@ import dataclasses
 import functools
 import heapq
 import itertools
-import math
 import operator
 import statistics
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -501,11 +500,13 @@ class StepSizes:
         step or its steps are `repeatable`, else the least one compiled that holds it, the `whole` one last,
         whose compile chose the layout or stated the step's workspace (`Programs.terms`) before any ran: a row
         that reaches further, drafts deeper or sits higher waits on no compile."""
-        if self.repeatable or needed == self.whole:
+        whole = self.whole._replace(counted=needed.counted)
+        if self.repeatable or needed == whole:
             return needed
-        ready = held_by_all(compiled) | {self.whole}
-        return min((held for held in ready if all(has >= takes for has, takes in zip(
-            held, needed, strict=True))), key=lambda held: (math.prod(held), held))
+        ready = held_by_all(compiled) | {whole}
+        return min((held for held in ready if held.counted == needed.counted and all(
+            has >= takes for has, takes in zip(held, needed, strict=True))),
+                   key=lambda held: (held.slots * held.tokens * held.rows, held))
 
     def needed(self, said: Sequence[Mapping], admitted: AdmittedSize | None = None) -> Held:
         """What the rows of every process, as each `said`, take of the next call: the slots they hold once it
@@ -519,12 +520,13 @@ class StepSizes:
         return Held(reach, tokens, self.run(max(held["rows"] for held in said)))
 
     def read_to(self, said: Sequence[Mapping], *, counted: bool) -> Held:
-        """What the next decoding step reads and runs (`_least`). A step that runs rows at their own counts of
-        a loop's passes compiles each as it meets it, every row in it, so rows that come and go compile
-        none."""
-        needed = self.needed(said)
-        return (needed._replace(rows=self.group) if counted
-                else self._least(needed, (held["decodes"] for held in said)))
+        """What the next decoding step reads and runs (`_least`), its rows at their own counts of a loop's
+        passes where `counted`: a repeatable server's then every row, as it compiles those as it meets
+        them."""
+        needed = self.needed(said)._replace(counted=counted)
+        if counted and self.repeatable:
+            return needed._replace(rows=self.group)
+        return self._least(needed, (held["decodes"] for held in said))
 
     def admits_to(self, said: Sequence[Mapping], size: AdmittedSize) -> Held:
         """What an admitting step of `size` reads and runs (`_least`): a repeatable server's every row, so
@@ -533,9 +535,9 @@ class StepSizes:
             return self.needed(said, size)._replace(rows=self.group)
         return self._least(self.needed(said, size), (held["admits"].get(repr(size), ()) for held in said))
 
-    def decoding(self, held: Held, *, counted: bool = False) -> Placement:
+    def decoding(self, held: Held) -> Placement:
         """The placement of the decoding step that reads and runs `held` (`read_to`)."""
-        return dataclasses.replace(self.rows.placement, counted=counted,
+        return dataclasses.replace(self.rows.placement, counted=held.counted,
                                    reach=None if held.slots == self.capacity else held.slots,
                                    width=None if held.tokens == self.block else held.tokens,
                                    rows=None if held.rows == self.group else held.rows)
@@ -549,7 +551,7 @@ class StepSizes:
         if size.alone:
             held = self.whole._replace(slots=held.slots)
         return dataclasses.replace(
-            self.decoding(held, counted=size.counted), alone=size.alone,
+            self.decoding(held._replace(counted=size.counted)), alone=size.alone,
             continuing=self.continuing or (not self.apart and size.piece.continues))
 
     def piece(self, spans: Sequence[tuple[int, int, int]], through: int = 0) -> Piece:

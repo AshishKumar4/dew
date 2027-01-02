@@ -26,7 +26,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from typing import NamedTuple, Protocol
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -768,6 +768,15 @@ class Kind(Protocol):
         ...
 
 
+@runtime_checkable
+class Warming(Protocol):
+    """A kind that compiles programs behind its steps (`dew.inference.scoring.ScoringServer.from_task`)."""
+
+    def warmed(self) -> None:
+        """Wait for them, raising what they failed by."""
+        ...
+
+
 class Engine:
     """Serves `kinds` from one thread of its own between `start` and `close`: each turn, every busy
     kind takes one step, so a kind's long queue never starves another's, but one that has nothing to run
@@ -907,7 +916,13 @@ class Engine:
                             return
                         if not kind.awaiting:
                             kind.step()
-                if self._stopped or (closed and not busy):
+                if self._stopped:
+                    return
+                if closed and not busy:
+                    # What a kind compiles behind its steps ends with them, its failure the engine's.
+                    for kind in self.kinds:
+                        if isinstance(kind, Warming):
+                            kind.warmed()
                     return
                 # One that stopped awaiting since woke the engine, so the wait returns at once.
                 if all(kind.awaiting for kind in busy):

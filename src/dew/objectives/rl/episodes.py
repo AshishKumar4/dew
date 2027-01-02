@@ -365,6 +365,15 @@ def _halted(slot: EpisodeProgress) -> None:
         raise _StatusStop(slot.detail)
 
 
+def ending(sampling: Sampling) -> Sampling:
+    """`sampling`, the policy a tool episode's turns draw under, refused where it names no EOS id and no stop
+    string: nothing would tell a turn that ended from one cut at its token limit."""
+    if not sampling.stops and not sampling.stop:
+        raise ValueError("tool episodes need an EOS id or a stop string to tell a turn that ended "
+                         "from one cut at its token limit")
+    return sampling
+
+
 def step_action(environment: Environment, action: Draw) -> Observation:
     """Step the environment with an action that ended its turn, on EOS or a
     stop string; one that hit its token limit truncates instead."""
@@ -441,9 +450,7 @@ class EpisodeCollector:
         for name in ("max_prompt_tokens", "max_new_tokens", "max_turns"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if self.sampling.eos_token_ids is None and not self.sampling.stop:
-            raise ValueError("tool episodes need an EOS id or a stop string to tell a turn that ended "
-                             "from one cut at its token limit")
+        ending(self._effective(self.policy))
         if self.repeatable and self.cache is not None:
             self.cache.check_repeatable()
         if self.journal is not None:
@@ -751,7 +758,7 @@ class EpisodeCollector:
             ids = np.asarray([int(task.id) for task in tasks], np.int64)
             # The policy the step's loss reads, at the updates the run committed (`Objective.progress`).
             policy = self.policy.bind(snapshot.variables, Progress(jnp.asarray(snapshot.updates, jnp.int32)))
-            sampling = self._effective(policy)
+            sampling = ending(self._effective(policy))
             if self.journal is not None:
                 # The journal records the policy the cohort draws under (`records.record_json`), the
                 # task's inherited controls among it: one it cannot record is refused before it opens.
@@ -1051,7 +1058,8 @@ class _ServedTurns:
         drawn = self.server(held, max_new_tokens, key=key, first=self.first, loop_passes=loop_passes)
         out = np.full((len(drawn), max_new_tokens), sampling.pad, np.int32)
         behavior = np.zeros((len(drawn), max_new_tokens), np.float32)
-        raw = np.zeros((len(drawn), max_new_tokens), np.float32)
+        raw = np.zeros((len(drawn), max_new_tokens), np.result_type(
+            np.float32, *(generation.raw_log_probs.dtype for generation in drawn)))
         lengths = np.zeros(len(drawn), np.int32)
         ended = np.zeros(len(drawn), bool)
         # Each drawn slot's head where the policy asks for one (`Sampling.head`), -1 and -inf past a row's

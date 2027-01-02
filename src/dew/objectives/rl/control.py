@@ -418,27 +418,12 @@ class ControlRollout:
         if isinstance(env, Simulator):
             return None
         key = jax.random.key(0)
-        carry = jax.eval_shape(functools.partial(rollout_start, env), key)
-        step_out = jax.eval_shape(env.reset, key)[1]
-        count = len(jax.tree.leaves(carry.observation)[0])
-        sequences = self.unrolls * count
-        step_shape = (sequences, self.unroll_length)
-        obs_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct((*step_shape, *leaf.shape[1:]),
-                                                                    leaf.dtype), carry.observation)
-        acted_extras = jax.eval_shape(
-            lambda v, c: self.objective.act(v, c.observation, key, c.memory)[1],
-            self.objective.drawn_shapes(), carry)
-        gathered = {"observation": obs_shapes,
-                    "raw_action": jax.ShapeDtypeStruct((*step_shape, env.action_size),
-                                                       acted_extras["raw_action"].dtype),
-                    "log_prob": jax.ShapeDtypeStruct(step_shape, acted_extras["log_prob"].dtype),
-                    "reward": jax.ShapeDtypeStruct(step_shape, step_out.reward.dtype),
-                    "terminated": jax.ShapeDtypeStruct(step_shape, step_out.terminated.dtype),
-                    "truncated": jax.ShapeDtypeStruct(step_shape, step_out.truncated.dtype),
-                    "following": obs_shapes}
-        order = jax.ShapeDtypeStruct((self.epochs * sequences,), np.int32)
-        return {"carry": carry, "returns": jax.ShapeDtypeStruct((count,), jnp.float32), "collected": gathered,
-                "order": order, "ended": jax.ShapeDtypeStruct((), np.float32),
+        # A start's and a collection's own shapes, so a field either writes is one a resume reads.
+        carry, returns = jax.eval_shape(self._fresh, key)
+        carry, returns, collected, ended, order = jax.eval_shape(
+            functools.partial(self._gathered, env, epochs=self.epochs), self.objective.drawn_shapes(), carry,
+            returns, key)
+        return {"carry": carry, "returns": returns, "collected": collected, "order": order, "ended": ended,
                 "served": jax.ShapeDtypeStruct((), jnp.int32)}
 
     def restored(self, tree: Saved) -> None:
@@ -461,30 +446,27 @@ class ControlRollout:
                 steps, returns, order_key, epochs=self.epochs)
             return carry, returns, gathered, ended, order
 
-        def collect_env(params: Variables, cur_carry: Carry, cur_returns: jax.Array, order_key: jax.Array, *,
-                        epochs: int):
-            next_carry, steps = self._unrolled(env, params, cur_carry)
-            next_returns, gathered, ended, order = _summary_and_order(
-                steps, cur_returns, order_key, epochs=epochs)
-            return next_carry, next_returns, gathered, ended, order
-
         return self.objective.program(
-            "collection", collect_env, holds=(env,), static_argnames=("epochs",))(
+            "collection", functools.partial(self._gathered, env), holds=(env,), static_argnames=("epochs",))(
             variables, carry, returns, key, epochs=self.epochs)
+
+    def _gathered(self, env: Env, params: Variables, carry: Carry, returns: jax.Array, key: jax.Array, *,
+                  epochs: int):
+        """A collection in `env` by the policy of `params`, from `carry` and the running `returns`: what it
+        leaves of both, and its sequences, their mean ended return and their order (`_summary_and_order`)."""
+        carry, steps = self._unrolled(env, params, carry)
+        return carry, *_summary_and_order(steps, returns, key, epochs=epochs)
 
     def _started(self, key: jax.Array) -> tuple[Carry, jax.Array]:
         """Fresh episodes and zeroed running returns: over a JAX environment one compiled program so both
         `carry` and `returns` share the caller's sharding from the first collection."""
-        env = self.env
-        if isinstance(env, Simulator):
-            carry = rollout_start(env, key)
-            return carry, jnp.zeros(len(jax.tree.leaves(carry.observation)[0]), jnp.float32)
+        if isinstance(self.env, Simulator):
+            return self._fresh(key)
+        return self.objective.program("start", self._fresh, holds=(self.env,))(key)
 
-        def start_env(start_key: jax.Array) -> tuple[Carry, jax.Array]:
-            carry = rollout_start(env, start_key)
-            return carry, jnp.zeros(len(jax.tree.leaves(carry.observation)[0]), jnp.float32)
-
-        return self.objective.program("start", start_env, holds=(env,))(key)
+    def _fresh(self, key: jax.Array) -> tuple[Carry, jax.Array]:
+        carry = rollout_start(self.env, key)
+        return carry, jnp.zeros(len(jax.tree.leaves(carry.observation)[0]), jnp.float32)
 
     def _unrolled(self, env: Env, params: Variables, carry: Carry) -> tuple[Carry, Transition]:
         """The carry after `unrolls` rollouts of the live policy in `env` and their steps

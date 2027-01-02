@@ -103,13 +103,13 @@ def rewinder_of(simulator: Stepped) -> Callable[[], None] | None:
 
 @contextlib.contextmanager
 def branched(simulator: Stepped) -> Iterator[None]:
-    """`simulator` stepped in a cooldown branch and then left as the run left it, by its own rewinder
-    (`Rewindable`); a simulator with none is refused the branch."""
+    """`simulator` stepped beside its run, in a cooldown branch or a validation's flights, and then left as
+    the run left it, by its own rewinder (`Rewindable`); a simulator with none is refused."""
     rewind = rewinder_of(simulator)
     if rewind is None:
-        raise TypeError(f"a cooldown branch steps {type(simulator).__name__}'s environments and then leaves "
-                        "them as the run left them, which a simulator does by its own rewinder(), and it "
-                        "has none")
+        raise TypeError(f"a cooldown branch or a validation steps {type(simulator).__name__}'s environments "
+                        "and then leaves them as the run left them, which a simulator does by its own "
+                        "rewinder(), and it has none")
     try:
         yield
     finally:
