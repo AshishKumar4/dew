@@ -5,7 +5,9 @@ import's lookup by what it finds (`looked_up`), and a data file by its bytes. Lo
 beside followed.py, whose unit names (`followed.TOP`) and code flags it reads."""
 
 import ast
+import builtins
 import collections
+import collections.abc
 import functools
 import hashlib
 import importlib.util
@@ -407,7 +409,7 @@ def digested(source: bytes, path: str) -> Digested:
 
     # What any function of it may bind again or read by name, before their bodies are left out.
     declared = frozenset(name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names)
-    dynamic = any(isinstance(node, ast.Name) and node.id in followed.DYNAMIC for node in ast.walk(tree))
+    dynamic = _dynamic(tree)
     hollow = Hollow().visit(tree)
     units = {name: hashlib.sha256("\n".join(dumps).encode()).digest() for name, dumps in found.items()}
     top, bound, imports, binds = bindings(hollow, shapes(code), declared, dynamic)
@@ -450,9 +452,50 @@ HOLDING = frozenset({
 """The callables whose call as a module is imported holds what it is given and runs none of it, nor changes it
 (a class decorator that gives its class methods, `total_ordering`, is not one): makers, wrappers and function
 decorators, whose operands may be any value (`_Purity.pure`)."""
+MADE = frozenset({"builtins.dict.fromkeys"})
+"""The builtins whose call on hashable constants, and a value given them (`_Purity.made`), makes a builtin
+container of them and runs nothing else, nor may raise: a table its module builds of keys sharing a value."""
+TYPE_MODULES = {"builtins": builtins, "collections.abc": collections.abc}
+"""The modules whose classes an annotation may subscript and join by `|` and run none of its operands
+(`_Purity.typed`)."""
+VARS_READS = frozenset({"get", "items", "keys", "values"})
+"""The methods of a `vars(x)` a function calls to read it alone (`_dynamic`)."""
+
+
+def _dynamic(tree: ast.Module) -> bool:
+    """Whether a module reads or binds its namespace by a name no instruction gives (`followed.DYNAMIC`): a
+    `globals()`, an `eval` or an `exec` anywhere, or a `vars` of no argument, or of one whose dictionary it
+    may write or hand on. A `vars(x)` read where it is made (an item, a method of `VARS_READS`, `in`, a loop
+    over it) reads `x`'s names, as an attribute does, and binds none of the module's: 51 of Dew's 53 such
+    modules used `vars` with an argument alone (2027-01-02: `dew._code`'s `vars(klass).get(...)` made every
+    call of it the top level's, so one entry of its table reran 855 of 988 rows)."""
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def read(call: ast.Call) -> bool:
+        above = parents.get(id(call))
+        return bool(call.args) and (
+            isinstance(above, ast.Subscript) and above.value is call and isinstance(above.ctx, ast.Load)
+            or isinstance(above, ast.Attribute) and above.attr in VARS_READS
+            and isinstance(parents.get(id(above)), ast.Call) and parents[id(above)].func is above
+            or isinstance(above, ast.Compare) and call in above.comparators
+            or isinstance(above, (ast.For, ast.comprehension)) and above.iter is call)
+
+    def reads_vars(node: ast.Name) -> bool:
+        call = parents.get(id(node))
+        return node.id == "vars" and isinstance(call, ast.Call) and call.func is node and read(call)
+
+    return any(isinstance(node, ast.Name) and node.id in followed.DYNAMIC and not reads_vars(node)
+               for node in ast.walk(tree))
+
+
 ANNOTATION_NAMES = re.compile(r"^(?:\s*(\w+)\s*\.)?\s*(\w+)")
 """The names a dataclass reads of its module for an annotation given as text (dataclasses' `_is_type`: a
 `ClassVar` or an `InitVar`, and the module it is taken of)."""
+
+
+def _hashable(node: ast.expr) -> bool:
+    """Whether `node` is a constant, or a tuple of them, whose hash runs no method of the module's."""
+    return isinstance(node, ast.Constant) or isinstance(node, ast.Tuple) and all(map(_hashable, node.elts))
 
 
 def _loads(node: ast.AST, annotations: bool) -> set[str]:
@@ -511,7 +554,9 @@ class _Purity:
     those it binds itself (`hollow`): a call of `HOLDING`'s on any such operands (one that takes its operands'
     values, `re.compile`'s, `int`'s, may raise on them, which ends the module's import: the top level's), what
     `OPERATING` runs on inert ones (`inert`), a set's elements and a mapping's keys inert (each is hashed),
-    a tuple or a list of such values, and a lambda of such defaults. A read of an attribute may run any code (a
+    a tuple or a list of such values, a lambda of such defaults, a table `MADE` of constants (`made`), and a
+    builtin's or a `collections.abc` generic's subscript or a union of types (`typed`), as an annotation
+    Python 3.12 evaluates as the function is made spells them. A read of an attribute may run any code (a
     property, a module's `__getattr__`), and is the top level's. A name the module binds more than once, or any
     function of it declares `global` (`rebound`), or any name at all where the module reads its namespace by name
     (`followed.DYNAMIC`), names no import and no builtin: a call of it is the top level's."""
@@ -560,12 +605,14 @@ class _Purity:
         """Whether evaluating `node` as the module is imported makes a value and does nothing else."""
         if node is None or isinstance(node, (ast.Constant, ast.Name, ast.expr_context)):
             return True
+        if self.made(node) or self.typed(node):
+            return True
         if isinstance(node, ast.Call):
             called = self.dotted(node.func)
             operands = [*node.args, *(each.value for each in node.keywords if each.arg is not None)]
             # A `**` mapping's keys and items are read.
-            return (called in HOLDING and all(self.inert(each.value) for each in node.keywords if each.arg is None)
-                    and all(map(self.pure, operands)))
+            unpacked = [each.value for each in node.keywords if each.arg is None]
+            return called in HOLDING and all(map(self.read, unpacked)) and all(map(self.pure, operands))
         if isinstance(node, ast.Lambda):
             return all(map(self.pure, [*node.args.defaults, *node.args.kw_defaults]))
         if isinstance(node, (ast.Tuple, ast.List)):
@@ -574,9 +621,65 @@ class _Purity:
             return all(map(self.inert, node.elts))
         if isinstance(node, ast.Dict):
             # A key is hashed; a `**` mapping's keys and items are read.
-            return all(self.inert(key) and self.pure(value) if key is not None else self.inert(value)
+            return all(self.inert(key) and self.pure(value) if key is not None else self.read(value)
                        for key, value in zip(node.keys, node.values))
         return isinstance(node, OPERATING) and self.inert(node)
+
+    def read(self, node: ast.expr) -> bool:
+        """Whether reading `node`'s keys and items (a `**` mapping's) runs nothing: a literal's, or a builtin
+        container `MADE` of constants."""
+        return self.inert(node) or self.made(node)
+
+    def made(self, node: ast.AST) -> bool:
+        """Whether `node` is a call of a `MADE` builtin on a literal of hashable constants, and a literal
+        given each key, as `dict.fromkeys(("a", "b"), 2)`: hashing a constant runs none of its methods."""
+        if not (isinstance(node, ast.Call) and self.dotted(node.func) in MADE and not node.keywords
+                and 1 <= len(node.args) <= 2 and all(map(self.inert, node.args))):
+            return False
+        keys = node.args[0]
+        return (isinstance(keys, ast.Constant) and isinstance(keys.value, str)
+                or isinstance(keys, (ast.Tuple, ast.List, ast.Set)) and all(map(_hashable, keys.elts)))
+
+    def typed(self, node: ast.AST) -> bool:
+        """Whether `node` is a type made of others that runs none of them and may not raise: a subscript of
+        a builtin's or a `collections.abc` generic (`generic`), whose alias takes any operands as they are,
+        of pure ones (an annotation's `Mapping[str, object]`, `tuple[int, ...]`), or a union of types whose
+        `|` is `type`'s (`int | None`, `list[str] | None`). A `typing` generic checks its operands, and
+        raises on some (`Optional[3]`, a wrong count): an annotation subscripting one is the top level's."""
+        if isinstance(node, ast.Subscript):
+            operands = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            return self.generic(node.value) and all(map(self.pure, operands))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return all(self.kind(side) for side in (node.left, node.right))
+        return False
+
+    def generic(self, node: ast.expr) -> bool:
+        """Whether `node` names a builtin or a `collections.abc` class (`type_named`) whose subscript is a
+        `types.GenericAlias` of its operands, checking none: not `Callable`, whose alias checks its form."""
+        kind = self.type_named(node)
+        return kind not in (None, collections.abc.Callable) and hasattr(kind, "__class_getitem__")
+
+    def kind(self, node: ast.expr) -> bool:
+        """Whether `node` is surely a type whose `|` with another is `type`'s: `None`, a builtin's or a
+        `collections.abc` class (`type_named`), a generic's subscript (`typed`), or a union of them."""
+        if isinstance(node, ast.Constant):
+            return node.value is None
+        if isinstance(node, (ast.Subscript, ast.BinOp)):
+            return self.typed(node)
+        return self.type_named(node) is not None
+
+    def type_named(self, node: ast.expr) -> type | None:
+        """The builtin's or `collections.abc`'s class `node` names (`dotted`), by its name or as an attribute
+        of that module's own name: not of a package's, which may not hold the submodule yet (`import
+        collections` holds no `collections.abc` until something imports it)."""
+        if isinstance(node, ast.Attribute):
+            base = self.dotted(node.value) if isinstance(node.value, ast.Name) else None
+            name = f"{base}.{node.attr}" if base in TYPE_MODULES else None
+        else:
+            name = self.dotted(node) if isinstance(node, ast.Name) else None
+        module, _, attribute = (name or "").rpartition(".")
+        kind = getattr(TYPE_MODULES[module], attribute, None) if module in TYPE_MODULES else None
+        return kind if isinstance(kind, type) else None
 
     def decorator(self, node: ast.expr) -> bool:
         """Whether decorator `node` holds the function it is given and runs none of it (`HOLDING`)."""
