@@ -160,6 +160,16 @@ class Committed:
     that say when an update ends (a custom step's admission, `Trainer`'s `step`), apart from the commits
     it made (`count`: none at a call before its update's last); None where its window's closing call's
     commits say (`dew.training.contest.kept_of`)."""
+    deferred: bool = struct.field(pytree_node=False, default=False)
+    """Whether the step's window defers its microbatches' forwards to its commit (`Transaction.deferred`):
+    its loss and metrics are then its update's alone, stated only where it commits (`stated`)."""
+
+    @property
+    def stated(self) -> jax.Array | None:
+        """Whether the step states its loss and metrics: None where every step does; where its window defers
+        its microbatches' forwards to its commit (`deferred`), whether it committed an update, a tick before
+        holding no loss that a log, a checkpoint's ranking or a score reads (training.md, the logged loss)."""
+        return self.count > 0 if self.deferred else None
 
     @classmethod
     def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:
@@ -184,10 +194,24 @@ def cleared(acc: Accumulation) -> Accumulation:
     """`acc` emptied for its next window: its sums zero, its QK maxima and statistics stamp at their
     identities."""
     return dataclasses.replace(
-        jax.tree.map(lying(jnp.zeros_like), acc),
-        qk_stats=jax.tree.map(lambda x: (jnp.full_like(x, -jnp.inf) if jnp.issubdtype(x.dtype, jnp.inexact)
-                                         else jnp.zeros_like(x)), acc.qk_stats),
+        jax.tree.map(lying(jnp.zeros_like), acc), qk_stats=_least(acc.qk_stats),
         statistics_stamp=None if acc.statistics_stamp is None else jnp.full_like(acc.statistics_stamp, -1))
+
+
+type _Pooling = tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], Variables | None, Variables | None]
+"""What a window's microbatches pool into it, each attempt's in turn (`Transaction._pooled_window`): its
+statistics' and effects' sums and its attention logit maxima and largest recorded magnitudes."""
+
+
+def _pooling(acc: Accumulation) -> _Pooling:
+    """What `acc`'s microbatches pooled into it (`_Pooling`)."""
+    return acc.statistics, acc.effects, acc.qk_stats, acc.amax
+
+
+def _least(qk_stats: Variables | None) -> Variables | None:
+    """Attention logit maxima at the identity of their maximum: -inf, a count zero."""
+    return jax.tree.map(lambda x: (jnp.full_like(x, -jnp.inf) if jnp.issubdtype(x.dtype, jnp.inexact)
+                                   else jnp.zeros_like(x)), qk_stats)
 
 
 def dropped_window(state):
@@ -967,6 +991,8 @@ class PendingAttempt(Generic[Loss]):
     amax: Variables | None = None
     """The window's largest recorded magnitudes with this microbatch's (`Accumulation.amax`), which the
     commit rolls into the delayed-scaling NVFP4 projections' histories; None in a run that keeps none."""
+    deferred: bool = struct.field(pytree_node=False, default=False)
+    """Whether the window defers its microbatches' forwards to its commit (`Committed.deferred`)."""
 
 
 _GROUPS: contextvars.ContextVar[tuple[int, int | jax.Array] | None] = outside_pricing(
@@ -1186,9 +1212,9 @@ class Transaction:
         self.copy_gradients = copy_gradients
         self.size = accumulation
         self.split = split
-        stats_shape, self.aux_shape = shapes
-        self.shared = pooled_by_mean(stats_shape)
-        self.stats_tree = jax.tree.structure(stats_shape)
+        self.stats_shape, self.aux_shape = shapes
+        self.shared = pooled_by_mean(self.stats_shape)
+        self.stats_tree = jax.tree.structure(self.stats_shape)
         self.effects_tree = jax.tree.structure(self.aux_shape.effects)
 
     def fetched(self, state: TrainState) -> TrainState:
@@ -1269,17 +1295,7 @@ class Transaction:
                 "its step asks for them (Step.qk_stats), and the run's optimizer clips by them (a QK-Clip, "
                 "muonclip's): its attention would train unclipped")
         previous = state.accumulation
-        fill = occupancy(previous)
-        # A window spans `size` attempts, a rejected one's among them, and closes at its last with what it
-        # holds (`Accumulation.spanned`); one committed apart closes in its own program (`commit_window`), no
-        # microbatch here.
-        spanned = jnp.zeros((), jnp.int32) if previous is None else previous.spanned
-        due = jnp.asarray(a=False) if self.apart else (spanned + 1) == self.size
-        if closing is not None:
-            if self.apart:
-                raise ValueError("a window committed apart is closed by its step's last microbatch alone, "
-                                 "never by one its stream ends at (`commits_apart`)")
-            due = due | closing
+        fill, due = occupancy(previous), self._closes(previous, closing)
         # A step with no loss scale reads its gradient's finiteness by its commit's norm (`commit`), its
         # pooled gradient carrying every microbatch's; one taken whether finite or not (`skip` off) reads
         # its loss alone, a scalar, the rest of a skipped one's small trees too.
@@ -1300,11 +1316,10 @@ class Transaction:
         if previous is None:
             _, active = self.objective.reduce_loss(stats)
         else:
-            effects = tuple(a + b for a, b in zip(previous.effects, effects, strict=True))
-            qk = jax.tree.map(jnp.maximum, previous.qk_stats, qk)
-            # A window's largest magnitudes the largest of its microbatches', so the history a split step
-            # rolls in is the one the step read whole would.
-            amax = jax.tree.map(jnp.maximum, previous.amax, amax)
+            statistics, effects, qk, amax = self._pooled_window(
+                _pooling(previous), None if self.shared else stats, aux)
+            window = dataclasses.replace(previous, statistics=statistics, effects=effects, qk_stats=qk,
+                                         amax=amax)
             if self.shared:
                 prior_mass, prior_gradient, mass, total, total_mass, denominator = _pooling_weights(
                     previous, stats)
@@ -1324,20 +1339,41 @@ class Transaction:
                 numerator = previous.statistics[0] + total
                 pooled = Ratio(numerator, total_mass)
                 value, active = pooled.mean()
-                candidate = dataclasses.replace(previous, gradient=gradient, mass=total_mass,
-                                                statistics=(numerator,), effects=effects, qk_stats=qk,
-                                                amax=amax)
+                candidate = dataclasses.replace(window, gradient=gradient, mass=total_mass,
+                                                statistics=(numerator,))
             else:
-                leaves = tuple(a + b for a, b in zip(
-                    previous.statistics, jax.tree.leaves(stats), strict=True))
-                pooled = self.stats_tree.unflatten(leaves)
+                pooled, candidate = self.stats_tree.unflatten(window.statistics), window
                 value, active = self.objective.reduce_loss(pooled)
-                candidate = dataclasses.replace(previous, statistics=leaves, effects=effects, qk_stats=qk,
-                                                amax=amax)
                 replay_required = due & local_ok
             loss = jnp.where(due, value, loss)
         return PendingAttempt(fill, due, active, loss, local_finite, replay_required,
                               pooled, effects, qk, candidate, gradient, own=stats, amax=amax)
+
+    def _closes(self, previous: Accumulation | None, closing) -> jax.Array:
+        """Whether this attempt closes its window: a window spans `size` attempts, a rejected one's among
+        them, and closes at its last with what it holds (`Accumulation.spanned`), or at a `closing` attempt,
+        the last of a run whose stream ends inside it; one committed apart closes in its own program
+        (`commit_window`), no microbatch here."""
+        spanned = jnp.zeros((), jnp.int32) if previous is None else previous.spanned
+        due = jnp.asarray(a=False) if self.apart else (spanned + 1) == self.size
+        if closing is not None:
+            if self.apart:
+                raise ValueError("a window committed apart is closed by its step's last microbatch alone, "
+                                 "never by one its stream ends at (`commits_apart`)")
+            due = due | closing
+        return due
+
+    def _pooled_window(self, pooled: _Pooling, stats, aux: Aux) -> _Pooling:
+        """A window's sums (`_pooling`) with one microbatch's effects, attention logit maxima and largest
+        recorded magnitudes pooled in, and its `stats` where the window sums a general statistics tree (None:
+        a shared mean's, which `prepare_attempt` pools by mass): a window's largest magnitudes the largest of
+        its microbatches', so the history a split step rolls in is the one the step read whole would."""
+        statistics, effects, qk, amax = pooled
+        return (statistics if stats is None else tuple(
+                    a + b for a, b in zip(statistics, jax.tree.leaves(stats), strict=True)),
+                tuple(a + b for a, b in zip(effects, jax.tree.leaves(aux.effects), strict=True)),
+                jax.tree.map(jnp.maximum, qk, compact_qk(aux.qk_stats, self.calls)),
+                jax.tree.map(jnp.maximum, amax, largest_recorded(aux.amax)))
 
     def pooled_cotangent(self, pooled, current_stats, factor):
         """Seed the pooled statistics' cotangent, in the live leaves' dtypes.
@@ -1917,7 +1953,7 @@ class Transaction:
             unfinite_layer=None if pending.applied is None else pending.applied.unfinite_layer,
             unfinite_state=None if scale is None or holding else unfinite if rest else unfinite_state(
                 checked(advanced)),
-            admitted=admitted)
+            admitted=admitted, deferred=pending.deferred)
 
     @staticmethod
     def _run_norms(params: Variables, runs: Sequence[tuple[str, ...]]) -> Variables:
@@ -2096,6 +2132,75 @@ class Transaction:
         cotangents takes its own."""
         return (not host and state.accumulation is not None and not self.shared and state.scale is None
                 and not holds_back(state.opt_state) and planned is None and probing is None)
+
+    def deferred(self, state: TrainState, batch: Batch, step_info: Step, *, host: bool) -> Loss | None:
+        """The statistics a microbatch pools where its window defers its forward to its commit: its masses
+        alone, every numerator zero, from its batch (`Objective.window_masses`) in the statistics' dtypes. A
+        window does so where its commit replays its every microbatch under the pooled loss's cotangent,
+        reading no gradient of their own (`_lean`), and an attempt reads nothing else of its forward: it
+        writes no collections, keeps no record and is skipped by no finiteness of its own (`skip`). Its
+        commit then runs each microbatch once (`_deferred_attempt`); None elsewhere."""
+        watching = step_info.watched is not None and bool(step_info.watched.cotangents)
+        if (not self._lean(state, None, True if watching else None, host=host) or self.skip
+                or self.aux_shape.variables or self.aux_shape.record is not None):
+            return None
+        masses = self.objective.window_masses(batch, jnp.result_type(*jax.tree.leaves(self.stats_shape)))
+        return None if masses is None else jax.tree.map(
+            lambda mass, shape: jnp.asarray(mass, shape.dtype), masses, self.stats_shape)
+
+    def _deferred_attempt(self, state: TrainState, masses, realize, read: Variables, batch: Batch,
+                          step_info: Step, factor, closing) -> tuple[Aux, PendingAttempt]:
+        """A microbatch of a window that defers its forward to its commit (`deferred`). Before the commit its
+        `masses` alone pool into the window: no forward runs, and its attempt states no loss or metrics
+        (`Committed.stated`). At the commit each of the window's microbatches, this one last, runs its
+        forward and backward once under the cotangent of the window's pooled loss, which its masses alone
+        set (`pooled_cotangent`; a mean's cotangent reads its mass, never its numerator), into the one
+        gradient the commit applies: the earlier ones' statistics, effects, attention maxima and magnitudes
+        pool into the window as their attempts would have (`_pooled_window`), this one's into theirs as any
+        attempt's (`prepare_attempt`), and every one's metrics into the commit's. Its program is traced once
+        (`jax.make_jaxpr`), the ticks before the commit taking zeros of its results."""
+        previous = state.accumulation
+        assert previous is not None
+        fill = occupancy(previous)
+        held = self.stats_tree.unflatten(tuple(
+            a + b for a, b in zip(previous.statistics, jax.tree.leaves(masses), strict=True)))
+        cotangent = self.pooled_cotangent(held, masses, factor)
+
+        def committing():
+            current = self._realized(realize, read, batch, step_info, factor)
+
+            def replayed(index, carried):
+                gradient, pooled, metrics = carried
+                realized = realize(*self.replay_input(state, fill, index))
+                return (self.add_contribution(gradient, realized.pullback(cotangent), factor),
+                        self._pooled_window(pooled, realized.stats, realized.aux),
+                        {name: metric.joined(realized.aux.pooled[name]) for name, metric in metrics.items()})
+
+            # The window's sums at their identities, which its earlier microbatches' replays refill.
+            zeros = functools.partial(jax.tree.map, jnp.zeros_like)
+            unpooled = (zeros(previous.statistics), zeros(previous.effects), _least(previous.qk_stats),
+                        zeros(previous.amax))
+            gradient, pooled, metrics = jax.lax.fori_loop(
+                0, fill, replayed,
+                (self.unscaled(current.pullback(cotangent), factor), unpooled, current.aux.pooled))
+            return (gradient, dataclasses.replace(current.aux, pooled=metrics),
+                    self.objective.reduce_loss(current.stats)[0], current.stats, pooled)
+
+        closed, shapes = jax.make_jaxpr(committing, return_shape=True)()
+
+        def committed():
+            return jax.tree.unflatten(jax.tree.structure(shapes), jcore.jaxpr_as_fun(closed)())
+
+        def filling():
+            gradient, aux, loss = jax.tree.map(lambda shape: jnp.zeros(shape.shape, shape.dtype), shapes[:3])
+            return gradient, aux, loss, masses, _pooling(previous)
+
+        gradient, aux, loss, stats, pooled = jax.lax.cond(self._closes(previous, closing), committed, filling)
+        statistics, effects, qk, amax = pooled
+        window = dataclasses.replace(previous, statistics=statistics, effects=effects, qk_stats=qk, amax=amax)
+        pending = self.prepare_attempt(dataclasses.replace(state, accumulation=window), stats, aux, loss,
+                                       gradient, closing)
+        return aux, dataclasses.replace(pending, deferred=True)
 
     def _read_once(self, planned: _Planned, read: Variables, batch: Batch, step_info, factor) -> bool:
         """Whether every run the state stacks (`_Planned.runs`) is read by the loss once, in a call of its
@@ -2317,6 +2422,11 @@ class Transaction:
             # The runs a one-stage scanned state holds update in their backward where the step's update
             # reads each gradient alone (`planned`); a host step, or one realized otherwise, as before.
             realized_batch = batch if device_batch is None else device_batch
+            masses = self.deferred(state, realized_batch, step_info, host=host)
+            if masses is not None:
+                aux, pending = self._computed(state, *self._deferred_attempt(
+                    state, masses, realize, read, realized_batch, step_info, factor, closing))
+                return finish(state, batch, aux, pending, attempt, tokens, None, admitted)
             realized, planned = self._realized_in(
                 state, realize, read, realized_batch, step_info, factor, host=host)
             loss, cotangent = reduce(realized.stats, factor)

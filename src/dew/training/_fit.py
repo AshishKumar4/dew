@@ -593,6 +593,9 @@ class FitRun:
     """The steps the run states (`FitPlan.steps`), None where its tokens or its data end it: what a contest of
     its plans is held within (`dew.training.contest.window`)."""
     loss: jax.Array | None = None
+    stated: jax.Array | None = None
+    """Whether the latest step stated its loss and metrics (`Committed.stated`), None where every step does:
+    a tick before its commit of a window that defers its forwards states none, which no score reads."""
     evaluation: Evaluation | None = None
     last_checkpoint: float = 0.0
     checkpoint_due: bool = False
@@ -1053,6 +1056,15 @@ class FitRun:
                     key = (signature, size // accumulation)
         self.keyed_last = key
         return key, opened
+
+    def states(self) -> bool:
+        """Whether the latest step stated its loss and metrics (`stated`), read off the devices where it
+        says."""
+        return self.stated is None or bool(jax.device_get(self.stated))
+
+    def trained(self) -> dict[str, jax.Array]:
+        """The latest step's training values a score reads (`training`): none where it stated none."""
+        return self.training if self.states() else {}
 
     def ended_by(self, committed: Committed | None, accumulation: int) -> None:
         """Past the run's call of another step than the contest whose update stands open (`awaiting`), the

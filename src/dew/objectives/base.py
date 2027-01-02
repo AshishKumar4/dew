@@ -1789,6 +1789,14 @@ class Objective(ABC, Generic[Loss, Effects]):
             aux = replace(aux, record=witness.report(marked, places))
         return stats, aux
 
+    def window_masses(self, batch: Batch, dtype: jax.typing.DTypeLike) -> Loss | None:
+        """The statistics the loss pools for `batch` with every numerator zero and every mass as the loss
+        states it in `dtype` (its statistics'), derived from the batch alone through the masks the loss weighs
+        by (no forward); None where a mass depends on the forward, as by default. Where a loss of several terms states them, an
+        accumulation window sums its microbatches' masses as they arrive and runs each microbatch once, at
+        the window's commit, under the window's exact cotangent (`dew.training.transaction.Transaction`)."""
+        return None
+
     def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:
         """Return the objective value of summed statistics and whether they have any mass.
 

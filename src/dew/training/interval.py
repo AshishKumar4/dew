@@ -123,6 +123,9 @@ class Book(NamedTuple):
     rejected: jax.Array
     """The first step since the last check rejected by post-`DeviceStep` learner admission
     (`Committed.admitted`, row 18804), by its place among them (`stepped`, from 1), 0 for none."""
+    stated: jax.Array
+    """The steps since the last checkpoint whose loss `loss` sums: those that state one (`Committed.stated`),
+    every step but a tick before its commit of a window that defers its forwards."""
 
 
 def _zeros(loss: jax.Array | jax.ShapeDtypeStruct) -> tuple[np.ndarray, ...]:
@@ -132,7 +135,8 @@ def _zeros(loss: jax.Array | jax.ShapeDtypeStruct) -> tuple[np.ndarray, ...]:
             np.zeros((2,), np.uint32), np.zeros((), dtype), np.zeros((), np.int32), np.zeros((2,), np.uint32),
             np.full((), -1, np.int32), np.zeros((), np.int32), np.zeros((), np.int32), np.zeros((), dtype),
             np.zeros((), dtype), np.zeros((), np.int32), np.array([-1, 0], np.int32), np.zeros((), np.int32),
-            np.zeros((), np.int32), np.zeros((), dtype), np.zeros((2,), np.uint32), np.zeros((), np.int32))
+            np.zeros((), np.int32), np.zeros((), dtype), np.zeros((2,), np.uint32), np.zeros((), np.int32),
+            np.zeros((), np.int32))
 
 
 def fresh_book(loss: jax.Array) -> Book:
@@ -200,7 +204,9 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
     commit = jnp.asarray(a=False) if committed is None else committed.count > 0
     rejected = (jnp.asarray(a=False) if committed is None or committed.admitted is None
                 else (~committed.admitted) & (book.rejected == 0))
-    return Book(book.loss + loss.astype(dtype), bad_run, jnp.maximum(book.worst_bad_run, bad_run),
+    stated = jnp.asarray(a=True) if committed is None or committed.stated is None else committed.stated
+    return Book(book.loss + jnp.where(stated, loss.astype(dtype), 0), bad_run,
+                jnp.maximum(book.worst_bad_run, bad_run),
                 work, Count.add(book.tokens, tokens), norms, commits, read, layer.astype(jnp.int32),
                 stepped, jnp.where(first, stepped, book.first_bad),
                 jnp.where(first, loss.astype(dtype), book.bad_loss), jnp.where(first, norm, book.bad_norm),
@@ -210,7 +216,8 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
                 jnp.where(commit, commits, book.closed_commits).astype(book.closed_commits.dtype),
                 jnp.where(commit, work, book.closed_training).astype(book.closed_training.dtype),
                 jnp.where(commit, read, book.closed_scored),
-                jnp.where(rejected, stepped, book.rejected))
+                jnp.where(rejected, stepped, book.rejected),
+                book.stated + stated.astype(book.stated.dtype))
 
 
 class _Watch:
@@ -296,6 +303,9 @@ class Interval:
     which logs none."""
     inspected: tuple[jax.Array, Summaries] | None = None
     """The latest sampled commit's count and summaries since the last log (`Committed.inspected`)."""
+    stated: jax.Array | None = None
+    """Whether the latest step stated its loss and metrics (`Committed.stated`), None where every step
+    does."""
     consumed: int = 0
     """The examples the run's dispatched batches consumed, the runs before this fit's included, as the host
     counted each batch (`dew.batch.ConsumedCount`): what its cadences and pause of examples read, the
@@ -409,6 +419,7 @@ class Interval:
         self.model_counted |= TRAINING_FLOPS in aux
         self.tokens_counted |= TOKENS in aux
         self.normed |= committed is not None and committed.norm is not None
+        self.stated = None if committed is None else committed.stated
         assert self.fresh is not None
         if committed is not None and committed.inspected is not None:
             # The latest sample that committed: a sampled step whose window did not commit holds zeros,
@@ -509,7 +520,7 @@ class Interval:
                           None if counted is None else (counted.tokens, self.logged_tokens),
                           statistics, self.inspected, None if counted is None else counted.scored,
                           (book.closed, book.closed_commits, book.closed_training, book.closed_scored)
-                          if self.tallies and book is not None else None)
+                          if self.tallies and book is not None else None, self.stated)
         # The copies to the host begin now, so the log's read waits on nothing but the step itself.
         for leaf in jax.tree.leaves(reading):
             if isinstance(leaf, jax.Array):
@@ -554,7 +565,7 @@ class Interval:
         """Count the next checkpoint's steps and loss from here (`saved`)."""
         self.steps = 0
         if self.book is not None and self.fresh is not None:
-            self.book = self.book._replace(loss=self.fresh.loss)
+            self.book = self.book._replace(loss=self.fresh.loss, stated=self.fresh.stated)
 
 
 @dataclasses.dataclass
@@ -660,6 +671,9 @@ class Reading(NamedTuple):
     closed: tuple[Number, Number, Number, Number] | None = None
     """Where an update pools several steps, the last of the log's steps that committed one and the commits,
     work and tokens scored through it (`Book.closed`); None on another run."""
+    stated: Number | None = None
+    """Whether the log's step stated its loss and metrics (`Committed.stated`), None where every step does: a
+    step that states none logs neither, no value standing in for them."""
 
 
 class Taken(NamedTuple):
@@ -829,7 +843,8 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, mesh: Mesh, 
                    rated: tuple[Span, float] | None = None) -> dict[str, float]:
     """One logging interval's scalars, as a run logs them, from its reading on the host.
 
-    Loss and objective aux metrics are the logged step's values. train/grad_norm is instead the mean
+    Loss and objective aux metrics are the logged step's values, absent where it states none
+    (`Reading.stated`). train/grad_norm is instead the mean
     over admitted optimizer commits since the last log: bookkeep sums each window's native gradient
     norm and its commit count on device, independently of the checkpoint loss sum. A tick with no
     commit omits it, as one whose commits state no norm does (a custom step's,
@@ -864,9 +879,10 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, mesh: Mesh, 
                           else update_flops * span.commits, tokens=span.scored)
     # The compile seconds each log's own, whatever steps it rates.
     measured.pop("train/compile_s", None)
-    scalars = {"train/loss": float(read.loss),
-               **{f"train/{k}": float(v) for k, v in read.aux.items()},
-               **measured, **({"train/compile_s": counts.compiling} if counts.compiling > 0 else {}),
+    stated = ({"train/loss": float(read.loss), **{f"train/{k}": float(v) for k, v in read.aux.items()}}
+              if read.stated is None or read.stated else {})
+    scalars = {**stated, **measured,
+               **({"train/compile_s": counts.compiling} if counts.compiling > 0 else {}),
                **({} if pooled and rated is None else real_token_share(span.scored, span.computed))}
     if read.tokens is not None:
         # The tokens the interval's committed updates trained on, a token budget's count: an interval that

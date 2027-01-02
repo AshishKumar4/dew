@@ -65,8 +65,12 @@ def saved_checkpoint[L, E](
     trainer._display.status("writing a checkpoint" if persistent else "writing a local checkpoint")
     metadata = dict(scores or {})
     if persistent and interval.steps and interval.book is not None:
-        metadata.setdefault("train/loss", float(jax.device_get(interval.book.loss) / interval.steps))
-        if not ranking and training_best:
+        # The mean over the steps that state their loss (`Book.stated`), which a window deferring its
+        # forwards leaves none of between its commits.
+        total, stated = jax.device_get((interval.book.loss, interval.book.stated))
+        if stated:
+            metadata.setdefault("train/loss", float(total / stated))
+        if not ranking and training_best and "train/loss" in metadata:
             ranking = (Ranking("train/loss", metadata["train/loss"], implicit=True),)
     with run.outside_window(), run.held():
         envelope = checkpoint_envelope(trainer, state, position, interval, run,
@@ -285,7 +289,8 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, 
                 scalars = {**goodput(wall, run.first_step, run.other),
                            **run.startup.scalars(), **run.startup.warm.scalars(run.startup.began)}
                 trainer._display.summary(run.current, wall, scalars,
-                                      None if run.loss is None else float(jax.device_get(run.loss)))
+                                      None if run.loss is None or not run.states()
+                                      else float(jax.device_get(run.loss)))
                 if trainer.tracker is not None:
                     trainer.tracker.log(scalars, run.current)
 

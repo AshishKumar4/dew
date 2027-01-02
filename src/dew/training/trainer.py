@@ -1450,10 +1450,11 @@ class Trainer(Generic[Loss, Effects]):
         run.notice = PreemptionNotice()
         try:
             with starting(run.notice):
-                interval, position, (state, shardings, complete) = self._started_fit(plan, run, scope, initial)
+                interval, position, (state, shardings, complete) = self._started_fit(
+                    plan, run, scope, initial)
         except StartupPreempted:
-            # Stopped between the programs its start compiled: it trained nothing, and the checkpoint it started
-            # from is its latest complete state, which it ends on (`FitRun.over`).
+            # Stopped between the programs its start compiled: it trained nothing, and the checkpoint it
+            # started from is its latest complete state, which it ends on (`FitRun.over`).
             run.preempted = run.current
             return None
         if complete:
@@ -1534,7 +1535,7 @@ class Trainer(Generic[Loss, Effects]):
                     self._unproven = None
                     with run.startup.phase("wait", "waiting on the dispatched step", when=not seen):
                         first_run(loss, run.current, awaited.memory, self.device_mesh)
-                run.loss = loss
+                run.loss, run.stated = loss, None if committed is None else committed.stated
                 run.ended_by(committed, self.accumulation)
                 assert run.train is not None
                 position = run.train.place if ahead is None else ahead

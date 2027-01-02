@@ -114,3 +114,80 @@ def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_and_step
     law = SampledPasses(mean=1.2, dispersion=0.5, cap=3)
     trainer = Trainer(gated, optax.adam(1e-3), key=0, sampled_passes=law)
     assert int(trainer.fit(data, steps=3, log_every=100).step) == 3
+
+
+@attending("xla")
+def test_a_consistency_window_runs_each_microbatch_once_at_its_commit(tmp_path):
+    """A consistency decision objective's label and consistency terms (`Weighted`) state their masses from
+    the batch alone (`window_masses`): a window of four steps pools only those masses as its microbatches
+    arrive and runs each one's forward and backward once at its commit, 8 of the objective's forwards over
+    two windows where a window that replays them (one stating no masses) runs 16, into the update that one
+    takes and one step over the window's rows read whole takes, float32 masters computed in bfloat16 (the
+    default `Dtypes`) on the run's mesh. Its steps before a commit log no loss and no metrics; a commit logs
+    the update's loss and metrics, the window's rows pooled, as the step read whole logs them. Read in two
+    microbatches a step it trains as read in one; a window its stream ends inside (`examples=`) closes on
+    what it holds as the replaying one does; a run ended inside a window resumes from where it began to
+    where the unbroken run lands."""
+    import optax
+    from recording import RecordingTracker
+
+    from dew.training import Checkpoints, Trainer
+
+    forwards = []
+
+    class Counted(DecisionObjective):
+        def loss(self, variables, batch, step):
+            jax.debug.callback(lambda: forwards.append(None))
+            return super().loss(variables, batch, step)
+
+    class Replaying(Counted):
+        def window_masses(self, batch, dtype):
+            return None
+
+    head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
+
+    def fit(kind, *, accumulation=4, split=1, rows=8, directory=None, steps: int | None = None,
+            examples: int | None = None, checkpoint_every: int | None = None):
+        objective = kind(tiny_backbone().clone(max_seq_len=LAYOUT.max_len), tokenizer=TOKENIZER,
+                         specials=SPECIALS, layout=LAYOUT, head=head, consistency=0.5)
+        tracker = RecordingTracker()
+        trainer = Trainer(objective, optax.sgd(0.05), key=7, tracker=tracker, accumulation=accumulation,
+                          split=split, checkpoints=None if directory is None else Checkpoints(str(directory)))
+        forwards.clear()
+        data = decision_rows([NEGATED, *EXAMPLES] * 8, rows, objective=objective.data())
+        params = trainer.fit(data, log_every=1, steps=steps, examples=examples,
+                             checkpoint_every=checkpoint_every).variables["params"]
+        jax.effects_barrier()
+        logs: dict[int, dict[str, float]] = {}
+        for step, scalars in tracker.scalars:
+            logs.setdefault(step, {}).update(scalars)
+        return params, logs, len(forwards)
+
+    def agree(ours, theirs, within=1e-5):
+        return all(float(jnp.max(jnp.abs(a - b))) <= within for a, b in zip(
+            jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True))
+
+    reported = ("train/loss", "train/accuracy", "train/consistency")
+    deferred, logs, ran = fit(Counted, steps=8)
+    replayed, replayed_logs, replays = fit(Replaying, steps=8)
+    whole, whole_logs, _ = fit(Counted, accumulation=1, rows=32, steps=2)
+    assert (ran, replays) == (8, 16)
+    assert agree(deferred, replayed) and agree(deferred, whole)
+    assert all(not set(reported) & set(logs[step]) for step in (1, 2, 3, 5, 6, 7))
+    for commit, read_whole in ((4, 1), (8, 2)):
+        assert abs(logs[commit]["train/loss"] - replayed_logs[commit]["train/loss"]) <= 1e-5
+        assert all(abs(logs[commit][name] - whole_logs[read_whole][name]) <= 1e-5 for name in reported)
+
+    halves, halves_logs, parts = fit(Counted, accumulation=2, split=2, rows=16, steps=4)
+    assert parts == 8 and agree(halves, deferred)
+    assert "train/loss" not in halves_logs[1]
+    assert abs(halves_logs[2]["train/loss"] - logs[4]["train/loss"]) <= 1e-5
+
+    closed, closed_logs, _ = fit(Counted, examples=48)
+    replayed, replayed_logs, _ = fit(Replaying, examples=48)
+    assert max(closed_logs) == 6 and agree(closed, replayed)
+    assert abs(closed_logs[6]["train/loss"] - replayed_logs[6]["train/loss"]) <= 1e-5
+
+    fit(Counted, directory=tmp_path, steps=6, checkpoint_every=4)
+    resumed, _, _ = fit(Counted, directory=tmp_path, steps=8, checkpoint_every=4)
+    assert agree(resumed, deferred)
