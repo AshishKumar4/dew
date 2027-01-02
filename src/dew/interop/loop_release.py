@@ -32,7 +32,7 @@ from dew import _records
 from dew.batch import Variables, unboxed
 from dew.interop.decoder_parts import layout_tensors
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
-from dew.interop.streaming import WeightLayout
+from dew.interop.streaming import HostArray, WeightLayout
 from dew.interop.unread import Stored, Unread
 from dew.interop.weights import check_shapes, checkpoint_dtype
 from dew.nn.backbones.decoder_stack import Loop
@@ -319,7 +319,8 @@ def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
     kept, params = held_apart(model, values)
     layouts = {}
     for path, value in params.items():
-        layer, shape = _routed_delta(path), np.shape(value)
+        assert isinstance(value, (jax.Array, np.ndarray, HostArray)), "an exported leaf is an array"
+        layer, shape = _routed_delta(path), value.shape
         name = at + (".".join(path) if layer is None else f"layers.{layer}.mlp.gate.{ROUTER_DELTA}")
         order = None if layer is None else (0, 2, 1, *range(3, len(shape)))
         stored = shape if order is None else tuple(shape[k] for k in order)

@@ -2397,8 +2397,9 @@ def one_a_window(rows: Sequence[Encoded], *, questions: int | None = None, optio
     documents = [model_row(row, slots, context_length) for row in rows]
     held = tuple(name for name, value in documents[0].items()
                  if name in ("tokens", "positions", "slots", "blocks", "streams", "forked", "forked_parents"))
-    along = tuple((name, context_length if name == "context" else count) for name in documents[0]
-                  if name not in held)
+    along = tuple((name, count) for name in documents[0] if name not in (*held, "context"))
+    if context_length is not None:
+        along = (*along, ("context", context_length))
     windows = placed_windows(documents, range(len(rows)), Pack(length, held, segments=1, along=along))
     most = max(sum(len(laid.options) for laid in row.questions) for row in rows)
     compact = -(-max(most, 1) // OPTION_TILE) * OPTION_TILE

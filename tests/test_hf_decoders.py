@@ -115,6 +115,7 @@ from interop_support import (
 from model_support import attending, compiled_apply, flat_tree, llada_draw, llada_fields, prediction_logits
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
+from dew import _records
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.hf_decoders import translate_config
 from dew.registry import models
@@ -476,8 +477,11 @@ def test_a_qwen_config_that_switches_its_window_on_slides_the_layers_its_class_d
     reference = AutoConfig.for_model(model_type, **fields)
     every = "sliding_attention" if reference.sliding_window else "full_attention"
     read = translate_config({"model_type": model_type, **fields})
-    assert list(read["layer_types"]) == (getattr(reference, "layer_types", None) or [every] * 4)
-    assert read["kinds"].get("sliding_attention", {}).get("window") == (reference.sliding_window or None)
+    kinds = _records.record(read["kinds"], "kinds")
+    sliding = _records.record(kinds.get("sliding_attention", {}), "sliding_attention")
+    assert list(_records.strings(read["layer_types"], "layer_types")) == (
+        getattr(reference, "layer_types", None) or [every] * 4)
+    assert sliding.get("window") == (reference.sliding_window or None)
 
 
 LLADA_MOE = ('llada-moe-tiny', 'llada-moe-v2-tiny', 'llada2-tiny', 'llada21-tiny', 'llada22-tiny')
