@@ -716,22 +716,26 @@ def config_flag(hf_config: Mapping[str, object], name: str, *, default: bool) ->
     return default if value is None else _records.boolean(value, name)
 
 
-def window_layers(covers: Callable[[int, int], bool], *, stated: bool = True, switched: bool = False
+def window_layers(covers: Callable[[int, int], bool] | None, *, switched: bool = False
                   ) -> Callable[[Mapping[str, object], set[str], DecoderFields], DecoderFields]:
     """How a Qwen class picks its windowed layers where it reads `use_sliding_window`, for a `ConfigPart`:
     under the switch and a `sliding_window`, those its `covers` takes of an index and `max_window_layers`
-    (28 where unstated), full attention elsewhere. A config's own `layer_types` come before the rule where
-    the class reads them (`stated`), and one that slides is refused with no window switched on where the
-    class then masks none (`switched`)."""
+    (28 where unstated), full attention elsewhere, or a config's own `layer_types` where it states them. One
+    that slides with no window switched on is refused where the class then masks none (`switched`). With no
+    `covers` the class masks every layer alike, and reads neither a cutoff nor `layer_types`."""
     def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
         used.update(('use_sliding_window', 'max_window_layers'))
         windowed = (config_flag(hf_config, 'use_sliding_window', default=False)
                     and hf_config.get('sliding_window') is not None)
+        if covers is None:
+            used.add('layer_types')
+            record['layer_types'] = ('sliding_attention' if windowed else 'full_attention',)
+            return record
         first = _records.integer(hf_config.get('max_window_layers', 28), 'max_window_layers')
         layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-        rule = tuple('sliding_attention' if windowed and covers(index, first) else 'full_attention'
-                     for index in range(layers))
-        types = specified_layer_types(hf_config, used, rule) if stated else rule
+        types = specified_layer_types(hf_config, used, tuple(
+            'sliding_attention' if windowed and covers(index, first) else 'full_attention'
+            for index in range(layers)))
         if switched and not windowed and 'sliding_attention' in types:
             refuse("layer_types with sliding attention",
                    "use_sliding_window is off or no sliding_window is stated, so the reference masks none")

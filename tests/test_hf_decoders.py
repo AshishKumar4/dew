@@ -428,18 +428,24 @@ def test_a_gemma4_whose_sliding_layers_override_their_key_heads_reads_each_kind_
             **fields["per_layer_config"], "3": {"head_dim": 16}}})
 
 
+UNREAD_SCHEDULE = {"layer_types": ["full_attention", "sliding_attention"] * 2, "max_window_layers": None}
+"""A schedule and a null cutoff stated to a class whose model masks every layer alike and reads neither."""
+
+
 @pytest.mark.parametrize("model_type, class_type, stated", [
     ("qwen2", "qwen2", {}), ("qwen3", "qwen3", {}), ("qwen2_moe", "qwen2_moe", {}),
-    ("qwen3_moe", "qwen3_moe", {}),
+    ("qwen3_moe", "qwen3_moe", {}), ("qwen3_moe", "qwen3_moe", {**UNREAD_SCHEDULE, "sliding_window": 16}),
     # Its model builds the causal mask alone, whatever window its config holds.
     ("qwen3_vl_moe_text", None, {"sliding_window": 16}),
+    ("qwen3_vl_moe_text", None, {**UNREAD_SCHEDULE, "sliding_window": 16}),
     # Their remote config classes take Qwen2Config's rule and its defaults.
     ("ouro", "qwen2", {}), ("Dream", "qwen2", {"mask_token_id": 63, "pad_token_id": 62})])
 def test_a_qwen_config_that_switches_its_window_on_slides_the_layers_its_class_does(
         model_type, class_type, stated):
     """A Qwen config under `use_sliding_window` slides the layers its transformers class does, by the window
     the class takes where the config states none, which Dew refused or, of Qwen3-MoE, read as none; the
-    Qwen3-VL-MoE decoder slides none (`class_type` None), whatever window is stated."""
+    Qwen3-VL-MoE decoder slides none (`class_type` None), whatever window is stated. Neither of those two
+    models reads `layer_types`, which Dew let choose their layers."""
     from transformers import AutoConfig
 
     fields = {"hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 4, "num_attention_heads": 2,
@@ -447,12 +453,13 @@ def test_a_qwen_config_that_switches_its_window_on_slides_the_layers_its_class_d
               **stated}
     reference = None if class_type is None else AutoConfig.for_model(class_type, **fields)
     window = None if reference is None else reference.sliding_window
-    every = "full_attention" if window is None else "sliding_attention"
+    every = ["full_attention" if window is None else "sliding_attention"] * 4
+    scheduled = None if class_type in (None, "qwen3_moe") else reference
     read = translate_config({"model_type": model_type, **fields})
     kinds = _records.record(read["kinds"], "kinds")
     sliding = _records.record(kinds.get("sliding_attention", {}), "sliding_attention")
     assert list(_records.strings(read["layer_types"], "layer_types")) == (
-        getattr(reference, "layer_types", None) or [every] * 4)
+        every if scheduled is None else scheduled.layer_types)
     assert sliding.get("window") == window
 
 

@@ -82,9 +82,12 @@ _QWEN_WINDOW: ConfigPart[CausalTransformer] = ConfigPart(
 layer_types (configuration_qwen2.py, configuration_qwen3.py), read before the shared decoder's kinds; written
 as the switch, every windowed layer from the first (the layers' kinds go out as `layer_types`)."""
 
-_EVERY_LAYER_WINDOW = ConfigPart(window_layers(lambda index, first: True, stated=False), _window_switch)
-"""Qwen3-MoE's, both ways: every layer, max_window_layers never read (configuration_qwen3_moe.py:115,
-modeling_qwen3_moe.py:149)."""
+_EVERY_LAYER_WINDOW = ConfigPart(window_layers(None), _window_switch)
+"""Qwen3-MoE's, both ways: every layer, as its model builds one mask for them all from the window its config
+keeps under the switch (configuration_qwen3_moe.py:115, modeling_qwen3_moe.py:472)."""
+
+_UNSCHEDULED = _QWEN_READS - {'layer_types'}
+"""The shared fields of a class whose model masks every layer alike, whatever `layer_types` states."""
 
 _EVEN_LAYER_WINDOW = ConfigPart(
     window_layers(lambda index, first: index % 2 == 0 and index < first, switched=True), _window_switch)
@@ -274,7 +277,7 @@ QWEN3_MOE = DecoderFamily(
     ('qwen3_moe',),
     # The Qwen3 block with a routed feed-forward on the layers decoder_sparse_step and mlp_only_layers pick
     # (the others dense at intermediate_size), and every layer windowed under use_sliding_window.
-    ConfigLayout(_EVERY_LAYER_WINDOW, decoder_layout(DecoderSpelling(qk_norm=True)),
+    ConfigLayout(_EVERY_LAYER_WINDOW, decoder_layout(DecoderSpelling(reads=_UNSCHEDULED, qk_norm=True)),
                  qwen_experts(count=128, top_k=8, width=768)),
     lambda fields: bool(fields.qk_norm and fields.mixture is not None),
     'qwen3_moe',
@@ -292,9 +295,10 @@ QWEN3_VL_MOE_TEXT = DecoderFamily(
     # 5.17), and its config reads no such field. It windows no layer, whatever window is stated:
     # its text model builds the causal mask alone (modeling_qwen3_vl_moe.py:892).
     ConfigLayout(decoder_layout(DecoderSpelling(
-                     rope=RopeSpelling(theta=500000.0), qk_norm=True, tie_embeddings=True)),
+                     reads=_UNSCHEDULED, rope=RopeSpelling(theta=500000.0), qk_norm=True,
+                     tie_embeddings=True)),
                  qwen_experts(count=60, top_k=4, width=1408, normalized=None),
-                 unread('norm_topk_prob', 'use_sliding_window', 'max_window_layers')),
+                 unread('norm_topk_prob', 'use_sliding_window', 'max_window_layers', 'layer_types')),
     # A text decoder read from a Qwen3-VL-MoE release (`hf_decoders.TEXT_FAMILIES`), never the family a
     # model exports as: it exports as Qwen3-MoE.
     lambda fields: False,
