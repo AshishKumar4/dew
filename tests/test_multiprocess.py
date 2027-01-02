@@ -307,11 +307,10 @@ def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_proc
 def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
     """A two-stage pipeline over a pool of two processes, each holding half
     of every stage's devices, against this process running the same twenty
-    steps on the eight devices itself, pipelined and whole: the pipelined
-    losses the pool's bit for bit, the same program over the same mesh; the
-    whole run's within PARITY. Largest observed difference on CPU from the
-    whole run: 4.8e-07 for the losses and 2.9e-06 for the parameters,
-    against a tolerance of rtol 2e-4 and atol 2e-5.
+    steps on the eight devices itself, pipelined and whole, the pool's losses
+    within PARITY of both. Largest observed difference on CPU from the whole
+    run: 4.8e-07 for the losses and 2.9e-06 for the parameters, against a
+    tolerance of rtol 2e-4 and atol 2e-5.
     """
     steps = 20
     pool = run_pool("pipeline", tmp_path / "pool", 2, fsdp_size=2, stage_size=2,
@@ -326,8 +325,10 @@ def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
     assert np.isfinite(pool[0]["losses"]).all(), "the pool diverged"
     assert pool[0]["losses"] == pool[1]["losses"], "the processes disagreed with each other"
     assert pool[0]["mesh_shape"]["stage"] == 2
-    # The pool runs the program this process runs over the same mesh: the same losses, bit for bit.
-    assert pool[0]["losses"] == piped
+    # The pool runs the program this process runs over the same mesh, its collectives across processes:
+    # on par with this process's pipelined and whole runs alike (a step on an AVX-512 host parts from the
+    # pipelined run by a float32 spacing).
+    assert_same_parameters({"losses": np.asarray(pool[0]["losses"])}, {"losses": np.asarray(piped)})
     assert_same_parameters({"losses": np.asarray(pool[0]["losses"])}, {"losses": np.asarray(whole)})
     assert pool[0]["sharding"]["fully_addressable"] == [False]
     assert_same_parameters(dumped_params(tmp_path / "pool" / "process0.json"),
