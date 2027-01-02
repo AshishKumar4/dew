@@ -107,7 +107,6 @@ def coded(values: jax.Array, tensor: jax.Array, *, fast: bool) -> tuple[jax.Arra
 
 
 def packed(codes: jax.Array) -> jax.Array:
-    """E2M1 `codes` (uint32 a code, `[..., depth]`) two a byte, the even column's in the low nibble."""
-    shape = (*codes.shape[:-1], codes.shape[-1] // 2, 2)
-    shifts = jax.lax.broadcasted_iota(jnp.uint32, shape, len(shape) - 1) * jnp.uint32(4)
-    return jnp.sum(codes.reshape(shape) << shifts, axis=-1).astype(jnp.uint8)
+    """E2M1 `codes` (uint32 a code, `[..., depth]`) two a byte, the even column's in the low nibble
+    (`bits.packed`'s bytes)."""
+    return bits.packed(codes, bits.E2M1, word=jnp.uint8)

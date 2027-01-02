@@ -138,18 +138,21 @@ def encoded[Words: (np.ndarray, jax.Array)](x: Words, minifloat: Minifloat, xp=j
     return code | sign << word(minifloat.width - 1)
 
 
-def packed[Words: (np.ndarray, jax.Array)](codes: Words, minifloat: Minifloat, xp=jnp) -> Words:
-    """`codes` (unsigned, a code each, `[..., n]`) packed into uint32 words along the last axis, `[..., n *
-    width / 32]`: e4m3's and e5m2's four a word little-endian (code 0 in the low byte, as `cvt ...x2` pairs
-    and a bf16-ordered store give them), e2m1's eight in OCP's natural order (code `i` at bits `4 i`), as
-    `formats.NvFp4` holds them. Each word its codes' shifts and ors, unrolled over its places: an elementwise
+def packed[Words: (np.ndarray, jax.Array)](codes: Words, minifloat: Minifloat, *,
+                                           word: jax.typing.DTypeLike = np.uint32) -> Words:
+    """`codes` (unsigned, a code each, `[..., n]`) packed into unsigned `word`s (uint32 by default) along the
+    last axis, `[..., n * width / bits]`: e4m3's and e5m2's four a uint32 little-endian (code 0 in the low
+    byte, as `cvt ...x2` pairs and a bf16-ordered store give them), e2m1's eight in OCP's natural order (code
+    `i` at bits `4 i`), as `formats.NvFp4` holds them, or two a byte (uint8: the even code in the low nibble,
+    NVFP4's stored bytes). Each word its codes' shifts and ors, unrolled over its places: an elementwise
     fusion forms whole words a thread (row 14171), the one packing of codes into words (`fake_quant`'s held
-    E4M3 codes too)."""
-    per = minifloat.codes_per_word
+    E4M3 codes too; `unpacked`'s inverse)."""
+    word = np.dtype(word)
+    per = 8 * word.itemsize // minifloat.width
     # Its words counted, not inferred: an empty leading axis infers none.
     grouped = codes.reshape(*codes.shape[:-1], codes.shape[-1] // per, per)
-    return functools.reduce(operator.or_, (grouped[..., place].astype(xp.uint32)
-                                           << xp.uint32(minifloat.width * place) for place in range(per)))
+    return functools.reduce(operator.or_, (grouped[..., place].astype(word)
+                                           << word.type(minifloat.width * place) for place in range(per)))
 
 
 def unpacked(words: jax.Array, minifloat: Minifloat) -> jax.Array:

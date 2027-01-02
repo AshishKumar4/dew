@@ -153,22 +153,25 @@ def backward_simulation(student: Callable[[jax.Array, jax.Array], jax.Array], x_
     run; the other steps leave the state and the time unchanged, so a traced
     step count can run over a fixed number of draws. `trained`, given, is the
     student for that last prediction, the one call a gradient flows through.
+    No `times` (a one-step sample's) walk nothing: the sample is that prediction from `x_T`.
     """
     times, noises = jnp.asarray(times), jnp.asarray(noises)
     live = jnp.ones((len(times),), bool) if live is None else jnp.asarray(live)
 
-    def walked(index: jax.Array, carried: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+    def walked(carried: tuple[jax.Array, jax.Array], drawn) -> tuple[tuple[jax.Array, jax.Array], None]:
         # A step that runs (`live`) calls the student once; one that does not calls nothing.
+        time, noise, runs = drawn
+
         def ran(carried):
             x, current = carried
-            following = jnp.minimum(times[index], current)
+            following = jnp.minimum(time, current)
             clean = jax.lax.stop_gradient(student(x, current))
-            return trigflow_corrupted(clean, noises[index], following).astype(x.dtype), following
+            return trigflow_corrupted(clean, noise, following).astype(x.dtype), following
 
-        return jax.lax.cond(live[index], ran, lambda carried: carried, carried)
+        return jax.lax.cond(runs, ran, lambda carried: carried, carried), None
 
-    x, current = jax.lax.fori_loop(0, len(times), walked,
-                                   (x_T, jnp.full(x_T.shape[:1], math.pi / 2, jnp.float32)))
+    (x, current), _ = jax.lax.scan(walked, (x_T, jnp.full(x_T.shape[:1], math.pi / 2, jnp.float32)),
+                                   (times, noises, live))
     return (student if trained is None else trained)(x, current)
 
 

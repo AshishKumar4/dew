@@ -533,7 +533,7 @@ def _e2m1_words(codes, xp=jnp):
     host)."""
     if codes.dtype != np.uint8:
         codes = bits.encoded(codes.astype(xp.float32).view(xp.uint32), bits.E2M1, xp).astype(xp.uint8)
-    return bits.packed(codes.swapaxes(-1, -2), bits.E2M1, xp)
+    return bits.packed(codes.swapaxes(-1, -2), bits.E2M1)
 
 
 def _rounding(x, rounded_to: DTypeLike | None) -> np.dtype | None:

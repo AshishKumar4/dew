@@ -448,3 +448,31 @@ def gated_quantizations(program) -> int:
     quantizations = (eqn.params for eqn in programs.equations(program.jaxpr)
                      if eqn.params.get("name") == "rime.block_quantize")
     return sum(any(key == "prologue" for key, _, _ in params["attributes"]) for params in quantizations)
+
+
+def test_a_hook_over_its_tiles_natural_places_reads_a_whole_side_as_it_lies():
+    """An epilogue program adding a side that lies whole on its tile's rows and columns, applied over the
+    tile's natural places (`hooks.apply`'s integer extents): the same values as over their index arrays, and
+    no gather in its program, where the side was read back through an index array the size of the tile
+    (about 2 GiB of them at a training step's grouped-gradient tiles)."""
+    from dew._rime import hooks
+    from dew.nn.programs import equations
+
+    rows, columns = 64, 96
+    lane, side = (jnp.asarray(np.random.default_rng(seed).standard_normal((rows, columns)), jnp.float32)
+                  for seed in (31, 32))
+    program = hooks.program(lambda tile, other: tile + other, 1,
+                            [(jax.ShapeDtypeStruct(hooks.TILE, jnp.float32), ("rows", "columns"))],
+                            ("rows", "columns"), jnp.float32, [jnp.float32])
+
+    def natural(lane, side):
+        return hooks.apply(program.text, [lane], [side], rows=rows, cols=columns)[0]
+
+    def indexed(lane, side):
+        return hooks.apply(program.text, [lane], [side], rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
+                           cols=jnp.arange(columns, dtype=jnp.int32)[None, :])[0]
+
+    np.testing.assert_array_equal(np.asarray(jax.jit(natural)(lane, side)),
+                                  np.asarray(jax.jit(indexed)(lane, side)))
+    traced = jax.make_jaxpr(natural)(lane, side).jaxpr
+    assert not [equation for equation in equations(traced) if equation.primitive is jax.lax.gather_p]

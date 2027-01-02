@@ -51,9 +51,7 @@ class LogicalProgram(FieldHook):
         from dew._rime import hooks as rime_hooks
 
         live_sides = [side for side, live in zip(sides, self.read, strict=True) if live]
-        rows = jnp.arange(lane.shape[0], dtype=jnp.int32)[:, None]
-        cols = jnp.arange(lane.shape[1], dtype=jnp.int32)[None, :]
-        (made,) = rime_hooks.apply(self.text, [lane], live_sides, rows=rows, cols=cols)
+        (made,) = rime_hooks.apply(self.text, [lane], live_sides, rows=lane.shape[0], cols=lane.shape[1])
         return made.astype(self.out_dtype)
 
 

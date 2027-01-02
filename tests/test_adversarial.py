@@ -65,6 +65,23 @@ def test_a_consistency_walk_calls_its_student_at_the_steps_it_runs_alone():
     assert len(calls) == 2 and walked.shape == x_T.shape
 
 
+def test_a_one_step_consistency_distillation_trains_its_student_on_its_prediction_from_noise():
+    """rCM's distillation at one simulation step (`max_simulation_steps=1`), its student trained every step:
+    its DMD2 sample the student's prediction from noise alone, no draw walked, a finite loss and gradient
+    where the walk read the first of the no draws it had."""
+    from objective_cases import with_teacher
+
+    objective, batch = with_teacher("rcm", max_simulation_steps=1, student_update_freq=1)
+    variables = objective.initializer(jax.random.key(0))
+    step = Step(step=jnp.zeros((), jnp.int32), key=jax.random.key(7), ema=None)
+
+    def loss(params):
+        return objective.scalar_loss({**variables, "params": params}, batch, step)[0]
+
+    value, grads = jax.jit(jax.value_and_grad(loss))(variables["params"])
+    assert np.isfinite(value) and all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(grads))
+
+
 def test_a_head_is_stylegan_ts_at_grid_height_one():
     """StyleGAN-T's DiscHead in training mode (tools/stylegan_t_reference.py)
     on 16 sequences of 12 tokens: LADD's 2D head over a grid of height one,

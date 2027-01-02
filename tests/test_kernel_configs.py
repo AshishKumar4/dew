@@ -145,3 +145,17 @@ def test_splash_compiles_for_a_v5e_with_libtpu():
     found = compile_tpu_kernels([support.KernelCase("splash fp32", call),
                                  support.KernelCase("splash key validity", lambda: call(masked=True))], "v5e")
     assert not [record for record in found if "error" in record], found
+
+
+def test_a_finalists_operand_recipe_reaches_the_oracles_worker_as_its_launch(tmp_path):
+    """A launch's benchmark inputs as the finalist oracle hands them to its worker (`silicon_cal`'s operand
+    recipe, `oracle_time_finalists`): the launch itself, without the config each exported finalist holds."""
+    import dataclasses
+
+    from dew.nn.kernels import chunked_launch, silicon_cal
+
+    op = chunked_launch.ChunkLocalCumsum(config=chunked_launch.ChunkLocalCumsum.PICKS["float32", True])
+    recipe = silicon_cal._write_operand_recipe(op, tmp_path)
+    assert recipe is not None
+    loaded = silicon_cal._load_operand_recipe({"op_pickle": str(recipe)})
+    assert loaded == dataclasses.replace(op, config=None)
