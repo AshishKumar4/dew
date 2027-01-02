@@ -149,18 +149,18 @@ def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_th
     """A warm-up behind (`compile_waiting(behind=True)`) compiles the first pass's program on the caller's
     thread before it returns and every other pass's on a thread of its own, once each, under the caller's
     trace-affecting states and logical axes, so a program compiled behind is the one a step traces; the server
-    answers as it does warmed whole, `run` waits on the compiles behind as it ends, and `programs` holds the
-    first pass's alone (rows 16020, 16022)."""
+    answers as it does warmed whole, `run` waits on the compiles behind as it ends, and `programs` then holds
+    every pass's, the first's from before the steps (rows 16020, 16022)."""
     task, rules = Threaded("a", width=2), (("batch", "data"),)
     server = ScoringServer(task, weights(1.0))
     answers = [server.submit(text) for text in ("xy", "zw", "uv")]
     with nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"):
         server.compile_waiting(behind=True)
         assert task.warmed[0] == (True, rules, "float32", [["x", "y"]])
-        assert server.programs == ("xy",)
+        assert server.programs[0] == "xy"
         server.run()
     assert task.warmed[1:] == [(False, rules, "float32", [["z", "w"], ["u", "v"]])]
-    assert server.programs == ("xy",)
+    assert server.programs == ("xy", "zw", "uv")
     assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("xy", "zw", "uv")]
 
 

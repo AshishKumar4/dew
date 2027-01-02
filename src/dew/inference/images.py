@@ -78,10 +78,8 @@ class _Resolved:
     def signature(self) -> str:
         """What a pool compares before any of it reaches a device, its keys' numbers read from theirs: one
         process alone, or a pass compiled ahead, reads none."""
-        controls = (self.plan.rows, self.count, self.times, self.shape,
-                    tuple(jax.device_get(jax.random.key_data(self.request))),
-                    None if self.posterior is None
-                    else tuple(np.asarray(jax.random.key_data(self.posterior))))
+        controls = (self.plan.rows, self.count, self.times, self.shape, _key_signature(self.request),
+                    None if self.posterior is None else _key_signature(self.posterior))
         return generation_signature((self.tokens, self.null_tokens, self.samples), controls)
 
 
@@ -599,7 +597,7 @@ class TextToImage(SavedRunTask, InItsForm):
 
         def signature() -> str:
             controls = (count, times, solver, chosen, self.final_denoise, decode,
-                        tuple(jax.device_get(jax.random.key_data(request))), prepared is not None,
+                        _key_signature(request), prepared is not None,
                         None if prepared is None else prepared.rows)
             return generation_signature(None if prepared is None else (
                 prepared.noise, prepared.conditions, prepared.unconditional), controls)
@@ -941,10 +939,11 @@ class _Drawn:
 
     def alike(self, other: _Drawn) -> bool:
         """Whether `other` walks in one program beside this one: as many prompts and negatives, the same
-        settings, and keys whose draws map over requests, threefry's alone: an RBG's mapped draws all come of
-        the first key (`jax.random`), so a request of one walks by itself."""
+        settings, and keys of one implementation whose draws map over requests, as all but an RBG's do: its
+        mapped draws all come of the first key (`jax.random`), so a request of one walks by itself."""
+        drawn = jax.random.key_impl(self.key)
         return (len(self.prompts) == len(other.prompts) and self.walking == other.walking
-                and {jax.random.key_impl(key) for key in (self.key, other.key)} == {"threefry2x32"}
+                and drawn == jax.random.key_impl(other.key) and drawn not in ("rbg", "unsafe_rbg")
                 and (self.negative is None) == (other.negative is None)
                 and (self.negative is None or len(self.negative) == len(other.negative or ())))
 
@@ -1032,9 +1031,7 @@ class ImageScoring:
         call's agree it: as many requests, each of as many prompts and negatives, streamed or not, under its
         settings and its keys, whose numbers a pass compiled ahead reads none of. None walks beside a pass it
         has no request for."""
-        def words(key: jax.Array) -> tuple:
-            return str(key.dtype), *(jax.device_get(jax.random.key_data(key)) if called else ())
-
+        words = functools.partial(_key_signature, drawn=called)
         return None if not rows else generation_signature({}, (
             any(row.on_step is not None for row in rows),
             [(len(row.prompts), None if row.negative is None else len(row.negative), row.preparing,
@@ -1116,7 +1113,13 @@ def _time_grid(times) -> tuple[float, ...]:
     return tuple(float(value) for value in values)
 
 
-def _sample_rows(given: Sequence[tuple[object, tuple[int, ...]]]) -> int:
+def _key_signature(key: jax.Array, *, drawn: bool = True) -> tuple:
+    """What a pool's processes hold alike of `key`: its implementation, whose programs differ where its words
+    do not, and, of a key `drawn` from rather than compiled for, the words."""
+    return str(jax.random.key_impl(key)), *(jax.device_get(jax.random.key_data(key)) if drawn else ())
+
+
+def _sample_rows(given: Sequence[tuple[ArrayLike | None, tuple[int, ...]]]) -> int:
     """The samples the arrays `given` hold, each beside one sample's shape: the rows of those that hold
     several, one where each holds a sample alone or a row every sample shares (`_image_rows`)."""
     shapes = [(local_rows(value).shape, one) for value, one in given if value is not None]

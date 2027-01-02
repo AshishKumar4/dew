@@ -2157,12 +2157,10 @@ def load(source: sources.SourceReference, root: Path, *, dtype: str,
     if weights:
         root = source.weights(root)
         directory = source.directory(root)
-    remote = None
-    if source.remote_code:
-        # The source's own modules, beside the config its classes are built from (`auto_map`).
-        remote = source.directory(sources.remote_code(source.name, root))
-    # Whose classes build the model, settled before any is: none outside the source the load pinned.
-    classes = verify.ModelSource.of(str(config.get("model_type")), config, remote)
+    # Whose classes build the model, before any is: transformers' or the source's, no other repository's.
+    classes = verify.ModelSource.of(
+        str(config.get("model_type")), config,
+        source.directory(sources.remote_code(source.name, root)) if source.remote_code else None)
     # Before transformers, whose reader fails on a malformed file without naming it.
     generation_config = read_generation_config(directory)
     model, by_name = _built(directory, param_dtype, weights, remote_code=classes.remote is not None)
