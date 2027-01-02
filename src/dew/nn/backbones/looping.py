@@ -1548,9 +1548,11 @@ class _Passes:
                 state, _ = cut_window(self, x, bank, passes, thetas, shared, exits=runs[0][1])
                 x, bank = self.left_exits(state, None, runs[0][0], passes, runs[0][1])
             else:
-                for steps, exits in runs:
-                    x, bank = self.scanned(x, bank, steps, exit_stop=False, enter_stop=False, passes=passes,
-                                           exits=exits)
+                # Each run parted where the count of recomputed passes falls (row 21946).
+                for run, exits in runs:
+                    for steps in pass_segments(run, (self.recomputed_apart,)):
+                        x, bank = self.scanned(x, bank, steps, exit_stop=False, enter_stop=False,
+                                               passes=passes, exits=exits)
         if sows and bank is not None:
             self.sow_walk(module, bank, passes)
         if self.refining is not None and not module.is_initializing():
@@ -1615,10 +1617,9 @@ class _Passes:
                                         store=self.prelude, **self.inputs)
         self.hand_selections(passes)
         # Whether the block or its exit coda draws from a stream of the call's (`make_rng`, rows 15800,
-        # 17710), each later pass alike. Only when a deterministic block with no model/adapter dropout flag
-        # (`not dropped`) has a stochastic exit coda do we pre-split per-pass RNG keys (`self.pass_rngs`),
-        # preserving native Linen scan RNG splitting for exact resume on every previously working dropout /
-        # LoRA-dropout route.
+        # 17710), each later pass alike: where any does, each later pass draws its keys by its place among
+        # the passes (`self.pass_rngs`), so however its walk scans them (a cut, a count of recomputed passes,
+        # row 21945) each pass draws as every other walk's does.
         dropped = module.drops_masks or adapter_dropout()
         self.draws = _draws(module) > before
         coda_draws = (not self.draws and self.exiting and self.span[1] < module.num_layers
@@ -1627,10 +1628,8 @@ class _Passes:
                           module, lambda lifted: self.exit_of(lifted, x, None, of=0, stop=True))))
         if coda_draws:
             self.draws = True
-        # Scans parted at the count of recomputed passes draw each pass's keys by its place.
-        parted = self.recomputed_apart is not None and (dropped or self.draws)
-        if (((coda_draws and not dropped) or parted) and loop.steps > 1 and not module.is_initializing()
-                and module.scope is not None):
+        drawing = dropped or self.draws
+        if drawing and loop.steps > 1 and not module.is_initializing() and module.scope is not None:
             streams = sorted(name for name in module.scope.rngs if name != "params")
             if streams:
                 self.pass_rngs = {name: split_rng(module, name, (loop.steps - 1, 2)) for name in streams}
@@ -1889,8 +1888,8 @@ class _Passes:
         model, loop = self.model, self.loop
         # A training step whose block draws dropout masks, its own or the running adapter's branches'
         # (`adapter_dropout`: an adapter on this decoder or on a model holding it, any target), keeps the
-        # scan, whose split of the step's key (`split_rngs`, below Linen's own fold, which no public form
-        # reads) a saved run's exact resume draws its masks by (row 15682).
+        # scan, each pass drawing its keys by its place (`pass_rngs`, row 21945), which a traced-once
+        # program takes none of.
         dropped = model.drops_masks or adapter_dropout()
         # A step whose quantized products round their gradients stochastically draws Qwix's stream in
         # every pass (`QuantizedTrace.rounds_stochastically`). Where it drops no masks, keep the original

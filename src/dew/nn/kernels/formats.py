@@ -27,9 +27,51 @@ NVFP4_STAGE = 256
 16-byte row (a copy's least)."""
 
 TERNARY_GROUP = 256
-"""Dew: the depths a BitNet b1.58 ternary weight matrix's staged order groups (`ternary_staged_depth`,
-row 1464): sixteen uint32 words a column (a 64-byte row), each word's sixteen 2-bit codes decoding into
-sixteen-depth slices."""
+"""Dew: the depths a BitNet b1.58 ternary weight matrix's staged order groups (`TERNARY_PLANE`, row 1464):
+sixteen uint32 words a column (a 64-byte row), each word's sixteen 2-bit codes decoding into sixteen-depth
+slices."""
+
+
+@dataclasses.dataclass(frozen=True)
+class StagedPlane:
+    """A stream of a packed matrix's staged words (Rime's `packing` plane's block): `bits`-bit codes, `span`
+    depths a group, one block of `held` words, word `w` holding code `c` at the group's depth `held c + w`: a
+    group's codes laid word by word lie in the depths' order transposed, code before word."""
+
+    span: int
+    bits: int
+    held: int
+
+    def __post_init__(self):
+        if self.span != self.held * (32 // self.bits):
+            raise ValueError(f"a staged plane's group is one block of its words, not {self}")
+
+    def depth(self, group, word, code):
+        return self.span * group + self.held * code + word
+
+    def groups(self, depth: int, label: str) -> int:
+        """The groups a `depth`-deep matrix holds, refused unless they are whole."""
+        if depth % self.span:
+            raise ValueError(f"a {label} matrix's depth is whole {self.span}-deep groups, not {depth}")
+        return depth // self.span
+
+    def rows(self, depth: int, label: str) -> np.ndarray:
+        """The depth each staged code of a `depth`-deep matrix holds, word by word, each word's in order."""
+        groups, within = np.divmod(np.arange(self.groups(depth, label) * self.span), self.span)
+        return self.depth(groups, *np.divmod(within, 32 // self.bits))
+
+    def unpacked(self, words: jax.Array) -> jax.Array:
+        """The codes of `words` (`[..., blocks * held]` uint32) in their depths' order, by shifts and reshapes
+        alone: each code's shift of a block's words its next `held` depths (no gather by `rows`)."""
+        *lead, count = words.shape
+        blocks, codes = count // self.held, 32 // self.bits
+        shifts = (self.bits * jnp.arange(codes, dtype=jnp.uint32))[:, None]
+        held = (words.reshape(*lead, blocks, 1, self.held) >> shifts) & ((1 << self.bits) - 1)
+        return held.reshape(*lead, blocks * codes * self.held)
+
+
+TERNARY_PLANE = StagedPlane(TERNARY_GROUP, 2, 16)
+"""Dew: a ternary matrix's one plane, word `w`'s 2-bit code `c` at its group's depth `16c + w`."""
 
 @dataclasses.dataclass(frozen=True)
 class WindowLayout:
@@ -54,7 +96,7 @@ class WindowLayout:
 
     block_words = 16
     """The uint32 words a block holds a column (a 64-byte row, a stage copy's): each `block_words`-deep slice
-    of a block one code of each word (`byte_depth`, `nibble_depth`, `unpacked`)."""
+    of a block one code of each word (`byte_plane`, `nibble_plane`)."""
     group = block_words * 8
     """The depths a group shares a base and escapes over: a nibble block's (its words' 8 offsets each)."""
     byte_block = block_words * 4
@@ -82,27 +124,15 @@ class WindowLayout:
         """The uint32 words a group holds a column: its bytes' then its nibbles' (one block)."""
         return self.byte_words + self.block_words
 
-    def byte_depth(self, group, word, code):
-        """The depth the byte plane gives word `word`'s byte `code` (`0..3`) of its `byte_block`-deep
-        `group`: each byte's sixteen-depth slice holds the group's words in order, as a stage decode reads
-        them a lane at a time (`ternary_staged_depth`'s order)."""
-        return self.byte_block * group + self.block_words * code + word
+    @property
+    def byte_plane(self) -> StagedPlane:
+        """Its bytes' plane, a `byte_block`-deep group's words in order each sixteen-depth slice."""
+        return StagedPlane(self.byte_block, 8, self.block_words)
 
-    def nibble_depth(self, group, word, code):
-        """The depth the nibble plane gives word `word`'s nibble `code` (`0..7`) of its `group`."""
-        return self.group * group + self.block_words * code + word
-
-    def unpacked(self, words: jax.Array, bits: int) -> jax.Array:
-        """A plane's codes in their depths' order (`byte_depth`'s or `nibble_depth`'s inverse) from its
-        words (`[..., blocks * block_words]` uint32, `32 // bits` codes of `bits` bits a word): a block's
-        word `w` holds its code `c` at depth `block_words * c + w` of the block, so each code's shift of a
-        block's words is its next `block_words` depths, by shifts and reshapes alone (no gather by the
-        staged order, `formats.window_byte_rows`)."""
-        *lead, count = words.shape
-        blocks, codes = count // self.block_words, 32 // bits
-        shifts = (bits * jnp.arange(codes, dtype=jnp.uint32))[:, None]
-        held = (words.reshape(*lead, blocks, 1, self.block_words) >> shifts) & ((1 << bits) - 1)
-        return held.reshape(*lead, blocks * codes * self.block_words)
+    @property
+    def nibble_plane(self) -> StagedPlane:
+        """Its 4-bit offsets' plane, a group one nibble block."""
+        return StagedPlane(self.group, 4, self.block_words)
 
     def fingerprint(self) -> bytes:
         """The stored form's fields as bytes, which the form digest folds in (`formats.window_form_version`):
@@ -113,20 +143,6 @@ class WindowLayout:
 
 WINDOW = WindowLayout()
 """Dew: the bfloat16 window's layout (`WindowLayout`)."""
-
-
-def ternary_staged_depth(group, word, code):
-    """Dew: the depth `formats.ternary_staged_rows` gives word `word`'s 2-bit `code` (`0..15`) of `group`."""
-    return TERNARY_GROUP * group + 16 * code + word
-
-
-def _staged_rows(depth: int, group: int, code_width: int, depth_fn, label: str) -> np.ndarray:
-    """Shared staged-depth permutation for packed weight matrices (`ternary_staged_rows`)."""
-    if depth % group:
-        raise ValueError(f"a {label} matrix's depth is whole {group}-deep groups, not {depth}")
-    groups, within = np.divmod(np.arange(depth), group)
-    word, code = np.divmod(within, 32 // code_width)
-    return depth_fn(groups, word, code)
 
 
 def form_version(encoder: str, order: np.ndarray) -> bytes:
@@ -142,21 +158,17 @@ by another form decode wrong by this one, so a load refuses them and asks for th
 weights (`NvFp4.checked`; rows 6101, 8662), but an earlier Dew's staged one (`STAGED_FORM`), whose words a
 restore repacks (`restored`)."""
 
-STAGED_GROUP = formats_of.NVFP4.depth * bits.E2M1.codes_per_word
-"""The depths an earlier Dew's staged NVFP4 order grouped (`staged_depth`): a block's depth of word rows
-(sixteen), decoded code by code (eight a word) into as many block-deep slices, 128."""
-
-
-def staged_depth(group, word, code):
-    """The depth an earlier Dew's staged order gave word `word`'s code `code` of group `group`: each code's
-    sixteen-depth slice (an NVFP4 block's) held the group's words in order, as its mainloop decoded them."""
-    return STAGED_GROUP * group + formats_of.NVFP4.depth * code + word
+STAGED_PLANE = StagedPlane(formats_of.NVFP4.depth * bits.E2M1.codes_per_word, bits.E2M1.width,
+                           formats_of.NVFP4.depth)
+"""The order an earlier Dew's staged NVFP4 words held their codes in: a group a block's depth of word rows
+(sixteen), decoded code by code (eight a word) into as many block-deep slices, 128 depths, each code's
+sixteen-depth slice the group's words in order, as its mainloop decoded them."""
 
 
 STAGED_FORM = bytes.fromhex("74c8719c0677ae08")
 """The form an earlier Dew packed an `NvFp4`'s words by, before OCP's natural order (`FORM`), as its
 checkpoints hold it: each word an invertible linear re-encoding of its eight codes (`_staged_codes` reads
-it), in the staged depth order (`staged_depth`). A checkpoint of it restores, its words repacked in natural
+it), in the staged depth order (`STAGED_PLANE`). A checkpoint of it restores, its words repacked in natural
 order (`natural_words`), each code its own."""
 
 
@@ -165,8 +177,7 @@ def natural_words(words: jax.Array | np.ndarray) -> jax.Array:
     order (`FORM`): each code read where its staged order put it (`_staged_codes`, its depth's by `_unstaged`)
     and packed at its own depth (`bits.packed`), every code the same; its block scales lie in the depths' own
     order under either form."""
-    decode = functools.partial(_unstaged, codes_of=_staged_codes, group=STAGED_GROUP,
-                               code_width=bits.E2M1.width, depth_fn=staged_depth, label="NVFP4")
+    decode = functools.partial(_unstaged, codes_of=_staged_codes, plane=STAGED_PLANE, label="NVFP4")
     # Each matrix's own, over every leading axis: a bank's groups, a stack of banks' layers before them.
     for _ in range(jnp.ndim(words) - 2):
         decode = jax.vmap(decode)
@@ -456,31 +467,12 @@ def _natural_codes(words: jax.Array | np.ndarray, dtype: DTypeLike = jnp.float32
     return _e2m1_values(bits.unpacked(jnp.asarray(words, jnp.uint32), bits.E2M1)).astype(dtype)
 
 
-@functools.cache
-def _unstaging(depth: int, group: int, code_width: int, depth_fn, label: str) -> tuple[int, ...]:
-    """The order of a `depth`-deep staged matrix's axes `(group, word, code)` (its word rows' codes, as
-    `_staged_rows` reads them) along the depths' own order: by the stride of the depth `depth_fn` declares
-    on each, the largest first, so a group's codes laid by its words and their codes in that order lie in the
-    depths' order, each group where it lay. Refused unless that transposition puts every staged code of
-    every group at the very depth `_staged_rows` gives it, each depth once (a declaration no transposition
-    of those axes states, which no reshape undoes; row 14097)."""
-    rows = _staged_rows(depth, group, code_width, depth_fn, label)
-    shape = (depth // group, group * code_width // 32, 32 // code_width)
-    origin = depth_fn(0, 0, 0)
-    strides = [depth_fn(*unit) - origin for unit in np.eye(3, dtype=np.int64)]
-    order = tuple(int(axis) for axis in np.argsort(strides)[::-1])
-    laid = rows.reshape(shape).transpose(order).reshape(-1)
-    if order[0] != 0 or not np.array_equal(laid, np.arange(depth)):
-        raise ValueError(f"{depth_fn.__name__} is no transposition of a staged group's words and codes")
-    return order
-
-
-def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn, label: str) -> jax.Array:
-    """The codes of K-major staged `words` (`[width, depth * code_width / 32]`) in the depths' own order,
+def _unstaged(words: jax.Array, codes_of, plane: StagedPlane, label: str) -> jax.Array:
+    """The codes of K-major staged `words` (`[width, depth * bits / 32]`) in the depths' own order,
     `[width, depth]`: `codes_of(words, axis=)` makes each word's codes along a new axis, laid within its group
-    where the depth `depth_fn` declares has it (`_unstaging`, the one statement of the order its packing and
-    form digest read, `_staged_rows`). So the staged order is undone as each code is made, by broadcasts and
-    reshapes alone, and XLA decodes a matrix in one pass; made word by word and then transposed, a bank's
+    where `plane` has it, each code before its word (`StagedPlane`, the one statement of the order its
+    packing and form digest read). So the staged order is undone as each code is made, by broadcasts
+    and reshapes alone, and XLA decodes a matrix in one pass; made word by word and then transposed, a bank's
     codes were written whole in float32 between passes. A depth an Explicit axis splits by whole groups
     keeps its placement; mesh axes that cut a group (a 256-deep matrix split four ways) are gathered off the
     words while their groups are undone, and the codes split by them again after, where a gather across the
@@ -488,13 +480,10 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
     from dew.mesh import mesh_axes
     from dew.nn.sharding import explicit_spec, spec_partitions
 
-    width, depth = words.shape[0], words.shape[1] * 32 // code_width
-    # Its depth whole groups and its declaration a transposition of them, checked at this depth: a word's
-    # codes (axis 2 of a group's, words and codes) before its group's words or after them.
-    order = _unstaging(depth, group, code_width, depth_fn, label)
-    codes = functools.partial(codes_of, axis=1 + order.index(2))
-    groups = depth // group
-    grouped = (width, groups, group * code_width // 32)
+    width, depth = words.shape[0], words.shape[1] * 32 // plane.bits
+    groups = plane.groups(depth, label)
+    codes = functools.partial(codes_of, axis=2)
+    grouped = (width, groups, plane.held)
 
     def unstage(words: jax.Array, whole: jax.sharding.NamedSharding | None = None) -> jax.Array:
         # `whole`, a depth split by whole groups, stated where the reshapes split and join it; any other
@@ -1179,9 +1168,9 @@ TERNARY_STAGE = TERNARY_GROUP
 """Depth unit of 2-bit packed BitNet b1.58 ternary weights (`TernaryWeights`, 256 depths = 16 words)."""
 
 def ternary_staged_rows(depth: int) -> np.ndarray:
-    """Depth permutation for `TernaryWeights` (`ternary_staged_depth`): word `w` (`0..15`) of each
+    """Depth permutation for `TernaryWeights` (`TERNARY_PLANE`): word `w` (`0..15`) of each
     256-depth group holds 16 2-bit codes at depths `16 * code + w` (row 1464)."""
-    return _staged_rows(depth, TERNARY_GROUP, 2, ternary_staged_depth, "ternary weight")
+    return TERNARY_PLANE.rows(depth, "ternary weight")
 
 
 def ternary_form_version() -> bytes:
@@ -1321,8 +1310,7 @@ class TernaryWeights(_Packed):
             return jnp.zeros((*batches, width, depth), dtype)
         flat = words.reshape(batch, width, wdepth)
         decoded = jax.vmap(lambda w: _unstaged(w, functools.partial(ternary_word_codes, dtype=dtype),
-                                               TERNARY_GROUP, 2, ternary_staged_depth,
-                                               "ternary weight"))(flat)
+                                               TERNARY_PLANE, "ternary weight"))(flat)
         return decoded.reshape(*batches, width, depth)
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
@@ -1338,13 +1326,13 @@ def _ternary_arithmetic(dtype, codes, scale):
 
 
 def window_byte_rows(depth: int, layout: WindowLayout = WINDOW) -> np.ndarray:
-    """The depth each byte of a `Bf16Window`'s staged byte plane holds (`WindowLayout.byte_depth`)."""
-    return _staged_rows(depth, layout.byte_block, 8, layout.byte_depth, "bfloat16 window")
+    """The depth each byte of a `Bf16Window`'s staged byte plane holds (`WindowLayout.byte_plane`)."""
+    return layout.byte_plane.rows(depth, "bfloat16 window")
 
 
 def window_nibble_rows(depth: int, layout: WindowLayout = WINDOW) -> np.ndarray:
-    """The depth each nibble of a `Bf16Window`'s staged offset plane holds (`WindowLayout.nibble_depth`)."""
-    return _staged_rows(depth, layout.group, 4, layout.nibble_depth, "bfloat16 window")
+    """The depth each nibble of a `Bf16Window`'s staged offset plane holds (`WindowLayout.nibble_plane`)."""
+    return layout.nibble_plane.rows(depth, "bfloat16 window")
 
 
 def window_form_version(layout: WindowLayout = WINDOW) -> bytes:
@@ -1427,7 +1415,7 @@ def window_weights(words, meta, dtype=jnp.bfloat16,
 def window_values(words, meta, layout: WindowLayout = WINDOW) -> jax.Array:
     """The `Bf16Window` codec's weights in bfloat16 as its planes lie (`[..., width, depth]`, K-major), each
     weight its stored bits again, a bit operation a weight, traced or not, each plane's words unpacked into
-    its depths' order by shifts and reshapes alone (`WindowLayout.unpacked`). It reads no index: a gather by
+    its depths' order by shifts and reshapes alone (`StagedPlane.unpacked`). It reads no index: a gather by
     the planes' staged orders, the decode before it, read an index a weight beside two uint32 planes the
     matrix's size, and ran far behind their bfloat16 product on an A100 for Qwen3-4B's gate and up
     projections (row 13647)."""
@@ -1436,8 +1424,8 @@ def window_values(words, meta, layout: WindowLayout = WINDOW) -> jax.Array:
     groups = count // layout.words
     grouped_shape = (*lead, width, groups)
     grouped = words.reshape(*grouped_shape, layout.words)
-    byte = layout.unpacked(grouped[..., :layout.byte_words], 8)
-    offset = layout.unpacked(grouped[..., layout.byte_words:], 4)
+    byte = layout.byte_plane.unpacked(grouped[..., :layout.byte_words])
+    offset = layout.nibble_plane.unpacked(grouped[..., layout.byte_words:])
     words4 = meta.reshape(*grouped_shape, layout.meta_words)
     held = window_bits(byte, offset, words4[..., layout.base_word, None],
                        tuple(words4[..., word, None] for word in layout.escape_words))
@@ -1481,7 +1469,7 @@ class Bf16Window(_Packed):
     window). Its geometry is `WINDOW`'s alone (`WindowLayout`, row 13707). K-major, each group's
     48 words a column in the order a stage decodes them a lane at a time (`words`, `[..., width, 3 * depth //
     8]` uint32): its bytes (sign and mantissa, or an escape's index), 32 words in two 64-deep blocks of 16
-    (`WindowLayout.byte_depth`), then its nibbles, 16 words (`WindowLayout.nibble_depth`); `meta` each group's
+    (`WindowLayout.byte_plane`), then its nibbles, 16 words (`WindowLayout.nibble_plane`); `meta` each group's
     four words `[..., width, depth // 32]` uint32 (its base, its escapes' bits two a word, a zero word);
     `form` its encoder's digest (`_form_field`). Decoded, every weight is its bits again, signed zeros,
     subnormals, infinities and NaNs among them (`decoded`, `window_bits`)."""

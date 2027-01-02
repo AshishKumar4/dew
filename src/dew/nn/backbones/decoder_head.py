@@ -13,7 +13,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.nn.continuum import HeadTerms, HeadTransform, _head_growth, _squared_norm, continuum_modules
-from dew.nn.dense import Dense, packed_ternary, watched_or_owned
+from dew.nn.dense import Dense, watched_or_owned
 
 from ..activations import _SLOPES, UNGATED, ungated_activation
 from ..blocks import normal_kernel
@@ -247,14 +247,8 @@ def output_table(decoder: CausalTransformer) -> OutputTable | None:
     or a continuum
     level, or where `lm_head`'s or `project_out`'s parameters are not its kernel alone: `dew.lora`'s
     factors beside it, which its interceptor adds, or no kernel, a frozen FP8 layer's; or where it serves a
-    packed ternary kernel (`dense.packed_ternary`)."""
-    if not static_output_table(decoder):
-        return None
-    layers = [getattr(decoder, name) for name in head_layer_names(decoder)]
-    if any(set(layer.variables.get("params", {})) != {"kernel"} or packed_ternary(layer)
-           for layer in layers):
-        return None
-    return head_table(decoder)
+    packed ternary kernel (`variables_admit_output_table` of its bound variables)."""
+    return head_table(decoder) if variables_admit_output_table(decoder, decoder.variables) else None
 
 
 def vocabulary_rows(decoder: CausalTransformer) -> jax.Array:

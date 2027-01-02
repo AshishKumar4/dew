@@ -463,7 +463,7 @@ class Loop:
     are refused. Its passes keep no decode cache (`looping.pass_entries` keeps one block's) and exit at the
     last pass alone, and its blocks take no message bank, implicit step, cut or gathered copy, each of
     which is one block's."""
-    prelude: tuple[Visit, ...] = ()
+    prelude: tuple[Visit, ...] = dataclasses.field(default=(), repr=False, metadata={ADDED: True})
     """Spans of the layers before its first block each run as a `Visit` says (LoopRes+'s repeated prelude
     laps): in order and apart, each of a layer at least; every other layer before the block runs once."""
     euler: bool = False

@@ -226,18 +226,17 @@ def _unpacked(words: jax.Array, packed: str) -> list[jax.Array]:
     a stream's `held` words holds its depths `held * code + word` (`packing`), so each code is a shift of its
     word laid where its depth is, by reshapes and broadcasts: no table of words or shifts, which the
     composite would take as operands ahead of its own."""
+    from dew.nn.kernels.formats import StagedPlane
+
     group, per_group, planes = _rime.packing_parse(packed)
     *lead, rows, width = words.shape
     grouped = words.reshape(*lead, rows, width // per_group, per_group)
     lanes = []
     for bits, held, offset in planes:
-        codes = 32 // bits
-        blocks = group // (held * codes)
-        stream = lax.slice_in_dim(grouped, offset, offset + blocks * held, axis=-1)
-        stream = stream.reshape(*lead, rows, width // per_group, blocks, 1, held)
-        shifts = (jnp.arange(codes, dtype=jnp.uint32) * jnp.uint32(bits)).reshape(codes, 1)
-        lane = (stream >> shifts) & jnp.uint32((1 << bits) - 1)
-        lanes.append(lane.reshape(*lead, rows, width // per_group * group))
+        # A group of the packing holds its stream's blocks in turn, each a plane's group.
+        plane = StagedPlane(held * (32 // bits), bits, held)
+        stream = lax.slice_in_dim(grouped, offset, offset + group * bits // 32, axis=-1)
+        lanes.append(plane.unpacked(stream).reshape(*lead, rows, width // per_group * group))
     return lanes
 
 

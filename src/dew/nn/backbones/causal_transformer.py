@@ -2021,14 +2021,6 @@ class CausalTransformer(LinearProducts):
         (`LayerSpec.pass_names`)."""
         return self.provides or any(spec.pass_names for spec in self.specs)
 
-    @nn.nowrap
-    def routing_visits(self, steps: int | None = None) -> int:
-        """The entries a routing replay's record (`routed_experts`) holds a token: one each time a layer runs
-        (`looping.routed_layers`), the stack's for its first pass, then each later pass's block and each early
-        exit's coda; its loop run at `steps` passes where given (an engine's stated pass count sizing the
-        record it returns), at the loop's own where None."""
-        return len(self.routing_entries(steps))
-
     def _layer_inputs(self, tokens, x, routed_experts, routed) -> LayerInputs | None:
         """The per-layer signal and routing replay the stack slices by layer."""
         embeddings = self.per_layer_inputs(tokens, x) if self.per_layer_input_dim else None
