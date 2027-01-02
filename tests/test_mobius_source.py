@@ -190,6 +190,7 @@ def test_a_release_over_a_bundle_taken_text_only_is_read_lazily_as_its_text_deco
     from dew.inference.banks import HeldBanks, SafetensorsBanks
     from dew.interop.hf_decoders import translate_config
     from dew.interop.pretrained import native_backbone
+    from dew.interop.streaming import SourceLeaf
     from dew.registry import models
     from dew.training import Layout, MeshSpec
 
@@ -200,7 +201,8 @@ def test_a_release_over_a_bundle_taken_text_only_is_read_lazily_as_its_text_deco
     model = models.build("causal_transformer", {**translate_config(config), "dtype": "float32",
                                                 "bank_layers": 1})
     mesh, layout = MeshSpec().build([jax.devices()[0]]), Layout(min_shard=1, tolerance=1.0)
-    resident = HeldBanks(jax.tree.map(np.asarray, lazy)).place(model, mesh=mesh, layout=layout)
+    held = jax.tree.map(lambda leaf: leaf.read() if isinstance(leaf, SourceLeaf) else np.asarray(leaf), lazy)
+    resident = HeldBanks(held).place(model, mesh=mesh, layout=layout)
     tokens = jnp.asarray(np.arange(8, dtype=np.int32)[None] % 64)
     with SafetensorsBanks(kimi, param_dtype="float32") as source:
         streamed = source.stream(model, mesh=mesh, layout=layout)
