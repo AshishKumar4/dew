@@ -57,8 +57,26 @@ from dew.data.pipeline import (
     with_children,
 )
 from dew.data.plan import fingerprint
-from dew.data.sources.base import Read, Rows, ShardManifest, Source, Stated, View, _uncounted, memory_records
-from dew.data.steps.text import CountRule, CountTargets, LayoutRule, ValidTargets, counted_window
+from dew.data.sources.base import (
+    Read,
+    Rows,
+    ShardManifest,
+    Source,
+    Stated,
+    View,
+    _uncounted,
+    counted_field,
+    memory_records,
+)
+from dew.data.steps.text import (
+    CountRule,
+    CountTargets,
+    LayoutRule,
+    ValidTargets,
+    counted_from,
+    counted_window,
+    weighed_field,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -80,6 +98,9 @@ class _Memory(View[Source]):
     segments: int | None = None
     """The most documents a window holds where `ran` packs them, which its
     batches declare (`Coordinates.max_segments`)."""
+    counted: str | None = "text"
+    """The token field the valid targets it states count (`dew.data.sources.base.counted_field`), None for
+    a mixture's own count."""
 
     def fingerprint(self) -> Mapping[str, object]:
         """The rows as a memory read made them: the source it read, the
@@ -301,8 +322,8 @@ def _memory_stages(
         consumed += 1
     if counting and not (consumed > 0 and isinstance(pipeline.stages[consumed - 1], (Pack, Windows))
                          and targets is not None):
-        valid = ValidTargets()
-        targets = _target_totals(valid(record(value, "counted row")) for _, value in rows)
+        counted_rows = [record(value, "counted row") for _, value in rows]
+        targets = _target_totals(ValidTargets(counted_from(row))(row) for row in counted_rows)
     if targets is not None and targets["valid_targets"] == 0 and training:
         raise ValueError(f"corpus {_name(pipeline)} has zero valid target tokens")
     inputs = source.inputs if isinstance(source, _Memory) else len(stored)
@@ -424,15 +445,19 @@ def _target_totals(counts: Iterable[int]) -> dict[str, int]:
 def _measured_targets(child: Pipeline, mixture: Mixture) -> Pipeline:
     """A corpus a mixture weighs by tokens (`Mixture.tokens`), its valid targets measured where the
     memory read ran steps over its source's rows, whose stated counts then describe other rows
-    (`_Memory.metadata`): the read holds every row the mixture reads, so it counts their targets
-    by the mixture's own rule, and the mixture weighs the corpus by them as by a source's stated
-    counts."""
+    (`_Memory.metadata`), or count another field's: the read holds every row the mixture reads, so it counts
+    their targets by the mixture's own rule, and the mixture weighs the corpus by them as by a source's
+    stated counts."""
     source = child.source
-    if (mixture.tokens is None or not isinstance(source, _Memory) or "valid_targets" in source.metadata()
+    if (mixture.tokens is None or not isinstance(source, _Memory)
             or any(isinstance(value, bytes) for value in source.held)):
         return child
+    field = weighed_field(mixture.tokens)
+    if "valid_targets" in source.metadata() and source.counted == field:
+        return child
     totals = _target_totals(mixture.tokens(record(value, "mixed row")) for value in source.held)
-    return dataclasses.replace(child, source=dataclasses.replace(source, facts={**source.facts, **totals}))
+    return dataclasses.replace(child, source=dataclasses.replace(
+        source, facts={**source.facts, **totals}, counted=field))
 
 
 def _memory_mixture(
@@ -496,6 +521,7 @@ def _memory_order(
         # are identified by the mixture's order; unchanged saved orders retain their fingerprint.
         derived["valid_targets"] = fingerprint({k: v for k, v in facts.items() if k != "zero_target_windows"})
     derived["accepted_ids"] = fingerprint([list(identifier) for identifier in identifiers])
+    named = next((row for row in held if not isinstance(row, bytes)), None)
     return dataclasses.replace(
         pipeline,
         source=_Memory(
@@ -508,6 +534,7 @@ def _memory_order(
             inputs,
             written(pipeline.stages[:consumed]),
             documents,
+            counted_field(source) if packed is None or named is None else counted_from(named),
         ),
         stages=pipeline.stages[consumed:],
     )

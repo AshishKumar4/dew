@@ -89,9 +89,9 @@ def downloaded(artifact, target: Path) -> Path:
 def test_a_published_lora_run_downloads_to_a_run_that_loads_and_restores(tmp_path, monkeypatch, reference):
     """A LoRA run's step, uploaded or referenced by URI (a file:// one, as a
     bucket's) through wandb's own artifact, downloads with its run spec and the stored base it
-    records into a directory that `Adapter.from_run` and `Checkpoints.restore`
-    read with the run itself gone: the adapter computes what the run trained,
-    and the restored state is the run's, bitwise."""
+    records, and the scores an evaluation published for it late, into a directory that `Adapter.from_run`
+    and `Checkpoints.restore` read with the run itself gone: the adapter computes what the run trained,
+    the restored state is the run's, bitwise, and a resume reads the control the scores left."""
     import jax.numpy as jnp
     import numpy as np
     import optax
@@ -118,6 +118,7 @@ def test_a_published_lora_run_downloads_to_a_run_that_loads_and_restores(tmp_pat
                 loading=Loading(workers=0, threads=1, read_buffer=1)),
         steps=2, checkpoint_every=1, log_every=100)
     checkpoints.wait()
+    checkpoints.scored(2, {"val/loss": 1.5}, control={"stall": 1})
     original, _ = checkpoints.restore()
     step = checkpoints.path(2)
     with monkeypatch.context() as patched:
@@ -125,7 +126,7 @@ def test_a_published_lora_run_downloads_to_a_run_that_loads_and_restores(tmp_pat
             patched.setattr(dew.io.epath, "Path", FileUri)
         logged = dew.io.publish(f"file://{step}" if reference else step, "lora", tracker=Tracker())
     assert isinstance(logged, library.Artifact)
-    assert {name.split("/")[0] for name in logged.manifest.entries} == {"2", FROZEN_STORE, RUN_FILE}
+    assert {name.split("/")[0] for name in logged.manifest.entries} == {"2", FROZEN_STORE, RUN_FILE, "scores"}
 
     local = downloaded(logged, tmp_path / "download")
     shutil.rmtree(run)
@@ -133,6 +134,8 @@ def test_a_published_lora_run_downloads_to_a_run_that_loads_and_restores(tmp_pat
     tokens = jnp.arange(1, 9)[None, :]
     np.testing.assert_array_equal(np.asarray(rebuilt.model.apply(rebuilt.variables, tokens)),
                                   np.asarray(objective.model.apply(state.variables, tokens)))
-    restored, _ = Checkpoints(str(local)).restore()
+    downloaded_run = Checkpoints(str(local))
+    restored, _ = downloaded_run.restore()
     for left, right in zip(jax.tree.leaves(original), jax.tree.leaves(restored), strict=True):
         np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
+    assert downloaded_run.control(2)["stall"] == 1

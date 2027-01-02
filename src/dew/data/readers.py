@@ -15,7 +15,7 @@ import numpy as np
 
 from dew import _position
 from dew._records import JSON, json_value, record
-from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
+from dew.batch import DRAWS, EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.dataset import (
     DataPartition,
     Ends,
@@ -39,9 +39,10 @@ states its position holds, which a resume under another restores through its ite
 (`_PerShare._grain_restores`)."""
 
 
-READER_FIELDS = (EXAMPLES_CONSUMED, VALID_ROWS)
+READER_FIELDS = (EXAMPLES_CONSUMED, VALID_ROWS, DRAWS)
 """A batch's fields its reader owns, which a host step after the batch neither reads nor writes
-(`_HostSteps`): the examples it consumes and which of its rows are real."""
+(`_HostSteps`): the examples it consumes, which of its rows are real and the draws of a phase's shared corpora
+it trains."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -51,9 +52,8 @@ class _HostSteps:
     def __call__(self, value: Batch) -> Batch:
         from dew.data.lowering import _outputs
 
-        # The examples the batch consumes and which of its rows are real are the reader's accounting,
-        # which no step of the batch's own sees or changes: a projection or a fresh model-input dict
-        # keeps them (row 3937: a projection dropped an evaluation's real-row mask).
+        # A projection or a fresh model-input dict keeps the reader's accounting (row 3937: a projection
+        # dropped an evaluation's real-row mask).
         kept = {name: value[name] for name in READER_FIELDS if name in value}
         held = {name: column for name, column in value.items() if name not in kept}
         for step in self.steps:

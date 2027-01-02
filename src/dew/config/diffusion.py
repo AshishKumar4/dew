@@ -92,11 +92,11 @@ def _unet() -> functools.partial[Unet]:
 @dataclasses.dataclass(frozen=True)
 class FlowRolloutConfig:
     """A run's flow RL rollout: `groups` samples of each prompt over `steps` time points, each scored by
-    the image metric `reward` names, an alias or an import path, against its own prompt, higher being
-    better (`clip_score`). Flow-GRPO trains the first `train_steps` transitions of each trajectory (all
-    of them when None) and DiffusionNFT each clean sample at the first `train_steps` times of its
-    sampler's grid (the released 9 when None). `build` makes the objective's rollout, a `FlowRollout`
-    or an `NFTRollout`."""
+    the image metric `reward` names, an alias or an import path, against its own row (`clip_score`, its
+    prompt), a metric whose lower value is better (`lpips`) by its negative. Flow-GRPO trains the first
+    `train_steps` transitions of each trajectory (all of them when None) and DiffusionNFT each clean sample
+    at the first `train_steps` times of its sampler's grid (the released 9 when None). `build` makes the
+    objective's rollout, a `FlowRollout` or an `NFTRollout`."""
 
     reward: str = "clip_score"
     groups: int = 4
@@ -111,7 +111,7 @@ class FlowRolloutConfig:
     def build(self, objective: FlowGRPOObjective | DiffusionNFTObjective) -> FlowRollout | NFTRollout:
         """The rollout over `objective`, scoring each sample with the metric's per-sample measure."""
         from dew.artifacts import ImageGrid
-        from dew.eval.common import ImageMetric
+        from dew.eval.common import ImageMetric, metric_device
         from dew.objectives.rl.flow import FlowRollout
         from dew.objectives.rl.nft import DiffusionNFTObjective, NFTRollout
 
@@ -121,7 +121,9 @@ class FlowRolloutConfig:
                              "scores each sample with an image metric's per-sample measure")
 
         def reward(images, batch):
-            return np.asarray(metric.fn(ImageGrid(images), batch))
+            with metric_device():
+                scores = np.asarray(metric.fn(ImageGrid(images), batch))
+            return scores if metric.better == "higher" else -scores
 
         if isinstance(objective, DiffusionNFTObjective):
             trained = {} if self.train_steps is None else {"train_steps": self.train_steps}

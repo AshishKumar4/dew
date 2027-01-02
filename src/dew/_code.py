@@ -127,7 +127,6 @@ REVIEWED = {
         "dew._stated:_record_fields:sys.modules",
         "dew._stated:_record_fields_cached:sys.modules", "dew._stated:_stateless:sys.modules",
         "dew._stated:_walked:sys.modules", "dew._stated:_wrapping:sys.modules",
-        "dew.data.pipeline:_main_importable:sys.modules",
         "dew.nn.programs:_primitive_places:sys.modules",
         "dew.nn.kernels.kept_lowerings:_stated_code:sys.modules",
         "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules",

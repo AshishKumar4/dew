@@ -14,6 +14,7 @@ from etils import epath
 
 from dew._files import is_uri
 from dew.checkpoints import frozen_entries, step_artifact
+from dew.checkpoints._step_files import score_entries
 from dew.interop.saved_sources import step_records
 
 if TYPE_CHECKING:
@@ -32,7 +33,8 @@ def publish(directory: str, name: str, *, tracker: WandbTracker,
     holds it under its own name, every file at the run's root (its `run.json`,
     and what the run wrote beside it, a decision run's calibrated task), those
     its task keeps by the step (`SavedRunTask.step_records`: a decision run's
-    calibration fitted on it), and the
+    calibration fitted on it), the scores published for it
+    (`Checkpoints.scored`), and the
     `dew.checkpoints.FROZEN_STORE` entries the step records, each at its place
     in the run directory, so a download is a run directory `from_run` and
     `Checkpoints.restore` read. The artifact carries 'latest' and `aliases`;
@@ -54,10 +56,9 @@ def publish(directory: str, name: str, *, tracker: WandbTracker,
     artifact = wandb.Artifact(name=name, type="model")
     path = epath.Path(directory)
     run = path.parent
-    # The run's root files, and those its task keeps by the step, by their places in the run.
     kept = step_records(step_artifact(directory), str(run), int(path.name))
     files = [*sorted((entry for entry in run.iterdir() if entry.is_file()), key=lambda entry: entry.name),
-             *kept]
+             *kept, *(run / entry for entry in score_entries(directory))]
     entries = frozen_entries(directory)
     if is_uri(directory):
         artifact.add_reference(str(path), name=path.name)

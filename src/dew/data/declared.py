@@ -274,6 +274,10 @@ class HeldFile:
             raise Replaced(f"{self.declared.store.url} was rewritten since it was checked against the "
                            f"{self.declared.size} bytes its producer declared")
 
+    def holds(self, local: str) -> bool:
+        """Whether it holds the mirrored file `local` open (`mirrored`)."""
+        return isinstance(self.file, io.BufferedReader) and self.file.name == local
+
     def close(self) -> None:
         if self.file is not None:
             self.file.close()

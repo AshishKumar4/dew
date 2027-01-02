@@ -17,7 +17,7 @@ import time
 import tomllib
 import urllib.parse
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import (
@@ -344,6 +344,17 @@ class _PinnedReader(io.BufferedReader):
 _MIRRORS: weakref.WeakSet = weakref.WeakSet()
 """Every mirror this process opened and still holds (`Mirrored`)."""
 
+_RELEASING: list[Callable[[str], bool]] = []
+"""What holds this process's readers of mirrored files, each asked to close its idle one holding a file
+(`releasing`)."""
+
+
+def releasing(release: Callable[[str], bool]) -> None:
+    """Have a mirror with no room for a new copy ask `release` to close an idle reader holding a file it
+    would evict (its local path), which it does where it holds one (`dew.data.sources.records.ShardReaders`):
+    a busy reader, or another process's, keeps its file."""
+    _RELEASING.append(release)
+
 
 class BoundedFileCache(WholeFileCacheFileSystem):
     """A filecache with an LRU byte limit and cross-process reader pins.
@@ -497,6 +508,10 @@ class BoundedFileCache(WholeFileCacheFileSystem):
         for _, path, local, size in sorted(candidates):
             if used + needed <= self._dew_max_bytes:
                 break
+            # A file this process's idle reader holds open is let go of first (`releasing`).
+            for release in _RELEASING:
+                if release(str(local)):
+                    break
             with evictable(directory / (local.name + ".pin")) as free:
                 if not free:
                     continue
