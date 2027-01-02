@@ -236,8 +236,8 @@ def test_a_rollout_its_holder_cancels_is_done_though_its_draw_runs_on():
 
 
 def test_a_rollout_no_thread_starts_for_raises_that(monkeypatch):
-    """A rollout whose reward's thread does not start, its source open, raises what stopped it, where it was
-    cancelled as if the source had closed; the job it left queued scores nothing, and the next rollout is
+    """A rollout whose reward's thread does not start, its source open, raises what stopped it, never
+    cancelled as a closed source's are; the job it left queued scores nothing, and the next rollout is
     scored."""
     import threading
 

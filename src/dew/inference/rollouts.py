@@ -1831,7 +1831,7 @@ class VLLMGenerateServer(_RequestServer):
         unmatched = sampling.active(UNMATCHED)
         if unmatched:
             raise ValueError(f"the token route draws under temperature, top-k, top-p and min-p alone; "
-                             f"{unmatched} would neither shape its draws nor be recorded with them")
+                             f"{unmatched} would not shape its draws")
         if sleep_level not in (1, 2):
             raise ValueError(f"vLLM sleeps at level 1 or 2, got {sleep_level!r}")
         roots = tuple(url.rstrip("/") for url in ((base_url,) if isinstance(base_url, str) else base_url))
