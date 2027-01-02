@@ -2314,12 +2314,12 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
 
 
 def _component_route(component: NativeComponent, name: str, **routing) -> RoutedSource:
-    """A composite release's native component's route (`routed_source`): its media wrapper's language model
-    alone where the component is taken so (`NativeComponent.text_only`), a bundle its family reads whole its
-    text decoder, refused where it is neither (`media_wrapper`), no wrapper's language model to take."""
+    """A composite release's native component's route (`routed_source`) at the depths it keeps: its wrapper's
+    language model alone where taken so (`text_only`; a bundle's text decoder), refused for no wrapper."""
     if component.text_only and not media_wrapper(component.config):
         _no_language_model(name, "decoder with no media wrapper")
-    return routed_source(component.config, text_only=component.text_only, **routing)
+    depths = {} if component.prediction_depths is None else {"prediction_depths": component.prediction_depths}
+    return routed_source(component.config, text_only=component.text_only, **{**routing, **depths})
 
 
 def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, object], route: SourceRoute,

@@ -188,10 +188,9 @@ def readout_release(directory: Path, codes: Sequence[str], token_ids: Sequence[i
     # A media wrapper's decoder under its text_config, its language model taken alone.
     held = config.get("text_config")
     wrapped = isinstance(held, Mapping)
-    text = {**(held if isinstance(held, Mapping) else config), "mtp_num_hidden_layers": 0,
-            "modeling_overrides": native}
+    text = {**(held if isinstance(held, Mapping) else config), "modeling_overrides": native}
     return CompositeSource(NativeComponent({**config, "text_config": text} if wrapped else text,
-                                           text_only=wrapped),
+                                           text_only=wrapped, prediction_depths=0),
                            head, PretrainedDecision, PretrainedDecision.from_components, "",
                            {"layout": laid(labels, tokenizer), "calibration": Calibration(temperatures),
                             "strict_specials": False})
