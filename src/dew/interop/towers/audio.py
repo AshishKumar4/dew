@@ -1,27 +1,19 @@
 """Gemma 3n's and Gemma 4's audio towers as a release stores them: their config's fields, read one way, and
-their tensors' names, each read onto the encoder's own leaf and checked against its shape, with the layouts
-that write it back, for the models `dew.nn.audio` computes."""
+their tensors' names, both ways (`TowerLayout`), for the models `dew.nn.audio` computes."""
 
 from __future__ import annotations
 
 import dataclasses
-import functools
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from types import MappingProxyType
 
-import jax
-import jax.numpy as jnp
-
-from dew.batch import unboxed
 from dew.interop.config_records import HF_METADATA
-from dew.interop.unread import Stored
-from dew.interop.weights import Tree, check_shapes, native_shape, placed
+from dew.interop.layouts import SCALE, WEIGHT, Route, Table, mapped, modules, same
 from dew.nn.audio import Gemma3nAudio, Gemma4Audio
-from dew.nn.sharding import abstract_draw
 from dew.registry import from_record
 
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
+from .common import TowerLayout
+from .gemma4 import CLIPS
 
 
 def audio_config(record: Mapping[str, object]) -> Gemma3nAudio | Gemma4Audio:
@@ -43,50 +35,57 @@ def audio_config(record: Mapping[str, object]) -> Gemma3nAudio | Gemma4Audio:
     return from_record(cls, {key: value for key, value in record.items() if key in fields})
 
 
-@functools.cache
-def _audio_template(config: Gemma3nAudio | Gemma4Audio):
-    features = (
-        config.input_feat_size if isinstance(config, Gemma3nAudio) else config.subsampling_conv_channels[0]
-    )
-    template = unboxed(abstract_draw(config.build().init,
-                                     jax.ShapeDtypeStruct((1, 16, features), jnp.float32),
-                                     jax.ShapeDtypeStruct((1, 16), jnp.bool_)))
-    return {tuple(str(k.key) for k in path): value.shape
-            for path, value in jax.tree_util.tree_leaves_with_path(template)}
+def _conformer(block: str, maps: Mapping[str, str], norms: tuple[str, ...], attention: str) -> Table:
+    """A Conformer block's tensors, both ways: its maps, which hold no bias, its norms, and the per-head
+    scale of its attention's queries, a leaf of its own."""
+    stored, leaf = f"{block}.{{index}}.", f"{block}_{{index}}/"
+    scale = f"{attention}.per_dim_scale"
+    return Table(modules(maps, stored, leaf, tensors=WEIGHT),
+                 modules(same(*norms), stored, leaf, tensors=SCALE),
+                 Route(stored + scale, "params/" + leaf + scale.replace(".", "/")))
 
 
-def audio_weight_path(name: str, config: Gemma3nAudio | Gemma4Audio) -> tuple[str, ...]:
-    """One bare HF audio tensor name into its complete native collection path."""
-    parts = name.split(".")
-    if len(parts) > 1 and parts[0] in ("conformer", "layers") and parts[1].isdigit():
-        parts = [f"{parts[0]}_{parts[1]}", *parts[2:]]
-    collection = (
-        "constants" if parts[-1] in ("input_min", "input_max", "output_min", "output_max") else "params"
-    )
-    if parts[-1] == "weight":
-        norms = {"norm", "pre_attn_norm", "post_norm", "pre_layer_norm", "post_layer_norm",
-                 "norm_pre_attn", "norm_post_attn", "norm_out", "conv_norm"}
-        parts[-1] = "scale" if len(parts) > 1 and parts[-2] in norms else "kernel"
-    path = (collection, *parts)
-    if path not in _audio_template(config):
-        raise ValueError(f"audio tensor {name!r} does not match the encoder")
-    return path
+def _subsample(layer: str) -> Table:
+    """The two strided convolutions the frames enter by, each under `layer` and its number, and the map from
+    their channels to the encoder's width."""
+    module = "subsample_conv_projection"
+    stored, leaf = f"{module}.{layer}{{index}}.", f"{module}/{layer}{{index}}/"
+    return Table(modules(same("conv"), stored, leaf, tensors=WEIGHT),
+                 modules(same("norm"), stored, leaf, tensors=SCALE),
+                 modules(same(f"{module}.input_proj_linear"), tensors=WEIGHT))
 
 
-def audio_weights(
-    tensors: Mapping[str, Stored],
-    config: Gemma3nAudio | Gemma4Audio,
-    *,
-    param_dtype: str = "float32",
-) -> tuple[Tree[Stored], tuple[WeightLayout, ...]]:
-    """Translate reference weights into params and frozen clipping constants, with the layouts
-    that write each tensor back from them (`placed`).
+GEMMA3N_AUDIO = TowerLayout("audio_tower.", Table(_subsample("conv_"), _conformer(
+    "conformer",
+    same(*(f"attention.attn.{name}" for name in ("q_proj", "k_proj", "v_proj")),
+         "attention.attn.relative_position_embedding.pos_proj", "attention.post",
+         *(f"{ffw}.{layer}" for ffw in ("ffw_layer_start", "ffw_layer_end")
+           for layer in ("ffw_layer_1", "ffw_layer_2")),
+         "lconv1d.linear_start", "lconv1d.depthwise_conv1d", "lconv1d.linear_end"),
+    ("attention.pre_attn_norm", "attention.post_norm", "norm", "lconv1d.pre_layer_norm", "lconv1d.conv_norm",
+     *(f"{ffw}.{norm}" for ffw in ("ffw_layer_start", "ffw_layer_end")
+       for norm in ("pre_layer_norm", "post_layer_norm"))),
+    "attention.attn")))
+"""Gemma 3n's audio tower, both ways (modeling_gemma3n.py, Gemma3nAudioEncoder)."""
 
-    Prefix stripping belongs to the shared wrapper loader. Parameters use the
-    requested storage precision; clipping state stays FP32. Integer tensors
-    retain their native dtype, and every shape is checked against the encoder.
-    """
-    paths = {name: audio_weight_path(name, config) for name in tensors}
-    check_shapes(((path, native_shape(path, tensors[name].shape)) for name, path in paths.items()),
-                 _audio_template(config))
-    return placed(tensors, paths.__getitem__, param_dtype)
+
+_CLIPPED = same(*(f"self_attn.{name}" for name in ("q_proj", "k_proj", "v_proj", "post")),
+                *(f"{feed}.{layer}" for feed in ("feed_forward1", "feed_forward2")
+                  for layer in ("ffw_layer_1", "ffw_layer_2")),
+                "lconv1d.linear_start", "lconv1d.linear_end")
+"""Gemma 4's maps that may clip what they read and give, each a `linear` beside its bounds."""
+
+
+GEMMA4_AUDIO = TowerLayout("audio_tower.", Table(
+    _subsample("layer"),
+    _conformer(
+        "layers", {**{f"{name}.linear": f"{leaf}/linear" for name, leaf in _CLIPPED.items()},
+                   **same("self_attn.relative_k_proj", "lconv1d.depthwise_conv1d")},
+        ("norm_pre_attn", "norm_post_attn", "norm_out", "lconv1d.pre_layer_norm", "lconv1d.conv_norm",
+         *(f"{feed}.{norm}" for feed in ("feed_forward1", "feed_forward2")
+           for norm in ("pre_layer_norm", "post_layer_norm"))),
+        "self_attn"),
+    Route("layers.{index}.{map}.{clip}", "constants/layers_{index}/{map}/{clip}",
+          MappingProxyType({"map": mapped(_CLIPPED), "clip": CLIPS})),
+    modules(same("output_proj"))))
+"""Gemma 4's audio tower, both ways, its clip bounds in `constants` (modeling_gemma4.py, Gemma4AudioModel)."""

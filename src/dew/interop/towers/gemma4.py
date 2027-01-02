@@ -44,7 +44,7 @@ _CONSTANTS = ("std_bias", "std_scale")
 """The tower's standardization buffers, which it holds in `constants` beside its parameters."""
 
 
-_CLIPS = one_of("input_min", "input_max", "output_min", "output_max")
+CLIPS = one_of("input_min", "input_max", "output_min", "output_max")
 """A clipped map's activation bounds, held in `constants`."""
 
 
@@ -61,7 +61,7 @@ _GEMMA4_ROUTES = Table(
     modules({f"{name}.linear": leaf for name, leaf in _GEMMA4_VISION_MAPS.items()}, _GEMMA4_LAYER,
             _GEMMA4_LEAF, tensors=WEIGHT),
     Route(_GEMMA4_LAYER + "{map}.{clip}", "constants/" + _GEMMA4_LEAF + "{map}/{clip}",
-          MappingProxyType({"map": mapped(_GEMMA4_VISION_MAPS), "clip": _CLIPS})),
+          MappingProxyType({"map": mapped(_GEMMA4_VISION_MAPS), "clip": CLIPS})),
     # The value norm carries no scale (modeling_gemma4.py, Gemma4VisionAttention), so a weight under its
     # name is unknown.
     modules(same("self_attn.q_norm", "self_attn.k_norm"), _GEMMA4_LAYER, _GEMMA4_LEAF, tensors=SCALE))

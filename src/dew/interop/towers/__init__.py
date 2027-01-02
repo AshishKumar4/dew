@@ -1,8 +1,8 @@
 """Where each media tower's and projector's tensors sit in a media checkpoint, both ways: a family's
 module declares its kinds' layouts (`TowerLayout`, `ProjectorLayout`), on EX02's one bidirectional
 form, beside the configuration it reads them by, and the tables here find a kind's by its class
-(`dew.registry.towers`, `dew.registry.projectors`). The models in `dew.nn.vision` and `dew.nn.mimo_audio`
-compute; they read no release's names.
+(`dew.registry.towers`, `dew.registry.projectors`). The models in `dew.nn.vision`, `dew.nn.audio` and
+`dew.nn.mimo_audio` compute; they read no release's names.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import MappingProxyType
 
+from dew.interop.towers.audio import GEMMA3N_AUDIO, GEMMA4_AUDIO
 from dew.interop.towers.common import ProjectorLayout, TowerLayout
 from dew.interop.towers.deepseek_v41 import DEEPSEEK_V41_PROJECTOR, DEEPSEEK_V41_VISION
 from dew.interop.towers.gemma3n import GEMMA3N_PROJECTOR, GEMMA3N_VISION
@@ -24,6 +25,7 @@ from dew.interop.towers.moonvit import MOONVIT, MOONVIT_PROJECTOR, MOONVIT_PROJE
 from dew.interop.towers.muse_glimmer import MUSE_GLIMMER_PROJECTOR, MUSE_GLIMMER_VISION
 from dew.interop.towers.qwen35 import QWEN35_PROJECTOR, QWEN35_VISION
 from dew.interop.towers.siglip import GEMMA_PROJECTOR, SIGLIP_VISION
+from dew.nn.audio import Gemma3nAudio, Gemma4Audio
 from dew.nn.mimo_audio import MiMoAudio
 from dew.nn.vision.common import ProjectorBase, TowerBase
 from dew.nn.vision.deepseek_v41 import DeepseekV41Projector, DeepseekV41Vision
@@ -42,7 +44,9 @@ from dew.registry import projectors, towers
 
 TOWER_LAYOUTS: Mapping[type[TowerBase], TowerLayout] = MappingProxyType({
     DeepseekV41Vision: DEEPSEEK_V41_VISION,
+    Gemma3nAudio: GEMMA3N_AUDIO,
     Gemma3nVision: GEMMA3N_VISION,
+    Gemma4Audio: GEMMA4_AUDIO,
     Gemma4Vision: GEMMA4_VISION,
     Gemma4UnifiedVision: GEMMA4_UNIFIED_VISION,
     InklingVision: INKLING_VISION,
@@ -55,7 +59,7 @@ TOWER_LAYOUTS: Mapping[type[TowerBase], TowerLayout] = MappingProxyType({
     Qwen35Vision: QWEN35_VISION,
     SiglipVision: SIGLIP_VISION,
 })
-"""Each tower class's layout: a tower read another way (Gemma's audio towers) has none."""
+"""Each tower class's layout."""
 
 PROJECTOR_LAYOUTS: Mapping[type[ProjectorBase], ProjectorLayout] = MappingProxyType({
     DeepseekV41Projector: DEEPSEEK_V41_PROJECTOR,

@@ -361,12 +361,6 @@ def orders(path: tuple[str, ...], rank: int) -> tuple[tuple[int, ...] | None, tu
     return order, tuple(order.index(axis) for axis in range(len(order)))
 
 
-def native_shape(path: tuple[str, ...], shape: tuple[int, ...]) -> tuple[int, ...]:
-    """The native shape at `path` under the same source-axis permutation the parameter reader uses."""
-    order, _ = orders(path, len(shape))
-    return shape if order is None else tuple(shape[axis] for axis in order)
-
-
 def stored_shape(path: tuple[str, ...], shape: tuple[int, ...]) -> tuple[int, ...]:
     """The shape of the source tensor a leaf of `shape` at `path` is read from (`orders`' inverse):
     a kernel's axes as the source stores them, any other leaf's as they are."""
