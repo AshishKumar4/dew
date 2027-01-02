@@ -792,13 +792,18 @@ def compile(
     bound; a run whose cadence reads none is compiled as it was, its plan and batches unchanged."""
     # A dataset a stage returned as a dataset (`Dataset.pipe`) is read as its chain.
     train, validation = train._chain(), None if validation is None else validation._chain()
-    branches = (train,) if validation is None else (train, validation)
+    # The read the run prefers where it states none serves the validation too where that states none.
+    branches = (train,) if validation is None or validation.mode else (train, validation)
     chooser: Chooser = "compile" if read else "chain" if train.mode else "sources"
     asked, read = read, read or train.mode or _preferred_read(branches, provision=provision)
     given, loading = loading, loading or train._loading or _TRAINING_LOADING
+    # A validation that states no batch is read in the training's: a run of phases' first phase's, which it
+    # is staged beside (`_compile_phases`), where the phases are batched apart.
+    batching = (train.source.pipelines[0].batching
+                if isinstance(train.source, Phases) and train.batching is None else train.batching)
     scored = None if validation is None else _Scored(
-        validation if validation.batched or train.batching is None else validation._then(
-            dataclasses.replace(train.batching, drop_remainder=False)),
+        validation if validation.batched or batching is None else validation._then(
+            dataclasses.replace(batching, drop_remainder=False)),
         asked or validation.mode or read, given or validation._loading or loading, provision, objective)
     if isinstance(train.source, Phases) and examples is None:
         return _compile_phases(train.stages, train.source, scored=scored, host=host,

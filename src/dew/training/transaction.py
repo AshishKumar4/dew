@@ -40,6 +40,8 @@ from dew.held_updates import holds_back, refuse_untold, update_applied, update_s
 from dew.mesh import LayoutRefused
 from dew.newton_schulz import spread_on
 from dew.nn import in_backward
+from dew.nn.backbones.decoder_stages import row_owners
+from dew.nn.backbones.stack_view import RunRows
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, rolled, rolled_waiting
 from dew.nn.finite import all_finite, checked, zeroed_unless
 from dew.nn.host_memory import global_norm, held, lying, on_host
@@ -58,15 +60,7 @@ from dew.nn.moe import fixed_routers
 from dew.nn.precision import at_least_fp32, widened
 from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
-from dew.nn.sharding import (
-    constrained,
-    handed_layout,
-    manual_map,
-    parameter_path,
-    reordered_placement,
-    rows_spec,
-    stage_sites,
-)
+from dew.nn.sharding import constrained, parameter_path, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
     Aux,
@@ -85,7 +79,15 @@ from dew.training import host_tables
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
 from dew.training.model_flops import step_counts
-from dew.training.narrow import HandedCopies, dict_keys, forward_copies, forward_variables, held_copies
+from dew.training.narrow import (
+    HandedCopies,
+    dict_keys,
+    folded_partials,
+    forward_copies,
+    forward_variables,
+    held_copies,
+    with_partials,
+)
 from dew.training.staging import fetched, in_device, staged
 
 Loss = TypeVar("Loss", default=Ratio | jax.Array | float)
@@ -160,6 +162,13 @@ class Committed:
     that say when an update ends (a custom step's admission, `Trainer`'s `step`), apart from the commits
     it made (`count`: none at a call before its update's last); None where its window's closing call's
     commits say (`dew.training.contest.kept_of`)."""
+    deferred: bool = struct.field(pytree_node=False, default=False)
+    """Whether its window defers its forwards to its commit (`Transaction.deferred`)."""
+
+    @property
+    def stated(self) -> jax.Array | None:
+        """Whether it states its loss and metrics (None: every step does), where it commits (training.md)."""
+        return self.count > 0 if self.deferred else None
 
     @classmethod
     def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:
@@ -184,10 +193,23 @@ def cleared(acc: Accumulation) -> Accumulation:
     """`acc` emptied for its next window: its sums zero, its QK maxima and statistics stamp at their
     identities."""
     return dataclasses.replace(
-        jax.tree.map(lying(jnp.zeros_like), acc),
-        qk_stats=jax.tree.map(lambda x: (jnp.full_like(x, -jnp.inf) if jnp.issubdtype(x.dtype, jnp.inexact)
-                                         else jnp.zeros_like(x)), acc.qk_stats),
+        jax.tree.map(lying(jnp.zeros_like), acc), qk_stats=_least(acc.qk_stats),
         statistics_stamp=None if acc.statistics_stamp is None else jnp.full_like(acc.statistics_stamp, -1))
+
+
+type _WindowSums = tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], Variables | None, Variables | None]
+"""A window's statistics' and effects' sums, logit maxima and largest magnitudes (`_pooled_window`)."""
+
+
+def _window_sums(acc: Accumulation) -> _WindowSums:
+    """What `acc`'s microbatches pooled into it (`_WindowSums`)."""
+    return acc.statistics, acc.effects, acc.qk_stats, acc.amax
+
+
+def _least(qk_stats: Variables | None) -> Variables | None:
+    """Attention logit maxima at the identity of their maximum: -inf, a count zero."""
+    return jax.tree.map(lambda x: (jnp.full_like(x, -jnp.inf) if jnp.issubdtype(x.dtype, jnp.inexact)
+                                   else jnp.zeros_like(x)), qk_stats)
 
 
 def dropped_window(state):
@@ -313,71 +335,6 @@ def outcome_of(step: jax.Array, clock: jax.Array | None, microstep: jax.Array, a
     finite = jnp.isfinite(loss) if committed is None or committed.finite is None else committed.finite
     return (next_step, clock, loss, metrics, finite, advanced > microstep,
             dataclasses.replace(committed, finite=None) if committed is not None else None)
-
-
-def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies, placed: Variables
-                  ) -> Variables:
-    """Pool a copy's partials at the matrix's full path under the objective's parameters.
-    A use outside the loop, such as a tied readout, contributes its own gradient too. Add each
-    shard once across replicas, so `folded_partials` reduces both contributions at commit: into
-    its own window of the device's copy alone, the rest of the copy as it was (no value the copy's
-    size made beside it: three expert stacks' zeros, write and select cost a step 26.4 GB)."""
-    stacked = {dict_keys(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(partials)}
-
-    def joined(path, own: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
-        stack = stacked.get(dict_keys(path))
-        if stack is None:
-            return own
-        key = dict_keys(path)
-        layout = handed_layout(sharding.spec, own.ndim, handed.axes_for(key), handed.released_for(key))
-
-        def added(local: jax.Array, shard: jax.Array) -> jax.Array:
-            # The shard's window of the device's copy (`local`, the stack's one place): each dimension
-            # split by `handed.axes` at the device's index along those axes; non-handed shards match in place.
-            starts: list[int | jax.Array] = [0] * (shard.ndim + 1)
-            for dim, axes in layout.handed_splits:
-                if axes:
-                    starts[dim + 1] = jax.lax.axis_index(axes) * shard.shape[dim]
-            share = shard.astype(local.dtype)[None]
-            if layout.replicas:
-                # The first replica of the shard adds it; every other adds nothing.
-                share = jnp.where(jax.lax.axis_index(layout.replicas) == 0, share, jnp.zeros_like(share))
-            window = jax.lax.dynamic_slice(local, starts, share.shape)
-            return jax.lax.dynamic_update_slice(local, window + share, starts)
-        return manual_map(added, in_specs=(layout.stack, layout.inserted), out_specs=layout.stack)(
-            stack, reordered_placement(own, sharding.spec, layout.inserted))
-    return jax.tree_util.tree_map_with_path(joined, gradient, placed)
-
-
-def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables) -> Variables:
-    """`gradient` with each of `handed`'s stacked partial sums (`with_partials`) reduced once to its
-    parameter's placement (`placed`'s), in one explicit program over the stack's axes (`manual_map`, which
-    places each operand as its spec does where the mesh's axes are Explicit): each that splits a
-    dimension of the parameter, in the order the placement splits it, reduce-scatters each device's partial
-    onto its shard, and those that split none (the replicas') sum what is left."""
-    paths = frozenset(handed.paths)
-
-    def folded(path, grad: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
-        if dict_keys(path) not in paths:
-            return grad
-        key = dict_keys(path)
-        leaf_axes, leaf_released = handed.axes_for(key), handed.released_for(key)
-        layout = handed_layout(sharding.spec, grad.ndim - 1, leaf_axes, leaf_released)
-
-        def reduced(local: jax.Array, _axes=leaf_axes, _rel=leaf_released) -> jax.Array:
-            whole = local[0]
-            for dim, axes in layout.splits:
-                for axis in axes:
-                    if axis in _axes:
-                        whole = jax.lax.psum_scatter(whole, axis, scatter_dimension=dim, tiled=True)
-                    elif axis in _rel:
-                        size = whole.shape[dim] // jax.lax.axis_size(axis)
-                        whole = jax.lax.dynamic_slice_in_dim(
-                            whole, jax.lax.axis_index(axis) * size, size, axis=dim)
-            return jax.lax.psum(whole, layout.replicas) if layout.replicas else whole
-        folded_out = manual_map(reduced, in_specs=layout.stack, out_specs=layout.aligned)(grad)
-        return reordered_placement(folded_out, layout.aligned, sharding.spec)
-    return jax.tree_util.tree_map_with_path(folded, gradient, placed)
 
 
 def probed_loss(objective: Objective, variables: Variables, batch: Batch, step: Step):
@@ -640,25 +597,24 @@ def _at(tree, path: tuple[str, ...]):
     return tree
 
 
-def _stage_runs(params: Variables, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
-    """The paths of the runs a one-stage scanned state holds stacked (`dew.training.stages`), whether
-    whole or by position of a repeated period: each under a `stages` subtree whose leaves lead with a stage
-    axis of one. A serial stack can share the same storage, but has no scan to update in."""
-    found = []
-    for name, child in params.items():
-        if not isinstance(child, Mapping):
-            continue
-        if name == "stages" and all(np.shape(leaf)[:1] == (1,) for leaf in jax.tree.leaves(child)):
-            unrolled = [site.view for site in stage_sites() if site.namespace == path and not site.scanned]
-            found.extend((*path, name, run) for run in child
-                         if not any(view.run_layers(run) for view in unrolled))
-        else:
-            found += _stage_runs(child, (*path, name))
-    return found
+def _in_backward_runs(variables: Variables) -> dict[tuple[str, ...], RunRows]:
+    """The runs a one-stage scanned state holds stacked that update in their backward (`dew.nn.in_backward`),
+    by their paths in it, and who holds each (`decoder_stages.row_owners`): each whose trained weights are its
+    `params` bank alone, what `FROZEN` holds of it its rows, read where they lie and never updated
+    (`LAYER_ROWS`). A run whose `params` holds rows, or whose frozen leaves lie in its bank (which `thaw`
+    joins into the weights the walk would move), runs as before."""
+    return {path: rows for path, rows in row_owners(variables).items()
+            if "rows" not in rows.held["params"] and "bank" not in rows.held.get(FROZEN, frozenset())}
+
+
+def _norms_at(runs: Mapping[tuple[str, ...], RunRows]) -> Callable[[tuple[str, ...]], tuple[str, ...]]:
+    """Where each of `runs` holds its norms inside it (`InBackward.norms_at`), by its path as the model traces
+    it: its row owner's (`RunRows.norms`), where `_run_norms` lays them."""
+    return lambda path: runs[_state_path(path)].norms
 
 
 def _state_path(path: tuple[str, ...]) -> tuple[str, ...]:
-    """A scanned run's path in a one-stage state (`_stage_runs`) from its module's path in the model."""
+    """A scanned run's path in a one-stage state (`_in_backward_runs`) from its module's path in the model."""
     return (*path[:-1], "stages", path[-1])
 
 
@@ -721,9 +677,9 @@ def unfinite_state(kept: dict[str, Variables | optax.OptState | None]) -> jax.Ar
 def _unfinite_layer(runs: Sequence[tuple[jax.Array, int]]) -> jax.Array:
     """The model layer that tops the first scanned slot the backward's walk met a gradient not finite in,
     of `runs`' per-slot counts in the model's order (their stage and slot axes, one stage), each slot of a
-    run that many layers (`_period`: one, or a repeated period's): the layer itself for a run of layers, the
-    top of the period for a periodic one, whose positions share one count; numbered across the runs. -1 for
-    none."""
+    run that many layers (`RunRows.period`, one or a repeated period's): the layer itself for a run of
+    layers, the top of the period for a periodic one, whose positions share one count; numbered across the
+    runs. -1 for none."""
     first, offset = jnp.asarray(-1, jnp.int32), 0
     for counts, period in runs:
         counts = counts.reshape(-1)
@@ -731,13 +687,6 @@ def _unfinite_layer(runs: Sequence[tuple[jax.Array, int]]) -> jax.Array:
         first = jnp.maximum(first, jnp.max(jnp.where(counts > 0, tops, -1)))
         offset += counts.size * period
     return first
-
-
-def _period(run: Mapping) -> int:
-    """The layers each scanned slot of `run` (its tree in the state) holds: a repeated period's positions
-    (`layers_0`, `layers_1`, ...), one each, or one for a run of single layers."""
-    keys = [str(key) for key in run]
-    return len(keys) if keys and all(key.startswith("layers_") for key in keys) else 1
 
 
 def _pooling_weights(previous: Accumulation, stats):
@@ -784,8 +733,9 @@ class _Planned:
     """Where the runs pool their gradient into the window's accumulator in their backward
     (`Transaction._planned_accumulation`): the weights each layer pools by, set once the forward knows the
     microbatch's share of the window (`Transaction._pulled`); None where they update in it."""
-    runs: tuple[tuple[str, ...], ...] = ()
-    """The stacked runs the state holds, by their paths in it, which may pool (`Transaction._read_once`)."""
+    runs: Mapping[tuple[str, ...], RunRows] = dataclasses.field(default_factory=dict)
+    """The stacked runs the state holds that update or pool in their backward, by their paths in it, and who
+    holds each (`_in_backward_runs`), each of which the loss reads once (`Transaction._read_once`)."""
 
 
 @dataclasses.dataclass
@@ -967,6 +917,8 @@ class PendingAttempt(Generic[Loss]):
     amax: Variables | None = None
     """The window's largest recorded magnitudes with this microbatch's (`Accumulation.amax`), which the
     commit rolls into the delayed-scaling NVFP4 projections' histories; None in a run that keeps none."""
+    deferred: bool = struct.field(pytree_node=False, default=False)
+    """Whether the window defers its forwards to its commit (`Committed.deferred`)."""
 
 
 _GROUPS: contextvars.ContextVar[tuple[int, int | jax.Array] | None] = outside_pricing(
@@ -1186,9 +1138,9 @@ class Transaction:
         self.copy_gradients = copy_gradients
         self.size = accumulation
         self.split = split
-        stats_shape, self.aux_shape = shapes
-        self.shared = pooled_by_mean(stats_shape)
-        self.stats_tree = jax.tree.structure(stats_shape)
+        self.stats_shape, self.aux_shape = shapes
+        self.shared = pooled_by_mean(self.stats_shape)
+        self.stats_tree = jax.tree.structure(self.stats_shape)
         self.effects_tree = jax.tree.structure(self.aux_shape.effects)
 
     def fetched(self, state: TrainState) -> TrainState:
@@ -1269,17 +1221,7 @@ class Transaction:
                 "its step asks for them (Step.qk_stats), and the run's optimizer clips by them (a QK-Clip, "
                 "muonclip's): its attention would train unclipped")
         previous = state.accumulation
-        fill = occupancy(previous)
-        # A window spans `size` attempts, a rejected one's among them, and closes at its last with what it
-        # holds (`Accumulation.spanned`); one committed apart closes in its own program (`commit_window`), no
-        # microbatch here.
-        spanned = jnp.zeros((), jnp.int32) if previous is None else previous.spanned
-        due = jnp.asarray(a=False) if self.apart else (spanned + 1) == self.size
-        if closing is not None:
-            if self.apart:
-                raise ValueError("a window committed apart is closed by its step's last microbatch alone, "
-                                 "never by one its stream ends at (`commits_apart`)")
-            due = due | closing
+        fill, due = occupancy(previous), self._closes(previous, closing)
         # A step with no loss scale reads its gradient's finiteness by its commit's norm (`commit`), its
         # pooled gradient carrying every microbatch's; one taken whether finite or not (`skip` off) reads
         # its loss alone, a scalar, the rest of a skipped one's small trees too.
@@ -1300,11 +1242,10 @@ class Transaction:
         if previous is None:
             _, active = self.objective.reduce_loss(stats)
         else:
-            effects = tuple(a + b for a, b in zip(previous.effects, effects, strict=True))
-            qk = jax.tree.map(jnp.maximum, previous.qk_stats, qk)
-            # A window's largest magnitudes the largest of its microbatches', so the history a split step
-            # rolls in is the one the step read whole would.
-            amax = jax.tree.map(jnp.maximum, previous.amax, amax)
+            statistics, effects, qk, amax = self._pooled_window(
+                _window_sums(previous), None if self.shared else stats, aux)
+            window = dataclasses.replace(previous, statistics=statistics, effects=effects, qk_stats=qk,
+                                         amax=amax)
             if self.shared:
                 prior_mass, prior_gradient, mass, total, total_mass, denominator = _pooling_weights(
                     previous, stats)
@@ -1324,20 +1265,38 @@ class Transaction:
                 numerator = previous.statistics[0] + total
                 pooled = Ratio(numerator, total_mass)
                 value, active = pooled.mean()
-                candidate = dataclasses.replace(previous, gradient=gradient, mass=total_mass,
-                                                statistics=(numerator,), effects=effects, qk_stats=qk,
-                                                amax=amax)
+                candidate = dataclasses.replace(window, gradient=gradient, mass=total_mass,
+                                                statistics=(numerator,))
             else:
-                leaves = tuple(a + b for a, b in zip(
-                    previous.statistics, jax.tree.leaves(stats), strict=True))
-                pooled = self.stats_tree.unflatten(leaves)
+                pooled, candidate = self.stats_tree.unflatten(window.statistics), window
                 value, active = self.objective.reduce_loss(pooled)
-                candidate = dataclasses.replace(previous, statistics=leaves, effects=effects, qk_stats=qk,
-                                                amax=amax)
                 replay_required = due & local_ok
             loss = jnp.where(due, value, loss)
         return PendingAttempt(fill, due, active, loss, local_finite, replay_required,
                               pooled, effects, qk, candidate, gradient, own=stats, amax=amax)
+
+    def _closes(self, previous, closing) -> jax.Array:
+        """Whether this attempt closes its window: the last of its `size` attempts, a rejected one's among
+        them (`Accumulation.spanned`), or a `closing` one, where its stream ends; one committed apart closes
+        in its own program (`commit_window`)."""
+        spanned = jnp.zeros((), jnp.int32) if previous is None else previous.spanned
+        due = jnp.asarray(a=False) if self.apart else (spanned + 1) == self.size
+        if closing is not None:
+            if self.apart:
+                raise ValueError("a window committed apart is closed by its step's last microbatch alone, "
+                                 "never by one its stream ends at (`commits_apart`)")
+            due = due | closing
+        return due
+
+    def _pooled_window(self, pooled: _WindowSums, stats, aux: Aux) -> _WindowSums:
+        """A window's sums (`_window_sums`) with a microbatch's effects, logit maxima, largest magnitudes (the
+        history a split step rolls in the one read whole would) and, but for a shared mean's, `stats`."""
+        statistics, effects, qk, amax = pooled
+        return (statistics if stats is None else tuple(
+                    a + b for a, b in zip(statistics, jax.tree.leaves(stats), strict=True)),
+                tuple(a + b for a, b in zip(effects, jax.tree.leaves(aux.effects), strict=True)),
+                jax.tree.map(jnp.maximum, qk, compact_qk(aux.qk_stats, self.calls)),
+                jax.tree.map(jnp.maximum, amax, largest_recorded(aux.amax)))
 
     def pooled_cotangent(self, pooled, current_stats, factor):
         """Seed the pooled statistics' cotangent, in the live leaves' dtypes.
@@ -1917,34 +1876,29 @@ class Transaction:
             unfinite_layer=None if pending.applied is None else pending.applied.unfinite_layer,
             unfinite_state=None if scale is None or holding else unfinite if rest else unfinite_state(
                 checked(advanced)),
-            admitted=admitted)
+            admitted=admitted, deferred=pending.deferred)
 
     @staticmethod
-    def _run_norms(params: Variables, runs: Sequence[tuple[str, ...]]) -> Variables:
+    def _run_norms(params: Variables, runs: Mapping[tuple[str, ...], RunRows]) -> Variables:
         """Each run's norms the walk writes (`dew.nn.in_backward.NORMS`): a layer's sum of squares and count
-        not finite, under its period's where its run is periodic."""
+        not finite, where the run holds them (`RunRows.norms`: under a period's first position)."""
         norms: Variables = {}
-        for path in runs:
-            run = _at(params, path)
-            count = jax.tree.leaves(run)[0].shape[1]
-            zeros = jnp.zeros((1, count), jnp.float32)
-            held = {"sumsq": zeros, "nonfinite": zeros}
-            periodic = all(str(key).startswith("layers_") for key in run)
-            norms = merge(norms, _nested(path, {in_backward.PERIOD_NORMS: held} if periodic else held))
+        for path, rows in runs.items():
+            zeros = jnp.zeros((1, jax.tree.leaves(_at(params, path))[0].shape[1]), jnp.float32)
+            norms = merge(norms, _nested((*path, *rows.norms), {"sumsq": zeros, "nonfinite": zeros}))
         return norms
 
     def _planned_accumulation(self, state: TrainState) -> _Planned | None:
         """In-backward gradient pooling for a shared-mean accumulating window (`self.size > 1`): each
         scanned layer's unscaled gradient is pooled directly into `state.accumulation.gradient` during the
         backward walk, so no stacked `[L, ...]` gradient buffer is materialized."""
-        if (not self.shared or state.scale is not None or holds_back(state.opt_state)
-                or FROZEN in state.variables):
+        if not self.shared or state.scale is not None or holds_back(state.opt_state):
             return None
         previous = state.accumulation
         if previous is None or previous.gradient is None or not in_device(previous.gradient):
             return None
         params = state.variables["params"]
-        runs = _stage_runs(params)
+        runs = _in_backward_runs(state.variables)
         if not runs:
             return None
         pooling = _Pooling()
@@ -1962,8 +1916,8 @@ class Transaction:
             return jax.tree.map(pooled, held, gradient), {}
 
         read = {in_backward.MASTERS: previous.gradient, in_backward.NORMS: self._run_norms(params, runs)}
-        return _Planned(in_backward.InBackward(update=accumulate, moments=()), read, pooling=pooling,
-                        runs=tuple(runs))
+        return _Planned(in_backward.InBackward(update=accumulate, moments=(), norms_at=_norms_at(runs)), read,
+                        pooling=pooling, runs=runs)
 
     def planned(self, state: TrainState) -> _Planned | None:
         """The plan by which the runs a one-stage scanned state holds stacked update or accumulate in their
@@ -1971,9 +1925,10 @@ class Transaction:
         each layer's unscaled gradient pools in place into `state.accumulation.gradient`
         (`_planned_accumulation`); for a window of one read whole, where the step reads each gradient where
         it is made into the update (`consumed_where_made`), with no post-step effect, sampled summary,
-        QK-Clip, held update or adapter (a frozen base), and its optimizer holds what each parameter owns in
-        copies of their tree (`_param_copies`); None elsewhere. A run the model cannot update so (a routed
-        or adapted one) runs as before.
+        QK-Clip or held update, and its optimizer holds what each parameter owns in copies of their tree
+        (`_param_copies`); None elsewhere. A frozen base's rows each run reads where they lie, never updated
+        (`_in_backward_runs`). A run the model cannot update so (a routed or adapted one, one whose frozen
+        leaves lie in its bank) runs as before.
 
         The backward writes where the step commits (`dew.nn.in_backward.gated`, its loss's `active`): a
         window of one under no loss scale (`consumed_where_made` refuses `TrainState.scale`) commits every
@@ -1990,7 +1945,7 @@ class Transaction:
             return self._planned_accumulation(state) if pools else None
         if self.split != 1 or self.inspection is not None:
             return None
-        if self.aux_shape.effects is not None or FROZEN in state.variables:
+        if self.aux_shape.effects is not None:
             return None
         if holds_back(state.opt_state) or clips_qk(state.opt_state):
             return None
@@ -1998,7 +1953,7 @@ class Transaction:
         # traced (`consumed_where_made`) only for a run that could be updated so (row 6740: a model with no
         # stacked run traced a whole update it then discarded).
         params = state.variables["params"]
-        runs = _stage_runs(params)
+        runs = _in_backward_runs(state.variables)
         if not runs or (copies := _param_copies(state.opt_state, params)) is None:
             return None
         if not consumed_where_made(self.optimizer, state, 1, shared=self.shared,
@@ -2036,7 +1991,8 @@ class Transaction:
                                                                                    strict=True)}
 
         read = {**dict(zip(names, copies, strict=True)), in_backward.NORMS: self._run_norms(params, runs)}
-        return _Planned(in_backward.InBackward(update=update, moments=names), read, runs=tuple(runs))
+        return _Planned(in_backward.InBackward(update=update, moments=names, norms_at=_norms_at(runs)), read,
+                        runs=runs)
 
     def realize_planned(self, planned: _Planned) -> Callable[[Variables, Batch, Step], Realization]:
         """`realize`, differentiating the collections `planned` adds beside the parameters, whose
@@ -2057,18 +2013,18 @@ class Transaction:
         handled = [_state_path(path) for path in planned.plan.handled]
         if not handled:
             return gradient, None
-        norms = cotangents[in_backward.NORMS]
+        # Each run's norms where it holds them (`RunRows.norms`), and the layers each of its slots holds.
+        owners = [planned.runs[path] for path in handled]
+        norms = [(_at(cotangents[in_backward.NORMS], (*path, *rows.norms)), rows.period)
+                 for path, rows in zip(handled, owners, strict=True)]
         applied = Applied(
             params=functools.reduce(merge, [_nested(path, _at(gradient, path)) for path in handled], {}),
             moments=tuple(functools.reduce(merge, [_nested(path, _at(cotangents[name], path))
                                                    for path in handled], {})
                           for name in planned.plan.moments),
-            sumsq=sum((jnp.sum(in_backward.norms_of(_at(norms, path))["sumsq"]) for path in handled),
-                      jnp.zeros((), jnp.float32)),
-            nonfinite=sum((jnp.sum(in_backward.norms_of(_at(norms, path))["nonfinite"]) for path in handled),
-                          jnp.zeros((), jnp.float32)),
-            unfinite_layer=_unfinite_layer([(in_backward.norms_of(_at(norms, path))["nonfinite"],
-                                             _period(_at(gradient, path))) for path in handled]))
+            sumsq=sum((jnp.sum(held["sumsq"]) for held, _ in norms), jnp.zeros((), jnp.float32)),
+            nonfinite=sum((jnp.sum(held["nonfinite"]) for held, _ in norms), jnp.zeros((), jnp.float32)),
+            unfinite_layer=_unfinite_layer([(held["nonfinite"], period) for held, period in norms]))
         zeros = functools.reduce(merge, [_nested(path, jax.tree.map(jnp.zeros_like, _at(gradient, path)))
                                          for path in handled], {})
         return merge(gradient, zeros), applied
@@ -2096,6 +2052,72 @@ class Transaction:
         cotangents takes its own."""
         return (not host and state.accumulation is not None and not self.shared and state.scale is None
                 and not holds_back(state.opt_state) and planned is None and probing is None)
+
+    def deferred(self, state: TrainState, batch: Batch, step_info: Step, *, host: bool) -> Loss | None:
+        """A microbatch's masses alone (`Objective.window_masses`, in the statistics' dtypes) where its window
+        defers its forward to its commit: a lean one (`_lean`) whose attempts read nothing else of their
+        forward (no collection, record or `skip`); None elsewhere."""
+        watching = step_info.watched is not None and bool(step_info.watched.cotangents)
+        if (not self._lean(state, None, True if watching else None, host=host) or self.skip
+                or self.aux_shape.variables or self.aux_shape.record is not None):
+            return None
+        masses = self.objective.window_masses(batch, jnp.result_type(*jax.tree.leaves(self.stats_shape)))
+        return None if masses is None else jax.tree.map(
+            lambda mass, shape: jnp.asarray(mass, shape.dtype), masses, self.stats_shape)
+
+    def _deferred_attempt(self, state: TrainState, realize, read: Variables, batch: Batch, step_info: Step,
+                          factor, closing, *, host: bool) -> tuple[Aux, PendingAttempt] | None:
+        """A microbatch of a window deferring its forward (`deferred`), its aux and attempt as the commit
+        reads them (`_computed`); None where it defers none. Before the commit its masses alone pool in, no
+        forward run, no loss stated (`Committed.stated`). At the commit each microbatch, this one last, runs
+        forward and backward once under the pooled loss's cotangent, which masses alone set
+        (`pooled_cotangent`), into one gradient, pooling into the window as their attempts would have
+        (`_pooled_window`, `prepare_attempt`) and their metrics into the commit's; traced once
+        (`jax.make_jaxpr`), the ticks before taking zeros of its results."""
+        masses = self.deferred(state, batch, step_info, host=host)
+        if masses is None:
+            return None
+        previous = state.accumulation
+        assert previous is not None
+        fill = occupancy(previous)
+        held = self.stats_tree.unflatten(tuple(
+            a + b for a, b in zip(previous.statistics, jax.tree.leaves(masses), strict=True)))
+        cotangent = self.pooled_cotangent(held, masses, factor)
+
+        def committing():
+            current = self._realized(realize, read, batch, step_info, factor)
+
+            def replayed(index, carried):
+                gradient, pooled, metrics = carried
+                realized = realize(*self.replay_input(state, fill, index))
+                return (self.add_contribution(gradient, realized.pullback(cotangent), factor),
+                        self._pooled_window(pooled, realized.stats, realized.aux),
+                        {name: metric.joined(realized.aux.pooled[name]) for name, metric in metrics.items()})
+
+            # The window's sums at their identities, which its earlier microbatches' replays refill.
+            zeros = functools.partial(jax.tree.map, jnp.zeros_like)
+            unpooled = (zeros(previous.statistics), zeros(previous.effects), _least(previous.qk_stats),
+                        zeros(previous.amax))
+            first = (self.unscaled(current.pullback(cotangent), factor), unpooled, current.aux.pooled)
+            gradient, pooled, metrics = jax.lax.fori_loop(0, fill, replayed, first)
+            return (gradient, dataclasses.replace(current.aux, pooled=metrics),
+                    self.objective.reduce_loss(current.stats)[0], current.stats, pooled)
+
+        closed, shapes = jax.make_jaxpr(committing, return_shape=True)()
+
+        def committed():
+            return jax.tree.unflatten(jax.tree.structure(shapes), jcore.jaxpr_as_fun(closed)())
+
+        def filling():
+            gradient, aux, loss = jax.tree.map(lambda shape: jnp.zeros(shape.shape, shape.dtype), shapes[:3])
+            return gradient, aux, loss, masses, _window_sums(previous)
+
+        gradient, aux, loss, stats, pooled = jax.lax.cond(self._closes(previous, closing), committed, filling)
+        statistics, effects, qk, amax = pooled
+        window = dataclasses.replace(previous, statistics=statistics, effects=effects, qk_stats=qk, amax=amax)
+        pending = self.prepare_attempt(dataclasses.replace(state, accumulation=window), stats, aux, loss,
+                                       gradient, closing)
+        return self._computed(state, aux, dataclasses.replace(pending, deferred=True))
 
     def _read_once(self, planned: _Planned, read: Variables, batch: Batch, step_info, factor) -> bool:
         """Whether every run the state stacks (`_Planned.runs`) is read by the loss once, in a call of its
@@ -2317,6 +2339,9 @@ class Transaction:
             # The runs a one-stage scanned state holds update in their backward where the step's update
             # reads each gradient alone (`planned`); a host step, or one realized otherwise, as before.
             realized_batch = batch if device_batch is None else device_batch
+            if (deferred := self._deferred_attempt(state, realize, read, realized_batch, step_info, factor,
+                                                   closing, host=host)) is not None:
+                return finish(state, batch, *deferred, attempt, tokens, None, admitted)
             realized, planned = self._realized_in(
                 state, realize, read, realized_batch, step_info, factor, host=host)
             loss, cotangent = reduce(realized.stats, factor)

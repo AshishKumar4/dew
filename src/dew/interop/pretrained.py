@@ -654,8 +654,7 @@ class Pretrained(decoders.ReleaseRecord):
         source's own names (PEFT's directory for a decoder, the Diffusers file for a
         pipeline), and `save` writes the source with them merged in. A pipeline
         adapts only its denoiser's projections, so the text towers and the VAE stay
-        as published.
-        """
+        as published."""
         if self.adapter is not None:
             raise ValueError("this bundle already carries an adapter; adapt the source it was made from")
         from dew.lora import AdapterBase
@@ -732,8 +731,7 @@ class Pretrained(decoders.ReleaseRecord):
         split stands: an unsplit source's every weight trains beside the
         blocks, a full fine-tune. The source's own format holds no
         cross-attention, so `save` and `export` refuse the result; a run's
-        checkpoint keeps it.
-        """
+        checkpoint keeps it."""
         from dew.batch import merge
         from dew.distributed.host import frozen_as_stored
         from dew.nn.cross_attention import NAME, crossing
@@ -802,8 +800,7 @@ class Pretrained(decoders.ReleaseRecord):
         variables or a trainer's split of them; `adapter.save` writes the factors
         alone. A loaded task's tree, its projections packed for serving, is written
         as the source's own members (`dew.nn.projections.unpacked`). A model with DEX writes
-        each layer's differential folded into its output projection (`dew.nn.dex.folded`).
-        """
+        each layer's differential folded into its output projection (`dew.nn.dex.folded`)."""
         from dew.batch import thaw
         from dew.interop.layouts import unwritten_products
         from dew.nn.projections import model_tree
@@ -887,8 +884,7 @@ class Pretrained(decoders.ReleaseRecord):
         and its tokenizer files, and the source's own Python modules a load ran (`code`), so the directory
         loads as the source did.
 
-        The tensors are written in shards of at most `max_shard_size`.
-        """
+        The tensors are written in shards of at most `max_shard_size`."""
         self.release_plan(variables).write(directory, max_shard_size=max_shard_size)
 
     def push_to_hub(self, repo_id: str, *, variables: Mapping[str, object] | None = None,
@@ -898,8 +894,7 @@ class Pretrained(decoders.ReleaseRecord):
 
         It calls `save` into a staging directory, then `huggingface_hub.HfApi`'s
         `create_repo` and `upload_folder`. The Hub client handles retries, progress
-        and authentication.
-        """
+        and authentication."""
         import tempfile
 
         from huggingface_hub import HfApi
@@ -918,8 +913,7 @@ class PretrainedDecoder(Pretrained):
     """An autoregressive decoder, alone or inside a multimodal wrapper.
 
     It generates through its KV cache, fine-tunes on next-token prediction and
-    takes a low-rank adapter.
-    """
+    takes a low-rank adapter."""
 
     model: CausalTransformer | MultimodalTransformer
 
@@ -946,8 +940,7 @@ class PretrainedDecoder(Pretrained):
         `Pretrained.load` reads back includes its processor. `generation_config` is
         what generation_config.json records; None uses the native defaults with
         the exported model's cache mode. `layout` is the model's layout where the caller has resolved it
-        already (`Pretrained.from_saved`), so it is resolved once.
-        """
+        already (`Pretrained.from_saved`), so it is resolved once."""
         from dew.interop.layouts import source_layout
 
         resolved = source_layout(model) if layout is None else layout
@@ -1039,8 +1032,7 @@ class PretrainedDecoder(Pretrained):
         The task shares the bundle's weights and packs its decoder's projections inside
         each generation's compiled call; `dew.pipeline`'s task packs them once, after
         placing them. An adapted model whose factors are not merged keeps its
-        projection paths and is not packed.
-        """
+        projection paths and is not packed."""
         return _text_generation(self, sampling)
 
 
@@ -1051,8 +1043,7 @@ class PretrainedMaskedDecoder(Pretrained):
     It is a non-causal decoder with a mask id that generates by unmasking a whole
     response, or, where its family declares its release's walk (LLaDA2.0's
     blocks, Dream's grid), as the release does (`masked_walk`), which its task
-    and an objective over it (`MaskedDiffusionObjective`) take alike.
-    """
+    and an objective over it (`MaskedDiffusionObjective`) take alike."""
 
     model: CausalTransformer
 
@@ -1075,8 +1066,7 @@ class PretrainedMaskedDecoder(Pretrained):
     def text_generation(self) -> MaskedGeneration:
         """Build the masked generation task this source describes, walking as its release does where
         its family declares the walk (`masked_walk`), else refining a whole response with Dew's MDLM
-        sampler (`Unmask`), not its family's own recipe.
-        """
+        sampler (`Unmask`), not its family's own recipe."""
         from dew.diffusion.discrete import MDLM
         from dew.inference.tasks import MaskedSettings
 
@@ -1145,8 +1135,7 @@ class PretrainedPipeline(Pretrained):
 
     It also holds the policy the source samples with. It samples, fine-tunes by
     denoising and takes a low-rank adapter on its denoiser. `save` writes one
-    tensor set per component, in the diffusers layout.
-    """
+    tensor set per component, in the diffusers layout."""
 
     process: Process
     inputs: InputSpec
@@ -1188,8 +1177,7 @@ class PretrainedPipeline(Pretrained):
         """Build the pipeline as a sampling task with its published policy.
 
         A video source's task (Wan's) samples clips of shape
-        `[N, frames, height, width, 3]`.
-        """
+        `[N, frames, height, width, 3]`."""
         return self.formed(TextToImage(
             self.model, self.process, self.inputs, self.variables, self.autoencoder, grid=self.grid,
             final_denoise=False, solver=self.solver, steps=self.steps, guidance=self.guidance,
@@ -1648,13 +1636,13 @@ def load_processor(source: sources.SourceReference, model: nn.Module, *, run: st
     else:
         root = Path(copied)
     directory = source.directory(root)
-    description = _composite_description(directory)
+    held = source if copied is None else replace(source, name=copied, revision=None)
+    description = _composite_description(held, root)
     component = None if description is None else description.backbone
     if component is None:
         config = _source_config(source.name, directory, source.revision)
         # The folders' configs beside it, which its media read (`_with_folders`).
-        config = _with_folders(config, source if copied is None else replace(
-            source, name=copied, revision=None), root)
+        config = _with_folders(config, held, root)
     else:
         config = component.config
         directory = directory / component.config_folder
@@ -2098,20 +2086,20 @@ def _source_metadata(requested: sources.SourceReference, selected: list, fallbac
     commit = None if os.path.isdir(requested.name) else directory.name
     reference = replace(requested, revision=commit, subfolder=requested.subfolder or None)
     composite = (None if selected or fallback is not None
-                 else _composite_description(reference.directory(directory), overrides))
+                 else _composite_description(reference, directory, overrides))
     return directory, reference, composite
 
 
-def _composite_description(directory: Path,
+def _composite_description(source: sources.SourceReference, root: Path,
                            overrides: Mapping[str, object] | None = None) -> CompositeSource | None:
-    """A registered composite's metadata under the load's `overrides`, without reading or placing its
-    weights."""
+    """A registered composite's metadata at `source`'s snapshot `root` under the load's `overrides`, without
+    reading or placing its weights, refused where the source lists a file it reads none of (`admitted`)."""
     from dew.registry import source_kinds
 
     for provider in source_kinds.values():
-        description = provider.describe(directory, overrides)
+        description = provider.describe(source.directory(root), overrides)
         if description is not None:
-            return description
+            return description.admitted(source, root)
     return None
 
 
@@ -2129,10 +2117,11 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
     backbone = None
     shared: Mapping[str, unread.Stored] = {}
     if component is not None:
+        options = replace(options, prediction_depths=component.kept(options.prediction_depths))
         pinned = source.component(component.config_folder)
         remote = None if code is None else pinned.directory(code)
-        routed = routed_source(component.config, remote=remote, pinned=pinned, text_only=False,
-                               overrides=options.overrides, prediction_depths=options.prediction_depths)
+        routed = _component_route(component, source.name, remote=remote, pinned=pinned,
+                                  overrides=options.overrides, prediction_depths=options.prediction_depths)
         weight_source = source.component(component.weights_folder)
 
         config_root = root
@@ -2309,23 +2298,39 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
     from dew.interop.safetensors_io import read_weights
 
     folder = Path(directory)
-    description = _composite_description(folder)
+    description = _composite_description(sources.SourceReference(str(folder)), folder)
     component = (NativeComponent(_source_config(str(folder), folder, None)) if description is None
                  else description.backbone)
     if component is None:
         raise ValueError(f"{folder} holds a standalone readout and no native backbone")
-    translated = _translated(component.config, lazy_route(component.config),
-                             component.own_tensors(read_weights(folder / component.weights_folder)), folder,
-                             _Options("float32", param_dtype, _as_read, streaming=True))
-    return component.config, translated.built.variables
+    config, tensors = component.config, component.own_tensors(read_weights(folder / component.weights_folder))
+    options = _Options("float32", param_dtype, _as_read, streaming=True,
+                       prediction_depths=component.kept(None))
+    route = None
+    if component.text_only or options.prediction_depths is not None:
+        routed = _component_route(component, str(folder), remote=None, pinned=None, overrides=None,
+                                  prediction_depths=options.prediction_depths)
+        config, route = routed.config, routed.route
+        tensors = _taken_tensors(tensors, routed, options.prediction_depths)
+    translated = _translated(config, lazy_route(config, route), tensors, folder, options)
+    return config, translated.built.variables
 
 
-def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, object], route: SourceRoute,
-                  kept: int) -> Mapping[str, unread.Stored]:
-    """`tensors` without those of the prediction depths past the first `kept`, none read: the depth of
-    each as its family places it (`decoders.source_depth`), a decoder's by its route's record, a
-    wrapper's language model's through the wrapper's names."""
-    match route:
+def _component_route(component: NativeComponent, name: str, **routing) -> RoutedSource:
+    """A composite release's native component's route (`routed_source`) at the depths it keeps: its wrapper's
+    language model alone where taken so (`text_only`; a bundle's text decoder), refused for no wrapper."""
+    if component.text_only and not media_wrapper(component.config):
+        _no_language_model(name, "decoder with no media wrapper")
+    return routed_source(component.config, text_only=component.text_only, **routing)
+
+
+def _taken_tensors(tensors: Mapping[str, unread.Stored], routed: RoutedSource, kept: int | None
+                   ) -> Mapping[str, unread.Stored]:
+    """`tensors` as `routed` takes them: none of a prediction depth past the first `kept` where it keeps a
+    count, none read, each as its family places it (`decoders.source_depth`; a wrapper's by its own names
+    before its language model is taken alone, `_language_model_tensors`), so a discarded one goes unread."""
+    config, language = routed.config, routed.language
+    match None if kept is None else routed.route if language is None else WrapperRoute(language):
         case DecoderRoute(record=record):
             depth = decoders.source_depths(record, _records.text(config.get("model_type"), "model_type"))
         case WrapperRoute(wrapper=wrapper):
@@ -2335,10 +2340,12 @@ def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, obj
             family = verified.entry(config, tensors.keys())
             depth = decoders.source_depths(verified.record(config, family), family)
         case _:
-            return tensors
-    specs = tensor_specs(tensors)
-    kept_specs = {name: spec for name, spec in specs.items() if (held := depth(name)) is None or held < kept}
-    return LazyTensors(kept_specs, tensors.__getitem__)
+            depth = None
+    if depth is not None and kept is not None:
+        specs = tensor_specs(tensors)
+        tensors = LazyTensors({name: spec for name, spec in specs.items()
+                               if (held := depth(name)) is None or held < kept}, tensors.__getitem__)
+    return tensors if language is None else _language_model_tensors(tensors, language)
 
 
 def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, object], routed: RoutedSource,
@@ -2357,12 +2364,7 @@ def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, o
     if language is None and (isinstance(route, WrapperRoute) or decoders.bundles(config)):
         # A bundle's folders' tensors, read whole or, its language model alone, retained by name.
         tensors = _with_folder_tensors(tensors, config, configured, root, weights=weights)
-    if options.prediction_depths is not None:
-        # Before a wrapper's language model is taken out of it, by the wrapper's own names: a discarded
-        # depth's spellings are neither read nor compared (`_language_model_tensors`).
-        held = route if language is None else WrapperRoute(language)
-        tensors = _kept_tensors(tensors, config, held, options.prediction_depths)
-    tensors = tensors if language is None else _language_model_tensors(tensors, language)
+    tensors = _taken_tensors(tensors, routed, options.prediction_depths)
     return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
 

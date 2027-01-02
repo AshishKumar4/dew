@@ -177,19 +177,24 @@ def scalars(run: Path) -> dict[int, dict[str, float]]:
     return logged
 
 
-def trained(run: RunConfig, root: Path, name: str, lowering: LowerTarget | None = None, **fields):
-    """`run` trained one step from Python (`prepare().train`) over a mesh of four data shards by two
-    fsdp shards, its trainer the fields given, over its defaults here: its state, and its first step's
-    scalars (None for a run of no step); lowered for `lowering` in place of training where given
-    (`Prepared.lower`), which ends by raising."""
+def prepared_run(run: RunConfig, root: Path, **fields):
+    """`run` prepared as `trained` trains it (`RunConfig.prepare`), its trainer the fields given over its
+    defaults here: one step over a mesh of four data shards by two fsdp shards, where they name no length."""
     given = fields.pop("trainer", {})
-    # One step, where the fields name no length of their own.
     length = {} if {"steps", "epochs", "tokens", "examples"} & set(given) else {"steps": 1}
     trainer = TrainerConfig(**{"checkpoint_dir": str(root / "runs"), **length,
                                "log_every": 1, "eval_every": None, "checkpoint_every": None,
                                "checkpoint_final": False, "multi_host": False, "mesh": MeshSpec(fsdp=2),
                                "layout": Layout(min_shard=64), **given})
-    prepared = dataclasses.replace(run, trainer=trainer, **fields).prepare()
+    return dataclasses.replace(run, trainer=trainer, **fields).prepare()
+
+
+def trained(run: RunConfig, root: Path, name: str, lowering: LowerTarget | None = None, **fields):
+    """`run` trained one step from Python (`prepare().train`) over a mesh of four data shards by two
+    fsdp shards, its trainer the fields given, over its defaults here: its state, and its first step's
+    scalars (None for a run of no step); lowered for `lowering` in place of training where given
+    (`Prepared.lower`), which ends by raising."""
+    prepared = prepared_run(run, root, **fields)
     if lowering is not None:
         prepared.lower(name, lowering)
     state = prepared.train(name)

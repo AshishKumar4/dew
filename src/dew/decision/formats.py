@@ -164,9 +164,11 @@ def _format_plan(bundle: PretrainedDecision) -> ReleasePlan | Unwritable:
 
 
 def beyond_temperatures(calibration: Calibration) -> Calibration | None:
-    """`calibration` where it holds more than temperatures (a binning, abstention thresholds), which a
-    format's files hold alone; else None."""
-    return calibration if calibration.binning is not None or calibration.abstention is not None else None
+    """`calibration` where it holds more than a format's files hold of it alone (a binning, abstention
+    thresholds, temperatures by ranges of option counts: `Temperatures.ranges`, which Laya's file states
+    none of); else None."""
+    held = calibration.binning is not None or calibration.abstention is not None
+    return calibration if held or calibration.temperatures.ranges else None
 
 
 def beyond_default(calibration: Calibration) -> Calibration | None:

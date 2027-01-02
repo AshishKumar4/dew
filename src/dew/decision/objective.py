@@ -34,6 +34,7 @@ from dew.decision.layout import Bounds, Layout, SegmentLayout, Specials, default
 from dew.decision.model import BackboneContext, DecisionModel, PassLogits
 from dew.decision.questions import KINDS, Score
 from dew.decision.rows import (
+    TWIN_ORDERS,
     ConfigureLayout,
     DecisionIds,
     Fit,
@@ -888,16 +889,39 @@ class DecisionObjective(Objective[Ratio | Weighted]):
             return loss, Aux(metrics=metrics)
         # Each question's group in its window, and each option slot's canonical option: the group's
         # members' answers over the canonical options (`categorical.group_divergence`).
-        options = inputs.options | ~jnp.any(inputs.options, axis=-1, keepdims=True)
-        groups, canonical = jnp.asarray(batch["groups"]), jnp.asarray(batch["canonical"])
+        options, groups, canonical = self._grouped(inputs, batch)
         # Each pass the loss weighs (`_weighed`): every one under `pass_weights`, else the last alone
         # (row 12866).
         weighed = passes if self._weights is not None else passes[-1:]
-        divided = [categorical.group_divergence(logits, groups, canonical, options) for logits in weighed]
-        divergence, members = self._weighed([divergence for divergence, _ in divided], ran), divided[-1][1]
-        term = Ratio(self.row_mean(divergence, batch).total, self.row_mean(members, batch).total)
+        divided = [categorical.group_divergence(logits, groups, canonical, options)[0] for logits in weighed]
+        term = Ratio(self.row_mean(self._weighed(divided, ran), batch).total,
+                     self._group_mass(inputs, batch, scored.dtype))
         return (Weighted((loss, term), (1.0, self.consistency)),
                 Aux(metrics={**metrics, "consistency": term}))
+
+    @staticmethod
+    def _grouped(inputs: DecisionInputs, batch: Batch) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Each question's option slots it holds (all of them for one holding none), its group in its window
+        and each slot's canonical option, as the consistency term groups its members' answers."""
+        options = inputs.options | ~jnp.any(inputs.options, axis=-1, keepdims=True)
+        return options, jnp.asarray(batch["groups"]), jnp.asarray(batch["canonical"])
+
+    def _group_mass(self, inputs: DecisionInputs, batch: Batch, dtype: jax.typing.DTypeLike) -> jax.Array:
+        """The consistency term's mass: every member's share of its group (`categorical.group_shares`)."""
+        options, groups, canonical = self._grouped(inputs, batch)
+        return self.row_mean(categorical.group_shares(groups, canonical, options, dtype=dtype), batch).total
+
+    def window_masses(self, batch: Batch, dtype: jax.typing.DTypeLike) -> Weighted | None:
+        """The label loss's and the consistency term's masses, the scored questions and the groups' members,
+        from the batch alone (`Objective.window_masses`), where the loss weighs those two terms alone: a
+        refinement or a next-token term beside them pools masses of its own."""
+        if not self.consistency or self.refinement is not None or self.input_lm:
+            return None
+        inputs = self._laid_out(batch)
+        loss = self.row_mean(jnp.asarray(batch["scored"]).astype(dtype), batch).total
+        term = self._group_mass(inputs, batch, dtype)
+        return Weighted((Ratio(jnp.zeros_like(loss), loss), Ratio(jnp.zeros_like(term), term)),
+                        (1.0, self.consistency))
 
     def _weighed(self, terms: list[jax.Array], ran: tuple[jax.Array | bool, ...] = ()) -> jax.Array:
         """The passes' terms at their weights (`passes.weighed`), the last pass's where the loss weighs none
@@ -1010,7 +1034,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         training = ConfigureLayout(layout, self.tokenizer, self.specials, self.shuffle_options,
                                    self.none_of_the_above, train=True, context_length=self.context_length,
                                    grouped=grouped, none_of_the_above_options=self.none_of_the_above_options,
-                                   context_encoder=configured)
+                                   context_encoder=configured, twins=TWIN_ORDERS if grouped else None)
         evaluating = dataclasses.replace(training, train=False)
         fit = Fit(layout, self.tokenizer, self.specials, self.model.head, self.context_length, grouped,
                   bounds, self.none_of_the_above, self.context_window,

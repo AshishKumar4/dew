@@ -203,6 +203,10 @@ class InBackward:
     update: Callable[[tuple[str, ...], jax.Array, Tree, Tree, Mapping[str, Tree]],
                      tuple[Tree, dict[str, Tree]]]
     moments: tuple[str, ...]
+    norms_at: Callable[[tuple[str, ...]], tuple[str, ...]] = lambda path: ()
+    """Where each run holds its norms (`NORMS`) inside it, by its path as the model traces it: the step's own
+    reading of its state (`dew.nn.backbones.stack_view.RunRows.norms`, a period's under its first
+    position), the run's root by default."""
     handled: list[tuple[str, ...]] = dataclasses.field(default_factory=list)
     shapes: dict[tuple[str, ...], tuple[tuple[int, ...], ...]] = dataclasses.field(default_factory=dict)
     """The shapes of what each run's call reads, by its path, as its trace sees them (`_registered`): under
@@ -244,19 +248,6 @@ def gated(due: jax.Array, finite: jax.Array | None = None) -> Iterator[None]:
     hands the run below a cotangent that is not finite (`_passed_down`), whose layers its gate then holds."""
     with scoped(_GATE, due), scoped(_FINITE, finite):
         yield
-
-
-PERIOD_NORMS = "layers_0"
-"""Where a run of a repeated period holds its norms (`NORMS`): under its period's first position, the key
-its other collections hold that position's layers under, so a reader of a stage-local state's first layer
-reads it as one of them (`CausalTransformer.layer_shapes`)."""
-
-
-def norms_of(tree) -> dict[str, jax.Array]:
-    """A run's norms (`NORMS`) as `scanned_run` writes them: a periodic run's from under its first position
-    (`PERIOD_NORMS`)."""
-    held = tree.get(PERIOD_NORMS, tree)
-    return {"sumsq": held["sumsq"], "nonfinite": held["nonfinite"]}
 
 
 def plan() -> InBackward | None:
@@ -357,9 +348,24 @@ def _pulled(back: Callable, dx):
     return gradient, dx, dflowed, squares, bad
 
 
+def _shared_arrays(shared: Sequence[object], constant: Sequence[bool] | None
+                   ) -> tuple[list, Callable[[Sequence[object]], tuple], tuple[bool, ...]]:
+    """What every layer of a run reads (`scanned_run`'s `shared`) as the arrays that cross its rule, its other
+    leaves (a static field of the attention metadata) the rule's own; `shared` again from them; and which of
+    them the layers differentiate: the floating ones of an element `constant` does not hold still."""
+    def array(leaf) -> bool:
+        return isinstance(leaf, jax.Array | np.ndarray)
+
+    arrays, shared_of = holes(tuple(shared), array)
+    stills = [still for element, still in zip(shared, constant or (False,) * len(shared), strict=True)
+              for _ in holes(element, array)[0]]
+    return arrays, shared_of, tuple(bool(jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)) and not still
+                                    for leaf, still in zip(arrays, stills, strict=True))
+
+
 def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: Tree | None,
                 moments: Mapping[str, Tree], norms: Tree, x: jax.Array, per_layer: tuple | jax.Array | None,
-                shared: Sequence[object]) -> jax.Array:
+                shared: Sequence[object], constant: Sequence[bool] | None = None) -> jax.Array:
     """`layer(weights_i, x, per_layer_i, *shared)` over the run's layers in order, as a scan computes it,
     whose backward updates the run in place (`InBackward`): its new weights, masters and moments, and each
     layer's gradient's norm and finiteness (`NORMS`), are the cotangents of `weights`, `masters`,
@@ -367,15 +373,12 @@ def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: 
     dropout key, its read-only collections), `shared` what every layer reads (attention metadata), passed
     in, not closed over. A floating array `shared` holds (a cross-attention's context, which a trainable
     encoder computes) takes the sum of every layer's cotangent, as a scan's closed-over input does; the
-    others none."""
+    others none, nor any of an element of `shared` that `constant` holds so (a frozen run's rows, read where
+    they lie: no layer differentiates them)."""
     current = plan()
     assert current is not None, "a run updates in its backward only inside a step's plan"
     traced = _Traced()
-    # What every layer reads crosses the rule as its arrays; its other leaves (a static field of the
-    # attention metadata) are the rule's own.
-    arrays, shared_of = holes(tuple(shared), lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-    # Which of them the layers differentiate: the floating ones.
-    flows = tuple(bool(jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)) for leaf in arrays)
+    arrays, shared_of, flows = _shared_arrays(shared, constant)
 
     flowing, merged = functools.partial(_flowing, flows=flows), functools.partial(_merged, flows=flows)
 
@@ -480,15 +483,18 @@ def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: 
 
 def _registered(current: InBackward, path: tuple[str, ...], called: tuple) -> None:
     """Record a run's `path` as the model traces it in the plan (`InBackward.handled`), with the shapes of
-    what its call reads as the trace sees them (`InBackward.shapes`)."""
+    what its call reads as the trace sees them (`InBackward.shapes`) and where each of its operands lies in
+    the run (`InBackward.sources`): its norms where the plan lays them (`InBackward.norms_at`)."""
     current.handled.append(path)
     current.shapes[path] = tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(called))
     weights, masters, moments, norms, *rest = called
 
-    def sourced(collection: str, tree) -> list[tuple[str, tuple[str, ...]]]:
-        return [(collection, tuple(str(key.key) for key in leaf if isinstance(key, jax.tree_util.DictKey)))
+    def sourced(collection: str, tree, within: tuple[str, ...] = ()) -> list[tuple[str, tuple[str, ...]]]:
+        return [(collection, (*within, *(str(key.key) for key in leaf
+                                         if isinstance(key, jax.tree_util.DictKey))))
                 for leaf, _ in jax.tree_util.tree_flatten_with_path(tree)[0]]
 
     current.sources[path] = (*sourced("params", weights), *sourced(MASTERS, masters),
                              *(source for name in sorted(moments) for source in sourced(name, moments[name])),
-                             *sourced(NORMS, norms), *([None] * len(jax.tree.leaves(rest))))
+                             *sourced(NORMS, norms, current.norms_at(path)),
+                             *([None] * len(jax.tree.leaves(rest))))

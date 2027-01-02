@@ -4,8 +4,7 @@ compiles at (`Trainer.compile`).
 A step that does not fit its devices whole is read in microbatches, an even split of every row shard's own
 rows, before it recomputes anything: recomputing costs every token, where a smaller microbatch at the same
 rung costs little (`FitSearch`). Compiles are the measurement, XLA's memory analysis of each candidate against
-each device's free bytes (`dew.training.memory`), and the search bounds how many a step takes.
-"""
+each device's free bytes (`dew.training.memory`), and the search bounds how many a step takes."""
 
 from __future__ import annotations
 
@@ -119,6 +118,7 @@ from dew.training.repricing import (
     staged,
 )
 from dew.training.rollout import rows_split
+from dew.training.runtime import stopping_point
 from dew.training.stages import gathering_planned
 
 if TYPE_CHECKING:
@@ -1102,6 +1102,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return (None if compiled is None else Companion(lowered, compiled)), admission
 
     def fits_here(self, split: int) -> bool:
+        stopping_point()
         if self.ruled_out(split):
             # Its arguments alone are past the devices' room at every rung: no compile asks it again.
             return False

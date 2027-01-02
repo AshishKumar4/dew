@@ -100,6 +100,7 @@ from dew.objectives.base import Metric, Objective, joined
 _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from flax import linen as nn
     from jax.sharding import Mesh
 
     from dew.decision.objective import DecisionObjective
@@ -641,18 +642,20 @@ class Decide(SavedRunTask, InItsForm):
                    derives_sharing=False, named_encoder=bundle.named_encoder)
 
     @classmethod
-    def resumed(cls, own: "ResumedStep", remat: "RematPolicy | None") -> Self:
+    def resumed(cls, own: "ResumedStep", remat: "RematPolicy | None",
+                placed: Callable[["nn.Module"], "nn.Module"]) -> Self:
         """The task a run's own step declares (`_recorded`) over its variables' shapes (`ResumedStep`), every
         component computing as it recorded, its backbone at the layer remat its run configures (`remat`,
         `dew.training.memory.unclimbed`; row 15515: at the rung its planner climbed to, it stated a remat
-        beside the run's): what a decision run resuming from that step trains (`DecisionObjective`'s
-        backbone), the source it started from neither read nor exported (row 15383), its tokenizer and media
-        processor the copies the run holds."""
+        beside the run's) and its loop run as the run places it (`placed`,
+        `dew.config.DecoderRunConfig.placed`): what a decision run resuming from that step trains
+        (`DecisionObjective`'s backbone), the source it started from neither read nor exported (row 15383),
+        its tokenizer and media processor the copies the run holds."""
         from dew.inference.tasks import saved_model
         from dew.training.memory import unclimbed
 
         run = own.run
-        backbone = unclimbed(saved_model(run.record, None).build(), remat)
+        backbone = placed(unclimbed(saved_model(run.record, None).build(), remat))
         return cls._recorded(run.directory, run.record, backbone, own.shapes, Weights(run.step, ema=False),
                              None)
 

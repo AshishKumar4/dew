@@ -812,12 +812,11 @@ class Files(Dataset):
             from .records import ArrayRecords
 
             committed = self.committed
-            counts = self._declared_rows()
-            rows = ArrayRecords(
+            rows = ArrayRecords.indexed(
                 self.paths,
                 self.storage_options,
                 record_codec=committed is not None and committed.encoded,
-                counts=counts,
+                counts=self._declared_rows(),
                 declared=tuple(self._declared_objects.get(url) for url in self.paths),
             )
         else:

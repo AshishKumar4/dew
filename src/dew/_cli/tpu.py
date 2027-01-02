@@ -16,7 +16,7 @@ import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Annotated, ClassVar
 
@@ -103,7 +103,7 @@ def _zone(gcloud: Gcloud, cfg: config.TpuConfig, name: str, wanted: str | None) 
     if wanted:
         # An unverified flag is not cached; it would send every later command astray.
         return wanted
-    known = f"{cfg.project}/{name}" if cfg.project else name
+    known = _known(cfg, name)
     cached = config.cached_zone(known)
     order = sorted(cfg.zones, key=lambda zone: zone != cached)
     if gcloud.dry_run:
@@ -114,6 +114,12 @@ def _zone(gcloud: Gcloud, cfg: config.TpuConfig, name: str, wanted: str | None) 
             return zone
     config.forget_zone(known)
     raise SystemExit(f"{name} is in none of {', '.join(cfg.zones)}")
+
+
+def _known(cfg: config.TpuConfig, name: str) -> str:
+    """The name the zone cache knows the project's TPU `name` by, which every command that finds, makes or
+    deletes it reads and writes: two projects' TPUs of one name are two."""
+    return f"{cfg.project}/{name}" if cfg.project else name
 
 
 def _missing(tpu: Tpu) -> SystemExit:
@@ -339,7 +345,7 @@ class Create(Named):
             args.append(f"--metadata-from-file=startup-script={_startup_script(gcloud.dry_run)}")
         gcloud.run(gcloud.argv(*args), capture=False, check=True)
         if not gcloud.dry_run:
-            config.cache_zone(self.name, zone)
+            config.cache_zone(_known(cfg, self.name), zone)
 
         tpu = Tpu(gcloud, self.name, zone, cfg.ssh_user)
         emit(f"{self.name} in {zone}: {api_type} on {config.worker_count(kind)} worker(s)")
@@ -363,18 +369,25 @@ class Delete(Named):
 
 
     def run(self, rest: list[str]) -> int:
-        _, gcloud, tpu = self.opened()
-        node = None if gcloud.dry_run else tpu.describe()
-        if node is not None and node.queued_resource:
-            argv = gcloud.argv("compute", "tpus", "queued-resources", "delete",
-                               node.queued_resource, f"--zone={tpu.zone}", "--force", "--quiet")
-        else:
-            argv = tpu.vm("delete", self.name, f"--zone={tpu.zone}", "--quiet")
-        code = gcloud.run(argv, capture=False).returncode
-        if not code and not gcloud.dry_run:
-            config.forget_zone(self.name)
-            ssh_config.forget(self.name)
-        return code
+        return deleted(*self.opened())
+
+
+def deleted(cfg: config.TpuConfig, gcloud: Gcloud, tpu: Tpu, forget: Callable[[str], None] = ssh_config.forget
+            ) -> int:
+    """Delete `tpu`, through the queued resource that holds it where one does; once it is gone, forget it:
+    its zone as its project's cache knows it (`_known`) and its ssh block (`forget`). The command's exit
+    code."""
+    node = None if gcloud.dry_run else tpu.describe()
+    if node is not None and node.queued_resource:
+        argv = gcloud.argv("compute", "tpus", "queued-resources", "delete",
+                           node.queued_resource, f"--zone={tpu.zone}", "--force", "--quiet")
+    else:
+        argv = tpu.vm("delete", tpu.name, f"--zone={tpu.zone}", "--quiet")
+    code = gcloud.run(argv, capture=False).returncode
+    if not code and not gcloud.dry_run:
+        config.forget_zone(_known(cfg, tpu.name))
+        forget(tpu.name)
+    return code
 
 
 @dataclasses.dataclass

@@ -1330,7 +1330,7 @@ class Evaluator[L, E]:
         seconds, to its failure and past the devices' answer, the run's outside its steps as a scored
         evaluation's are (`FitRun.other`, row 17013). `Evaluation.run` raises as it fails."""
         evaluated, state = self.apart(run, "midway", state, shardings, lambda scoring: self.evaluation(
-            plan, scoring, shardings, links, run.training, names, examples=examples))
+            plan, scoring, shardings, links, run.trained(), names, examples=examples))
         if evaluated is None:
             return False, state
         run.evaluation, run.scored = evaluated, frozenset(plan.suites if names is None else names)
@@ -1351,7 +1351,7 @@ class Evaluator[L, E]:
         it did (`joined`), into `run` as `midway` takes one; None past its failure (`survived`), the run's
         last step scored only as `joined` scored it. The run's state back (`apart`)."""
         evaluated, state = self.apart(run, "final", state, shardings, lambda scoring: self.evaluation(
-            plan, scoring, shardings, links, run.training, missing,
+            plan, scoring, shardings, links, run.trained(), missing,
             joined=None if joined is None else joined.scores, examples=examples))
         if evaluated is not None:
             run.evaluation = evaluated

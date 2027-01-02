@@ -100,7 +100,7 @@ from dew.training.model_flops import model_shapes
 from dew.training.observe import Observe
 from dew.training.profiling import ProfileWindow, start_capture, stop_capture
 from dew.training.rollout import Rewinding, Rollout, rolled_out
-from dew.training.runtime import Preempted, PreemptionNotice
+from dew.training.runtime import Preempted, PreemptionNotice, StartupPreempted, starting, stopping_point
 from dew.training.selection import Best, HeldBest
 
 if TYPE_CHECKING:
@@ -593,6 +593,9 @@ class FitRun:
     """The steps the run states (`FitPlan.steps`), None where its tokens or its data end it: what a contest of
     its plans is held within (`dew.training.contest.window`)."""
     loss: jax.Array | None = None
+    stated: jax.Array | None = None
+    """Whether the latest step stated its loss and metrics (`Committed.stated`), None where every step does:
+    a tick before its commit of a window that defers its forwards states none, which no score reads."""
     evaluation: Evaluation | None = None
     last_checkpoint: float = 0.0
     checkpoint_due: bool = False
@@ -1053,6 +1056,30 @@ class FitRun:
                     key = (signature, size // accumulation)
         self.keyed_last = key
         return key, opened
+
+    def noticed_start[Started](self, start: Callable[[], Started]) -> Started | None:
+        """The fit's `start` under the run's preemption notice, made here (`starting`): None where the notice
+        stopped it between the programs it compiles or reached it as it compiled its last, nothing trained,
+        the run preempted at its step, the checkpoint it started from its latest complete state, which it
+        ends on (`over`); a run that trained on past it would commit a whole window first."""
+        self.notice = PreemptionNotice()
+        try:
+            with starting(self.notice):
+                started = start()
+                stopping_point()
+                return started
+        except StartupPreempted:
+            self.preempted = self.current
+            return None
+
+    def states(self) -> bool:
+        """Whether the latest step stated its loss and metrics (`stated`), read off the devices where it
+        says."""
+        return self.stated is None or bool(jax.device_get(self.stated))
+
+    def trained(self) -> dict[str, jax.Array]:
+        """The latest step's training values a score reads (`training`): none where it stated none."""
+        return self.training if self.states() else {}
 
     def ended_by(self, committed: Committed | None, accumulation: int) -> None:
         """Past the run's call of another step than the contest whose update stands open (`awaiting`), the

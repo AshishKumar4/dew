@@ -1327,6 +1327,9 @@ type Dims = tuple[frozenset[tuple[int, int]] | None, ...]
 its size descends from none (an iota's, a constant's, a closed-over constant's), None where no op on its path
 states its dimensions (a custom call that states none)."""
 
+type Provenance = Dims | list[Provenance]
+"""A value's provenance: an array's `Dims`, a tuple's a list of its elements'."""
+
 _SAME_POSITIONS = frozenset((
     "abs", "acos", "acosh", "add", "and", "asin", "asinh", "atan2", "atanh", "bitcast-convert", "cbrt",
     "ceil", "clamp", "compare", "complex", "convert", "cosh", "cosine", "count-leading-zeros", "divide",
@@ -1423,18 +1426,18 @@ def _of(instruction, operands, operand_shapes, parameters,
     if opcode == "gather":
         return _gathered(instruction, operands)
     if opcode in ("fusion", "call"):
-        return evaluate(called[0], dict(enumerate(operands)))
+        return evaluate(called[0], _bound(called[0], operands))
     if opcode == "while":
         return _loop(operands[0], called, evaluate)
     if opcode == "conditional":
         joined = None
         for branch, operand in zip(called, operands[1:], strict=False):
-            root = evaluate(branch, {0: operand})
+            root = evaluate(branch, _bound(branch, [operand]))
             joined = root if joined is None else _joined(joined, root)
         return joined
     if opcode == "async-start":
         # ((its operands), (its wrapped computation's outputs), its context...).
-        return [list(operands), evaluate(called[0], dict(enumerate(operands))),
+        return [list(operands), evaluate(called[0], _bound(called[0], operands)),
                 *(_filled(element, frozenset()) for element in shape.tuple_shapes[2:])]
     if opcode in ("all-gather-start", "collective-permute-start", "copy-start"):
         # (its operand, its output, its context...), the output its operand's.
@@ -1446,6 +1449,17 @@ def _of(instruction, operands, operand_shapes, parameters,
     if opcode == "custom-call":
         return _custom(instruction, operands, shape)
     return _filled(shape, None)
+
+
+def _bound(callee, operands) -> list[Provenance]:
+    """What a called computation (a fusion's, a call's, a conditional branch's, an async op's wrapped one)
+    reads at each parameter it declares, by its number: its caller's operand at that position, and where its
+    caller binds none there (TPU's async ops wrap computations whose parameters their own operands do not all
+    state) its parameter's shape with every dimension's provenance unknown."""
+    shapes = {instruction.parameter_number: instruction.shape
+              for instruction in callee.instructions if instruction.opcode == "parameter"}
+    return [operands[number] if number < len(operands) else _filled(shapes[number], None)
+            for number in range(len(shapes))]
 
 
 def _reordered(opcode, shape, operands, operand_shapes):
@@ -1671,10 +1685,10 @@ def _loop(initial, called, evaluate):
     body, condition = called[0], called[1:]  # XLA's while names its body first, its condition second.
     state = initial
     while True:
-        joined = _joined(state, evaluate(body, {0: state}))
+        joined = _joined(state, evaluate(body, _bound(body, [state])))
         if joined == state:
             for reading in condition:
-                evaluate(reading, {0: state})
+                evaluate(reading, _bound(reading, [state]))
             return state
         state = joined
 

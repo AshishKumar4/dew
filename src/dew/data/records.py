@@ -77,10 +77,28 @@ def encode(dataset: Dataset, *, trust: Sequence[str] = ()) -> dict[str, JSON] | 
         return Unrecorded(str(unrecordable))
 
 
+_PARTS: Mapping[str, type] = {"version": int, "source": Mapping, "stages": list}
+"""A chain's record's parts (`encode`), each as the record holds it: its version a number, its source an
+object (a store's, a call's or a mixture's record), its stages a list."""
+
+
 def recorded(value: JSON) -> TypeGuard[Mapping[str, JSON]]:
     """Whether a JSON file's `value` is a chain's record (`encode`), one of another version or missing one of
-    its parts among them, where a store's own JSON file holds its rows."""
-    return isinstance(value, Mapping) and len({"version", "source", "stages"} & value.keys()) > 1
+    its parts among them, where a store's own JSON file holds its rows: two of its parts at least, each held
+    as a chain holds it (`_PARTS`), which a row's columns of those names (a `source` string beside a
+    `version`) are not."""
+    if not isinstance(value, Mapping):
+        return False
+    parts = [(value[name], kind) for name, kind in _PARTS.items() if name in value]
+    return len(parts) > 1 and all(isinstance(held, kind) for held, kind in parts)
+
+
+def record_in(text: str) -> Mapping[str, JSON] | None:
+    """The chain's record (`recorded`) a JSON file's `text` holds, read whole, so one damaged past its first
+    value is refused as JSON refuses it; None where its first value is none, as a store's rows are: an array
+    of them, or JSON lines, an object a line, which no one JSON value holds (`dew.data.sources.files`)."""
+    first, _ = json.JSONDecoder().raw_decode(text, len(text) - len(text.lstrip()))
+    return json.loads(text) if recorded(first) else None
 
 
 def decode(written: Mapping[str, object], *, trust: Sequence[str] = ()) -> Pipeline:

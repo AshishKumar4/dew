@@ -76,6 +76,7 @@ if TYPE_CHECKING:
 
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.training.ladder import Ladder
+    from dew.training.policy import Remat
 
 _log = logging.getLogger(__name__)
 
@@ -471,6 +472,15 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
     (`dew.training.planning.FitSearch.ladder`)."""
     record = recompute_record(objective)
     return any(rung_of(entry) is not None for entry in (record if isinstance(record, list) else [record]))
+
+
+def refuse_two_remats[LossT, EffectsT](objective: Objective[LossT, EffectsT], remat: Remat) -> None:
+    """Refuse a run's `remat` (`dew.training.policy.FitPolicy.remat`) beside a model that states its own
+    (`remat_stated`), as configured, before any climb: one states the step's recomputation, which a later
+    phase's planner then takes as climbed."""
+    if remat != "auto" and remat_stated(objective):
+        raise ValueError(f"a model that states its own remat trains at it; a run's remat {remat!r} states it "
+                         "for every module (FitPolicy.remat): state one")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

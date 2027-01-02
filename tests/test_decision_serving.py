@@ -102,6 +102,25 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
 
 
 @attending("xla")
+def test_a_laya_release_calibrated_by_ranges_of_option_counts_answers_as_it_did_once_saved(tmp_path):
+    """A Laya task whose temperatures follow ranges of option counts (`Temperatures.ranges`, a MOBIUS
+    release's), which Laya's file states none of, keeps its calibration in its release's record once saved
+    (`beyond_temperatures`): read back, it answers with the probabilities it answered with."""
+    task = Decide.from_pretrained(FIXTURES / "tiny")
+    held = task.calibration.temperatures
+    ranged = replace(task, calibration=replace(task.calibration, temperatures=replace(
+        held, ranges={"choice": ((2, held.lowest), (None, held.highest))})))
+    ranged.save_pretrained(tmp_path / "release")
+    back = Decide.from_pretrained(tmp_path / "release")
+    asked = {"q": Choice("Which team?", ["cards", "loans"]), "r": Choice("Which desk?", ["a", "b", "c"])}
+    for name, answer in ranged({"ticket": "charged twice"}, asked).items():
+        assert_rows_near(np.asarray(back({"ticket": "charged twice"}, asked)[name].probabilities)[None],
+                         np.asarray(answer.probabilities)[None], name, scaled=1e-6)
+    temperatures = back.calibration.temperatures
+    assert [temperatures.of("choice", count) for count in (2, 3)] == [held.lowest, held.highest]
+
+
+@attending("xla")
 @pytest.mark.parametrize("waited", ["warmed", "run"])
 def test_a_compile_that_fails_behind_a_first_pass_is_raised_and_the_server_answers_on(decide, waited):
     """A lazy server whose declared programs do not compile behind its first pass raises that to what waits

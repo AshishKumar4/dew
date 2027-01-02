@@ -9,6 +9,7 @@ variables that wandb and the tokenizers read. So the library does it in
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import logging
 import os
@@ -25,7 +26,7 @@ import jax
 from jax.experimental import multihost_utils
 
 from dew import _faults, communicators
-from dew._cache import enable_compilation_cache
+from dew._cache import enable_compilation_cache, untraced
 from dew._coordination import (
     broadcast_from_process_zero,
     end_pool_on_failure,
@@ -53,6 +54,7 @@ from dew._pool import (
     slurm_tasks_here,
 )
 from dew._process import pooled, ready_process
+from dew._records import scoped
 from dew._waits import wake_installed
 from dew.clusters import LOCAL_DEVICES, ClusterEnvironment, Joining, Scheduler, detected_environment
 
@@ -366,6 +368,34 @@ class PreemptionNotice:
             self._asked += 1
             self._reached = multihost_utils.reached_preemption_sync_point(self._asked)
         return self._reached
+
+
+_STARTING: contextvars.ContextVar[PreemptionNotice | None] = untraced(contextvars.ContextVar(
+    "dew_starting_notice", default=None))
+"""The preemption notice of the fit whose start is planning and compiling its programs (`starting`), which no
+trace reads to make its program (`dew._cache.untraced`): held in a trace's key, each process's notice made
+every step its start traces another, and none a pool's first process kept was taken."""
+
+
+class StartupPreempted(Exception):
+    """A fit's start stopped at its preemption notice between two programs it plans (`stopping_point`)."""
+
+
+def starting(notice: PreemptionNotice) -> contextlib.AbstractContextManager[None]:
+    """Within the block, a fit's start, whose planning stops at `notice` (`stopping_point`)."""
+    return scoped(_STARTING, notice)
+
+
+def stopping_point() -> None:
+    """A point between the programs a fit's start plans and compiles (each candidate its search asks, before
+    it compiles, and the start's end, past its last: `FitRun.noticed_start`), which every process of its pool
+    passes alike: raises `StartupPreempted` where the fit's preemption notice stops it here
+    (`PreemptionNotice.reached`, agreed over the pool), its compiles' programs dropped and nothing trained, so
+    the checkpoint it started from is its latest complete state; nothing outside a fit's start. A start held
+    past its grace period compiled candidates nobody would run."""
+    notice = _STARTING.get()
+    if notice is not None and notice.reached():
+        raise StartupPreempted
 
 
 @contextlib.contextmanager

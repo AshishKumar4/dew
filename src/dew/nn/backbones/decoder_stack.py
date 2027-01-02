@@ -1722,7 +1722,9 @@ def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: b
     as the plan's state does, writes nothing but its output (no cache, routing statistics, probes or
     delayed-scaling NVFP4 amaxes: `WRITTEN`, `NVFP4_AMAX`, which a layer applied on its own would sow into
     nothing, row 12721), reads no store, per-layer input or host bank, routes no layer (`specs`), and runs
-    under no interceptor (an adapter's, a quantizer's), whose scope a layer applied on its own would leave."""
+    under no interceptor (an adapter's, a quantizer's), whose scope a layer applied on its own would leave.
+    Rows it reads where they lie (`LAYER_ROWS`) are read-only: the plan hands its norms to no run whose
+    trained weights it holds as rows (`dew.training.transaction._in_backward_runs`)."""
     current = in_backward.plan()
     if current is None or not train or decode or fetching or store is not None:
         return False
@@ -1731,7 +1733,7 @@ def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: b
     if QUANTIZED_TRACE.value is not None:
         return False
     held = run.variables
-    if LAYER_ROWS in held or any(name not in held for name in (*current.moments, in_backward.NORMS)):
+    if any(name not in held for name in (*current.moments, in_backward.NORMS)):
         return False
     return not any(run.is_mutable_collection(name) for name in (*WRITTEN, "intermediates", NVFP4_AMAX))
 
@@ -1761,29 +1763,37 @@ def _updated_in_backward(run: nn.Module, x, attention_metadata, remat: RematPoli
     count = jax.tree.leaves(weights)[0].shape[0]
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
-    # are, which the layer's call takes as the ordinary scan's does.
-    updated = {"params", in_backward.MASTERS, in_backward.NORMS, *current.moments}
+    # are, which the layer's call takes as the ordinary scan's does; its rows (`LAYER_ROWS`, a frozen base's)
+    # whole, its own read at its index and again in the backward as the ordinary scan reads them
+    # (`_rows_joined`, `_rows_recomputed`), none differentiated. Its norms lie where the plan lays them.
+    updated = {"params", in_backward.MASTERS, in_backward.NORMS, LAYER_ROWS, *current.moments}
     constants = {name: tree for name, tree in held.items() if name not in updated}
+    path, rows = (*current_component(), *run.path), held.get(LAYER_ROWS)
+    norms = functools.reduce(lambda tree, key: tree[key], current.norms_at(path), held[in_backward.NORMS])
 
     def updating(apply, rngs):
-        def applied(weights_i, carry, own, metadata, held):
-            rng_i, constants_i = own
+        def applied(weights_i, carry, own, metadata, held, rows):
+            rng_i, constants_i, index = own
+            variables = {"params": weights_i, **constants_i}
+            variables = variables if rows is None else _rows_joined({**variables, LAYER_ROWS: rows}, index)
             # Applied over its own row in the run's own scope (`scoped.applied_in_scope`), at its layers
             # (`scanned_run`, the layers from `first` of its `period`), under what the model's own context
             # held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies each
             # layer again after that context closed.
             with scanned_remat(), scanned_run(run.path, first, run_period(run)), ambient_as(held):
-                return apply({"params": weights_i, **constants_i}, rng_i, carry, train=True, decode=False,
-                             kv_store=None, per_layer_input=None, attention_metadata=metadata)[0]
+                return apply(variables, rng_i, carry, train=True, decode=False, kv_store=None,
+                             per_layer_input=None, attention_metadata=metadata)[0]
 
-        layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
-            fixed_remat(applied),
-            policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)),
-            prevent_cse=False)
+        kept = jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat))
+        policy = (_rows_recomputed(remat) if rows is not None
+                  else None if remat is not None and not remat.recompute else kept)
+        layer = applied if policy is None else jax.checkpoint(fixed_remat(applied), policy=policy,
+                                                              prevent_cse=False)
         return in_backward.scanned_run(
-            (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
-            {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-            (rngs, constants), (attention_metadata, ambient()))
+            path, layer, weights, held.get(in_backward.MASTERS),
+            {name: held[name] for name in current.moments}, norms, x,
+            (rngs, constants, None if rows is None else jnp.arange(count)),
+            (attention_metadata, ambient(), rows), constant=(False, False, True))
 
     return applied_in_scope(run, updating, writes=False, rows=count)
 

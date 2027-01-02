@@ -50,9 +50,10 @@ class ValidTargets:
 
     def __call__(self, element: Batch) -> int:
         """The record's targets the loss scores, by the LM objective's own rule (`scored_targets`): those it
-        carries where they were counted from `field`, or from one a step took away and named nothing for."""
-        counted = counted_from(element)
-        own = counted == self.field or self.field not in element or (counted and counted not in element)
+        carries where they were counted from `field`, or where it holds no `field` to count; `field` counted
+        afresh wherever it holds one the carried count was not counted from, a field a map since dropped
+        among them."""
+        own = counted_from(element) == self.field or self.field not in element
         if self.measured and "_dew_valid_targets" in element and own:
             return int(element["_dew_valid_targets"])
         from dew.layout import scored_targets

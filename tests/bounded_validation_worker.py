@@ -23,8 +23,8 @@ def interrupted_steps(args) -> dict:
       and `late`, as `last`, rank 0's thread that answers held from the word until its own fit closes, which
       rank 1's does first, once its thread waits for the stop rank 0's count would settle;
     - `handled`: the third, the program's own handler raising nothing, and how often that ran;
-    - `preempted`, in a pool running JAX's preemption service: the third, that service's notice reached at
-      the next point on both;
+    - `preempted`, in a pool running JAX's preemption service: the third, that service's notice reached as it
+      is dispatched, at the next point on both;
     then `whole`, a fit no interrupt lands in, one trainer's all of them. Each beside whether a thread that
     answers outlived the fit; and `words`, what the fits left at the coordination service."""
     import signal
@@ -94,7 +94,10 @@ def interrupted_steps(args) -> dict:
         finally:
             signal.signal(signal.SIGINT, program)
         if preemption_service():
-            multihost_utils.reached_preemption_sync_point = lambda asked: asked >= 3
+            # The notice reached once the third step is dispatched, at the next point both pass: a point of
+            # the run's start (each candidate its search asks, its end) asks it too, so a count of points is
+            # not one of steps.
+            multihost_utils.reached_preemption_sync_point = lambda _: len(dispatched) >= 3
             try:
                 report["preempted"] = ended(3)
             finally:

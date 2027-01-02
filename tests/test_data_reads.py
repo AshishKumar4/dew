@@ -38,23 +38,42 @@ def member(tag: int, text: int, answer: int) -> Pipeline:
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
 def test_a_token_mix_weighs_its_members_by_the_field_it_names(read):
     """Two members at equal shares of their answers' tokens, one of 2 answer targets a row and one of 8: the
-    first is drawn four times as often, though each row's count is carried from its text, 8 targets and 2."""
-    chain = mix([member(0, 9, 3), member(1, 3, 9)], by="tokens", field="answer").batch(1)
-    drawn = [int(batch["who"][0]) for batch in batches(compile(chain, read=read, loading=READ), 100)]
+    first is drawn four times as often, though each row's count is carried from its text, 8 targets and 2,
+    the second's text dropped by a map since. A position of that mix resumes no mix weighing the text."""
+    from dew.data.plan import PlanChanged
+
+    def chain(field: str) -> Pipeline:
+        dropped = member(1, 3, 9).map(lambda row: {name: row[name] for name in row if name != "text"})
+        return mix([member(0, 9, 3), dropped], by="tokens", field=field).batch(1)
+
+    loader = compile(chain("answer"), read=read, loading=READ)
+    with positioned(loader.train) as stream:
+        drawn = [int(batch["who"][0]) for batch in itertools.islice(stream, 100)]
+        saved = stream.get_state()
     assert abs(drawn.count(0) - 80) <= 2, drawn
+    text = compile(chain("text"), read=read, loading=READ)
+    with pytest.raises(PlanChanged), positioned(text.train, state=saved):
+        pass
 
 
 def test_a_validation_chain_reads_by_its_own_read_batch_and_loading():
-    """A run trained from memory validates over records only a stream gives, in the batch and with the loading
-    their chain states; one that states no batch is read in the run's, every record of it."""
-    train = Memory([{"id": index} for index in range(8)]).repeat().batch(4).read("memory")
+    """A run trained from memory, as its records prefer, validates over records only a stream gives, in the
+    batch and with the loading their chain states, which leaves the training's read as it prefers; one that
+    states no batch is read in the run's, every record of it, a run of phases batched apart's its first
+    phase's."""
+    train = Memory([{"id": index} for index in range(8)]).repeat().batch(4)
     held = from_iter(lambda: iter([{"id": 100 + index} for index in range(5)]), identity="held", replay=True)
     loader = compile(train, validation=held.read("streamed").loading(READ).batch(2))
+    assert loader.reading is not None and loader.reading.read == "memory"
     assert loader.val.build.read == "streamed" and loader.val.build.loading.read_buffer == READ.read_buffer
     assert [int(batch["id"][0]) for batch in batches(loader, part="val")][:2] == [100, 102]
     unbatched = compile(train, validation=held.read("streamed"), loading=READ)
     seen = [int(value) for batch in batches(unbatched, part="val") for value in np.ravel(batch["id"])]
     assert set(seen) == {100, 101, 102, 103, 104}
+    phased = batches(compile(phases(Phase(train, Steps(2)), Phase(train)), validation=held.read("streamed"),
+                             loading=READ), part="val")
+    assert {len(batch["id"]) for batch in phased} == {4}
+    assert {int(value) for batch in phased for value in np.ravel(batch["id"])} == {100, 101, 102, 103, 104}
 
 
 def test_a_batch_step_that_rebuilds_its_batch_keeps_the_draws_a_later_phase_continues_from():
@@ -181,18 +200,18 @@ def test_a_lone_remote_shard_is_read_by_index_and_a_directory_of_them_once_provi
 
 
 def test_a_full_mirror_takes_back_any_sources_idle_shard(tmp_path):
-    """Three sources of one remote shard each, read by index through a mirror with room for two: the third's
-    read takes the room of a shard another source holds idle, where it was refused while its own readers held
-    none."""
+    """Sources of lone remote shards read by index, unprovisioned, through a mirror with room for one: two of
+    one shard, then a third of another: each read takes the room of the shard the others hold idle, every one
+    of them letting it go, where it was refused while each source's own reader held it open."""
     from dew.data.dataset import closed
 
-    roots = [remote(tmp_path, 1, name)[0] for name in ("first", "second", "third")]
+    (_, (first,)), (_, (third,)) = remote(tmp_path, 1, "first"), remote(tmp_path, 1, "third")
     largest = max(path.stat().st_size for path in tmp_path.glob(f"*.{FORMAT}"))
-    options = {"dewcache": {"cache_storage": str(tmp_path / "mirror"), "max_bytes": 2 * largest}}
-    sources = [shards(root, storage_options=options).provision().records("indexed") for root in roots]
+    options = {"dewcache": {"cache_storage": str(tmp_path / "mirror"), "max_bytes": largest}}
+    sources = [shards(url, storage_options=options).records("indexed") for url in (first, first, third)]
     try:
         for _ in range(2):
-            for name, source in zip(("first", "second", "third"), sources, strict=True):
+            for name, source in zip(("first", "first", "third"), sources, strict=True):
                 assert source[1] == f"{name}-part-0:1".encode()
     finally:
         for source in sources:
@@ -214,14 +233,20 @@ def test_a_small_disks_cache_keeps_an_eighth_of_it_free(tmp_path, monkeypatch):
 
 
 def test_the_data_commands_read_a_local_json_dataset_and_a_chains_record(tmp_path):
-    """`dew data` reads a local `.json` file of rows as the store it is, and a chain's record as the chain; a
-    record missing its version is refused, never read as rows."""
+    """`dew data` reads a local `.json` file of rows as the store it is, an array of them or JSON lines (rows
+    whose columns name a `source` and a `version` among them), and a chain's record as the chain; a record
+    missing its version is refused, never read as rows."""
     from dew._cli.main import chain_of
     from dew.data import records
 
     rows = tmp_path / "rows.json"
     rows.write_text(json.dumps([{"id": index} for index in range(3)]))
     read = batches(compile(chain_of(str(rows), "train").batch(1), read="memory", loading=READ), 3)
+    assert [int(batch["id"][0]) for batch in read] == [0, 1, 2]
+    lines = tmp_path / "lines.json"
+    lines.write_text("\n".join(json.dumps({"id": index, "source": "web", "version": 2})
+                               for index in range(3)))
+    read = batches(compile(chain_of(str(lines), "train").batch(1), read="memory", loading=READ), 3)
     assert [int(batch["id"][0]) for batch in read] == [0, 1, 2]
     written = records.encode(Files(str(rows)).batch(1))
     assert isinstance(written, dict), written
@@ -235,8 +260,9 @@ def test_the_data_commands_read_a_local_json_dataset_and_a_chains_record(tmp_pat
 
 def test_a_tpu_is_looked_for_in_the_configured_zones_alone(tmp_path, monkeypatch):
     """A TPU last found in a zone the config no longer names is looked for in those it does, by a dry run
-    too; the cache orders them, apart for each project."""
+    too; the cache orders them, apart for each project, and deleting the TPU forgets its project's entry."""
     from dew._cli import config, tpu
+    from dew._cli.gcloud import Tpu
 
     monkeypatch.setattr(config, "zone_cache_path", lambda: tmp_path / "zones.json")
     asked = []
@@ -255,6 +281,12 @@ def test_a_tpu_is_looked_for_in_the_configured_zones_alone(tmp_path, monkeypatch
     config.cache_zone("first/one", "new-b")
     other = config.TpuConfig(project="second", zones=now.zones)
     assert tpu._zone(dry, now, "one", None) == "new-b" and tpu._zone(dry, other, "one", None) == "new-a"
+    gone = types.SimpleNamespace(dry_run=False, nodes=lambda zone, timeout=None: [
+        types.SimpleNamespace(name="one", queued_resource=None)], argv=lambda *args: list(args),
+        run=lambda argv, capture=True: types.SimpleNamespace(returncode=0))
+    forgotten = []
+    assert tpu.deleted(now, gone, Tpu(gone, "one", "new-b"), forgotten.append) == 0
+    assert config.cached_zone("first/one") is None and forgotten == ["one"]
 
 
 def test_a_batch_splits_its_tokens_over_the_sequence_axis_and_no_rows_table():

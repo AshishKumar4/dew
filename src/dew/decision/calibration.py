@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from dew._records import ADDED
 from dew.decision.questions import Question
 from dew.eval.calibration import (
     abstention_threshold,
@@ -86,12 +87,20 @@ class Temperatures:
     default: float = 1.0
     """The temperature of a question no bucket or type names: a release's one global temperature, over every
     type."""
+    ranges: Mapping[str, tuple[tuple[int | None, float], ...]] = field(
+        default_factory=dict, repr=False, metadata={ADDED: True})
+    """A type's temperatures by its option count, where a release states its own ranges of them (MOBIUS's
+    `2`, `3-4`, `5-9`, `10+`): each range's most options (None: any more) and its temperature, in order."""
 
     def of(self, kind: str, count: int) -> float:
         """Return the temperature for a question of type `kind` (`Question.kind`) with `count` options.
 
-        That is its bucket's temperature, or else its type's, or else the `default`.
+        That is its range's (`ranges`), or else its bucket's, or else its type's, or else the `default`.
         """
+        ranged = next((value for most, value in self.ranges.get(kind, ()) if most is None or count <= most),
+                      None)
+        if ranged is not None:
+            return self._held(ranged)
         return self._held(self.buckets.get(_bucket(kind, count), self.types.get(kind, self.default)))
 
     def table(self, kinds: Sequence[str], options: int) -> np.ndarray:
@@ -109,7 +118,9 @@ class Temperatures:
         """
         return replace(self, types={kind: self._held(value) for kind, value in self.types.items()},
                        buckets={name: self._held(value) for name, value in self.buckets.items()},
-                       default=self._held(self.default))
+                       default=self._held(self.default),
+                       ranges={kind: tuple((most, self._held(value)) for most, value in held)
+                               for kind, held in self.ranges.items()})
 
     def _held(self, value: float) -> float:
         return min(self.highest, max(self.lowest, value))

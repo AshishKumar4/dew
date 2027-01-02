@@ -151,16 +151,14 @@ class Ratio(Pooled):
     divide one by the other.
 
     The denominator (`mass`) is nonnegative and does not depend on the
-    parameters. Zero mass means a zero numerator and no contribution.
-    """
+    parameters. Zero mass means a zero numerator and no contribution."""
     total: jax.Array
     mass: jax.Array
 
     def mean(self) -> tuple[jax.Array, jax.Array]:
         """Return `total` over `mass`, or zero where the mass is zero, and whether there is any mass.
 
-        The mass is treated as a constant, so no gradient flows through it.
-        """
+        The mass is treated as a constant, so no gradient flows through it."""
         mass = jax.lax.stop_gradient(self.mass)
         active = mass > 0
         dtype = jnp.result_type(self.total.dtype, mass.dtype, jnp.float32)
@@ -262,8 +260,7 @@ class Weighted(Pooled):
 
     Each term sums across microbatches and devices as a `Ratio` does, so every term is its mean over the
     whole update before the weights combine them (`Objective.reduce_loss`), and a metric of them pools so
-    (`Aux.metrics`): a router z-loss, the sum of its routers' ratios' means, weighs each by one.
-    """
+    (`Aux.metrics`): a router z-loss, the sum of its routers' ratios' means, weighs each by one."""
 
     terms: tuple[Ratio, ...]
     weights: tuple[float, ...] = struct.field(pytree_node=False)
@@ -632,8 +629,7 @@ class Aux(Generic[Effects]):
 
     `metrics` go to the tracker. `variables` replace whole nonparameter
     collections. `effects` are additive observations that the optimizer
-    applies once per committed update, not once per microbatch.
-    """
+    applies once per committed update, not once per microbatch."""
     metrics: Mapping[str, jax.Array | Pooled]
     """The step's metrics, each the loss's own report, a number however it was stated: a metric stated as a
     `Pooled` statistic (a `Ratio`, its numerator and its mass; an `Exponentiated` one, its exponential; a
@@ -701,8 +697,7 @@ class Shown:
     display colours its change as progress or regress by it. `percent` shows a
     fraction as a percentage. `group` puts the metric under a heading other
     than its name's prefix, and `label` shows it under another name than its
-    own. A metric with no `Shown` is shown under its name, without colour.
-    """
+    own. A metric with no `Shown` is shown under its name, without colour."""
     better: Literal["higher", "lower"] | None = None
     percent: bool = False
     group: str | None = None
@@ -1788,6 +1783,11 @@ class Objective(ABC, Generic[Loss, Effects]):
             places = jnp.zeros((0,), jnp.int32) if step.example_index is None else step.example_index
             aux = replace(aux, record=witness.report(marked, places))
         return stats, aux
+
+    def window_masses(self, batch: Batch, dtype: jax.typing.DTypeLike) -> Loss | None:
+        """The loss's statistics of `batch` in `dtype`, numerators zero, masses its own, read off the batch;
+        None (default) where a mass reads the forward (`dew.training.transaction.Transaction.deferred`)."""
+        return None
 
     def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:
         """Return the objective value of summed statistics and whether they have any mass.

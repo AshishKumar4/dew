@@ -1255,7 +1255,10 @@ class SegmentLayout(Layout):
         """`segment`'s lines, one for each question of the `request` in its order: its kind's line (`kinds`,
         else `line`) filled with the question's place, name, kind, instructions and options, its names
         (`Values.names`), each described or each description; `current` for the row's own question
-        (`name`, none in a packed joint row) where that is given."""
+        (`name`, none in a packed joint row) where that is given; none past `most` questions, and the lines
+        between `prefix` and `suffix` where there are any."""
+        if segment.most is not None and len(request) > segment.most:
+            return ""
         lines = []
         for index, (key, asked) in enumerate(request.items(), start=1):
             template = (segment.current if key == name and segment.current is not None
@@ -1272,7 +1275,7 @@ class SegmentLayout(Layout):
                 index=index, name=key, kind=asked.kind, count=len(asked.options), options=options,
                 described=described, descriptions=descriptions,
                 instructions=rendered(asked.instructions, segment.render, specials, segment.values)))
-        return segment.join.join(lines)
+        return f"{segment.prefix}{segment.join.join(lines)}{segment.suffix}" if lines else ""
 
     def _again(self, chunks: "list[Chunk | State]", segment: "Again", asked: "_Asked", specials: Specials
                ) -> None:
@@ -1316,7 +1319,8 @@ class SegmentLayout(Layout):
             # Under `exact` the bare line is the description's being the name, a choice's none its name.
             bare = ((text == option or (text == "" and isinstance(question, Choice))) if segment.exact
                     else not text)
-            template = unnamed or (segment.bare if bare else segment.line)
+            lined = segment.kind_line.get(question.kind, segment.line)
+            template = unnamed or (segment.bare if bare else lined)
             fields = {"label": label, "name": option, "text": text,
                       "option": texts[slot].replace(specials.marker_text, " ")}
             labelled.append(_label_text(template, fields))
@@ -2213,6 +2217,10 @@ class OptionLines:
                                                          metadata={_records.ADDED: True})
     """How a kind's descriptions are written, where not by `render` (fastino GLiDE's noul and score
     descriptions, Python's `str` of them: `text`)."""
+    kind_line: Mapping[str, str] = dataclasses.field(default_factory=dict, repr=False,
+                                                     metadata={_records.ADDED: True})
+    """A kind's own `line` (`choice`, `noul`, `score`), in place of `line` for its options (MOBIUS's noul
+    and score options, written by their descriptions alone)."""
     falsy_criteria: bool = dataclasses.field(default=False, repr=False, metadata={_records.ADDED: True})
     """Whether a noul's `criteria` stand in for a description that is falsy (none, empty, zero), not only
     for none (fastino GLiDE's `criteria.get(...) or "Yes"`)."""
@@ -2253,6 +2261,13 @@ class RequestSummary:
     kinds: Mapping[str, str] | None = dataclasses.field(default=None, repr=False,
                                                          metadata={_records.ADDED: True})
     """A kind's own line (`choice`, `noul`, `score`), in place of `line` for its questions."""
+    most: int | None = dataclasses.field(default=None, repr=False, metadata={_records.ADDED: True})
+    """The most questions a request it summarizes asks: one of more is summarized by no line (MOBIUS's
+    question list); None, any."""
+    prefix: str = dataclasses.field(default="", repr=False, metadata={_records.ADDED: True})
+    """What its lines follow, where it writes any."""
+    suffix: str = dataclasses.field(default="", repr=False, metadata={_records.ADDED: True})
+    """What follows its lines, where it writes any."""
 
     def __post_init__(self) -> None:
         kinds = self.kinds or {}

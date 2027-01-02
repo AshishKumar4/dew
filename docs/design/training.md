@@ -214,6 +214,13 @@ at any other, its own batch's, its microbatches pooled. Its logged metrics are i
 states how it pools (`Aux.metrics`: a `Ratio` of its numerator and its mass, which the step's microbatches
 sum), so a run read in two microbatches a step logs the numbers it logs read whole. A metric that states no
 pooling is one microbatch's, logged at a split step as its last microbatch's under `<name>/last_microbatch`.
+A window whose loss of several terms states its masses from the batch alone (`Objective.window_masses`, a
+decision objective's label and consistency terms) pools only those masses as its microbatches arrive, no
+forward run, and runs each microbatch's forward and backward once at its commit, under the cotangent its
+exact pooled masses set, into the one gradient it applies (`Transaction.deferred`). Its steps before the
+commit state no loss and no metrics (`Committed.stated`): their logs omit them, and neither a checkpoint's
+mean loss nor a score reads them. Its commit logs the update's loss and metrics, the window's microbatches
+pooled.
 
 ## 8. After training
 

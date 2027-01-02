@@ -20,16 +20,26 @@ from dew.interop.weights import TensorPath
 if TYPE_CHECKING:
     from dew.batch import Variables
     from dew.interop.pretrained import Pretrained
+    from dew.interop.sources import SourceReference
 
 
 @dataclass(frozen=True)
 class NativeComponent:
-    """A native component's config, weight folder and optional stored tensor-name prefix."""
+    """A native component's config, weight folder and optional stored tensor-name prefix, whether a
+    media wrapper's language model alone is taken of it (`text_only`, as `Pretrained.load` takes one), and
+    the prediction depths it keeps where it states them (`Pretrained.load(prediction_depths=)`: a readout
+    release's none, in its family's own terms), else the load's."""
 
     config: Mapping[str, object]
     config_folder: str = ""
     weights_folder: str = ""
     tensor_prefix: str = ""
+    text_only: bool = False
+    prediction_depths: int | None = None
+
+    def kept(self, asked: int | None) -> int | None:
+        """The prediction depths a load of it keeps: its own where it states them, else `asked`."""
+        return asked if self.prediction_depths is None else self.prediction_depths
 
     def own_tensors[T](self, shared: Mapping[str, T]) -> Mapping[str, T]:
         """This component's tensors of the shard set it shares with a readout: those under its tensor
@@ -82,6 +92,18 @@ class CompositeSource:
     bundle: Callable[..., Pretrained]
     tokenizer_folder: str
     fields: Mapping[str, object] = field(default_factory=dict)
+    refused: Mapping[str, str] = field(default_factory=dict)
+    """Files a release may carry beside what its bundle reads, by name, each what it holds: a source whose
+    inventory lists any, fetched here or not, is refused (`pretrained._composite_description`), Dew
+    reading none of it."""
+
+    def admitted(self, source: SourceReference, root: Path) -> CompositeSource:
+        """This description, refused where `source` at the snapshot `root` lists a file it reads none of
+        (`refused`), whether a metadata snapshot fetched it or not (`SourceReference.lists`)."""
+        for name, held in self.refused.items():
+            if source.lists(root, name):
+                raise ValueError(f"{source.spelled()} carries {held} ({name}), which Dew reads none of")
+        return self
 
 
 class SourceKind:

@@ -614,8 +614,7 @@ def group_divergence(logits: jax.Array, groups: jax.Array, classes: jax.Array,
     from dew.nn.kernels.generation import numerics
 
     width, count = logits.shape[-1], logits.shape[-2]
-    held = jnp.ones(logits.shape, bool) if where is None else jnp.broadcast_to(where, logits.shape)
-    mapped = held & (classes >= 0)
+    mapped, member, ids = _membership(groups, classes, where, logits.shape)
     # A member of no mapped class normalizes over nothing: it reads zeros instead, which its answer then
     # takes no part of, so neither its value nor its gradient is NaN.
     any_mapped = jnp.any(mapped, axis=-1, keepdims=True)
@@ -633,14 +632,10 @@ def group_divergence(logits: jax.Array, groups: jax.Array, classes: jax.Array,
     rows = (-1, count, width)
     answer = jax.vmap(jax.vmap(summed))(jnp.where(mapped, member_probabilities, 0.0).reshape(rows),
                                         slots.reshape(rows))
-    # A member stands in its group where it holds a class that maps: one of none has no answer to share.
-    member = ((groups >= 0) & any_mapped[..., 0]).reshape(-1, count)
-    ids = jnp.where(member, groups.reshape(-1, count), count)
 
     def window(answer, ids, member):
-        sizes = jax.ops.segment_sum(member.astype(answer.dtype), ids, num_segments=count + 1)[:count]
+        size = _group_size(ids, member, answer.dtype)
         total = jax.ops.segment_sum(jnp.where(member[:, None], answer, 0.0), ids, num_segments=count + 1)
-        size = sizes[jnp.minimum(ids, count - 1)]
         mean = total[jnp.minimum(ids, count - 1)] / jnp.maximum(size, 1.0)[:, None]
         # A shared class of no probability adds no term, nor does a non-member's, whose mean is no
         # group's: their logarithms read one, not zero, so no derivative meets 0 * inf.
@@ -652,6 +647,38 @@ def group_divergence(logits: jax.Array, groups: jax.Array, classes: jax.Array,
 
     divergence, shares = jax.vmap(window)(answer, ids, member)
     return divergence.reshape(groups.shape), shares.reshape(groups.shape)
+
+
+def group_shares(groups: jax.Array, classes: jax.Array, where: jax.Array | None = None, *,
+                 dtype: jax.typing.DTypeLike = jnp.float32) -> jax.Array:
+    """Each member's share of its group, `group_divergence`'s second result, from its group and classes alone
+    (no logits): one over its group's size where it holds a class that maps, else zero; what a loss that
+    weighs each group's divergence by its members states as its mass before any forward reads logits."""
+    _, member, ids = _membership(groups, classes, where, classes.shape)
+
+    def shared(ids, member):
+        return jnp.where(member, 1.0 / jnp.maximum(_group_size(ids, member, dtype), 1.0), 0.0)
+
+    return jax.vmap(shared)(ids, member).reshape(groups.shape)
+
+
+def _membership(groups: jax.Array, classes: jax.Array, where: jax.Array | None, shape: tuple[int, ...]
+                ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`group_divergence`'s members: each class a member holds that maps to a shared one (`[..., M, K]`), and
+    per row of M members whether each stands in its group (it holds such a class) and its group's id there,
+    the count M for one that stands in none."""
+    count = shape[-2]
+    held = jnp.ones(shape, bool) if where is None else jnp.broadcast_to(where, shape)
+    mapped = held & (classes >= 0)
+    member = ((groups >= 0) & jnp.any(mapped, axis=-1)).reshape(-1, count)
+    return mapped, member, jnp.where(member, groups.reshape(-1, count), count)
+
+
+def _group_size(ids: jax.Array, member: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:
+    """Each of a row's members' group's size (`_membership`'s `ids` and `member`)."""
+    count = ids.shape[-1]
+    sizes = jax.ops.segment_sum(member.astype(dtype), ids, num_segments=count + 1)[:count]
+    return sizes[jnp.minimum(ids, count - 1)]
 
 
 def _wide(*operands: jax.Array) -> tuple[jax.Array, ...]:

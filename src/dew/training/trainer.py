@@ -171,8 +171,8 @@ from dew.training.memory import (
     first_run,
     first_run_failed,
     recompute_record,
+    refuse_two_remats,
     refuse_wide_floats,
-    remat_stated,
     split_share,
 )
 from dew.training.model_flops import model_shapes, prepare_counts, uncounted
@@ -193,7 +193,7 @@ from dew.training.restoring import (
 )
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
 from dew.training.run_numerics import Stated, numerics_read
-from dew.training.runtime import PreemptionNotice, signal_wake, waited
+from dew.training.runtime import signal_wake, waited
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, preflighted, resumed_step, run_data
@@ -214,14 +214,6 @@ Loss = DefaultTypeVar("Loss", default=Ratio | jax.Array | float)
 Effects = DefaultTypeVar("Effects", default=None)
 
 _DEFAULT_MESH = MeshSpec()
-
-
-def _refuse_two_remats[L, E](objective: Objective[L, E], fit: FitPolicy) -> None:
-    """Refuse a run's remat (`FitPolicy.remat`) beside a model that states its own, as configured, before any
-    climb: one states the step's recomputation, which a later phase's planner then takes as climbed."""
-    if fit.remat != "auto" and remat_stated(objective):
-        raise ValueError(f"a model that states its own remat trains at it; a run's remat {fit.remat!r} "
-                         "states it for every module (FitPolicy.remat): state one")
 
 
 def _custom_step_refusal(step, record: bool, inspection, rollout: Rollout | None,
@@ -372,7 +364,7 @@ class Trainer(Generic[Loss, Effects]):
         self.checkpoints = checkpoints
         self.tracker, self.step, self.rollout = tracker, step, rollout
         _custom_step_refusal(step, _record, inspection, rollout, sampled_passes)
-        _refuse_two_remats(objective, fit)
+        refuse_two_remats(objective, fit.remat)
         self._record = _record
         self.records: list[Recorded] = []
         self.profile = profile
@@ -1299,6 +1291,7 @@ class Trainer(Generic[Loss, Effects]):
             profile, profiler = self.profile, owned_capture(self.profile)
             def best() -> None:
                 nonlocal trained
+                assert trained is not None, "a run whose start stopped ranks no best (`reported_outcome`)"
                 trained = self._best_model(trained, run)
 
             # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
@@ -1322,9 +1315,11 @@ class Trainer(Generic[Loss, Effects]):
             with run.stopping_together(), self._taking():
                 # Its plans' work drained as its loop ends, its own (`kept_after`), before it closes.
                 with exited(closing), streaming.noting(self):
-                    trained = dataclasses.replace(self._compiler.kept_after(lambda: self._training_loop(
-                        plan, run, profiler, profile, scope, state)), compute=None)
+                    looped = self._compiler.kept_after(lambda: self._training_loop(
+                        plan, run, profiler, profile, scope, state))
+                    trained = None if looped is None else dataclasses.replace(looped, compute=None)
                 def returning() -> TrainState:
+                    assert trained is not None, "a run whose start stopped ends preempted (`FitRun.over`)"
                     returned = (trained if self._staging.stages > 1 else
                                 self._staging.unstacked(trained, consumed=True))
                     if self.phase_passes.sampled is not None:
@@ -1441,9 +1436,11 @@ class Trainer(Generic[Loss, Effects]):
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
                        profile: ProfileWindow | None, scope: contextlib.ExitStack,
-                       initial: TrainState | None) -> TrainState:
-        """Dispatch the steps with a single owner of the state each step donates."""
-        interval, position, (state, shardings, complete) = self._started_fit(plan, run, scope, initial)
+                       initial: TrainState | None) -> TrainState | None:
+        """Dispatch the steps, each state one owner's; None where a notice stopped the run's start."""
+        if (started := run.noticed_start(lambda: self._started_fit(plan, run, scope, initial))) is None:
+            return None
+        interval, position, (state, shardings, complete) = started
         if complete:
             return state
         # A rollout drawing its batches at the run's sampled pass count reads the run's draw (`PassDrawing`).
@@ -1456,7 +1453,6 @@ class Trainer(Generic[Loss, Effects]):
                 run.update_flops = self._config.update_flops(state.variables["params"])
         compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]] = run.compiled
         seen = 0
-        run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
         run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.decided or 1)
         run.rolls_back = self._rolls_back
@@ -1523,7 +1519,7 @@ class Trainer(Generic[Loss, Effects]):
                     self._unproven = None
                     with run.startup.phase("wait", "waiting on the dispatched step", when=not seen):
                         first_run(loss, run.current, awaited.memory, self.device_mesh)
-                run.loss = loss
+                run.loss, run.stated = loss, None if committed is None else committed.stated
                 run.ended_by(committed, self.accumulation)
                 assert run.train is not None
                 position = run.train.place if ahead is None else ahead
