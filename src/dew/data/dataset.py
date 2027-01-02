@@ -1611,8 +1611,6 @@ class _PhaseClock:
     _ends: list[int | None]
     _tokens: tuple[int | None, ...] | None
     _staging: PhaseStaging | None
-    set_state: Callable[[bytes], None]
-    get_state: Callable[[], bytes]
 
     def _clocked(self, ends: Sequence[int | None], tokens: Sequence[int | None] | None,
                  staging: PhaseStaging | None) -> None:
@@ -1632,6 +1630,12 @@ class _PhaseClock:
         raise NotImplementedError
 
     def _phase_identities(self) -> list[str]:
+        raise NotImplementedError
+
+    def get_state(self) -> bytes:
+        raise NotImplementedError
+
+    def set_state(self, state: bytes) -> None:
         raise NotImplementedError
 
     @property
@@ -1685,7 +1689,7 @@ class _PhaseClock:
         return "; ".join([*self._phase_identities(), f"phases ending at {ends}"])
 
 
-class PhasedStream(_PhaseClock, Cursored):
+class PhasedStream(Cursored, _PhaseClock):
     """Reads one global order per phase (`GlobalReader`), switching at step or committed-token boundaries.
 
     Phase `k` starts at record zero when the global count reaches phase `k - 1`'s end. Saved positions
