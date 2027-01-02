@@ -1102,7 +1102,7 @@ def _held_norm_context(optimizer, native, stored, applied, opt_state, tables, no
                        *, gated: bool):
     """Hold `norm` for `_widened_clip` whenever clipping runs first over the exact same widened leaves."""
     if (not widens(optimizer) or applied is not None or tables.pads_parameters
-            or holds_back(opt_state) or any(host_tables.hosted(stored))):
+            or holds_back(opt_state)):
         return contextlib.nullcontext()
     g_leaves, p_leaves = jax.tree.leaves(native), jax.tree.leaves(stored)
     if len(g_leaves) != len(p_leaves) or not all(

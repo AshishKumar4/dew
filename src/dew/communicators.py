@@ -67,7 +67,8 @@ from dew._devices import (
 from dew._interrupts import interrupts_held
 from dew._isolated import Isolated, IsolatedFailure
 from dew.runtime_calls import RuntimeProbe, program_calls, runtime_probe, runtime_started
-from dew.telemetry.instrumentation import hlo_instructions
+from dew.telemetry import hlo
+from dew.telemetry.instrumentation import hlo_module
 from dew.telemetry.trace import collective
 
 _log = logging.getLogger(__name__)
@@ -344,19 +345,18 @@ def _assignment(devices: Iterable) -> tuple[int, ...]:
 
 def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectives:
     """The communicators a compiled program makes on `gpus` (its device assignment, `assigned`), read from
-    its module as the FLOP count reads it (`hlo_instructions`: the executable's own, or one's text) and its
-    collective vocabulary (`dew.telemetry.trace.collective`): each distinct group of its collectives and of
-    its all-to-alls, however XLA states it, and its permutes' directed pairs on one clique of all its
-    devices; a group whose positions lie past the assignment is taken as every device, and a send or a
-    receive of no pairs read as connecting every pair. The communicators it read are kept under the digest
-    of Dew's own code, so a change to how it reads a program reads them again (`collectives_kept`)."""
+    its module (`hlo_module`: the executable's own, or one's text) by its collectives alone
+    (`dew.telemetry.hlo.collectives`): each distinct group of its collectives and of its all-to-alls, however
+    XLA states it, and its permutes' directed pairs on one clique of all its devices; a group whose
+    positions lie past the assignment is taken as every device, and a send or a receive of no pairs read as
+    connecting every pair. The communicators it read are kept under the digest of Dew's own code, so a
+    change to how it reads a program reads them again (`collectives_kept`)."""
     groups: set[tuple[int, ...]] = set()
     exchanges: set[tuple[int, ...]] = set()
     pairs: set[tuple[int, int]] = set()
-    for instruction in hlo_instructions(program).values():
+    module = hlo_module(program)
+    for instruction in () if module is None else hlo.collectives(module).values():
         kind = collective(instruction.op)
-        if kind is None:
-            continue
         read = [group for group in instruction.groups if all(position < len(gpus) for position in group)]
         if len(read) < len(instruction.groups):
             read = []

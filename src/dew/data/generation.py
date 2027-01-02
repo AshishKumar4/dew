@@ -626,6 +626,14 @@ class Generation:
 class _GenerationSource:
     generation: Generation
 
+    @cached_property
+    def counted(self) -> str:
+        """The token field its rows' targets were counted from, as its first row names it."""
+        from dew.data.steps.text import counted_from
+
+        row = self.generation[0] if len(self.generation) else None
+        return counted_from(row) if isinstance(row, Mapping) else "text"
+
     def label(self) -> str:
         return url_label(self.generation.url)
 

@@ -14,7 +14,6 @@ per-share state and refuse changed topology before a reader opens.
 from __future__ import annotations
 
 import abc
-import base64
 import bisect
 import contextlib
 import dataclasses
@@ -46,7 +45,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cgroups as cgroups, _pool, _position
-from dew._records import boolean, integer, json_value, listed, record, strings
+from dew._records import integer, json_value, listed, record
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
@@ -2160,8 +2159,7 @@ class StepPhases(Forwarding):
         if self._shared[phase]:
             if not isinstance(draws, Draws):
                 raise ValueError(f"phase {phase}'s batch holds no draws ({DRAWS!r}), which the phase "
-                                 "after it continues its shared corpora from: a host step that rebuilds "
-                                 "batches keeps the field")
+                                 "after it continues its shared corpora from")
             for node, member, pull, position in draws.draws:
                 frontier = self._trained.get((node, member))
                 if frontier is None:
@@ -2226,24 +2224,22 @@ class StepPhases(Forwarding):
         from dew.data.mixing import Left
         from dew.data.plan import PLAN_VERSION
 
-        carried = {corpus: [to_record(left, Left) for left in held] for corpus, held in self._carried.items()}
-        trained = [[node, member, frontier.record()] for (node, member), frontier in self._trained.items()]
-        # The corpora whose carried draws are its share's alone, which no other process count reads
-        # (`dew._position.translates`); none where every one is the pool's, as a position saved before.
-        apart = {"apart": sorted(self._apart)} if self._apart else {}
-        shared = ({"phases": self.CONTINUES, "carried": carried, "trained": trained, **apart}
-                  if any(self._shared) else {})
-        # The committed tokens the phases it finished on the token clock ended by, beside the steps they did.
-        tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
-        identities = [self._identity(index) for index in range(phase + (not unread))]
-        return json.dumps({_position.STEP_PHASES: {
-            "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
-            "identities": identities,
-            "position": None if own is None else base64.b64encode(
-                own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
-            "encoded": isinstance(own, bytes),
-            "version": PLAN_VERSION, "stages": _position.STAGES,
-            **({"translates": self._translates} if unread else {})}}).encode()
+        shared = any(self._shared)
+        place = _position.Phased(
+            phase, tuple(end for end in self._ends[:phase] if end is not None),
+            tuple(self._identity(index) for index in range(phase + (not unread))),
+            None if own is None else own if isinstance(own, bytes) else json.dumps(own).encode(),
+            isinstance(own, bytes), self._steps,
+            # The committed tokens the phases it finished on the token clock ended by, beside their steps.
+            None if self._tokens is None else tuple(end for end in self._tokens[:phase] if end is not None),
+            _position.STAGES, PLAN_VERSION,
+            self.CONTINUES if shared else None,
+            {corpus: [to_record(left, Left) for left in held] for corpus, held in self._carried.items()},
+            tuple([node, member, frontier.record()] for (node, member), frontier in self._trained.items()),
+            # The corpora whose carried draws are its share's alone, which no other process count reads
+            # (`dew._position.translates`); none where every one is the pool's, as a position saved before.
+            tuple(sorted(self._apart)) if shared else (), unread and self._translates)
+        return json.dumps({_position.STEP_PHASES: place.record()}).encode()
 
     def restarted(self, steps: int, saved: bytes | None = None) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's: the phase
@@ -2257,16 +2253,16 @@ class StepPhases(Forwarding):
     def set_state(self, state: bytes) -> None:
         from dew.data.plan import read_by, saved_identity, staged_by
 
-        saved = record(record(json.loads(state), "saved phases' position").get(_position.STEP_PHASES),
-                       "saved phases' position")
-        place = _position.phased(saved)
-        phase, ends, steps, tokens = place.phase, list(place.ends), place.steps, list(place.tokens)
+        place = _position.phased(record(record(json.loads(state), "saved phases' position").get(
+            _position.STEP_PHASES), "saved phases' position"))
+        phase, ends, steps, tokens = place.phase, list(place.ends), place.steps, list(place.tokens or ())
         own = place.position
         # Its version first, which its phases' identities are written under: the envelope's, or, saved before
         # the envelope stated one, its reader's own. One saved between two phases then states none, and its
         # identities, which name no version, read alike under another: refused.
-        plan = saved if "version" in saved or own is None else _position.saved_plan(own) or {}
-        read_by(json_value(plan.get("version"), "the saved phases' plan version"))
+        version = place.version if place.version is not None or own is None else (
+            _position.saved_plan(own) or {}).get("version")
+        read_by(json_value(version, "the saved phases' plan version"))
         staged_by(place.stages)
         identities = [saved_identity(held) for held in place.identities]
         held = self._held_ends(ends, steps, tokens)
@@ -2280,11 +2276,10 @@ class StepPhases(Forwarding):
             raise _position.PlanChanged(
                 (f"phases.{phase}",), f"the saved run has read {steps} steps, past this run's end of phase "
                 f"{phase} at {end}")
-        rule = saved.get("phases")
-        if (rule == self.CONTINUES) != any(self._shared):
+        if (place.rule == self.CONTINUES) != any(self._shared):
             raise _position.PlanChanged(("rules.phases",),
                               f"the saved run's phases continue a corpus they share by the phases rule "
-                              f"{rule!r}, and this run's by "
+                              f"{place.rule!r}, and this run's by "
                               f"{self.CONTINUES if any(self._shared) else None!r} "
                               "(docs/design/data.md, the rules): resume it by the data plan version it was "
                               "saved under, as a run config's resume does")
@@ -2293,25 +2288,21 @@ class StepPhases(Forwarding):
 
         carried = {corpus: [from_record(Left, entry) for entry in listed(
             entries, f"carried corpus {corpus}", read=json_value, what="a list of mix reads")]
-            for corpus, entries in record(saved.get("carried", {}), "carried corpora").items()}
+            for corpus, entries in place.carried.items()}
         trained: dict[tuple[str, str], _Frontier] = {}
-        apart = set(strings(saved.get("apart", []), "corpora carried apart"))
-        for entry in listed(saved.get("trained", []), "trained draws", read=json_value,
-                            what="a list of draws"):
+        for entry in place.trained:
             match entry:
                 case [str(node), str(member), dict() as frontier]:
                     trained[(node, member)] = _Frontier.of(frontier)
                 case _:
                     raise ValueError(f"a phase's trained draws are a mix read, a member and its frontier, "
                                      f"got {entry!r}")
-        translates = own is None and boolean(saved.get("translates", False),
-                                             "whether its position translates")
         if own is not None:
             self._restored(phase, own if place.encoded else json.loads(own))
         # Every check passed: all of the position taken together.
-        self._ends, self._carried, self._trained, self._apart = held, carried, trained, apart
+        self._ends, self._carried, self._trained, self._apart = held, carried, trained, set(place.apart)
         if own is None:
-            self._translates = translates
+            self._translates = place.translates
         if own is None or (self._current is not None and self._current != phase):
             # The phase it read until now, left without carrying: the saved position holds what it carries. A
             # phase the run read nothing of opens as this run writes it, where it next reads (`__next__`), the

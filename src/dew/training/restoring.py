@@ -149,7 +149,8 @@ def array_read[L, E](trainer: Trainer[L, E], start: Start, abstract: TrainState,
     """Bind a restore to its admitted template. A fit has already read the position on the caller."""
     checkpoints, step = trainer.checkpoints, start.resume
     assert checkpoints is not None and step is not None
-    template = waiting_restored(trainer._configured(placed_shapes(abstract, start.shardings)))
+    template = waiting_restored(trainer._configured(placed_shapes(abstract, start.shardings)),
+                                checkpoints, step)
     refuse_lost_reference(template, checkpoints, step)
     share = DataPartition.of(trainer.device_mesh) if positioned else None
     return functools.partial(trainer._staging.restore, checkpoints, template, step, share)
@@ -178,12 +179,12 @@ def resume_shape[L, E](trainer: Trainer[L, E], start: Start) -> None:
         replicas=start.abstract.inner is not None and step > 0).shape
 
 
-def waiting_restored(template: TrainState) -> TrainState:
+def waiting_restored(template: TrainState, checkpoints: Checkpoints, step: int) -> TrainState:
     """`template` with what waits to roll into its amax histories (`NVFP4_PENDING`) held as nothing waiting,
-    placed: a checkpoint an earlier Dew wrote holds no such collection, and a restore keeps a leaf the
-    template holds concretely where the checkpoint lacks it (`Checkpoints.restore`); one that holds it
-    restores it over this."""
-    if NVFP4_PENDING not in template.variables:
+    placed, where the checkpoint holds no such collection, as an earlier Dew's: a restore keeps a leaf the
+    template holds concretely where the checkpoint lacks it (`Checkpoints.restore`)."""
+    if (NVFP4_PENDING not in template.variables
+            or NVFP4_PENDING in (checkpoints.stored(step).get("variables") or {})):
         return template
     nothing = jax.tree.map(lambda leaf: jax.device_put(jnp.full(leaf.shape, -1.0, leaf.dtype), leaf.sharding),
                            template.variables[NVFP4_PENDING])

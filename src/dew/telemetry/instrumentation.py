@@ -267,7 +267,7 @@ class _Instruction:
     """A collective's or a custom call's result, each array's dimensions, as `buffers` sizes them; empty
     for any other op."""
     groups: tuple[tuple[int, ...], ...] = ()
-    """A collective's device groups (`hlo.collective_groups`); empty for any other op."""
+    """A collective's device groups (`hlo.collectives`); empty for any other op."""
     arrays: tuple[str, ...] = ()
     """A collective's or a custom call's result, each array's element type, as `shapes` holds its
     dimensions: a cuBLAS call's `s8` workspace beside its product; empty for any other op."""
@@ -404,27 +404,25 @@ def _described(module: hlo.Module, instructions: Iterable[hlo.Instruction]
     computations: dict[str, _Computation] = {}
     names: dict[tuple[str, str, int], Traced] = {}
     entry = None
-    moving: set[tuple[str, str]] = set()
     for read in instructions:
         computation = computations.setdefault(read.computation, _Computation())
         if read.entry:
             entry = read.computation
-        if _held(computation, read, names, described=True):
-            moving.add((read.computation, read.name))
-    for (name, instruction), groups in hlo.collective_groups(module, moving).items():
+        _held(computation, read, names, described=True)
+    for (name, instruction), found in hlo.collectives(module).items():
         held = computations[name].instructions
-        held[instruction] = replace(held[instruction], groups=groups)
+        held[instruction] = replace(held[instruction], groups=found.groups)
     return computations, entry
 
 
 def _held(computation: _Computation, read: hlo.Instruction, names: dict[tuple[str, str, int], Traced], *,
-          described: bool) -> bool:
+          described: bool) -> None:
     """`read` held in `computation` as the counts read it (`_read`): its `_Instruction`, its result's first
     array's dimensions and element type, whether it is the computation's root and the value of an integer
-    scalar constant; whether a description sizes it as a collective, whose groups it reads after."""
+    scalar constant; a description sizes a collective's result too, whose groups it reads after
+    (`hlo.collectives`)."""
     proto = read.proto
-    moved = described and collective(read.opcode) is not None
-    sized = moved or read.opcode == 'custom-call'
+    sized = (described and collective(read.opcode) is not None) or read.opcode == 'custom-call'
     # A count reads the first result array's dimensions and its element type alone (`_first_dims`), but a
     # custom call's every array (`_arrays`: its launch's bytes, `_module_traffic`); a description sizes a
     # collective's too.
@@ -464,7 +462,6 @@ def _held(computation: _Computation, read: hlo.Instruction, names: dict[tuple[st
         value = _integer(proto.literal, element)
         if value is not None:
             computation.constants[read.name] = value
-    return moved
 
 
 _MATMULS = ('dot', 'convolution')
@@ -1989,7 +1986,7 @@ class WeightGather(NamedTuple):
     predicate, or a conditional's branch, at fewest none; a loop whose trips are unread at most infinitely
     many), whether the launches its schedule places between its start and completion may hide it
     (`_beside_launches`: an asynchronous gather with a launch between; neither one run as one op nor one
-    completed as it starts), and its device groups (`hlo.collective_groups`, every device where it states
+    completed as it starts), and its device groups (`hlo.collectives`, every device where it states
     none)."""
 
     phase: str

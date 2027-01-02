@@ -31,7 +31,7 @@ from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, stop_at_exit
 from dew._interrupts import interrupts_held, interrupts_let
 from dew._waits import condition_told, condition_waited
-from dew.batch import ROW_COUNTS, Batch
+from dew.batch import DOCUMENTS_FIELD, ROW_COUNTS, Batch
 from dew.data.dataset import (
     Budgeted,
     Checkpointable,
@@ -42,7 +42,7 @@ from dew.data.dataset import (
     row_field,
     typed,
 )
-from dew.data.preferences import IDS_KEY
+from dew.data.preferences import IDS_KEY, MASK_KEY, PARENTS_KEY, REAL_KEY
 from dew.distributed.placement import Placement, allocated_bytes, placeable, placed_shapes
 from dew.mesh import SEQUENCE_AXIS, batch_axes, bound_rules, held_rules
 from dew.nn.inputs import filled_validity
@@ -108,8 +108,16 @@ def batch_layout(batch: Batch) -> str:
                      for path, leaf in jax.tree_util.tree_leaves_with_path(batch))
 
 
+_ROW_TABLES = ROW_COUNTS | {DOCUMENTS_FIELD, PARENTS_KEY}
+"""The fields that hold a row's own numbers, its counts, or an entry for each of its documents, which every
+token of the row reads, whatever part of the sequence holds it."""
+
+_PAIR_TOKENS = frozenset({IDS_KEY, MASK_KEY, REAL_KEY})
+"""The per-token fields of a preference batch laid out a pair a row (`dew.data.preferences`)."""
+
+
 def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]:
-    """Return a sharding for each leaf of `batch`, chosen from the leaf's shape.
+    """Return a sharding for each leaf of `batch`, by its field and shape.
 
     Rows split over the row axes, those the rules in context give
     `activation_batch` (`batch_axes`): data, expert and fsdp by default. A
@@ -119,34 +127,29 @@ def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]
     otherwise stays whole, the way `logical_spec` drops a name no dimension
     can split and an axis of one device (which splits nothing, where an
     Explicit one would type every token leaf as split; row 17460). An image or
-    a video is not a sequence, so only its rows split, nor a row's counts the
-    trainer holds beside it (`ROW_COUNTS`: a row's two-word token count, which
-    a sequence axis of two devices split; row 17460).
+    a video is not a sequence, so only its rows split, nor is a row's table every
+    token of it reads (`_ROW_TABLES`; row 17460). A preference pair a row holds
+    its halves' tokens past the halves (`_PAIR_TOKENS`, `[rows, 2, width]`).
 
     This only decides placement and never changes values. Until a model
     constrains its attention to the sequence axis, a sequence split here is
-    gathered again inside the model. Only the shape is read, so a leaf that is
+    gathered again inside the model. No value is read, so a leaf that is
     already a global array costs no transfer.
     """
     rows = batch_axes(mesh) or None
     sequence_size = mesh.shape.get(SEQUENCE_AXIS, 1)
     sequence = SEQUENCE_AXIS if sequence_size > 1 else None
-    # A halved preference batch holds `(rows, 2, width)` per pair: axis 1 is the pair halves and axis 2 is
-    # the sequence, never axis 1.
-    halved_shape = (np.shape(batch[IDS_KEY]) if isinstance(batch, Mapping) and IDS_KEY in batch
-                    and len(np.shape(batch[IDS_KEY])) == 3 and np.shape(batch[IDS_KEY])[1] == 2 else None)
 
     def leaf_sharding(path, leaf):
         shape = np.shape(leaf)
         if not shape:
             return NamedSharding(mesh, P())
-        if halved_shape is not None and shape == halved_shape:
-            return NamedSharding(mesh, P(rows, None, sequence) if sequence is not None
-                                 and shape[2] % sequence_size == 0 else P(rows))
-        counts = bool(path) and isinstance(path[0], jax.tree_util.DictKey) and path[0].key in ROW_COUNTS
-        if sequence is not None and not counts and len(shape) in (2, 3) and shape[1] % sequence_size == 0:
-            return NamedSharding(mesh, P(rows, sequence))
-        return NamedSharding(mesh, P(rows))
+        field = path[0].key if path and isinstance(path[0], jax.tree_util.DictKey) else None
+        at = 2 if field in _PAIR_TOKENS and len(shape) == 3 else 1
+        tokens = len(shape) in (2, 3) and field not in _ROW_TABLES and shape[at] % sequence_size == 0
+        if sequence is None or not tokens:
+            return NamedSharding(mesh, P(rows))
+        return NamedSharding(mesh, P(rows, *(None,) * (at - 1), sequence))
 
     if sequence is None:
         # Nothing splits but rows: no leaf's field read.

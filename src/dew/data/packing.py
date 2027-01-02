@@ -18,7 +18,7 @@ from typing import ClassVar
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import integer, integers, record
+from dew._records import integer, record
 from dew.batch import DOCUMENTS_FIELD, Batch, document_slots
 from dew.data.dataset import Records
 from dew.data.generation import Generation
@@ -35,6 +35,7 @@ from dew.data.sources.base import (
     _consumed,
     _indexed_manifest,
 )
+from dew.data.steps.text import count_of
 from dew.data.tokens import PackedWindows, chunk_lengths, chunk_table, entries, packed_window
 
 
@@ -490,7 +491,7 @@ class _PackedRows:
         packed = packed_window(chunks, self._pack.seq_len)
         if self._pack.numbered:
             packed = named_window(packed, field=self._pack.fields[0], slots=self._pack.slots)
-        return {**packed, "_dew_valid_targets": self._at("targets", window)}
+        return {**packed, **count_of(self._at("targets", window), self._pack.fields[0])}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -505,6 +506,10 @@ class PackedSource(View[Source]):
     rows: ClassVar[Rows] = "derived"
     source: Source
     plan: _Published | _Held
+
+    @property
+    def counted(self) -> str:
+        return self.plan.pack.fields[0]
 
     @classmethod
     def published(cls, source: Source, generation: Generation, pack: Pack, *,
@@ -641,9 +646,6 @@ class _ConcatPacking(pygrain.DatasetIterator[Batch]):
 
     def set_state(self, state: Mapping[str, object]) -> None:
         saved = record(state, "concatenating packer position")
-        if "remainder_slices" in saved:
-            self._grains(saved)
-            return
         self._documents.set_state(record(saved["parent"], "concatenating packer's documents"))
         self._begin(integer(saved["offset"], "concatenating packer's offset"))
 
@@ -653,35 +655,6 @@ class _ConcatPacking(pygrain.DatasetIterator[Batch]):
         if offset:
             before = self._documents.get_state()
             self._pending = (before, next(self._documents), offset)
-
-    def _grains(self, saved: Mapping[str, object]) -> None:
-        """A position Grain's concatenating packer saved (`ConcatThenSplitIterDataset`'s, before row 9059):
-        its documents' position before the remainder it held, where the remainder starts in its document,
-        and the windows emitted since, which a restore emits again. Where the pack overlaps its cuts, its
-        documents were those cuts written out (saving the room its window had left
-        beside their position), and the remainder starts in that document, at a cut: past the pieces before
-        it, the first that room long and each after a window's, each next one starting `overlap` tokens
-        before the last one's end in the document itself."""
-        pack = self._pack
-        parent = record(saved["parent_state"], "Grain packer's documents")
-        room = pack.seq_len
-        if pack.overlap:
-            room = integer(parent["room"], "packed window room")
-            parent = record(parent["documents"], "packed documents")
-        self._documents.set_state(parent)
-        start, _ = integers(record(saved["remainder_slices"], "packed remainder")[pack.fields[0]],
-                            "packed remainder")
-        offset = max(start, 0)
-        if pack.overlap and start > 0:
-            written, offset = start, 0
-            while written > 0:
-                written, offset, room = written - room, max(offset + room - pack.overlap, 0), pack.seq_len
-            if written:
-                raise ValueError(f"a saved remainder {start} tokens into its overlapped document starts at "
-                                 "no cut of it")
-        self._begin(offset)
-        for _ in range(integer(saved["elements_from_buffer_after_checkpoint"], "windows emitted")):
-            next(self)
 
     def close(self) -> None:
         self._documents.close()

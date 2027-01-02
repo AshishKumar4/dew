@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import itertools
 import threading
 import weakref
-from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -16,9 +14,9 @@ import grain.python as grain
 
 from dew.batch import Batch
 from dew.data.dataset import Loading, Ranges, closed
-from dew.data.declared import Declared, Unmirrored, mirrored
+from dew.data.declared import Declared, mirrored
 from dew.data.once import locked_cached_property
-from dew.data.storage import Store, local, on_gcs
+from dew.data.storage import Store, local, on_gcs, releasing
 
 from .base import source_record
 from .codec import decode
@@ -28,19 +26,21 @@ _MAX_OPEN_SHARDS = Loading().threads
 
 class ShardReader[P, V](Protocol):
     """A reader of one shard's records, by their place in it (`P`), that `ShardReaders` holds open and
-    closes."""
+    closes, and that may hold a mirrored file open while it is (`holds`)."""
 
     def __getitem__(self, place: P, /) -> V: ...
+
+    def holds(self, local: str, /) -> bool: ...
 
     def close(self) -> None: ...
 
 
-@dataclass
+@dataclass(eq=False)
 class _OpenedShard[P, V]:
     reader: ShardReader[P, V]
     reads: int = 0
-    used: int = 0
-    """When a read last asked for it, on the process's clock of reads (`ShardReaders._clock`)."""
+    evicted: bool = False
+    """Whether any source's read closed it while it was idle (`ShardReaders._evicted`)."""
 
 
 class ShardReaders[K, P, V]:
@@ -52,152 +52,105 @@ class ShardReaders[K, P, V]:
     new open. More read threads than retained readers queue on missing shard opens until a reader
     drains. Readers retired by close still occupy that bound until their reads drain.
 
-    The idle readers of every source a process reads are bounded together by the same count
-    (`_trim`): a mixture of hundreds of sources keeps the files one source keeps, the least recently
-    read closed as others are read, while each source's own reads never wait on another's."""
+    The idle readers of every source a process reads are one list (`_idle`), bounded by the same count: a
+    mixture of hundreds of sources keeps the files one source keeps, the least recently read closed as
+    others are read, and a mirror with no room for a new copy closes the one holding a file it would evict
+    (`released`). A reader falls idle, is read again or is closed under the list's lock alone, so a read
+    of one source closes another's idle reader without waiting on that source, one that is opening a shard
+    among them."""
 
-    _live: weakref.WeakSet[ShardReaders] = weakref.WeakSet()
-    # Guards `_live`'s membership, held for no more than an add or a copy.
     _registry = threading.Lock()
-    _clock = itertools.count()
-    _trimming = threading.Lock()
-    # Whether a read asked for a trim no pass has made since (`_trim`), under `_registry`.
-    _requested = False
-    # The idle readers every source holds open together, which `_trim` brings back to the bound:
-    # counted as each falls idle, is read again or closes, so a read that leaves the process within
-    # it scans nothing.
-    _idle = 0
+    _idle: weakref.WeakKeyDictionary[_OpenedShard, None] = weakref.WeakKeyDictionary()
+    """The process's idle readers, the least recently read first, under `_registry`."""
 
     def __init__(self, open: Callable[[K], ShardReader[P, V]], limit: int = _MAX_OPEN_SHARDS):
         self.open, self.limit = open, limit
-        self._opened: OrderedDict[K, _OpenedShard[P, V]] = OrderedDict()
+        self._opened: dict[K, _OpenedShard[P, V]] = {}
         self._retired: list[_OpenedShard[P, V]] = []
         self._lock = threading.Condition(threading.Lock())
-        with ShardReaders._registry:
-            ShardReaders._live.add(self)
 
     @classmethod
-    def _idled(cls, change: int) -> bool:
-        """Count `change` readers fallen idle (read again or closed where negative) in the process;
-        whether it then holds more idle than the bound."""
+    def _evicted(cls, *, past: int = 0, among: Collection[_OpenedShard] | None = None) -> bool:
+        """Close the process's least recently read idle reader, of those `among` where given, while more
+        than `past` are idle; whether one was."""
         with cls._registry:
-            cls._idle += change
-            return cls._idle > _MAX_OPEN_SHARDS
+            idle = next((opened for opened in cls._idle if among is None or opened in among), None)
+            if idle is None or len(cls._idle) <= past:
+                return False
+            del cls._idle[idle]
+            idle.evicted = True
+        idle.reader.close()
+        return True
+
+    def _held(self, key: K) -> _OpenedShard[P, V] | None:
+        """Shard `key`'s open reader, one more read on it; None where none is open, those evicted
+        forgotten. Under the lock."""
+        with ShardReaders._registry:
+            opened = self._opened.get(key)
+            if opened is not None and not opened.evicted:
+                ShardReaders._idle.pop(opened, None)
+                opened.reads += 1
+                return opened
+            self._opened = {held: each for held, each in self._opened.items() if not each.evicted}
+            return None
 
     def read(self, key: K, row: P) -> V:
         """Row `row` of shard `key`'s reader, opened for it where none is."""
         with self._lock:
-            while (
-                key not in self._opened
-                and len(self._opened) + len(self._retired) >= self.limit
-                and all(opened.reads for opened in self._opened.values())
-            ):
-                self._lock.wait()
-            opening = key not in self._opened
-            if opening:
-                if len(self._opened) + len(self._retired) >= self.limit:
-                    idle = next(held for held, opened in self._opened.items() if not opened.reads)
-                    self._opened.pop(idle).reader.close()
-                    ShardReaders._idled(-1)
-                self._opened[key] = _OpenedShard(self._admitted(key))
-            self._opened.move_to_end(key)
-            opened_shard = self._opened[key]
-            if not opening and not opened_shard.reads:
-                ShardReaders._idled(-1)
-            opened_shard.reads += 1
-            opened_shard.used = next(ShardReaders._clock)
+            while (opened := self._held(key)) is None:
+                if len(self._opened) + len(self._retired) < self.limit:
+                    opened = self._opened[key] = _OpenedShard(self.open(key), reads=1)
+                    break
+                # Only busy readers' drains wake it: one another source's read closed leaves room at once.
+                if (not self._evicted(among=self._opened.values())
+                        and all(each.reads for each in self._opened.values())):
+                    self._lock.wait()
         try:
-            return opened_shard.reader[row]
+            return opened.reader[row]
         finally:
             with self._lock:
-                opened_shard.reads -= 1
-                # A reopened shard owns a different reader from an evicted in-flight read.
-                over = False
-                if not opened_shard.reads:
-                    if self._opened.get(key) is not opened_shard:
-                        self._retired.remove(opened_shard)
-                        opened_shard.reader.close()
-                    else:
-                        over = ShardReaders._idled(1)
+                # A reopened shard owns a different reader from a retired one still read.
+                kept = self._opened.get(key) is opened
+                with ShardReaders._registry:
+                    opened.reads -= 1
+                    drained = not opened.reads
+                    if drained and kept:
+                        ShardReaders._idle[opened] = None
+                if drained and not kept:
+                    self._retired.remove(opened)
+                    opened.reader.close()
+                if drained:
                     self._lock.notify_all()
-            if over:
-                ShardReaders._trim()
-
-    def _admitted(self, key: K) -> ShardReader[P, V]:
-        """Shard `key`'s reader, opened under the lock: where Dew's mirror has no room for the copy it
-        reads (`Unmirrored`), this source's idle readers let go of theirs and it opens again; its busy
-        readers keep theirs, and a mirror without room beside them refuses."""
-        try:
-            return self.open(key)
-        except Unmirrored:
-            for idle in [held for held, opened in self._opened.items() if not opened.reads]:
-                self._opened.pop(idle).reader.close()
-                ShardReaders._idled(-1)
-            return self.open(key)
+            while self._evicted(past=_MAX_OPEN_SHARDS):
+                pass
 
     @classmethod
-    def _trim(cls) -> None:
-        """Close the least recently read idle readers of every source in the process past the bound
-        one source keeps (`_MAX_OPEN_SHARDS`), as a read leaves more idle than that. It waits on no
-        lock: where another read is trimming, it asks that one to trim again (`_requested`), which
-        it does before it lets go, and a source whose lock is held, a read opening one of its shards
-        say, is passed over, its idle readers trimmed as one of its reads drains. So no read waits on
-        a source it does not read, and no request is lost to a trim already past it."""
+    def released(cls, local: str) -> bool:
+        """Close the process's idle reader that holds the mirrored file `local` open, whichever source's,
+        where one does: what Dew's mirror, which every source of the process shares, asks of a file it would
+        evict for a new copy (`dew.data.storage.releasing`); a busy reader keeps its file. Whether one was."""
         with cls._registry:
-            cls._requested = True
-        while cls._trimming.acquire(blocking=False):
-            try:
-                while True:
-                    with cls._registry:
-                        if not cls._requested:
-                            break
-                        cls._requested = False
-                        live = list(cls._live)
-                    cls._closed_past_bound(live)
-            finally:
-                cls._trimming.release()
-            # A request made between the last look and the release is this read's to serve.
-            with cls._registry:
-                if not cls._requested:
-                    return
-
-    @classmethod
-    def _closed_past_bound(cls, live: Sequence[ShardReaders]) -> None:
-        """The trim's pass over `live`'s sources (`_trim`): their idle readers past the bound closed,
-        the least recently read first, each source's lock taken only where it is free."""
-        idle = []
-        for readers in live:
-            if not readers._lock.acquire(blocking=False):
-                continue
-            try:
-                idle.extend((opened.used, id(readers), key, readers)
-                            for key, opened in readers._opened.items() if not opened.reads)
-            finally:
-                readers._lock.release()
-        idle.sort(key=lambda entry: entry[:2])
-        for _, _, key, readers in idle[:max(0, len(idle) - _MAX_OPEN_SHARDS)]:
-            if not readers._lock.acquire(blocking=False):
-                continue
-            try:
-                opened = readers._opened.get(key)
-                if opened is not None and not opened.reads:
-                    readers._opened.pop(key).reader.close()
-                    cls._idled(-1)
-                    readers._lock.notify_all()
-            finally:
-                readers._lock.release()
+            idle = next((opened for opened in cls._idle if opened.reader.holds(local)), None)
+            if idle is None:
+                return False
+            del cls._idle[idle]
+            idle.evicted = True
+        idle.reader.close()
+        return True
 
     def close(self) -> None:
         """Close every idle reader, retiring busy ones until their reads drain."""
         with self._lock:
-            for opened in self._opened.values():
-                if opened.reads:
-                    self._retired.append(opened)
-                else:
-                    opened.reader.close()
-                    ShardReaders._idled(-1)
-            self._opened.clear()
+            idle = self._opened.values()
+            with ShardReaders._registry:
+                self._retired.extend(opened for opened in idle if opened.reads)
+            while self._evicted(among=idle):
+                pass
+            self._opened = {}
             self._lock.notify_all()
+
+
+releasing(ShardReaders.released)
 
 
 def write_array_record(path: Path, payloads: Iterable[bytes]) -> None:
@@ -318,6 +271,10 @@ class ArrayRecords:
         self.__dict__.update(state)
         self._pins = []
         self._shards = ShardReaders(self._shard)
+
+    def holds(self, local: str) -> bool:
+        """Whether it holds the mirrored file `local` open, as its reader reads it."""
+        return any(pin.name == local for pin in self._pins)
 
     def close(self) -> None:
         self._shards.close()

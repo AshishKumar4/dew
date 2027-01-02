@@ -395,8 +395,8 @@ def _requests(pipeline: Pipeline, above: tuple[Measuring, ...] = (), drawn: bool
         yield pipeline, pipeline.source, needed, drawn
 
 
-def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, ...]:
-    leaves = [request for branch in pipelines for request in _requests(branch)]
+def _pin_sources(pipeline: Pipeline, read: Read) -> Pipeline:
+    leaves = list(_requests(pipeline))
     stores = {id(source): source for _, source, _, _ in leaves}
     uses: dict[int, list[int]] = {}
     for index, (_, source, _, _) in enumerate(leaves):
@@ -425,9 +425,9 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
     pinned = _read_together(stores.values(), group)
     # _requests and with_stores traverse the immutable pipeline's leaves in member order.
     views = iter(pinned[i] for i in range(len(leaves)))
-    branches = tuple(with_stores(branch, lambda _: next(views)) for branch in pipelines)
-    _tokenizer_contract(branches)
-    return branches
+    pipeline = with_stores(pipeline, lambda _: next(views))
+    _tokenizer_contract((pipeline,))
+    return pipeline
 
 
 def _tokenizer_contract(pipelines: Sequence[Pipeline]) -> None:
@@ -590,66 +590,53 @@ def _derived(pipeline: Pipeline, build: _Build) -> Mapping[str, str]:
 
 
 def _prepared(
-    branches: Sequence[Pipeline],
+    branch: Pipeline,
     read: Read,
     *,
     provision: bool,
     training: bool = False,
     objective: ObjectiveData | None = None,
     widths: Mapping[str, object] | None = None,
-    counts: Sequence[dict[str, CorpusCounts]] | None = None,
-    automatic: str | None = None,
-    examples: int | None = None,
+    counts: dict[str, CorpusCounts] | None = None,
     measured: _Measured | None = None,
+    row_tokens: int | None = None,
     sealing: bool = False,
-) -> tuple[Pipeline, ...]:
-    """The one preparation compile, iterate, validation and publish lower from.
+) -> Pipeline:
+    """The one preparation compile, iterate, validation and publish lower a chain from, to train on with
+    `training`, else to score.
 
-    With `training` the first branch trains; every other branch is scored.
-    Each branch is checked, its generations are promoted to their sources and
-    it is checked again; its sources are provisioned and pinned to the facts
-    they state once, objective steps take their places, and configured steps
-    bind to the sources' metadata. With read='memory' and `counts`, the
-    source-scoped steps run and materialize first, so run-scoped steps bind
-    to measured facts; publication passes no counts and reads nothing before
-    its fill. The caller materializes what remains. A training read caches
-    each corpus's leading deterministic steps under `automatic` (`_automatic`). A training read bounded
-    to `examples` source examples takes its bound as the objective's steps are placed, before any step
-    runs, so no eager pass expands an example the bound counts (`_bounded`). Branches a run's widths
-    already measured this way (`measured`, `_measure`) are bound and laid out as they stand. A `sealing`
-    pass (a snapshot's) is scored, but draws as its records stand in the one order it seals: no draw of its
-    is held to a record's canonical index (row 10567).
+    Its generations are promoted to their sources, its sources are provisioned and pinned to the facts
+    they state once, objective steps take their places, and configured steps bind to the sources'
+    metadata, which a run's `widths` override (`run_widths`). With read='memory' and `counts`, the
+    source-scoped steps run and materialize first, so run-scoped steps bind to measured facts;
+    publication passes no counts and reads nothing before its fill. The caller materializes what remains.
+    A chain measured this way already (`measured`, `_measure`) is bound and laid out as it stands. A
+    token budget over rows that show no length divides into `row_tokens`. A `sealing` pass (a snapshot's)
+    is scored, but draws as its records stand in the one order it seals: no draw of its is held to a
+    record's canonical index (row 10567).
     """
     if measured is None:
-        measured = _measure(branches, read, provision=provision, training=training, objective=objective,
-                            counts=counts, automatic=automatic, examples=examples, sealing=sealing)
-    branches, metadata = measured.branches, measured.metadata
-    held = [not training or index > 0 for index in range(len(branches))]
-    if metadata is not None:
-        # A run's static widths, measured over every branch it reads, bind this one's run-scoped steps
-        # (`run_widths`): a validation split takes training's shapes, not its own.
-        bound = {**metadata, **(widths or {})}
-        branches = tuple(_configured(branch, bound) for branch in branches)
+        measured = _measure(branch, read, provision=provision, training=training, objective=objective,
+                            counts=counts, sealing=sealing)
+    branch = measured.branch
+    if measured.metadata is not None:
+        branch = _configured(branch, {**measured.metadata, **(widths or {})})
     if objective is not None:
-        branches = tuple(_windowed(branch, objective) for branch in branches)
-    if any(isinstance(stage, TokenBudget) for branch in branches for stage in branch.stages):
-        # A token budget's rows are the training rows' fixed length (`_budgeted`).
-        trained = _row_tokens(branches[0])
-        branches = tuple(_budgeted(branch, trained) for branch in branches)
-    for branch, scored in zip(branches, held, strict=True):
-        _analyzed(branch, read, validation=scored, sealing=sealing)
-    return branches
+        branch = _windowed(branch, objective)
+    branch = _budgeted(branch, row_tokens)
+    _analyzed(branch, read, validation=not training, sealing=sealing)
+    return branch
 
 
 @dataclasses.dataclass(frozen=True)
 class _Measured:
-    """Branches prepared through their source's own steps (`_measure`), materialized where a memory read
-    runs them: the facts they state then (`metadata`, None where no step binds to facts), which a run's
+    """A chain prepared through its source's own steps (`_measure`), materialized where a memory read
+    runs them: the facts it states then (`metadata`, None where no step binds to facts), which a run's
     widths merge (`run_widths`) and its preparation binds (`_prepared`), and the counts that read filled."""
 
-    branches: tuple[Pipeline, ...]
+    branch: Pipeline
     metadata: Mapping[str, object] | None
-    counts: tuple[dict[str, CorpusCounts], ...]
+    counts: dict[str, CorpusCounts]
     ahead: str | None = None
     """Where its training read is bounded ahead of what its memory would hold (`_held_ahead`): its
     expansion, to a count set once it holds the examples (`_UNCOUNTED`, `_staged`), or its pack, the bound
@@ -671,86 +658,76 @@ class _TrainingMeasured(_Measured):
 
 
 def _measure(
-    branches: Sequence[Pipeline],
+    branch: Pipeline,
     read: Read,
     *,
     provision: bool,
     training: bool = False,
     objective: ObjectiveData | None = None,
-    counts: Sequence[dict[str, CorpusCounts]] | None = None,
+    counts: dict[str, CorpusCounts] | None = None,
     automatic: str | None = None,
     examples: int | None = None,
     epochs: int | None = None,
     counting: bool = False,
     sealing: bool = False,
 ) -> _Measured:
-    """`_prepared`'s first part: each branch checked, its generations promoted and checked again, its
-    sources provisioned and pinned, the objective's steps placed, a training read's bound taken, and with
-    read='memory' and `counts` its source-scoped steps run and materialized, so the facts the branches
-    state are measured ones; publication passes no counts and reads nothing before its fill."""
+    """`_prepared`'s first part: the chain checked, its generations promoted and checked again, its
+    sources provisioned and pinned, its corpora's leading deterministic steps cached under `automatic`
+    (`_automatic`), the objective's steps placed, a training read's bound of `examples` taken before any
+    step runs, so no eager pass expands an example the bound counts (`_bounded`), and with read='memory'
+    and `counts` its source-scoped steps run and materialized, so the facts the chain states are measured
+    ones; publication passes no counts and reads nothing before its fill."""
     if read not in ("memory", "indexed", "streamed"):
         raise ValueError(f"unknown read mode {read!r}")
-    held = [not training or index > 0 for index in range(len(branches))]
-    for branch, scored in zip(branches, held, strict=True):
-        _analyzed(branch, read, validation=scored, promotion=True, sealing=sealing)
-    branches = tuple(_promoted(branch) for branch in branches)
-    for branch, scored in zip(branches, held, strict=True):
-        _analyzed(branch, read, validation=scored, sealing=sealing)
-    _capabilities(branches, read, provision,
-                  [branch for branch, scored in zip(branches, held, strict=True) if scored])
-    branches = _pin_sources(branches, read)
-    branches = tuple(_automatic(branch, read, automatic) for branch in branches)
+    _analyzed(branch, read, validation=not training, promotion=True, sealing=sealing)
+    branch = _promoted(branch)
+    _analyzed(branch, read, validation=not training, sealing=sealing)
+    _capabilities((branch,), read, provision, () if training else (branch,))
+    branch = _automatic(_pin_sources(branch, read), read, automatic)
     if objective is not None:
-        branches = tuple(
-            _objective_branch(branch, objective, train=not scored, read=read)
-            for branch, scored in zip(branches, held, strict=True)
-        )
+        branch = _objective_branch(branch, objective, train=training, read=read)
     # A memory read whose expansion it would hold is bounded before that expansion as it holds the rest, to
     # a count set once it holds them (`_staged`).
-    counting = counting and training and _countable(branches[0])
-    ahead = None if (epochs is None and not counting) or not training else _held_ahead(branches[0], read)
+    counting = counting and training and _countable(branch)
+    ahead = None if (epochs is None and not counting) or not training else _held_ahead(branch, read)
     counted = None
     if counting:
         # A run that counts its passes marks a memory read's examples ahead of the expansion it holds
         # (`_counted`), its pass the source examples reaching the mark, counted before it holds them; it
         # holds no pack's passes ahead, reading on without end, and bounds nothing.
-        counted = _pass_examples(branches[0], read, None, passes=True) if ahead == "expansion" else None
+        counted = _pass_examples(branch, read, None, passes=True) if ahead == "expansion" else None
         ahead = "expansion" if counted is not None else None
         if counted is not None:
-            branches = (_counted(branches[0]), *branches[1:])
+            branch = _counted(branch)
     else:
         examples = _UNCOUNTED if ahead is not None else examples
         if examples is not None and training:
-            branches = (_bounded(branches[0], examples), *branches[1:])
+            branch = _bounded(branch, examples)
             if ahead == "layout":
-                branches = (_rebound(branches[0], _UNCOUNTED, epochs), *branches[1:])
-    if any(isinstance(stage, Configured) for branch in branches for stage in _steps(branch)):
-        def stored(branch: Pipeline) -> bool:
+                branch = _rebound(branch, _UNCOUNTED, epochs)
+    metadata = None
+    if any(isinstance(stage, Configured) for stage in _steps(branch)):
+        def stored() -> bool:
             return any(record_count(source, read) for _, source in _leaves(branch))
 
-        if training and read == "memory" and not stored(branches[0]):
-            raise ValueError(f"no accepted rows of {_name(branches[0])}; source is empty")
-        metadata = _metadata(branches)
+        if training and read == "memory" and not stored():
+            raise ValueError(f"no accepted rows of {_name(branch)}; source is empty")
+        metadata = _metadata((branch,))
         if read == "memory" and counts is not None:
-            branches = tuple(
-                _materialize(_configured(branch, metadata, "source"), count, training=not scored,
-                             sealing=sealing)
-                for branch, count, scored in zip(branches, counts, held, strict=True)
-            )
-            if training and not stored(branches[0]):
-                raise ValueError(f"no accepted rows of {_name(branches[0])}; raise the row budgets")
-            metadata = _metadata(branches)
-        return _Measured(tuple(branches), metadata, tuple(counts or ()), ahead, counted)
-    return _Measured(tuple(branches), None, tuple(counts or ()), ahead, counted)
+            branch = _materialize(_configured(branch, metadata, "source"), counts, training=training,
+                                  sealing=sealing)
+            if training and not stored():
+                raise ValueError(f"no accepted rows of {_name(branch)}; raise the row budgets")
+            metadata = _metadata((branch,))
+    return _Measured(branch, metadata, {} if counts is None else counts, ahead, counted)
 
 
-def _made(prepared: Sequence[Pipeline], read: Read, counts: Sequence[dict[str, CorpusCounts]], *,
-          training: bool, sealing: bool = False) -> tuple[Pipeline, ...]:
-    """Materialize memory branches and their counts. Only the compilation retains the raw read."""
+def _made(prepared: Pipeline, read: Read, counts: dict[str, CorpusCounts], *, training: bool,
+          sealing: bool = False) -> Pipeline:
+    """Materialize a memory read's chain and its counts. Only the compilation retains the raw read."""
     if read != "memory":
-        return tuple(prepared)
-    return tuple(_materialize(branch, count, training=training and not index, sealing=sealing)
-                 for index, (branch, count) in enumerate(zip(prepared, counts, strict=True)))
+        return prepared
+    return _materialize(prepared, counts, training=training, sealing=sealing)
 
 
 def _own_key(branch: Pipeline) -> int | None:
@@ -801,7 +778,9 @@ def compile(
     static widths its steps bind to (`run_widths`), and `measured` its training branch as their
     measurement prepared it (`_training_measure`), which it binds as it stands: of a run of phases, each
     phase's, which a phase that reads its corpora from their start binds (`_compile_phases`).
-    With no `read`, the sources choose it (`_preferred_read`). `examples` bounds the training read to
+    `read` and `loading` are both branches'; given neither, each branch reads and loads as its chain asks,
+    the training chain by default as its sources choose (`_preferred_read`) and the validation chain as the
+    training one does, in its batches where it states none. `examples` bounds the training read to
     its first that many source examples, before they are packed and before the objective makes rows
     of them (`_bounded`), a run's `examples=` budget. `epochs` reads the chain endlessly, or, where its
     read has no record count, bounds it to that many passes over the source examples it states a pass
@@ -815,10 +794,14 @@ def compile(
     train, validation = train._chain(), None if validation is None else validation._chain()
     branches = (train,) if validation is None else (train, validation)
     chooser: Chooser = "compile" if read else "chain" if train.mode else "sources"
-    read = read or train.mode or _preferred_read(branches, provision=provision)
-    loading = loading or train._loading or _TRAINING_LOADING
+    asked, read = read, read or train.mode or _preferred_read(branches, provision=provision)
+    given, loading = loading, loading or train._loading or _TRAINING_LOADING
+    scored = None if validation is None else _Scored(
+        validation if validation.batched or train.batching is None else validation._then(
+            dataclasses.replace(train.batching, drop_remainder=False)),
+        asked or validation.mode or read, given or validation._loading or loading, provision, objective)
     if isinstance(train.source, Phases) and examples is None:
-        return _compile_phases(train.stages, train.source, validation=validation, host=host,
+        return _compile_phases(train.stages, train.source, scored=scored, host=host,
                                objective=objective, read=read, chooser=chooser, provision=provision,
                                loading=loading, seed=seed, resume=resume, steps=steps, budget=tokens,
                                widths=widths,
@@ -826,7 +809,7 @@ def compile(
     if isinstance(measured, tuple):
         raise TypeError("a measure of each phase binds a run of phases alone")
     counting = count_passes and examples is None and epochs is None
-    staged = _staged(train, validation, objective=objective, read=read, provision=provision, loading=loading,
+    staged = _staged(train, scored, objective=objective, read=read, provision=provision, loading=loading,
                      seed=seed, examples=examples, widths=widths, measured=measured,
                      epochs=epochs, counting=counting)
     batches = _run_batches(staged, steps=steps, examples=examples, epochs=epochs, tokens=tokens)
@@ -850,50 +833,80 @@ def _bound_ends(pipeline: Pipeline) -> bool:
     return not any(isinstance(stage, (Limit, Slice)) for stage in after)
 
 
-def _training_measure(train: Pipeline, validation: Pipeline | None, *, objective: ObjectiveData | None,
-                      read: Read, provision: bool, loading: Loading, examples: int | None,
-                      epochs: int | None = None, counting: bool = False) -> _TrainingMeasured:
-    """A compile's training branch, and its `validation`, prepared through their source's own steps as
-    the compile reads them (`_measure`): bounded to `examples`, a chain's own layout as written, before
-    preparation could plan it into its source, and the objective's with its preparation; each corpus's
-    leading deterministic steps cached where the read is no stream; their counts filled, and its mirror
-    counters taken before it reads (`_TrainingMeasured.mirrored`)."""
+def _training_measure(train: Pipeline, *, objective: ObjectiveData | None, read: Read, provision: bool,
+                      loading: Loading, examples: int | None, epochs: int | None = None,
+                      counting: bool = False) -> _TrainingMeasured:
+    """A compile's training chain prepared through its source's own steps as the compile reads it
+    (`_measure`): bounded to `examples`, a chain's own layout as written, before preparation could plan it
+    into its source, and the objective's with its preparation; each corpus's leading deterministic steps
+    cached where the read is no stream; its counts filled, and its mirror counters taken before it reads
+    (`_TrainingMeasured.mirrored`)."""
     from dew.data.cache import automatic_root
 
     since = Mirrored.now()
     written = None if examples is None or not _lays_out(train) else examples
     if written is not None:
         train = _bounded(train, written)
-    counts: dict[str, CorpusCounts] = {}
-    validation_counts: dict[str, CorpusCounts] = {}
-    measured = _measure(
-        (train,) if validation is None else (train, validation),
-        read,
-        provision=provision,
-        training=True,
-        objective=objective,
-        counts=(counts,) if validation is None else (counts, validation_counts),
-        automatic=automatic_root(loading),
-        examples=examples if written is None else None,
-        epochs=epochs,
-        counting=counting,
-    )
+    measured = _measure(train, read, provision=provision, training=True, objective=objective, counts={},
+                        automatic=automatic_root(loading), examples=examples if written is None else None,
+                        epochs=epochs, counting=counting)
     return _TrainingMeasured(**{field.name: getattr(measured, field.name)
                                 for field in dataclasses.fields(measured)}, mirrored=since)
 
 
 @dataclasses.dataclass(frozen=True)
+class _Scored:
+    """A compile's validation chain, which it measures, binds and builds by its own read and loading where
+    the chain states them, else the training chain's (`compile`)."""
+
+    chain: Pipeline
+    read: Read
+    loading: Loading
+    provision: bool
+    objective: ObjectiveData | None
+
+    @functools.cached_property
+    def measured(self) -> _Measured:
+        from dew.data.cache import automatic_root
+
+        return _measure(self.chain, self.read, provision=self.provision, objective=self.objective, counts={},
+                        automatic=automatic_root(self.loading))
+
+    def built(self, train: Pipeline, widths: Mapping[str, object], seed: int) -> _ScoredBuild | None:
+        """Its pass beside a run of `train`, as prepared; None where a memory read kept no row of it.
+        Its loading is sized for its own pass (`_Build.tuned` over `pass_batches`): a reader opens each pass
+        afresh and starts its workers again, so a pass whose Python pays for no start reads in the
+        process."""
+        rows = _row_tokens(train) if isinstance(self.chain.batching, TokenBudget) else None
+        prepared = _prepared(self.chain, self.read, provision=self.provision, objective=self.objective,
+                             widths=widths, measured=self.measured, row_tokens=rows)
+        counts = self.measured.counts
+        chain = _made(prepared, self.read, counts, training=False)
+        if counts and not any(count.accepted for count in counts.values()):
+            return None
+        build = _build(chain, self.read, self.loading, batch=prepared.fixed_batch.size, training=False,
+                       seed=seed)
+        passed = build.pass_batches(chain) if self.loading.workers == "auto" else None
+        return _ScoredBuild(chain, build.tuned(chain, batches=passed), counts)
+
+
+class _ScoredBuild(NamedTuple):
+    chain: Pipeline
+    build: _Build
+    counts: dict[str, CorpusCounts]
+
+
+@dataclasses.dataclass(frozen=True)
 class _Staged:
-    """A run's branches prepared, and materialized for a memory read, before
-    their readers are built (`_compiled`): `original` is the training branch
-    before a memory read ran it."""
+    """A run's training chain prepared, and materialized for a memory read, before its reader is built
+    (`_compiled`), beside its validation chain's build: `original` is the training chain before a memory
+    read ran it."""
 
     train: Pipeline
-    validation: Pipeline | None
+    scored: _ScoredBuild | None
     original: Pipeline
     build: _Build
     counts: dict[str, CorpusCounts]
-    validation_counts: dict[str, CorpusCounts]
     batch_tokens: int | None
     passes: int | None = None
     """The source examples one pass of a training read bounded to its epochs, or counting its passes,
@@ -908,7 +921,7 @@ class _Staged:
 
 def _staged(
     train: Pipeline,
-    validation: Pipeline | None,
+    scored: _Scored | None,
     *,
     objective: ObjectiveData | None,
     read: Read,
@@ -924,21 +937,23 @@ def _staged(
     stated = train.batching
     batch_tokens = stated.tokens if isinstance(stated, TokenBudget) else None
     if measured is None:
-        measured = _training_measure(train, validation, objective=objective, read=read, provision=provision,
+        measured = _training_measure(train, objective=objective, read=read, provision=provision,
                                      loading=loading, examples=examples, epochs=epochs, counting=counting)
-    counts, validation_counts = (*measured.counts, {})[:2]
-    branches = _prepared(measured.branches, read, provision=provision, training=True, objective=objective,
+    widths = dict(widths or {})
+    if scored is not None:
+        # One program steps and scores, so both bind the facts the two state together.
+        both = measured.branch, scored.measured.branch
+        _tokenizer_contract(both)
+        if measured.metadata is not None or scored.measured.metadata is not None:
+            widths = {**_metadata(both), **widths}
+    original = _prepared(measured.branch, read, provision=provision, training=True, objective=objective,
                          widths=widths, measured=measured)
-    if not isinstance(branches[0].batching, BatchStage):
+    if not isinstance(original.batching, BatchStage):
         raise ValueError("compile needs one batch(global_size) stage on the training pipeline")
-    original = branches[0]
-    train, *scored = _made(branches, read, (counts, validation_counts)[: len(branches)], training=True)
+    train = _made(original, read, measured.counts, training=True)
     if read == "memory":
-        warn_rejections(counts, loading.warn_over)
-    validation = scored[0] if scored else None
-    # A memory read that kept none of the scored records scores none.
-    if validation_counts and not any(count.accepted for count in validation_counts.values()):
-        validation = None
+        warn_rejections(measured.counts, loading.warn_over)
+    beside = None if scored is None else scored.built(original, widths, seed)
     build = _build(train, read, loading, batch=original.fixed_batch.size, training=True, seed=seed)
     passes = None
     if epochs is not None and measured.ahead == "layout":
@@ -976,7 +991,7 @@ def _staged(
         if passes is not None:
             original, train = _counted(original), _counted(train)
             build = _build(train, read, loading, batch=original.fixed_batch.size, training=True, seed=seed)
-    return _Staged(train, validation, original, build, counts, validation_counts, batch_tokens, passes,
+    return _Staged(train, beside, original, build, measured.counts, batch_tokens, passes,
                    mirrored=measured.mirrored)
 
 
@@ -1090,18 +1105,6 @@ def _held_count(train: Pipeline) -> int:
     return limit.count
 
 
-def _validation_build(build: _Build, validation: Pipeline, read: Read) -> _Build:
-    """The build a validation pass of `validation` reads by: training's loading as the chain states it,
-    not as training resolved it, sized for its own pass (`_Build.tuned` over `pass_batches`): a reader opens
-    each pass afresh and starts its workers again, so a pass whose Python pays for no start reads in the
-    process, where training's count started up to a worker a batch of every pass."""
-    lowered = priced(validation, _analyzed(validation, read, validation=True), training=False)
-    held = dataclasses.replace(build, lowering=lowered, training=False,
-                               batch=validation.fixed_batch.size, named=_own_key(validation))
-    passed = held.pass_batches(validation) if held.loading.workers == "auto" else None
-    return held.tuned(validation, batches=passed)
-
-
 def _run_batches(staged: _Staged, *, steps: int | None, examples: int | None, epochs: int | None,
                  tokens: int | None) -> int | None:
     """The batches a run reads, which automatic loading sizes its workers for (`Loading.resolved`): its
@@ -1136,8 +1139,8 @@ def _compiled(
     """The readers of `staged`, each training batch's packed windows laid out
     as `packed` declares them and each validation batch's as its own packs do
     (`_held_coordinated`), and how its training read reads, its read chosen by `chooser` (`TrainingRead`)."""
-    train, validation, original, build = staged.train, staged.validation, staged.original, staged.build
-    counts, validation_counts = staged.counts, staged.validation_counts
+    train, original, build, counts = staged.train, staged.original, staged.build, staged.counts
+    scored = staged.scored
     read, seed, batch, global_order = build.read, build.seed, build.batch, build.global_order
     sources = [source for _, source in _leaves(original)]
     # The plan of this read, whole: its manifest, its facts, its members' digests, its caches and its rules.
@@ -1182,9 +1185,11 @@ def _compiled(
         resume=resume,
         statistics=statistics,
     )
-    held_reader = None if validation is None else _Held(
-        validation, _validation_build(staged.build, validation, read),
-        _held_coordinated(validation, packed) + _held_steps(validation) + host)
+    held_reader = None if scored is None else _Held(
+        scored.chain, scored.build,
+        _held_coordinated(scored.chain, packed) + _held_steps(scored.chain) + host)
+    # The chains the training read's choice serves: a validation chain that reads another way keeps it.
+    alike = (train,) if scored is None or scored.build.read != read else (train, scored.chain)
     records = staged.records
     if records == 0:
         raise ValueError(f"corpus {_name(train)} has no accepted rows")
@@ -1204,7 +1209,7 @@ def _compiled(
         batch,
         held_out=held_out,
         counts=counts,
-        validation_counts=validation_counts,
+        validation_counts={} if scored is None else scored.counts,
         plan=plan, resume=resume,
         stated=functools.partial(_training_stated, pipeline=train, build=build, plan=plan, host=train_host),
         statistics=statistics,
@@ -1219,16 +1224,16 @@ def _compiled(
         # shards over the run's shares, which are read here, once (`_Build.whole_files_of`).
         reading=TrainingRead(read, chooser, build.loading, worker_stage(train, build.loading),
                              functools.partial(build.pool_stages, train, files=build.whole_files_of(train)),
-                             faster=_faster((train,) if validation is None else (train, validation), build),
+                             faster=_faster(alike, build),
                              written=train.writes_workers),
     )
 
 
 def _faster(branches: tuple[Pipeline, ...], build: _Build) -> Read | None:
-    """`memory`, where the run's `branches` (its training branch, then its validation's) are read otherwise,
-    every source they read can be read into memory and both lower there, as the analysis's own refusals
-    state (`_lowers`): an interleave of a stream's shards in either does not (`TrainingRead.faster`); None
-    otherwise. One read serves both, so a read either refuses is none to name."""
+    """`memory`, where the run's `branches` (its training branch, then its validation's where one read serves
+    both) are read otherwise, every source they read can be read into memory and each lowers there, as the
+    analysis's own refusals state (`_lowers`): an interleave of a stream's shards in either does not
+    (`TrainingRead.faster`); None otherwise."""
     if build.read == "memory" or _unsupported(branches, "memory") or not _lowers(branches, "memory"):
         return None
     return "memory"
@@ -1545,7 +1550,7 @@ def _compile_phases(
     outer: tuple[Stage, ...],
     source: Phases,
     *,
-    validation: Pipeline | None,
+    scored: _Scored | None,
     host: tuple[HostStep, ...],
     objective: ObjectiveData | None,
     read: Read,
@@ -1562,7 +1567,7 @@ def _compile_phases(
     """`train`'s phases (`source`, its source), each compiled on its own, every phase and the validation
     binding the run's `widths` (`run_widths`), measured over every phase and held chain, one program for them
     all, a phase binding its measure among `measured` where it may."""
-    source = _phase_sources(source, validation)
+    source = _phase_sources(source, None if scored is None else scored.chain)
     # In one global order, each corpus by the key it continues by (`_order_keys`), its whole's records a pass
     # counted by index where a chain bounding it is read past its bound.
     ordered = _order_keys(source, lambda chain: held_records(chain, _build(chain, read, loading, batch=1,
@@ -1575,11 +1580,10 @@ def _compile_phases(
         (`_continued`, `_skipping`): on its own stream, those it shares with other phases stamped (`members`,
         `_stamped`)."""
         continued = _continued(source.pipelines[index], consumed, ordered)
-        alone = validation if index == 0 else None
-        # A phase read from its corpora's start with no validation beside it binds its measure; one continued
-        # past an earlier phase is measured as it continues (row 6713: each phase was measured twice).
-        fresh = measured is not None and continued is source.pipelines[index] and alone is None
-        phase = _staged(continued._then(*outer), alone, objective=objective, read=read,
+        # A phase read from its corpora's start binds its measure; one continued past an earlier phase is
+        # measured as it continues (row 6713: each phase was measured twice).
+        fresh = measured is not None and continued is source.pipelines[index]
+        phase = _staged(continued._then(*outer), None if index else scored, objective=objective, read=read,
                         provision=provision, loading=loading, seed=seed, widths=widths,
                         measured=measured[index] if fresh and measured is not None else None)
         return _skipping(_stamped(phase, members or {}), consumed, source.pipelines[index], ordered)
@@ -2065,10 +2069,11 @@ def _diagnostic(pipeline: Pipeline, *, records: int | None = None) -> _Host:
         pipeline = dataclasses.replace(pipeline, stages=tuple(
             dataclasses.replace(stage, drop_remainder=False) if isinstance(stage, TokenBudget) else stage
             for stage in pipeline.stages))
-    prepared = _prepared((pipeline,), read, provision=True, training=True,
-                         counts=(counts,) if records is None else None)
+    pipeline = _prepared(pipeline, read, provision=True, training=True,
+                         counts=counts if records is None else None)
     # A bounded pass reads lazily: nothing runs ahead of it in memory.
-    (pipeline,) = prepared if records is not None else _made(prepared, read, (counts,), training=True)
+    if records is None:
+        pipeline = _made(pipeline, read, counts, training=True)
     packed = _coordinated(pipeline)
     lowering = _analyzed(pipeline, read)
     if records is not None:
@@ -2109,8 +2114,8 @@ def iterate(
     # or drop them before a draw (a filter, a shuffle): validation's rule, a draw keyed by the record's
     # canonical index, is a scored split's, which a later pass must draw alike (row 10567).
     sealing = seed is not None
-    (pipeline,) = _made(_prepared((pipeline,), read, provision=provision, counts=({},), sealing=sealing),
-                        read, ({},), training=False, sealing=sealing)
+    pipeline = _made(_prepared(pipeline, read, provision=provision, counts={}, sealing=sealing),
+                     read, {}, training=False, sealing=sealing)
     # Publication reads records, unbatched.
     build = _build(pipeline, read, loading, batch=1, training=False, seed=0 if seed is None else seed,
                    lowering=_analyzed(pipeline, read, validation=True, sealing=True) if sealing else None)
@@ -2208,10 +2213,10 @@ def fitted[Entry](
         # measured over every phase and held chain (data.md §10, `run_widths`).
         phased = isinstance(trained.source, Phases) and examples is None
         measured = (None if not scored or phased else
-                    _training_measure(trained, None, objective=objective, read=read, provision=True,
+                    _training_measure(trained, objective=objective, read=read, provision=True,
                                       loading=trained._loading or _DEFAULT_LOADING, examples=examples,
                                       epochs=epochs if examples is None else None, counting=counting))
-        phases = ([_training_measure(phase._then(*trained.stages), None, objective=objective, read=read,
+        phases = ([_training_measure(phase._then(*trained.stages), objective=objective, read=read,
                                      provision=True, loading=trained._loading or _DEFAULT_LOADING,
                                      examples=None)
                    for phase in trained.source.pipelines] if phased and isinstance(trained.source, Phases)
@@ -2381,7 +2386,7 @@ def held_read(chain: Pipeline, read: Read | None = None, *, provision: bool = Tr
 def _held_measure(chain: Pipeline, objective: ObjectiveData | None) -> _Measured:
     """A held chain prepared through its source's own steps as its pass reads them (`_measure`), its
     counts filled where a memory read runs them."""
-    return _measure((chain,), held_read(chain), provision=True, objective=objective, counts=({},))
+    return _measure(chain, held_read(chain), provision=True, objective=objective, counts={})
 
 
 @compiling
@@ -2406,18 +2411,16 @@ def validation(
     # One pass reads every record, in the chain's own batches or `batch`'s (`_held_batched`).
     pipeline = _held_batched(pipeline, batch)
     if measured is not None:
-        (original,) = measured.branches
-        branch = _held_batched(original, batch)
-        if not original.batched and objective is not None:
+        branch = _held_batched(measured.branch, batch)
+        if not measured.branch.batched and objective is not None:
             branch = _batch_steps_after(branch, objective, train=False)
-        if branch is not original:
-            measured = dataclasses.replace(measured, branches=(branch,))
-    prepared = _prepared((pipeline,), read, provision=provision, objective=objective, counts=({},),
+        measured = dataclasses.replace(measured, branch=branch)
+    prepared = _prepared(pipeline, read, provision=provision, objective=objective, counts={},
                          widths=widths, measured=measured)
-    (pipeline,) = _made(prepared, read, ({},), training=False)
+    pipeline = _made(prepared, read, {}, training=False)
     packed = _coordinated(pipeline)
     # A token budget is fixed-length rows by now (`_budgeted`).
-    build = _build(pipeline, read, loading, batch=prepared[0].fixed_batch.size, training=False, seed=seed)
+    build = _build(pipeline, read, loading, batch=prepared.fixed_batch.size, training=False, seed=seed)
     return _Held(pipeline, build.tuned(pipeline), packed + _held_steps(pipeline) + host)
 
 
@@ -2454,7 +2457,7 @@ def publish(
         builder, accepted = PackingPlan(packing), plan_name(packing, "accepted")
         pipeline = dataclasses.replace(pipeline, stages=pipeline.stages[:planned])
     read = held_read(pipeline._chain(), read, provision=provision)
-    (pipeline,) = _prepared((pipeline,), read, provision=provision)
+    pipeline = _prepared(pipeline, read, provision=provision)
     source = pipeline.source
     if isinstance(source, Combined):
         raise ValueError("configured publication needs one physical source")
