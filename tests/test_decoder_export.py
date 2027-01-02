@@ -474,3 +474,23 @@ def test_standalone_glm5_export_preserves_native_and_source_computation(variant,
                     truth_fn=reference_read(CASES["glm5_next"], directory, wide=True))
     written = json.loads((directory / "config.json").read_text())
     assert written["index_share_for_mtp_iteration"] == model.index_share_for_mtp_iteration
+
+
+@pytest.mark.parametrize("kind", ["full_attention", "sliding_attention"])
+def test_a_mimo_decoder_whose_one_layer_kind_turns_under_a_yarn_ramp_exports_and_reloads(tmp_path, kind):
+    """MiMo-V2-Flash states a rotary a layer kind: a decoder loaded with one kind's under a YaRN ramp, written
+    from its model alone, reloads to itself, that kind's ramp and the other's plain rotary."""
+    release, source = FIXTURES / "mimo-v2-flash-tiny", tmp_path / "source"
+    source.mkdir()
+    for file in release.iterdir():
+        (source / file.name).symlink_to(file.resolve())
+    config = json.loads((release / "config.json").read_text())
+    config["rope_parameters"][kind].update(
+        rope_type="yarn", factor=4.0, original_max_position_embeddings=12, attention_factor=1.25)
+    (source / "config.json").unlink()
+    (source / "config.json").write_text(json.dumps(config))
+    loaded = Pretrained.load(source, dtype="float32")
+    ramped = {name: loaded.model.kind_of(name).rope_scaling for name in config["rope_parameters"]}
+    assert [name for name, ramp in ramped.items() if ramp is not None] == [kind]
+    PretrainedDecoder.from_model(loaded.model, loaded.variables).save(tmp_path / "written")
+    assert_restores(loaded.model, loaded.variables, Pretrained.load(tmp_path / "written", dtype="float32"))

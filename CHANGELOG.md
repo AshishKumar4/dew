@@ -7,6 +7,53 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `Trainer.fit` takes `eval_every="epoch"` and `checkpoint_every="epoch"` (and `"passes"`), as a recipe's
+  `TrainerConfig` does, a suite's `every` too. It refused them. Both fall where each pass ends, a recipe's
+  too, which counted its first pass's steps over and over: a batch ramp makes the first passes longer, and a
+  pass of 80 rows in batches of 32 reads its last rows with the next pass's first.
+- A run that checkpoints on no cadence keeps the best model its evaluations scored, beside its final state, so
+  `restore_best=True` returns it. It kept the final model alone, and returned that.
+- `RunConfig.load` of a run's directory that was moved or copied whole resumes and writes there, as
+  `dew train run.json` does. It resumed where the record named, or started afresh where that was gone. A run
+  renamed or given another `checkpoint_dir` still writes where it names. `RunConfig.found` is gone.
+- `RunConfig.profile` and `dew profile` profile a run bounded in epochs, tokens or examples, or capped by
+  `max_tokens`.
+- A resumed sweep goes on by the search and the order of fields it started with: a grid asked for again with
+  its fields in another order trained one point twice and missed another. A ledger names its search, a
+  caller's by its code and what it was given, and another search is refused, as is a value of another type
+  (`1` for `1.0`). A search nothing can state, such as one of a class a function made, runs and is refused
+  on resume. An earlier ledger still resumes.
+- A world-model dynamics run resumed by the same command reads the tokenizer step it started over, whatever
+  the tokenizer's run has trained since. It was refused once that run saved a newer step.
+- An LM run's `tokenizer` is its data's unless it states one, so a run over ids an HF tokenizer wrote need not
+  repeat its name. The run's record names it.
+- `dew.pipeline(source, options=SourceOptions(param_dtype=...))` stores the source in that dtype. It was
+  ignored.
+- `Pretrained.load` reads a run's native release by its Hub ID, as `dew.pipeline` does, its shapes from the
+  weights' headers alone with `weights=False`.
+- A source loads with a lookup table in host memory (`Layout(host_parameters=...)`), which every such load
+  refused.
+- `NativeRolloutServer.submit` and `VLLMGenerateServer.submit` take the `session_id` a draw goes on, and
+  `close_session` ends it (`dew.inference.SessionServer`). `EnvironmentSource` draws each episode's turns on
+  one session, so a vLLM fleet serves them from one replica and Dew's server keeps their pages until the
+  episode ends. `VLLMGenerateServer.close_session` returns at once, and `drain`, a cohort's switch and the
+  engines' sleep wait for every session ended before them. They replace `session_scope`, which is gone: no
+  environment opened one, and `OpenAIRolloutServer` accepted it and sent nothing.
+- `dew launch --processes-per-host N` refuses GPUs it cannot count unless `--devices-per-process` states the
+  split. Every process opened every GPU.
+- `resume="require"` with no `Checkpoints` is refused where a step is compiled ahead too, and where a fit
+  starts.
+- An ahead compile of a world-model dynamics run, or of a distillation from a saved run, reads the saved run's
+  shapes and none of its weights.
+- A run choosing between its layout and the streamed one prices an accumulated update's commit once an update.
+  It was priced once a batch, which overpriced the devices' plan.
+- A MiMo-V2-Flash decoder whose full or sliding layers turn under a YaRN ramp exports it from the model alone.
+  The export was refused.
+- An export in a record codec this Dew has no reader for is refused. Its records were read as raw bytes.
+- The index of a published data generation is as long as its rows. An input that made k rows stored its whole
+  completion k times. Generations already published read as they did.
+- `dew.data.compile.compile` no longer takes `rejections`, which refused every value but its default.
+
 - Automatic loading starts a loading worker only where the host's memory holds the corpus it would be sent, as
   the worker unpickles it, for a run's validation as for its training. A read held in memory
   (`read="memory"`, `Memory`) is copied to each worker, and its first was started by what a worker's imports

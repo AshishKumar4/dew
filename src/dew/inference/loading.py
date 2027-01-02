@@ -75,8 +75,9 @@ def pipeline(
     LFM3-VL's), as `trust_remote_code` does in transformers. `options` selects
     what a source builds, as a run's `--source` options do (`SourceOptions`:
     a wrapper's language model alone, the prediction depths kept, each layer
-    kind's attention); a run's record selects its own, so passing them for a
-    run directory raises `ValueError`. `precision` gives a source's task its
+    kind's attention, and the dtype its parameters are stored in, where
+    `param_dtype` states none); a run's record selects its own, so passing
+    them for a run directory raises `ValueError`. `precision` gives a source's task its
     numerics (`Pretrained.load(precision=...)`: its dtypes, and the precision and
     forms its calls trace under); a run's record names its own, so passing it for
     a run directory raises `ValueError`.
@@ -90,17 +91,21 @@ def pipeline(
     # (`dew.registry.trusts_source`), the process trusts from here on.
     import_trusted(None, trust)
     dtype = dtype_name(dtype)
-    param_dtype = "auto" if param_dtype == "auto" else dtype_name(param_dtype)
+    param_dtype = _stored_dtype(param_dtype)
+    if options is not None and (stated := _stored_dtype(options.param_dtype)) is not None:
+        if param_dtype not in (None, stated):
+            raise ValueError(f"param_dtype is {param_dtype!r} and the source options' is {stated!r}: state "
+                             "the storage once")
+        param_dtype = stated
     root = epath.Path(source)
     if not root.is_dir():
         # A Hub source is read at the commit its metadata resolved; one holding
         # a run (`HfApi().upload_folder`) or a native model release is pulled whole and loads as it does.
-        from huggingface_hub import snapshot_download
-
         from dew.interop import sources
+        from dew.interop.saved_sources import release_snapshot
         metadata = sources.snapshot(source, revision, weights=False)
         if (metadata / RUN_FILE).is_file() or released_model(epath.Path(metadata)):
-            root, revision = epath.Path(snapshot_download(repo_id=source, revision=metadata.name)), None
+            root, revision = epath.Path(release_snapshot(source, metadata)), None
         else:
             revision = metadata.name
     if root.is_dir() and not (root / RUN_FILE).is_file() and any(path.name.isdecimal()
@@ -139,6 +144,11 @@ def pipeline(
     return _from_source(source, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype,
                         revision=revision, options=SourceOptions() if options is None else options,
                         precision=precision)
+
+
+def _stored_dtype(dtype: DTypeLike | Literal["auto"] | None) -> str | None:
+    """A parameter storage by its name, `auto` for each tensor's own, None where none is stated."""
+    return "auto" if isinstance(dtype, str) and dtype == "auto" else dtype_name(dtype)
 
 
 def released_model(root: epath.Path) -> bool:

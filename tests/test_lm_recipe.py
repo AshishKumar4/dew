@@ -16,7 +16,7 @@ from model_support import attending
 from token_support import write_token_corpus
 
 from dew import registry
-from dew.config import ObjectiveConfig
+from dew.config import ObjectiveConfig, TrainerConfig
 from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.dataset import Loader
@@ -280,3 +280,20 @@ def test_a_trained_block_diffusion_tree_saves_back_over_its_source(tmp_path):
     # Each loss one program, not its model's operations dispatched alone (368 compiles, row 8416).
     np.testing.assert_array_equal(jax.jit(restored.scalar_loss)(rebuilt, batch, step)[0],
                                   jax.jit(objective.scalar_loss)(state.variables, batch, step)[0])
+
+
+def test_a_run_decodes_by_the_tokenizer_its_data_states(tmp_path):
+    """A run over ids an HF tokenizer wrote names no tokenizer of its own: it reads the data's, and its record
+    names it, which the same command resumes. One it states apart from its data's is refused."""
+    written = str(Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny")
+    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, tokenizer=written)
+    run = tiny(LMRunConfig(data=windows(tokens), max_new_tokens=2, trainer=TrainerConfig(
+        name="read", checkpoint_dir=str(tmp_path), steps=1, multi_host=False, checkpoint_final=True)),
+        '{"emb_features": 16, "num_layers": 1, "num_heads": 2}')
+    prepared = run.prepare().run
+    assert run.tokenizer is None and isinstance(prepared, LMRunConfig) and prepared.tokenizer == written
+    assert int(run.run().step) == 1
+    assert LMRunConfig.load(str(tmp_path / "read")).tokenizer == written
+    assert int(dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, steps=2)).run().step) == 2
+    with pytest.raises(ValueError):
+        dataclasses.replace(run, tokenizer="byte").prepare()

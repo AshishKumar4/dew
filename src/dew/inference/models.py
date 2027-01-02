@@ -141,6 +141,9 @@ class ReleasedRun(SavedRun):
     shapes: bool = False
     """Whether `variables` gives its tensors' shapes and dtypes alone, read from the files' headers and
     placed nowhere, as a load that asks no weights takes them (`Pretrained.load(weights=False)`)."""
+    hub: str = ""
+    """The Hub repository the release's snapshot is of, where its `shapes` are read off its weights' headers
+    there, none of their bytes fetched; empty for a directory that holds them."""
 
     @classmethod
     def of(cls, directory: str | Path, trust: Sequence[str] = ()) -> Self:
@@ -194,8 +197,7 @@ class ReleasedRun(SavedRun):
         from dew.distributed.host import host_cast
 
         host_or_placed(on_host, mesh, layout)
-        stored = (unflatten(read_specs(self.directory)) if self.shapes
-                  else unflatten(read_weights(self.directory)))
+        stored = unflatten(self._specs()) if self.shapes else unflatten(read_weights(self.directory))
         variables = typed_tree(stored, {"packed": self.packed})
         stored_dtype = read_dtypes(param_dtype, parameter_roots)
         if self.shapes:
@@ -206,6 +208,19 @@ class ReleasedRun(SavedRun):
             return jax.tree_util.tree_map_with_path(host_cast(stored_dtype), variables)
         # The files' memory-mapped reads, each read and cast a leaf at a time as it is placed, never whole.
         return self.placement(mesh=mesh, layout=layout).place(variables, dtypes=stored_dtype, in_place=True)
+
+    def _specs(self) -> dict[str, jax.ShapeDtypeStruct]:
+        """Each of its tensors' stored shape and dtype, read off its files' headers, or on the Hub (`hub`)."""
+        if not self.hub:
+            return read_specs(self.directory)
+        from dew.interop.sources import StoredWeights
+
+        held = StoredWeights(self.hub, Path(self.directory)).specs("")
+        if held is None:
+            raise FileNotFoundError(f"the headers of {self.hub}'s weights were never read online, and "
+                                    "offline they are read from the files alone; load it online "
+                                    "once, or with its weights")
+        return {name: spec for name, (_, spec) in held.items()}
 
     def placement(self, *, mesh: MeshSpec | Mesh | None = None, layout: Layout | None = None
                   ) -> HostPlacement:
@@ -218,11 +233,13 @@ class ReleasedRun(SavedRun):
         if mesh is None and layout is None:
             return HostPlacement()
         return HostPlacement(device_mesh(DefaultMesh() if mesh is None else mesh), layout,
-                             axes=self._axes if self.packed and "model" in self.record else None)
+                             axes=self._axes if "model" in self.record else None)
 
     def _axes(self, variables: Variables):
-        """A packed decoder's planes placed under its declared dense axes,
-        including when serving places the host tree after loading it.
+        """A decoder's weights, a packed one's planes among them, placed under the axes its model declares,
+        as its run's checkpoint places them, including when serving places the host tree after loading it:
+        at the part its objective nests the recorded model under (`Objective._recorded_part`, a decision's
+        backbone), beside its others.
         """
         from dew.interop.decoder_parts import decoder_axes
         from dew.nn.protocols import ReplacesTokens, TokenModel
@@ -230,10 +247,11 @@ class ReleasedRun(SavedRun):
 
         model = saved_model(self.record, None).build()
         if isinstance(model, TokenModel | ReplacesTokens):
-            return bank_axes(decoder_axes(model), variables)
+            nested = self.objective._recorded_part
+            table = {(collection, *(() if nested is None else (nested,)), *path): axes
+                     for (collection, *path), axes in decoder_axes(model).items()}
+            return bank_axes(table, variables)
         return {}
-
-
 
 
 class ReleasesModel:

@@ -48,7 +48,7 @@ from dew.interop.layouts import (
 )
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
-from dew.nn.backbones.layer_plan import LayerKind
+from dew.nn.backbones.layer_plan import LayerKind, ResolvedKind
 from dew.registry import Configured
 
 
@@ -383,6 +383,16 @@ def rope_part(spelling: RopeSpelling, *, ramps: tuple[str, ...] | None = None,
     return ConfigPart(read, lambda model: written_ropes(model, spelling))
 
 
+def partial_rope_record(held: CausalTransformer | ResolvedKind) -> Mapping[str, object]:
+    """`partial_rope_entry` backwards: the rope record of a model's rotary, or of one layer kind's, its ramp's
+    stated fields beside its base and the fraction of each head it turns."""
+    ramp = held.rope_scaling
+    entry = ({'rope_type': 'default'} if ramp is None
+             else {key: value for key, value in dataclasses.asdict(ramp).items() if value is not None})
+    return {**entry, 'rope_theta': held.rope_theta, 'partial_rotary_factor': held.partial_rotary_factor or
+    1.0}
+
+
 def partial_rope_part(*, default_factor: float, layout: tuple[str, ...] = (),
                       whole_is_none: bool = False) -> ConfigPart[CausalTransformer]:
     """A rotary turning a fraction of each head, both ways: read as its one record states it
@@ -400,13 +410,7 @@ def partial_rope_part(*, default_factor: float, layout: tuple[str, ...] = (),
         record['partial_rotary_type'] = 'default'
         return record
 
-    def write(model: CausalTransformer) -> Mapping[str, object]:
-        ramp = model.rope_scaling
-        entry = ({'rope_type': 'default'} if ramp is None
-                 else {key: value for key, value in dataclasses.asdict(ramp).items() if value is not None})
-        return {'rope_parameters': {**entry, 'rope_theta': model.rope_theta,
-                                    'partial_rotary_factor': model.partial_rotary_factor or 1.0}}
-    return ConfigPart(read, write)
+    return ConfigPart(read, lambda model: {'rope_parameters': partial_rope_record(model)})
 
 
 def plain_rope_part(spelling: RopeSpelling | None = PLAIN_SPELLING, *, default_factor: float | None,

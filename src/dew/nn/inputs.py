@@ -1470,6 +1470,12 @@ def default_placement() -> jax.sharding.Sharding:
     return jax.sharding.make_single_device_sharding(default)
 
 
+def host_array(value) -> np.ndarray:
+    """`value` as a host array of the dtype `jnp.asarray` holds it in, with no device array made of it."""
+    array = np.asarray(value)
+    return array.astype(jax.dtypes.canonicalize_dtype(array.dtype), copy=False)
+
+
 def mesh_of(tree) -> jax.sharding.Mesh | None:
     """The mesh the tree's processes share, or its local mesh if every leaf is local.
     A process may hold some weights on a named mesh of its own beside a distributed table.

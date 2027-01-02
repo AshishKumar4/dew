@@ -254,6 +254,21 @@ def dependencies() -> frozenset[str]:
     return frozenset(found)
 
 
+@functools.cache
+def releases() -> types.MappingProxyType[str, str]:
+    """The installed release of each package Dew runs on (`dependencies`), by its normalized name in order; an
+    extra's that is not installed has none."""
+    import importlib.metadata
+
+    held = {}
+    for name in sorted(dependencies()):
+        try:
+            held[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return types.MappingProxyType(held)
+
+
 def _normalized(name: str) -> str:
     return "-".join(part for part in name.lower().replace("_", "-").replace(".", "-").split("-") if part)
 

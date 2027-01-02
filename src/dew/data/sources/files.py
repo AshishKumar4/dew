@@ -47,6 +47,7 @@ from dew.data.storage import (
     Store,
     commit_export,
     content_version,
+    encoded_records,
     in_memory,
     is_filesystem,
     local,
@@ -852,7 +853,7 @@ class Files(Dataset):
             rows = ArrayRecords(
                 self.paths,
                 self.storage_options,
-                record_codec=committed is not None and committed.get("codec") == 1,
+                record_codec=encoded_records(committed),
                 counts=counts,
                 declared=tuple(self._declared_objects.get(url) for url in self.paths),
             )
@@ -1186,7 +1187,7 @@ class Files(Dataset):
                 ArrayRecords(
                     (shard.uri,),
                     self.storage_options,
-                    record_codec=self.committed is not None and self.committed.get("codec") == 1,
+                    record_codec=encoded_records(self.committed),
                     declared=(self._declared_objects.get(shard.uri),),
                 )
             ).to_iter_dataset(options)

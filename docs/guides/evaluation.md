@@ -204,7 +204,7 @@ A space maps dotted paths in the run record to the values a trial can take. The 
 | `GridSearch()` | Walks the cartesian product in order. |
 | `OptunaSearch(seed=0)` | Asks Optuna's sampler for the next point and tells it the trials in the ledger. Install `dewml[hpo]`. |
 
-A finished trial is written to the ledger before it is reported. So if a sweep is interrupted, running it again continues at the trial it stopped on and does not retrain the finished ones. A ledger written for a different space is refused. The tracker receives each trial's score as `sweep/value` at the trial's number, along with its `TrialFinished` record. A sweep needs `trainer.name`, because trials sharing one name would resume from each other's checkpoints.
+A finished trial is written to the ledger before it is reported. So if a sweep is interrupted, running it again continues at the trial it stopped on and does not retrain the finished ones. A ledger written for a different space, or by a different search, is refused; the same space with its fields in another order goes on in the order it started. The tracker receives each trial's score as `sweep/value` at the trial's number, along with its `TrialFinished` record. A sweep needs `trainer.name`, because trials sharing one name would resume from each other's checkpoints.
 
 The example continues the previous one and reuses `objective`, `data`, `Perplexity` and `jax`:
 

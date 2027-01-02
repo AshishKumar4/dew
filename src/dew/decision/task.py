@@ -12,7 +12,7 @@ import math
 import os
 import threading
 import warnings
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import astuple, dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
@@ -93,7 +93,7 @@ from dew.interop.sources import SourceReference
 from dew.layout import SegmentBound
 from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
-from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
+from dew.nn.inputs import ModelInputs, RowPlan, host_array, mesh_of
 from dew.nn.kernels.options import answering as program, compiled_together
 from dew.nn.protocols import Looped
 from dew.objectives.base import Metric, Objective, joined
@@ -1209,12 +1209,16 @@ class Decide(SavedRunTask, InItsForm):
         shape = planned.shape
         encoded = [row.encoded for row in planned.rows]
         seen = [(row.encoded, row.media) for row in planned.rows if row.media is not None]
-        inputs = DecisionInputs.collate(encoded, self.specials.pad, questions=shape.questions,
-                                        options=planned.options, context_length=self.context_length,
-                                        width=shape.length, attention=self.layout.attention)
+        # Laid out on the host, its images too, as a text pass's windows are.
+        inputs = DecisionInputs.collate(
+            encoded, self.specials.pad, questions=shape.questions, options=planned.options,
+            context_length=self.context_length, width=shape.length, attention=self.layout.attention,
+            whole_blocks=whole_blocks_of(self.layout))
         held = self.variables if variables is None else variables
         media = Images.joined(self.processor, seen)
-        return encoded, self._forward(held, staged(inputs), media=staged(media),
+        # On the default device, uncommitted: an image's patches are no rows a mesh splits by.
+        alone = RowPlan.over(None, len(encoded))
+        return encoded, self._forward(held, alone.place(staged(inputs)), media=alone.place(staged(media)),
                                       confidence_exit=confidence_exit, depths=depths)
 
     @property
@@ -1349,14 +1353,12 @@ class Decide(SavedRunTask, InItsForm):
         def collated(placed: Sequence[Window]) -> tuple[Batch, DecisionInputs]:
             fields = [read.map(window) for window, _ in placed]
             batch = {name: np.stack([window[name] for window in fields]) for name in fields[0]}
-            # The host's rows read on the process's own device, outside the weights' mesh a compile enters,
-            # and held on the host, as a pass's placement reads them (`RowPlan.place`): a pass compiled ahead
-            # on devices a process cannot reach (compile-only ones) reads none on them.
-            with jax.set_mesh(None):
-                inputs = laid_out(batch, bounds.segments, spans_in_context=in_context,
-                                  whole_blocks=whole_blocks_of(self.layout), attention=self.layout.attention,
-                                  fork_depth=fork_depth(self.layout), joint_forks=joint(self.layout))
-            return batch, jax.device_get(inputs)
+            # Held on the host, as a pass's placement reads them (`RowPlan.place`): a pass compiled ahead on
+            # devices a process cannot reach (compile-only ones) reads none on them.
+            return batch, laid_out(batch, bounds.segments, spans_in_context=in_context,
+                                   whole_blocks=whole_blocks_of(self.layout), attention=self.layout.attention,
+                                   fork_depth=fork_depth(self.layout), joint_forks=joint(self.layout),
+                                   on_host=True)
         batch, inputs = collated(windows)
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         again = None if confidence_exit is None else PackedPass(documents, pack, windows, collated, batch,
@@ -2329,7 +2331,7 @@ def _ordered(laid: Laid, logits: np.ndarray) -> np.ndarray:
 def laid_out(batch: Mapping[str, object], max_segments: int, *, spans_in_context: bool = False,
              whole_blocks: bool = False,
              attention: tuple[tuple[tuple[int, ...], ...], int] | None = None,
-             fork_depth: int = 1, joint_forks: bool = False) -> DecisionInputs:
+             fork_depth: int = 1, joint_forks: bool = False, on_host: bool = False) -> DecisionInputs:
     """The `DecisionInputs` of a batch of packed windows (`PackedRows`), each
     holding at most the rows its read declares (`tokens_bound`, `SegmentBound`: the most a window
     of the read holds, which it measured), else `max_segments` (the objective's bound), the questions'
@@ -2337,9 +2339,12 @@ def laid_out(batch: Mapping[str, object], max_segments: int, *, spans_in_context
     `spans_in_context` (`SegmentLayout.spans_in_context`), each row's block the whole row where
     `whole_blocks` (`whole_blocks_of`), its rows read in their streams as their layout's `attention`
     says (`Layout.attention`), its documents' chains at most `fork_depth` long and each row's read
-    together where `joint_forks` (`dew.decision.shared_state.fork_depth`, `Forks.joint`)."""
+    together where `joint_forks` (`dew.decision.shared_state.fork_depth`, `Forks.joint`); NumPy arrays
+    where `on_host`, which its caller places."""
+    read: Callable[..., Any] = host_array if on_host else jnp.asarray
+
     def array(name: str) -> jax.Array:
-        return jnp.asarray(batch[name])
+        return read(batch[name])
 
     def given(name: str) -> jax.Array | None:
         return array(name) if name in batch else None

@@ -89,8 +89,8 @@ from dew.state import Accumulation, Count, Open, TrainState, last_commit, local_
 from dew.telemetry.profile import Profiler, region
 from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
-from dew.training.budget import Pause, Plateau, every_step, recorded
-from dew.training.cadence import AtSteps, Cadence, Counted
+from dew.training.budget import EVAL_AT_CHECKPOINT, Pause, Plateau, every_step, pass_point, recorded
+from dew.training.cadence import AtSteps, Cadence, Counted, PassEnds
 from dew.training.contest import Contest, branched, kept_of
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
@@ -167,8 +167,6 @@ def declarations(suites: Mapping[str, EvalSuite], metrics: Sequence[Metric],
     return declared
 
 
-EVAL_AT_CHECKPOINT = "checkpoint"
-"""Sentinel `eval_every='checkpoint'` coupling evaluation directly to `run.checkpoint_due` (row 18907)."""
 
 
 class WindowStart(NamedTuple):
@@ -341,6 +339,8 @@ class FitPlan:
         if isinstance(every, Counted):
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
+        if isinstance(every, PassEnds):
+            return every.before(self.steps)
         return bool(every) and (self.steps is None or not isinstance(every, int) or every < self.steps)
 
     @staticmethod
@@ -348,12 +348,15 @@ class FitPlan:
               counts: Mapping[str, tuple[int, int]] | None = None, *,
               checkpoint_due: bool = False) -> bool:
         """Whether a cadence of steps (`int`), an explicit step list (`AtSteps`, on the clock `counts` holds
-        the step's count of: its committed updates or its steps), a counted clock (`Counted`), or
-        `eval_every='checkpoint'` falls on `step`; a duration or none never does here."""
+        the step's count of: its committed updates or its steps), a counted clock (`Counted`), the ends
+        of passes of unlike steps (`PassEnds`), or `eval_every='checkpoint'` falls on `step`; a duration or
+        none never does here."""
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due
         if isinstance(every, AtSteps | Counted):
             return every.due(counts or {})
+        if isinstance(every, PassEnds):
+            return every.due(step)
         return isinstance(every, int) and bool(every) and step % every == 0
 
     @staticmethod
@@ -366,22 +369,26 @@ class FitPlan:
         """`fit`'s log, validation and checkpoint cadences, its `checkpoints`' local one
         (`Checkpoints.local_every`), and its suites' (`validation_suites`), each
         written as steps, a list of updates or steps (`AtSteps`, `updates:a,b`, `steps:a,b`; a log's cadence
-        recurs), a duration, `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
+        recurs), a duration, `'checkpoint'` (`eval_every`), a pass of the data as `'epoch'` or `'passes'`
+        (validation's and the checkpoints', `pass_point`), or a share of the run such as "5%"."""
         def cadence(value, name: str) -> Cadence:
             return every_step(value, steps, tokens, accumulation, name=name, examples=examples)
+
+        def passing(value, name: str) -> Cadence:
+            return cadence(pass_point(value, loader, accumulation, name=name), name)
 
         def eval_cadence(value, name: str, saved_cadence) -> Cadence | str:
             if value == EVAL_AT_CHECKPOINT:
                 if not saved_cadence:
                     raise ValueError(f"{name}='checkpoint' requires checkpoint_every")
                 return EVAL_AT_CHECKPOINT
-            return cadence(value, name)
+            return passing(value, name)
 
         log_every, eval_every, checkpoint_every = written
         logged = cadence(log_every, "log_every")
-        if not logged or isinstance(logged, AtSteps):
+        if not logged or isinstance(logged, AtSteps | PassEnds):
             raise ValueError(f"log_every must be a positive cadence, got {log_every!r}")
-        saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else cadence(
+        saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else passing(
             checkpoint_every, "checkpoint_every")
         evaluated = eval_cadence(eval_every, "eval_every", saved)
         suites = {
@@ -1756,8 +1763,8 @@ class FitArguments(TypedDict, total=False):
     examples: int | None
     max_tokens: int | None
     log_every: int | str | Counted
-    eval_every: int | str | Counted | AtSteps | None
-    checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None
+    eval_every: Cadence | str
+    checkpoint_every: Cadence | str | datetime.timedelta
     checkpoint_final: bool
     scored_to: str | os.PathLike[str] | None
     metrics: Sequence[Metric]

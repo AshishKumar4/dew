@@ -637,3 +637,38 @@ def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_
     assert [report["priced"] for report in reports] == [1, 1], reports
     assert [report["streams"] for report in reports] == [False, False], reports
     assert [report["choice"]["fits"] for report in reports] == [False, False], reports
+
+
+@pytest.mark.parametrize("gated", [False, True], ids=["host-counted", "device-gated"])
+def test_a_layouts_price_counts_its_commit_as_often_as_the_step_runs_it(gated):
+    """A device plan is priced a loader batch at a time: its microbatch's program each of its two splits, and
+    its commit's once an update of four batches where the host counts the window, as the run calls them, or
+    once a split where the devices gate it; the fields its commit moves over the host link go as often."""
+    import types
+
+    from dew.nn.kernels import generation
+    from dew.telemetry.instrumentation import step_flops
+    from dew.training import streaming
+    from dew.training.transaction import Committed
+
+    def squared(width: int, last=None) -> jax.stages.Compiled:
+        def run(x):
+            return x @ x, x, x, x, x, last if last is None else Committed(
+                **{field.name: x[0, 0] > 0 if field.name == "admitted" else None
+                   for field in dataclasses.fields(Committed)})
+        return jax.jit(run).lower(jnp.ones((width, width), jnp.float32)).compile()
+
+    # A matrix of twice the width squares in eight times the work: with its commits, each of the two plans
+    # runs four microbatches' worth a batch, and every quotient below is a power of two's, exact.
+    micro, commit = squared(8, last=True if gated else None), squared(8 if gated else 16)
+    plan = types.SimpleNamespace(executable=micro, split=2, prepare=None,
+                                 commit=types.SimpleNamespace(executable=commit))
+    step, update = step_flops(micro).hardware, step_flops(commit).hardware
+    commits = 2 if gated else 1 / 4
+    assert update == (1 if gated else 8) * step > 0 and 2 * step + commits * update == 4 * step
+    alone = types.SimpleNamespace(executable=micro, split=1, prepare=None, commit=None)
+    with generation.assumed(generation.gpu_target("h100")):
+        whole = streaming.priced(alone, jnp.bfloat16, 1, 1 << 20)
+        price, resident = (streaming.priced(plan, jnp.bfloat16, 4, moved) for moved in (1 << 20, 0))
+    assert price.compute == resident.compute == 4 * whole.compute
+    assert price.host == commits * whole.host > 0 and resident.host == 0

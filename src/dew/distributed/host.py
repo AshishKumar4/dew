@@ -22,13 +22,13 @@ from jax.experimental.layout import Format
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 from jax.tree_util import KeyPath
 
-from dew.batch import FROZEN, PathFilter, Variables, freeze
+from dew.batch import FROZEN, PathFilter, Variables, freeze, unboxed
 from dew.distributed.pages import evict
 from dew.distributed.placement import Layout, Placement
 from dew.mesh import LogicalAxes
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
-from dew.nn.sharding import Suffix, also_boxed
+from dew.nn.sharding import Suffix, also_boxed, boxed_axes, looked_up
 
 
 def companion_mesh(accelerator: Mesh, devices=None) -> Mesh:
@@ -301,8 +301,19 @@ class HostPlacement:
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
         axes = self.axes(shapes) if self.axes is not None else None
-        with also_boxed(axes or {}):
-            shardings = layout.shardings(mesh, shapes)
+        # A boxed tree's own axes are bound here too, as `shardings` binds them for itself alone.
+        with also_boxed(boxed_axes(shapes)), also_boxed(axes or {}):
+            shardings = layout.offloaded(mesh, shapes)
+            staged = [jax.tree_util.keystr(path)
+                      for (path, leaf), sharding in zip(jax.tree_util.tree_leaves_with_path(unboxed(shapes)),
+                                                        jax.tree.leaves(shardings), strict=True)
+                      if sharding.memory_kind == "pinned_host" and not looked_up(path, leaf.ndim)]
+            if staged:
+                raise ValueError(
+                    f"host_parameters {list(layout.host_parameters)} keeps {staged[:3]} in pinned host "
+                    "memory, and a load places there the lookup tables its layers read by their rows "
+                    "alone; a stack that fetches each layer's parameters as it reaches it is served from a "
+                    "dew.inference.banks.LayerBanks source")
             layout.check(shapes, shardings, mesh)
         return shardings
 

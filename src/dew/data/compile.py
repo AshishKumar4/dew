@@ -18,7 +18,7 @@ import functools
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
+from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
 
 import grain.python as pygrain
 import numpy as np
@@ -89,7 +89,7 @@ from dew.data.dataset import (
     StepPhases,
     closed,
 )
-from dew.data.epochs import epoch_records, held_records, order_records, tail
+from dew.data.epochs import carries, epoch_records, held_records, order_records, tail
 from dew.data.explained import Chooser, TrainingRead
 from dew.data.facts import laid_out, merge_facts, row_lengths
 from dew.data.handed import Handed, native_loader
@@ -788,7 +788,6 @@ def compile(
     provision: bool = False,
     loading: Loading | None = None,
     seed: int = 0,
-    rejections: Literal["drop", "mask"] = "drop",
     resume: DataResume = "relaxed",
     examples: int | None = None,
     widths: Mapping[str, object] | None = None,
@@ -821,14 +820,14 @@ def compile(
     if isinstance(train.source, Phases) and examples is None:
         return _compile_phases(train.stages, train.source, validation=validation, host=host,
                                objective=objective, read=read, chooser=chooser, provision=provision,
-                               loading=loading, seed=seed, rejections=rejections, resume=resume, steps=steps,
-                               budget=tokens, widths=widths,
+                               loading=loading, seed=seed, resume=resume, steps=steps, budget=tokens,
+                               widths=widths,
                                measured=measured if isinstance(measured, tuple) else None)
     if isinstance(measured, tuple):
         raise TypeError("a measure of each phase binds a run of phases alone")
     counting = count_passes and examples is None and epochs is None
     staged = _staged(train, validation, objective=objective, read=read, provision=provision, loading=loading,
-                     seed=seed, rejections=rejections, examples=examples, widths=widths, measured=measured,
+                     seed=seed, examples=examples, widths=widths, measured=measured,
                      epochs=epochs, counting=counting)
     batches = _run_batches(staged, steps=steps, examples=examples, epochs=epochs, tokens=tokens)
     loader = _compiled(staged, _coordinated(staged.train), host=host, resume=resume, batches=batches,
@@ -916,17 +915,12 @@ def _staged(
     provision: bool,
     loading: Loading,
     seed: int,
-    rejections: Literal["drop", "mask"],
     examples: int | None = None,
     widths: Mapping[str, object] | None = None,
     measured: _TrainingMeasured | None = None,
     epochs: int | None = None,
     counting: bool = False,
 ) -> _Staged:
-    if rejections == "mask":
-        raise ValueError(
-            "rejections='mask' needs an objective proven mask-safe; no objective currently declares it"
-        )
     stated = train.batching
     batch_tokens = stated.tokens if isinstance(stated, TokenBudget) else None
     if measured is None:
@@ -1219,6 +1213,7 @@ def _compiled(
         fields=_fixed_fields(original, train_host),
         widths=_bound_widths(original),
         tail=tail(train, build),
+        carries=carries(train, build),
         order_records=ordered,
         # As a reader of each share is built (`_Build.pool_stages`): a whole-file corpus's pool bounded by its
         # shards over the run's shares, which are read here, once (`_Build.whole_files_of`).
@@ -1558,7 +1553,6 @@ def _compile_phases(
     provision: bool,
     loading: Loading,
     seed: int,
-    rejections: Literal["drop", "mask"],
     resume: DataResume,
     steps: int | None = None,
     budget: int | None = None,
@@ -1586,7 +1580,7 @@ def _compile_phases(
         # past an earlier phase is measured as it continues (row 6713: each phase was measured twice).
         fresh = measured is not None and continued is source.pipelines[index] and alone is None
         phase = _staged(continued._then(*outer), alone, objective=objective, read=read,
-                        provision=provision, loading=loading, seed=seed, rejections=rejections, widths=widths,
+                        provision=provision, loading=loading, seed=seed, widths=widths,
                         measured=measured[index] if fresh and measured is not None else None)
         return _skipping(_stamped(phase, members or {}), consumed, source.pipelines[index], ordered)
 

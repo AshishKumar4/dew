@@ -47,7 +47,7 @@ from uuid import uuid4
 import jax
 
 from dew.inference.engine import settled
-from dew.inference.rollouts import INFRASTRUCTURE, DatedDraws, Draw, RolloutServer, counted
+from dew.inference.rollouts import INFRASTRUCTURE, DatedDraws, Draw, RolloutServer, SessionServer, counted
 
 from .episodes import Environment, Episode, EpisodeId, EpisodeProgress, EpisodeStatus, session_of, step_action
 from .rollout import PromptTask, Reward, scored_draw
@@ -90,6 +90,8 @@ class _Handle:
     cancelled: bool = False
     first: Future[Draw] | None = None
     """The session's first call, None before it."""
+    binding: str = field(default_factory=lambda: uuid4().hex)
+    """What names the session: its record, and its calls' session on a server that keeps one."""
 
 
 class EnvironmentSource:
@@ -99,7 +101,9 @@ class EnvironmentSource:
     `verifier(task, episode)` scores completed and truncated episodes. Both
     read the task's own payload, and `identity.task` is the submission's
     serial number. `workers` is the most sessions that run at once, and the
-    server batches their calls. The server's sampling policy must set an EOS
+    server batches their calls. Over a server that keeps a session's cache
+    between its draws (`SessionServer`), an episode's calls go on one session
+    of the episode's own, which ends with it. The server's sampling policy must set an EOS
     id or a stop string. `cancel` stops a session at its next turn or during a draw, but
     never inside `environment.step`. So an environment must bound its own
     step time, as `SubprocessEnvironment` does with its wall clock, or a hung
@@ -144,7 +148,7 @@ class EnvironmentSource:
             handle = _Handle(version)
             drawn = jax.random.fold_in(key, sample)
             identity = EpisodeId(serial, 0, sample, tuple(int(word) for word in jax.random.key_data(drawn)))
-            future = self._pool.submit(self._run, task, identity, version, drawn, handle, counted_by)
+            future = self._pool.submit(self._episode, task, identity, version, drawn, handle, counted_by)
             with self._lock:
                 self._handles[future] = handle
             future.add_done_callback(self._forget)
@@ -180,14 +184,22 @@ class EnvironmentSource:
         with self._lock:
             self._handles.pop(future, None)
 
+    @property
+    def _sessions(self) -> SessionServer | None:
+        """The server where it keeps a session's cache between its draws, else None."""
+        return self.server if isinstance(self.server, SessionServer) else None
+
     def _draw(self, context: tuple[int, ...], key: jax.Array, handle: _Handle,
               counted_by: Mapping[str, int]) -> Future[Draw] | None:
         """One call on the server, with the count of a looped model's passes `submit` admitted
-        (`counted_by`), finished, or None when the session is cancelled while it runs."""
+        (`counted_by`), on the handle's session where the server keeps one, finished, or None when the session
+        is cancelled while it runs."""
         handle.wake.clear()
         if handle.cancelled:
             return None
-        pending = self.server.submit(context, self.max_new_tokens, key=key, **counted_by)
+        sessions, tokens = self._sessions, self.max_new_tokens
+        pending = (self.server.submit(context, tokens, key=key, **counted_by) if sessions is None else
+                   sessions.submit(context, tokens, key=key, session_id=handle.binding, **counted_by))
         handle.first = handle.first or pending
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
@@ -220,10 +232,20 @@ class EnvironmentSource:
             episode.pending = draw
             episode.commit(draw, step_action(environment, draw))
 
+    def _episode(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
+                 counted_by: Mapping[str, int]) -> Session:
+        """One episode's session (`_run`), the server's own of it ended before its future settles, so what
+        waits for the episodes and then for the server (its engines' sleep) finds it ended."""
+        try:
+            return self._run(task, identity, version, key, handle, counted_by)
+        finally:
+            if handle.first is not None and (sessions := self._sessions) is not None:
+                sessions.close_session(handle.binding)
+
     def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
              counted_by: Mapping[str, int]) -> Session:
         episode = EpisodeProgress(identity, self.server.sampling)
-        binding = uuid4().hex
+        binding = handle.binding
         broken = False
         try:
             with self.environment(task, identity) as environment:

@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeGuard, Unpack
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeGuard, Unpack
 
 import jax
 import jax.numpy as jnp
@@ -19,7 +19,7 @@ from dew._records import JSON
 from dew.batch import POSITIONS_FIELD, VALIDITY_FIELD
 from dew.interop.sources import SourceReference
 from dew.nn import audio as audio_nn
-from dew.nn.inputs import Media, ModelInputs, media_slots, pad_token_rows
+from dew.nn.inputs import Media, ModelInputs, host_array, media_slots, pad_token_rows
 from dew.nn.mimo_audio import MiMoAudio
 from dew.registry import towers
 
@@ -607,8 +607,9 @@ class Processor:
             arrays[name] = (value.float() if value.dtype == torch.bfloat16 else value).numpy()
         return arrays
 
-    def from_hf(self, values: Mapping[str, object]) -> ModelInputs:
-        """Check a processor's raw outputs and turn them into `ModelInputs` for the device.
+    def from_hf(self, values: Mapping[str, object], *, on_host: bool = False) -> ModelInputs:
+        """Check a processor's raw outputs and turn them into `ModelInputs` for the device, or with `on_host`
+        into host arrays of the same dtypes, which a caller places itself.
 
         A field with no native model input, or `input_ids` that are not
         nonempty integer `[B, S]` rows, raises ValueError.
@@ -678,10 +679,15 @@ class Processor:
         if np.any(text < 0) or np.any(text >= self.vocab_size):
             raise ValueError("input_ids must lie in the text vocabulary, including any hard media ranges, "
                              "save the placeholders media fill")
+        read: Callable[..., Any] = host_array if on_host else jnp.asarray
+
+        def held(field: np.ndarray) -> jax.Array:
+            return read(field)
+
         prepared = ModelInputs(
-            jnp.asarray(tokens, jnp.int32),
-            {name: jnp.asarray(field) for name, field in token_fields.items()},
-            {name: jnp.asarray(field) for name, field in conditioning.items()},
+            held(tokens.astype(np.int32)),
+            {name: held(field) for name, field in token_fields.items()},
+            {name: held(field) for name, field in conditioning.items()},
         )
         prepared.validate()
         return prepared

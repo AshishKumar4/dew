@@ -18,7 +18,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Mapping
-from typing import Annotated, Self
+from typing import Annotated, ClassVar, Self
 
 import jax
 import jax.numpy as jnp
@@ -30,8 +30,9 @@ from dew._members import parameter_type, parameters
 from dew._records import record
 from dew.batch import Variables, unboxed
 from dew.checkpoints import Checkpoints
-from dew.config import ObjectiveConfig, Prepared, RunConfig
+from dew.config import ObjectiveConfig, Prepared, RunConfig, pinned_step
 from dew.config.media import media_field
+from dew.inputs.condition import SOURCE_SHAPES
 from dew.objectives.base import Objective
 from dew.objectives.world_model import CausalTokenizer, TokenizerObjective, WorldModelObjective
 from dew.registry import Configured, ModelConfig, models, objectives
@@ -59,6 +60,7 @@ class WorldModelRunConfig(RunConfig):
     labeled. The objectives read frames in [-1, 1]; uint8 pixels, as the data workers write them, are
     scaled to it (`dew.objectives.world_model.unit_frames`)."""
 
+    BUILT: ClassVar[tuple[str, ...]] = (*RunConfig.BUILT, "tokenizer.step")
 
     model: ModelConfig = dataclasses.field(
         default_factory=lambda: ModelConfig(functools.partial(CausalTokenizer)))
@@ -162,12 +164,13 @@ class WorldModelRunConfig(RunConfig):
         from dew.objectives.drawn import fresh_draw
 
         with Checkpoints(held.run) as checkpoints:
-            variables = checkpoints.variables(step=held.step, ema=False)
+            # A run prepared for its shapes alone, an ahead compile's, reads none of the tokenizer's weights.
+            variables = (checkpoints.stored(held.step)["variables"] if SOURCE_SHAPES.get() else
+                         checkpoints.variables(step=held.step, ema=False))
         # Drawn plain, as a checkpoint holds it: a draw's boxes (`nn.with_logical_partitioning`) are its
         # table's; within a fresh draw, no launch certified at its shapes (`fresh_draw`).
         with fresh_draw():
-            fresh = unboxed(jax.eval_shape(lambda key: tokenizer.init(key, jnp.zeros((1, *frame))),
-                                           jax.random.key(0)))
+            fresh = unboxed(jax.eval_shape(lambda: tokenizer.init(jax.random.key(0), jnp.zeros((1, *frame)))))
         try:
             fitting = jax.tree.map(lambda drawn, read: np.shape(drawn) == np.shape(read), fresh, variables)
         except ValueError:
@@ -180,14 +183,16 @@ class WorldModelRunConfig(RunConfig):
 
     def pinned(self) -> Self:
         """This run with its sources pinned (`RunConfig.pinned`), and the step of its saved tokenizer named
-        as it resolves now (`Checkpoints.pinned`: the latest, or the best), so its record names the step it
-        read and a resume reads it again."""
+        as it resolves now (`pinned_step`), so its record names the step it read; a resume naming it by a
+        selection or leaving it unset reads the recorded step again (`pinned_as_resumed`), whatever the
+        tokenizer's run has trained since."""
         run = super().pinned()
+        if run.tokenizer is not None and (resumed := self.resumed_run()) is not None:
+            run = run.pinned_as_resumed(resumed, "tokenizer.step")
         held = run.tokenizer
         if held is not None and not isinstance(held.step, int):
-            with Checkpoints(held.run) as checkpoints:
-                step = checkpoints.pinned(held.step)
-            run = dataclasses.replace(run, tokenizer=dataclasses.replace(held, step=step))
+            run = dataclasses.replace(run, tokenizer=dataclasses.replace(
+                held, step=pinned_step(held.run, held.step)))
         return run
 
 

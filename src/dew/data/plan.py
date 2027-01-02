@@ -1025,6 +1025,9 @@ and typed PRNG key implementations stated by Rime's versioned canonical digest (
 `dew._stated.stated`). A run saved under another version resumes with the Dew that wrote it, or goes on from
 its weights as a new run that reads its data afresh."""
 
+REJECTIONS = "drop"
+"""How every read treats a record a step refuses, which each plan records: it is dropped."""
+
 
 def saved_identity(identity: str) -> str:
     """A plan's identity (`Plan.identity`) a position saved (a phases' position's finished phases,
@@ -1255,7 +1258,6 @@ class Plan:
     order: Mapping[str, object]
     derived: Mapping[str, str] = dataclasses.field(default_factory=dict)
     topology: Mapping[str, object] = dataclasses.field(default_factory=dict)
-    rejections: Literal["drop", "mask"] = "drop"
     cache: tuple[str, ...] = ()
     volatile: bool = False
     members: Mapping[str, str] = dataclasses.field(default_factory=dict)
@@ -1316,7 +1318,7 @@ class Plan:
 
     def _facts(self, topology: Mapping[str, object]) -> dict[str, JSON]:
         return {"derived": json_value(self.derived, "derived"), "topology": json_value(topology, "topology"),
-                "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
+                "rejections": REJECTIONS, "cache": list(self.cache), "volatile": self.volatile,
                 "members": json_value(self.members, "members"), "exact": self.manifest.exact}
 
     def identity(self) -> str:
@@ -1414,7 +1416,7 @@ class Plan:
         # A mix whose members changed is compared member by member (`_edited_members`): each kept
         # member's order, sources, steps, facts and caches are its digest's, and the rest is the
         # mixture's.
-        fields: dict[str, JSON] = {"lowering": self.lowering, "rejections": self.rejections,
+        fields: dict[str, JSON] = {"lowering": self.lowering, "rejections": REJECTIONS,
                                    "volatile": self.volatile}
         if edited is None:
             fields["cache"] = list(self.cache)

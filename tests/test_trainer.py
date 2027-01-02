@@ -215,10 +215,11 @@ ENDINGS = {
     "best weights, local": Ending(
         {**LOCAL, "checkpoint_final": False, "best": Best("val/loss", mode="min", weights_only=True)},
         {"published": (True, True), "kept": "weights"}, saves=copied),
-    # A landed local copy is not written over by a save that then lands short, nor its step evaluated.
+    # A landed local copy is not written over by a save that then lands short, nor its step evaluated; the
+    # final evaluation's winner is written, whatever the run's saves are.
     "live, local, save short": Ending(
         {"steps": 3, "eval_every": 2, "checkpoint_final": False},
-        {"copied": [2], "scored": [3], "committed": []}, live=True,
+        {"copied": [2], "scored": [3], "committed": [3]}, live=True,
         saves=lambda root: saves(root, Copying, {2}, local=True, keep=10)),
     # A due save refused for room is not tried again for the evaluation, which waits for the next (row 17774);
     # a stream that ends on it lands it before a final validation that then fails.
@@ -591,3 +592,16 @@ class PoisonedThird(Counting):
         if batch["index"][0] == 2:
             batch = {**batch, "x": np.full_like(batch["x"], np.nan)}
         return batch
+
+
+def test_a_run_that_must_continue_is_refused_with_nothing_to_continue(tmp_path):
+    """`resume='require'` starts nothing afresh: a trainer of no Checkpoints, or of a directory holding none,
+    is refused wherever its first step is chosen, by a fit and by a compile ahead of it alike."""
+    from dew.training.startup import resumed_step
+
+    for trainer in (make_trainer(), make_trainer(tmp_path)):
+        with pytest.raises(ValueError):
+            resumed_step(trainer, "require")
+        with pytest.raises(ValueError):
+            trainer.fit(dataset(), steps=1, resume="require")
+        assert resumed_step(trainer, "auto") is None

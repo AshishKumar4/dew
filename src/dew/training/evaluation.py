@@ -55,7 +55,7 @@ from dew.objectives.passes import PassReports
 from dew.scores import Summary, recorded_name
 from dew.telemetry.profile import region
 from dew.telemetry.records import EvaluationFailed
-from dew.training.cadence import AtSteps, Counted
+from dew.training.cadence import Cadence
 from dew.training.memory import noted_outside
 from dew.training.staging import fetched, fetched_state
 from dew.training.tracker import Tracker, write_artifact
@@ -153,7 +153,7 @@ class EvalSuite:
 
     data: Split
     metrics: Sequence[Metric] = ()
-    every: int | str | Counted | AtSteps | None = None
+    every: Cadence | str = None
 
 
 @dataclass(frozen=True, eq=False)

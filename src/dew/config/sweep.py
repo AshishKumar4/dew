@@ -12,16 +12,23 @@ and asks it for the next point; it needs `dewml[hpo]`.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
+import logging
 import math
+import types
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, Self
 
 import numpy as np
 
 from dew._files import write_atomically
+from dew._records import JSON
+from dew._stated import Unestablished, config_key
 from dew.telemetry.records import TrialFinished, tracker_json
+
+_log = logging.getLogger(__name__)
 
 type Choice = None | bool | int | float | str
 """One candidate value for a swept field, of a type both JSON and Optuna can hold."""
@@ -101,23 +108,84 @@ def _recorded(space: Space) -> dict[str, list[Choice]]:
     return {field: list(values) for field, values in space.items()}
 
 
-def read_ledger(path: Path, space: Space) -> list[TrialFinished]:
-    """Read the ledger's finished trials, refusing a ledger of another space."""
-    if not path.exists():
-        return []
-    ledger = json.loads(path.read_text())
-    if ledger['space'] != _recorded(space):
-        raise ValueError(f'{path} holds a sweep over {sorted(ledger["space"])}, not this space; '
-                         f'a resumed sweep continues the space it started')
-    return [TrialFinished.read(row) for row in ledger['trials']]
+def _form(search):
+    """What tells a caller's `search` from another: a function itself, a partial's function and arguments, a
+    method's and its receiver's, any other object's class and state (`__getstate__`)."""
+    if isinstance(search, functools.partial):
+        return _form(search.func), search.args, search.keywords
+    if isinstance(search, types.MethodType):
+        return search.__func__, _form(search.__self__)
+    if isinstance(search, (types.FunctionType, types.BuiltinFunctionType, type)):
+        return search
+    return type(search), search.__getstate__()
 
 
-def write_ledger(path: Path, space: Space, trials: Sequence[TrialFinished]) -> None:
-    """Replace the ledger with `trials`, whole, so an interrupt cannot leave
-    half a ledger behind."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomically(path, json.dumps({'space': _recorded(space),
-                                       'trials': [tracker_json(trial) for trial in trials]}, indent=2))
+def _searched(search: Search) -> dict[str, JSON]:
+    """The search as the ledger names it: one of Dew's own by its class and fields, which a later Dew reads
+    alike, and a caller's by its code and everything it holds (`_form`, `dew._stated.config_key`). One
+    nothing can state (it holds an open study) is named by the reason why."""
+    kind = type(search)
+    if kind in (RandomSearch, GridSearch, OptunaSearch):
+        return {"class": f"{kind.__module__}:{kind.__qualname__}", "fields": tracker_json(search)}
+    try:
+        return {"stated": config_key("dew.config.sweep.search.v1", _form(search), "the sweep's search")}
+    except Unestablished as reason:
+        return {"unstated": str(reason)}
+
+
+def _alike(mine: JSON, theirs: JSON | Space) -> bool:
+    """Whether two records are one JSON text, mappings in any order: a `True` is no 1 there, nor a 1 a 1.0,
+    which compare equal here and train apart."""
+    return json.dumps(mine, sort_keys=True) == json.dumps(theirs, sort_keys=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class Ledger:
+    """A sweep's record at `path`: the `space` it searches, its fields in the order its trials were drawn in,
+    how it searches it, and the trials finished."""
+
+    path: Path
+    space: Space
+    search: dict[str, JSON]
+    trials: tuple[TrialFinished, ...] = ()
+
+    @classmethod
+    def opened(cls, path: Path, space: Space, search: Search) -> Self:
+        """The sweep `path` holds, or a new one over `space` by `search`. A held sweep goes on over the space
+        as it started it, in its own order of fields: a grid's point is its place in that order, so another
+        order would train one point twice and miss another. One of another space or another search is
+        refused, and so is a search nothing could state, which no process can tell from another: a sweep
+        by one says as it starts that it does not resume. A ledger written before ledgers named their search
+        goes on by the one given, which its next trial records."""
+        held = cls(path, _recorded(space), _searched(search))
+        ledger = json.loads(path.read_text()) if path.exists() else None
+        drawn = None if ledger is None else ledger.get("search")
+        unstated = held.search.get("unstated") or (drawn or {}).get("unstated")
+        if drawn is None and unstated:
+            _log.warning("the sweep %s records cannot be resumed once it stops: %s", path, unstated)
+        if ledger is None:
+            return held
+        if not _alike(ledger["space"], held.space):
+            raise ValueError(f"{path} holds a sweep over {sorted(ledger['space'])}, not this space; "
+                             "a resumed sweep continues the space it started")
+        if drawn is not None and unstated:
+            raise ValueError(f"{path} cannot be resumed: whether the search given started it cannot be told "
+                             f"({unstated}); a search is known again as a function or a class a module "
+                             "defines, holding plain values")
+        if drawn is not None and not _alike(drawn, held.search):
+            raise ValueError(f"{path} holds a sweep drawn by {drawn}, not by {held.search}; a resumed sweep "
+                             "continues the search it started")
+        return dataclasses.replace(held, space=ledger["space"],
+                                   trials=tuple(TrialFinished.read(row) for row in ledger["trials"]))
+
+    def finished(self, trial: TrialFinished) -> Self:
+        """This ledger with `trial`, written whole, so an interrupt cannot leave half of it behind."""
+        ledger = dataclasses.replace(self, trials=(*self.trials, trial))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomically(self.path, json.dumps({
+            "space": ledger.space, "search": self.search,
+            "trials": [tracker_json(each) for each in ledger.trials]}, indent=2))
+        return ledger
 
 
 __all__ = ["Choice", "GridSearch", "OptunaSearch", "Point", "RandomSearch", "Search", "Space"]

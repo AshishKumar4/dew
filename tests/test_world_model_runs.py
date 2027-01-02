@@ -6,14 +6,18 @@ import functools
 from pathlib import Path
 from typing import Any
 
+import jax
 import numpy as np
+import pytest
 
 from dew import registry
+from dew._records import scoped
 from dew.config import ObjectiveConfig, TrainerConfig
 from dew.config.world_model import TokenizerConfig, WorldModelRunConfig
 from dew.data import Files, Memory
 from dew.data.pipeline import Pipeline
 from dew.data.sinks import export
+from dew.inputs.condition import SOURCE_SHAPES
 from dew.optim import Adam, OptimConfig
 from dew.registry import ModelConfig
 
@@ -74,3 +78,37 @@ def test_a_dynamics_stage_over_labeled_clips_derives_its_action_width_from_them(
     tokenizer_run(tmp_path, clips).prepare().train("tokenizer")
     state = dynamics_run(tmp_path, clips, tmp_path / "tokenizer").prepare().train("labeled")
     assert state.variables["params"]["action_projection"]["kernel"].shape == (2, DYNAMICS["width"])
+
+
+def test_a_dynamics_run_resumes_over_the_tokenizer_step_it_started_over(tmp_path):
+    """The same dynamics command run again, its tokenizer's run trained on since, resumes over the step it
+    recorded, its step left unset or named by a selection (`latest`), and another step it names outright is
+    refused; a build ahead of it reads the recorded step's shapes and none of its weights."""
+    clips = stored(tmp_path / "clips")
+
+    def tokenizer(steps):
+        run = tokenizer_run(tmp_path, clips)
+        return dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, steps=steps))
+
+    def dynamics(steps, step=None):
+        run = dynamics_run(tmp_path, clips, tmp_path / "tokenizer", trainer=dataclasses.replace(
+            trainer(tmp_path, steps, 1), name="dynamics"))
+        return dataclasses.replace(run, tokenizer=TokenizerConfig(str(tmp_path / "tokenizer"), step))
+
+    tokenizer(TOKENIZER_STEPS).prepare().train("tokenizer")
+    dynamics(1, "latest").prepare().train("dynamics")
+    tokenizer(TOKENIZER_STEPS + 2).prepare().train("tokenizer")
+    resumed = dynamics(2, "latest").prepare()
+    for run in (resumed.run, dynamics(2).prepare().run):
+        assert isinstance(run, WorldModelRunConfig)
+        assert run.tokenizer == TokenizerConfig(str(tmp_path / "tokenizer"), TOKENIZER_STEPS)
+    with pytest.raises(ValueError):
+        dynamics(2, TOKENIZER_STEPS + 2).prepare().train("dynamics")
+    assert int(resumed.train("dynamics").step) == 2
+
+    with scoped(SOURCE_SHAPES, value=True):
+        ahead = dynamics(2).prepare().objective.held_variables()
+    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(ahead))
+    read = resumed.objective.held_variables()
+    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), ahead) == jax.tree.map(
+        lambda leaf: (leaf.shape, leaf.dtype), read)

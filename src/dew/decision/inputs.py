@@ -17,7 +17,7 @@ from flax import struct
 from dew.batch import POSITIONS_FIELD, VALIDITY_FIELD
 from dew.decision.layout import Encoded, question_fields
 from dew.layout import Coordinates, Forks, coordinates
-from dew.nn.inputs import pad_token_rows
+from dew.nn.inputs import host_array, pad_token_rows
 
 
 def question_owners(segments, spans, questions, spans_in_context: bool, xp=np, rows=None):
@@ -149,7 +149,8 @@ class DecisionInputs:
     @classmethod
     def collate(cls, rows: Sequence[Encoded], pad: int, *, questions: int | None = None,
                 options: int | None = None, context_length: int | None = None, width: int | None = None,
-                attention: tuple[tuple[tuple[int, ...], ...], int] | None = None) -> DecisionInputs:
+                attention: tuple[tuple[tuple[int, ...], ...], int] | None = None,
+                whole_blocks: bool = False) -> DecisionInputs:
         """Right-pad `rows` into one batch (`pad_token_rows`), one row a window, its question
         and option slots to the widest.
 
@@ -159,7 +160,9 @@ class DecisionInputs:
         up to `OPTION_TILE`, where that is fewer than the grid's slots (`compacted`).
         With a `context_length`, each row's context (`Encoded.context`, none
         where it holds none) is padded to that many tokens. Rows in streams are read as their layout's
-        `attention` says (`Layout.attention`).
+        `attention` says (`Layout.attention`), and each row's one block is the whole row where
+        `whole_blocks` (`dew.decision.task.whole_blocks_of`), as a packed window's (`laid_out`).
+        The batch is laid out on the host alone, as NumPy arrays.
         """
         positioned = rows[0].positions is not None
         if any((row.positions is not None) != positioned for row in rows):
@@ -200,37 +203,36 @@ class DecisionInputs:
         labelled = labelled_rows(rows)
         laid = [question_fields(row, count, width, labelled) for row in rows]
         stacked = {name: np.stack([fields[name] for fields in laid]) for name in laid[0]}
-        along: dict[str, Any] = {name: jnp.asarray(value) for name, value in stacked.items()}
+        along: dict[str, Any] = {name: host_array(value) for name, value in stacked.items()}
         real_options = stacked["options"]
         most = int(real_options.reshape(len(rows), -1).sum(axis=1).max())
         held = -(-max(most, 1) // OPTION_TILE) * OPTION_TILE
         indexed = [compacted(row, held) for row in real_options] if held < count * width else None
         slots_of, slotted = ((None, None) if indexed is None else
-                             (jnp.asarray(np.stack([slot for slot, _ in indexed])),
-                              jnp.asarray(np.stack([real for _, real in indexed]))))
+                             (np.stack([slot for slot, _ in indexed]),
+                              np.stack([real for _, real in indexed])))
         context = lengths = None
         if context_length is not None:
             held = [row.context or () for row in rows]
             if max(map(len, held)) > context_length:
                 raise ValueError(f"a row's context holds {max(map(len, held))} tokens, more than the "
                                  f"{context_length} the backbone's cross-attention reads")
-            context = jnp.asarray([[*tokens, *[pad] * (context_length - len(tokens))] for tokens in held],
-                                  jnp.int32)
-            lengths = jnp.asarray([len(tokens) for tokens in held], jnp.int32)
-        return cls(tokens=jnp.asarray(tokens), segments=jnp.asarray(valid, jnp.int32),
-                   **along,
-                   positions=jnp.asarray(padded[POSITIONS_FIELD], jnp.int32) if positioned else None,
-                   slots=jnp.asarray(padded["slots"], jnp.int32) if "slots" in fields else None,
-                   option_slots=slots_of, slotted=slotted,
-                   context=context, context_lengths=lengths,
-                   # The padding is in no block, and no stream.
-                   blocks=jnp.asarray(np.where(valid, padded["blocks"], -1), jnp.int32) if blocked else None,
-                   streams=(jnp.asarray(np.where(valid, padded["streams"], -1), jnp.int32) if streamed
-                            else None),
-                   documents=documents, parents=parents, fork_depth=depth, joint_forks=joint,
+            context = np.asarray([[*tokens, *[pad] * (context_length - len(tokens))] for tokens in held],
+                                  np.int32)
+            lengths = np.asarray([len(tokens) for tokens in held], np.int32)
+        along |= {
+            "tokens": host_array(tokens), "segments": valid.astype(np.int32),
+            "positions": np.asarray(padded[POSITIONS_FIELD], np.int32) if positioned else None,
+            "slots": np.asarray(padded["slots"], np.int32) if "slots" in fields else None,
+            "option_slots": slots_of, "slotted": slotted, "context": context, "context_lengths": lengths,
+            # The padding is in no block, and no stream.
+            "blocks": np.where(valid, padded["blocks"], -1).astype(np.int32) if blocked else None,
+            "streams": np.where(valid, padded["streams"], -1).astype(np.int32) if streamed else None,
+            "documents": documents, "parents": parents}
+        return cls(**along, fork_depth=depth, joint_forks=joint,
                    reads=None if attention is None else attention[0],
                    fragments=1 if attention is None else attention[1],
-                   spans_in_context=in_context)
+                   spans_in_context=in_context, whole_blocks=whole_blocks and blocked)
 
 
 def labelled_rows(rows: Sequence[Encoded]) -> bool:

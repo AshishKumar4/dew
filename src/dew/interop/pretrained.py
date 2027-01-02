@@ -552,7 +552,6 @@ class Pretrained(decoders.ReleaseRecord):
         `gguf_file` names a GGUF file in the repo or directory. Its metadata is the config, its
         block-quantized tensors are dequantized to float32 (`dew.interop.gguf`), and its tokenizer is the
         processor when the repo ships no tokenizer.
-
         `single_file` selects an original diffusion checkpoint, converted through Diffusers' key maps
         (`dew.interop.single_file`); `dduf_file` selects a packed diffusion pipeline (`dew.interop.dduf`).
         Both load through the ordinary directory pipeline after conversion. `fallback="torchax"` selects the
@@ -564,7 +563,6 @@ class Pretrained(decoders.ReleaseRecord):
         `tokenizer-compat/` provides a standard tokenizer, it takes precedence without running code. True
         also grants the source trust on subsequent loads in this process. None, the default, follows the
         process's grants (`trust=(name,)` or `--trust name`). False never runs it.
-
         Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of another, naming its kind.
 
         `text_only=True` loads a multimodal wrapper's language model alone, as its text family's own
@@ -592,22 +590,23 @@ class Pretrained(decoders.ReleaseRecord):
         multiply and an export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts, a ModelOpt source's
         W4A16_NVFP4 Linears, and an FP8 one's experts and Linears whose inputs it rounds; one its format
         packs none of stays dense, named in the log. A source that declares its inputs rounded, at scales it
-        stores or forms (`quantized_loads.input_quantization`), computes so; `unrounded_inputs=True` quantizes
-        its weights alone.
-        A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
+        stores or forms (`quantized_loads.input_quantization`), computes so, or with `unrounded_inputs=True`
+        its weights alone. A saved Dew run loads as `dew export` writes it, at `step` with `ema`
+        (`released_run`), and a run's native release from its directory or its Hub repository.
         """
         name_or_dir, trust_remote_code = released_source(
             name_or_dir, trust_remote_code, step=step, ema=ema, mesh=mesh, layout=layout,
             kind=cls if fallback is None else None)  # The transformers forward runs it as another kind.
+        native = functools.partial(
+            native_source, cls, name_or_dir, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype,
+            on_host=on_host, weights=weights, max_seq_len=max_seq_len, building={
+                "subfolder": subfolder, "gguf_file": gguf_file, "single_file": single_file,
+                "dduf_file": dduf_file, "fallback": fallback, "text_only": text_only,
+                "modeling_overrides": modeling_overrides or None, "prediction_depths": prediction_depths,
+                "dex": dex, "precision": precision, "packed_weights": packed_weights,
+                "unrounded_inputs": unrounded_inputs})
         if native_release(name_or_dir):
-            return native_source(cls, name_or_dir, mesh=mesh, layout=layout, dtype=dtype,
-                                 param_dtype=param_dtype, on_host=on_host, weights=weights,
-                                 max_seq_len=max_seq_len, building={
-                "revision": revision, "subfolder": subfolder, "gguf_file": gguf_file,
-                "single_file": single_file, "dduf_file": dduf_file, "fallback": fallback,
-                "text_only": text_only, "modeling_overrides": modeling_overrides or None,
-                "prediction_depths": prediction_depths, "dex": dex, "precision": precision,
-                "packed_weights": packed_weights, "unrounded_inputs": unrounded_inputs})
+            return native(revision=revision)
         selected = _selected_payload(fallback, gguf_file=gguf_file, single_file=single_file,
                                      dduf_file=dduf_file)
         streaming, placed = _placement(mesh, layout, on_host=on_host, weights=weights)
@@ -616,6 +615,8 @@ class Pretrained(decoders.ReleaseRecord):
         directory, reference, composite = _source_metadata(
             sources.SourceReference(str(name_or_dir), revision, subfolder, remote_code=trust_remote_code),
             selected, fallback, modeling_overrides)
+        if native_release(directory):
+            return native(commit=directory)
         loading = load_settings(reference.directory(directory), numerics, dtype, param_dtype, max_seq_len)
         options = _Options(loading.dtype, loading.param_dtype, placed, streaming=streaming or not weights,
                            weights=weights, max_seq_len=loading.max_seq_len, overrides=modeling_overrides,

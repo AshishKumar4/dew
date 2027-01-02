@@ -164,6 +164,22 @@ EXPORT_MANIFEST = "_dew_manifest.json"
 export opens (`dew.data.sources.files`, `dew.data.sinks`)."""
 
 
+ENCODED = 1
+"""The record codec of an export whose records Dew encodes (`dew.data.sources.codec.encode`), as its manifest
+names it; an export of payloads kept as they are names none."""
+
+
+def encoded_records(manifest: Mapping[str, object] | None) -> bool:
+    """Whether the records of the export `manifest` commits are Dew's encoding of rows (`ENCODED`), or their
+    payloads as they are: existing shards, whose manifest names no codec, or a directory of no manifest. A
+    codec this Dew has no reader for is refused, its bytes no payload of the records they encode."""
+    codec = None if manifest is None else manifest.get("codec")
+    if codec not in (None, ENCODED):
+        raise ValueError(f"the export's records are in codec {codec!r}, which this Dew does not read (it "
+                         f"reads {ENCODED}, or payloads as they are); read it with the Dew that wrote it")
+    return codec == ENCODED
+
+
 def commit_export(
     root: Store, *, format: str, codec: int | None, rows: int, files: list[Mapping[str, object]],
     metadata: Mapping[str, object] | None = None, certified: Mapping[str, JSON] | None = None,

@@ -39,6 +39,7 @@ from dew.interop.decoder_config import (
     integer,
     mlp_layer_types,
     moe_layer_freq,
+    partial_rope_record,
     plain_rope_part,
     scheduled_experts,
     sparse_layers,
@@ -226,10 +227,7 @@ def _flash_rope(hf_config: Mapping[str, object], used: set[str], record: Decoder
 
 
 def _flash_rope_written(model: CausalTransformer) -> Mapping[str, object]:
-    resolved = {kind: model.kind_of(kind) for kind in _KINDS}
-    return {'rope_parameters': {kind: {'rope_type': 'default', 'rope_theta': held.rope_theta,
-                                       'partial_rotary_factor': held.partial_rotary_factor or 1.0}
-                                for kind, held in resolved.items()}}
+    return {'rope_parameters': {kind: partial_rope_record(model.kind_of(kind)) for kind in _KINDS}}
 
 
 def _flash_sinks(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:

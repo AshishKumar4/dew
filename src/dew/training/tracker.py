@@ -30,7 +30,7 @@ import jax
 import numpy as np
 
 from dew._cleanup import attempted
-from dew._records import integer, record
+from dew._records import JSON, integer, record
 from dew.artifacts import (
     Artifact,
     Decisions,
@@ -353,6 +353,17 @@ class LocalTracker(_OwnedTracker):
         files = write_artifact(value, prefix)
         self._write('records.jsonl', {'type': type(value).__name__, 'step': step,
                                     'time': time.time(), 'files': [path.name for path in files]})
+
+    def records(self, kind: type) -> list[Mapping[str, JSON]]:
+        """The fields of each record of `kind` the journal holds (`artifact`), in the order they were
+        reported, as `tracker_json` wrote them; none where no report wrote one yet."""
+        self._check()
+        journal = self.directory / 'records.jsonl'
+        if not journal.exists():
+            return []
+        with journal.open() as handle:
+            rows = [json.loads(line) for line in handle]
+        return [row['value'] for row in rows if row['type'] == kind.__name__]
 
     def scalars(self) -> list[tuple[int, dict[str, float]]]:
         """The scalars the journal holds, each report's step and values in the order they were

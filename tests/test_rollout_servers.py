@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -565,6 +566,10 @@ def token_route():
                 held.serves = int(request["new_version"])
                 self.answer(200, {"success": True})
                 return
+            if self.path == "/close_session":
+                # A token-only service serves none of vLLM's RL routes.
+                self.answer(404, {})
+                return
             first = 10 + held.serves
             held.arrived.put(self.path)
             if held.answers.get(timeout=60) == "hold":
@@ -758,7 +763,8 @@ class _Fleet(_JSONEngine):
     """vLLM's token route and its fleet control routes, each request recorded as its path, body and
     session (`calls`) and each draw answered as the engine's `state` says: the passes it runs, the version
     it serves, a draw drawn by two versions, at another count of passes, or with a lost log-probability,
-    and once its `gate` opens where it holds one."""
+    and once its `gate` opens where it holds one. A session's release is answered `slow` seconds late, and
+    `calls` holds `released` as it is."""
 
     calls: ClassVar[list] = []
     state: ClassVar[dict] = {}
@@ -768,6 +774,9 @@ class _Fleet(_JSONEngine):
         body = json.loads(raw) if raw else None
         self.calls.append((self.path, body, self.headers.get("X-Session-Id")))
         state = self.state
+        if self.path == "/close_session":
+            time.sleep(state.get("slow", 0.0))
+            self.calls.append(("released", body, None))
         if state.get("generation_only") and self.path != "/inference/v1/generate":
             self.answer(404, {})
             return
@@ -823,12 +832,13 @@ def fleet():
 
 
 def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_sleeps_between_rollouts(fleet):
-    """A `VLLMGenerateServer` over two replicas sends a session's draws (`session_scope`) to one of them,
-    named in `X-Session-Id`, and releases it on both (`close_session`); switches both to a cohort's count of
-    passes before its first draw, each draw reporting it; puts both to sleep once a rollout is admitted
-    (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw an
-    engine says two versions drew, at another count of passes than it was sent for, or with a lost
-    log-probability (-9999) is refused."""
+    """A `VLLMGenerateServer` over two replicas sends a session's draws (`submit`'s `session_id`) to one of
+    them, named in `X-Session-Id`, and releases it on both (`close_session`); switches both to a cohort's
+    count of passes before its first draw, each draw reporting it; puts both to sleep once a rollout is
+    admitted (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw
+    an engine says two versions drew, at another count of passes than it was sent for, or with a lost
+    log-probability (-9999) is refused. A draw at another count of passes waits for the sessions ended before
+    it to be let go, as it does for their draws."""
     from dew.inference.rollouts import VLLMGenerateServer
     from dew.sampling.text import Sampling
 
@@ -841,9 +851,11 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
                                 version=1, workers=2, timeout=30.0, require_version=True, loop_passes=True,
                                 colocated_sleep=True)
     try:
-        with server.session_scope("session-7"):
-            drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2).result(timeout=30) for key in (1, 2)]
+        drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2, session_id="session-7"
+                               ).result(timeout=30) for key in (1, 2)]
         assert [(draw.version, draw.loop_passes, draw.tokens) for draw in drawn] == [(1, 2, (5, 2))] * 2
+        for engine in fleet:
+            engine.state["slow"] = 0.2
         server.close_session("session-7")
         fleet[1].state["refuse"] = True
         with pytest.raises(RuntimeError):
@@ -876,8 +888,98 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
         paths = [path for path, _, _ in engine.calls]
         assert engine.state["passes"] == 4
         assert paths.count("/close_session") == paths.count("/sleep?level=1&mode=wait") == 1
+        # No engine turns to the next draw's passes before it has let the session go.
+        assert [path for path in paths if path in ("/set_loop_passes", "released")][:3] == [
+            "/set_loop_passes", "released", "/set_loop_passes"]
         assert (paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")
                 < paths.index("/wake_up?tags=kv_cache"))
+
+
+def episodes_over(server, episodes: int, ends=None) -> list:
+    """`episodes` episodes of three turns each, run on `server` by an `EnvironmentSource`, their environment
+    raising `ends` at its last turn where given: each episode's session, or what it raised."""
+    import contextlib
+
+    from dew.objectives.rl import EnvironmentSource, Task
+    from dew.objectives.rl.episodes import EpisodeStatus, Observation
+
+    class Turns:
+        def __init__(self):
+            self.turn = 0
+
+        def reset(self):
+            return Observation((1, 3))
+
+        def step(self, action):
+            self.turn += 1
+            if self.turn < 3:
+                return Observation((*action.prompt, *action.tokens, 3))
+            if ends is not None:
+                raise ends
+            return Observation((), EpisodeStatus.COMPLETED)
+
+    source = EnvironmentSource(server, lambda task, identity: contextlib.nullcontext(Turns()),
+                               lambda task, episode: 1.0, max_prompt_tokens=32, max_new_tokens=8, max_turns=4)
+    try:
+        played = source.submit(Task("episode"), episodes, version=1, key=jax.random.key(0))
+        return [future.exception(timeout=60) or future.result() for future in played]
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize("case", ["dev routes", "token routes alone", "a failing environment"])
+def test_an_episodes_turns_go_to_one_replica_and_its_session_ends_with_it(fleet, case):
+    """`EnvironmentSource` draws each episode's turns on one session of its own, so one replica of a fleet
+    serves them all, and has every replica let go of it as the episode ends, by its last turn, or by its
+    environment failing. An engine with no `/close_session` is asked once, however late it says so and
+    however many episodes end meanwhile, and serves them alike."""
+    from dew.inference.rollouts import InfrastructureError, VLLMGenerateServer
+    from dew.objectives.rl.sessions import Status
+    from dew.sampling.text import Sampling
+
+    for engine in fleet:
+        engine.state.update(version=1, passes=1, generation_only=case == "token routes alone", slow=0.1)
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet),
+                                Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), lambda *_: None,
+                                version=1, workers=4, timeout=30.0)
+    try:
+        ends = InfrastructureError("the sandbox is gone") if case == "a failing environment" else None
+        played = episodes_over(server, 4, ends)
+    finally:
+        server.close()
+    ended = Status.INFRA_ERROR if ends is not None else Status.COMPLETED
+    assert [session.status for session in played] == [ended] * 4, played
+    drawn = [[session for path, _, session in engine.calls if path == "/inference/v1/generate"]
+             for engine in fleet]
+    assert not any(None in calls for calls in drawn)
+    assert all(calls.count(session) == 3 for calls in drawn for session in calls)
+    sessions = set(drawn[0]) | set(drawn[1])
+    assert len(sessions) == 4 and not set(drawn[0]) & set(drawn[1])
+    for engine in fleet:
+        closed = [body["session_id"] for path, body, _ in engine.calls if path == "/close_session"]
+        assert len(closed) == 1 if case == "token routes alone" else sorted(closed) == sorted(sessions)
+
+
+def test_colocated_engines_sleep_once_every_episodes_session_is_let_go(fleet):
+    """A rollout's engines are put to sleep (`colocated_sleep`, `after_rollout`) only once each has answered
+    the release of every episode's session, however slow."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling.text import Sampling
+
+    for engine in fleet:
+        engine.state.update(version=1, passes=1, slow=0.2)
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet),
+                                Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), lambda *_: None,
+                                version=1, workers=4, timeout=30.0, colocated_sleep=True)
+    try:
+        episodes_over(server, 3)
+        server.after_rollout()
+    finally:
+        server.close()
+    for engine in fleet:
+        paths = [path for path, _, _ in engine.calls]
+        assert paths.count("released") == 3
+        assert paths.index("/sleep?level=1&mode=wait") == len(paths) - 1
 
 
 def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):

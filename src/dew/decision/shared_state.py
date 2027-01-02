@@ -224,7 +224,7 @@ def joint(layout: Layout) -> bool:
 
 
 def collated_forks(rows: Sequence[Encoded], documents: np.ndarray, count: int
-                   ) -> tuple[jax.Array, jax.Array, int, bool]:
+                   ) -> tuple[np.ndarray, np.ndarray, int, bool]:
     """A collated batch of `rows` over one state, a window a row (`DecisionInputs.collate`): their tokens'
     `documents`, each document's parent among a row's `count` questions' and its shared part's, its
     shared part document 1 and each question's own part continuing it, or with siblings the question's
@@ -233,8 +233,7 @@ def collated_forks(rows: Sequence[Encoded], documents: np.ndarray, count: int
     chained = rows[0].forked_parents is not None
     continued = np.arange(count + 1) if chained else np.arange(count + 1) > 0
     parents = np.broadcast_to(continued, (len(rows), count + 1))
-    return (jnp.asarray(documents, jnp.int32), jnp.asarray(parents, jnp.int32), count if chained else 1,
-            chained)
+    return documents.astype(np.int32), parents.astype(np.int32), count if chained else 1, chained
 
 
 def asked_over(documents: jax.Array, parents: jax.Array, depth: int) -> jax.Array:

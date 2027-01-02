@@ -152,6 +152,15 @@ def order_records(train: Pipeline, build: _Build) -> int | None:
     return (len(placed) - 1) * stage.size + integer(placed[len(placed) - 1], "a batch's size")
 
 
+def carries(train: Pipeline, build: _Build) -> bool:
+    """Whether a training read of `train` reads the records a pass leaves short of a batch into the next
+    pass's first batch (`Loader.carries`): where its records go on past a pass before they are batched, by
+    a repeat written there, by parts that never end, or by the read's own at its root (`_Build.batched`)."""
+    repeated = train.repeat_at
+    return bool(build.lowering.records_unending or (build.training and build.lowering.rooted)
+                or (repeated is not None and repeated < train.batch_at))
+
+
 def tail(train: Pipeline, build: _Build) -> Tail:
     """What a training read of `train` does with the records an epoch leaves short of a batch: reads
     them, where its records never end (`_Lowering.records_unending`) or the read repeats them at its root

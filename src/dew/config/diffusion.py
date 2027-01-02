@@ -25,6 +25,7 @@ from dew.config.media import media_field
 from dew.diffusion.presets import EDM, Flow, build_process
 from dew.diffusion.process import Process
 from dew.inputs import AudioCondition, Field, InputSpec, TextCondition
+from dew.inputs.condition import SOURCE_SHAPES
 from dew.interop.autoencoders.pretrained import PretrainedAutoencoder
 from dew.nn.autoencoders import AutoEncoder
 from dew.nn.protocols import IntervalModel, TimeScaled
@@ -423,7 +424,8 @@ class DiffusionRunConfig(RunConfig):
         if not fresh and not issubclass(kind, GuidanceDistillationObjective):
             return {}
         run = SavedRun.pinned(self.teacher_run)
-        published = run.variables(ema=None) if fresh else None
+        # A run prepared for its shapes alone, an ahead compile's, reads none of the teacher's weights.
+        published = None if not fresh else (run.stored if SOURCE_SHAPES.get() else run.variables)(ema=None)
         given: TeacherArguments = {} if published is None else {"teacher_variables": published}
         if issubclass(kind, GuidanceDistillationObjective):
             task = TextToImage.from_saved(run, variables=teacher_weights(variables, published, whole=True))

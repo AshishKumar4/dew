@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from dew._coordination import agreed, agreed_count, from_every_process
 from dew.telemetry import profile as telemetry_profile
 from dew.telemetry.instrumentation import BOUND_MARKS, logged_utilization
-from dew.telemetry.records import ProfileTraced, Record
+from dew.telemetry.records import ProfileTraced, Record, StepCompiled, StepLaunched, reported_number
 from dew.training._lowering import KernelRecord, kernel_summary
 from dew.training.tracker import LocalTracker
 
@@ -377,25 +377,22 @@ class ProfileReport:
                              f"covers those begun after {warmup} to {warmup + steps - 1}")
         run = directory / name
         # The window's log, and any score the run's end logged under its last step beside it.
-        logged = {key: value for step, scalars in LocalTracker(run / "tracking").scalars()
+        journal = LocalTracker(run / "tracking")
+        logged = {key: value for step, scalars in journal.scalars()
                   if step == warmup + steps for key, value in scalars.items()}
-        records = (run / "tracking" / "records.jsonl").read_text().splitlines()
-        entries = list(map(json.loads, records))
-        compiled = [entry for entry in entries if entry["type"] == "StepCompiled"]
-        compiles = [entry["value"]["seconds"] for entry in compiled]
+        compiled = journal.records(StepCompiled)
+        compiles = [reported_number(entry["seconds"], "seconds") for entry in compiled]
         # The program the window ran: the one its last step ran, by its batch signature's digest
         # (`ProfileTraced.signature`), compiled then or earlier, a signature read again after another's
         # reusing its program (row 6822).
-        traced_window = next((entry["value"] for entry in reversed(entries)
-                              if entry["type"] == "ProfileTraced"), {})
-        program = traced_window.get("signature")
-        ran = [entry["value"] for entry in compiled
-               if program is not None and entry["value"].get("signature") == program]
+        program = next((entry.get("signature") for entry in reversed(journal.records(ProfileTraced))), None)
+        ran = [entry for entry in compiled if program is not None and entry.get("signature") == program]
         plan = ran[-1].get("plan") if ran else None
         # What it launched where the run's end recorded it (`StepLaunched`), else its plan's candidates.
-        launched = [entry["value"]["kernels"] for entry in entries
-                    if entry["type"] == "StepLaunched" and entry["value"]["signature"] == program]
+        launched = [entry["kernels"] for entry in journal.records(StepLaunched)
+                    if entry["signature"] == program]
         kernels = launched[-1] if launched else plan.get("kernels") if isinstance(plan, dict) else None
+        assert kernels is None or isinstance(kernels, dict), "a step's kernels are recorded as their record"
         manifest = json.loads((capture / "manifest.json").read_text())
         reasons = manifest.get("capture_reasons") or []
         planes = {} if reasons else device_events(capture)[0]

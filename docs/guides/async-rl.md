@@ -50,6 +50,8 @@ A rollout server samples completions of token prompts and tracks which version o
 - `submit(prompt_ids, max_new_tokens, key=...)` returns a future `Draw`: the sampled IDs, their log-probabilities under the sampling policy, the raw model's log-probabilities where the server has them, a `finish_reason` (`stop` or `length`) and the policy `version`. Cancelling the future stops the draw on Dew's own server, on vLLM's token route and, at its next chunk, on SGLang. On vLLM's completions endpoint a draw already running finishes and is dropped.
 - `load(variables, version)` sends new weights. Sampling continues meanwhile, so a draw's version is that of the oldest weights that may have produced one of its tokens. A draw that had not begun when the new weights arrived is sampled from them and reports their version. vLLM finishes the draws it is running before it takes new weights, so `load` waits for them. If a push fails, no draw is sent until one succeeds: each fails with `InfrastructureError`, which a scheduler retries.
 
+- `submit(..., session_id=...)` and `close_session(session_id)` on `NativeRolloutServer` and `VLLMGenerateServer` (`dew.inference.SessionServer`) draw a conversation's calls on one session. The native server keeps the session's prefix pages until you close it, and a vLLM fleet sends all its calls to one replica. `EnvironmentSource` opens one session per episode and closes it when the episode ends.
+
 | Server | Runs on | Sampling it accepts | Raw log-probabilities |
 |---|---|---|---|
 | `NativeRolloutServer` | Dew's `Server`, in the training process | Any `Sampling` | Yes |

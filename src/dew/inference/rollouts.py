@@ -30,9 +30,11 @@ import functools
 import hashlib
 import inspect
 import itertools
+import logging
 import math
 import socket
 import threading
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -95,6 +97,8 @@ INFRASTRUCTURE = (InfrastructureError, OSError)
 """What a rollout's external boundary, not its code, fails with (`InfrastructureError`, any `OSError`):
 what a session source, a reward or a harness trial turns into an `INFRA_ERROR` session."""
 
+
+_log = logging.getLogger(__name__)
 
 FINISH_REASONS = frozenset({"stop", "tool_calls", "length", "abort"})
 """How a model call ended: on an EOS id or a stop string (`stop`), on a tool call the harness reads
@@ -416,6 +420,26 @@ class RolloutServer(Protocol):
     def close(self) -> None: ...
 
 
+@runtime_checkable
+class SessionServer(Protocol):
+    """What a rollout server that keeps a session's cache between its draws has beside `RolloutServer`'s
+    methods: `submit` takes the `session_id` a draw goes on, a conversation or an agent between its tools'
+    calls, by any nonempty string its every draw names, and `close_session` has what is kept for it let go,
+    waiting for no engine to do it. The draws are the same without one. A server without it keeps nothing by
+    session."""
+
+    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
+               loop_passes: int | None = None, session_id: str | None = None) -> Future[Draw]: ...
+
+    def close_session(self, session_id: str) -> None: ...
+
+
+def _session(session_id: str) -> str:
+    if not session_id:
+        raise ValueError(f"a session is named by a nonempty string, got {session_id!r}")
+    return session_id
+
+
 def _prompt(prompt: Sequence[int]) -> tuple[int, ...]:
     ids = tuple(token_id(token, where="a rollout prompt") for token in prompt)
     if not ids:
@@ -536,16 +560,19 @@ class NativeRolloutServer:
         return self._version
 
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
-               loop_passes: int | None = None) -> Future[Draw]:
+               loop_passes: int | None = None, session_id: str | None = None) -> Future[Draw]:
         """Queue one draw and return its future, at a looped model's `loop_passes` where given
         (`Server.submit`'s). Cancelling the future withdraws the draw (`Server.cancel`): one waiting never
-        seats, and one running gives its slot and its pages back at the server's next step.
+        seats, and one running gives its slot and its pages back at the server's next step. Where the server
+        keeps its prefix pages by session (`_keeps_sessions`), the draw goes on the session `session_id`
+        names, whose pages stay until `close_session`.
 
         A request the server refuses raises here, and the other requests keep
         running.
         """
         request = request_key(key)
         ids, budget = _prompt(prompt), _budget(max_new_tokens)
+        session = None if session_id is None else _session(session_id)
         future: Future[Draw] = Future()
         # Held from the draw's entry among those outstanding until what settles it is in place: an interrupt
         # past its ticket's queueing left a draw no callback would settle.
@@ -566,7 +593,8 @@ class NativeRolloutServer:
             try:
                 with self._loading:
                     ticket = server.submit(np.asarray(ids, np.int32), budget, key=request,
-                                           loop_passes=loop_passes)
+                                           loop_passes=loop_passes,
+                                           session_id=session if self._keeps_sessions(server) else None)
                     with self._futures:
                         self._reported[ticket] = self._version
                         if future in self._outstanding:
@@ -603,6 +631,20 @@ class NativeRolloutServer:
             ticket.add_done_callback(resolve)
             future.add_done_callback(withdrawn)
         return future
+
+    @staticmethod
+    def _keeps_sessions(server: Server) -> bool:
+        """Whether `server` keeps prefix pages by the session whose draws read them: one with a prefix cache,
+        stepped by this process alone. A pool's processes step theirs together, and a session ends on each
+        when its own caller says so, so its pages give way there as any prefix's do."""
+        return server.reuses_prefixes and not server.pooled
+
+    def close_session(self, session_id: str) -> None:
+        """End the session `session_id` (`Server.close_session`): the pages its draws alone read are the
+        first to give way."""
+        named, server = _session(session_id), self._server
+        if server is not None and self._keeps_sessions(server):
+            server.close_session(named)
 
     def _claimed(self, future: Future[Draw]) -> bool:
         """Whether this call takes `future` from the outstanding draws. The one
@@ -1023,7 +1065,7 @@ class _Request:
     at once, and the engine sees the disconnect and stops drawing. A request
     aborted before it connects ends as it connects. Its route calls `taken`
     once the engine has said it has the request, before it ends. It is sent
-    for the `session` its caller drew it in (`_RequestServer.session_scope`),
+    for the `session` its draw goes on (`VLLMGenerateServer.submit`),
     and a looped model's count of `passes` the engine runs it at, None where
     neither is stated.
     """
@@ -1075,14 +1117,19 @@ class _Request:
                 self._connection.shutdown(socket.SHUT_RDWR)
 
 
+class AbsentRoute(RuntimeError):
+    """An engine answered that it serves no such route (404 or 405)."""
+
+
 def _post(root: str, path: str, body: JSON, timeout: float, *, reports: bool = False,
           request: _Request | None = None, headers: Mapping[str, str] | None = None) -> httpx.Response:
     """POST `body` with `headers`, refusing any answer but 200 and, when the call `reports`, a `success` that
     is not true.
 
     An engine that cannot be reached, times out, or answers 5xx or 429 raises
-    `InfrastructureError`, as a `request` aborted while it waits does; any
-    other refusal raises RuntimeError.
+    `InfrastructureError`, as a `request` aborted while it waits does; one
+    that serves no such route raises `AbsentRoute`, and any other refusal
+    RuntimeError.
     """
     import httpx
 
@@ -1095,6 +1142,8 @@ def _post(root: str, path: str, body: JSON, timeout: float, *, reports: bool = F
         raise InfrastructureError(f"{route} failed: {type(error).__name__}: {error}") from error
     if response.status_code >= 500 or response.status_code == 429:
         raise InfrastructureError(f"{route} answered {response.status_code}: {response.text}")
+    if response.status_code in (404, 405):
+        raise AbsentRoute(f"{route} answered {response.status_code}: {response.text}")
     if response.status_code != 200 or (reports and not _succeeded(response)):
         raise RuntimeError(f"{route} answered {response.status_code}: {response.text}")
     return response
@@ -1181,12 +1230,6 @@ class _Replicas(Protocol):
     engines: tuple[str, ...]
 
 
-class _Session(threading.local):
-    """The session a thread draws in (`_RequestServer.session_scope`), None outside one."""
-
-    session: str | None = None
-
-
 class _RequestServer:
     """The request pool, version and weight sync the HTTP rollout servers share.
 
@@ -1210,8 +1253,7 @@ class _RequestServer:
     passes (`passes`, `VLLMGenerateServer(loop_passes=True)`) takes a draw's
     `loop_passes`: a count other than the one they run switches them
     (`_switch_passes`) once no draw is outstanding, as a cohort of draws at
-    one count ends before the next begins. A draw submitted inside
-    `session_scope` is sent for that session.
+    one count ends before the next begins.
     """
 
     def __init__(self, sampling: Sampling, weights: WeightSync, version: int, workers: int, *,
@@ -1249,7 +1291,6 @@ class _RequestServer:
         self._launch: Callable[[], None] | None = None
         self._cohort: int | None = None
         """The scheduler's agreed depth, fixed for every turn of every admitted session."""
-        self._session = _Session()
 
     @property
     def sampling(self) -> Sampling:
@@ -1258,19 +1299,6 @@ class _RequestServer:
     @property
     def version(self) -> int:
         return self._version
-
-    @contextlib.contextmanager
-    def session_scope(self, session_id: str) -> Iterator[None]:
-        """Draws this thread submits inside it sent for session `session_id`: an engine keeping a session's
-        cache (`X-Session-Id`) serves its next call from it, and a server of several replicas sends them all
-        to one (`VLLMGenerateServer`), until `close_session` lets it go."""
-        if not session_id:
-            raise ValueError(f"a session is named by a nonempty string, got {session_id!r}")
-        outer, self._session.session = self._session.session, session_id
-        try:
-            yield
-        finally:
-            self._session.session = outer
 
     def _switch_passes(self, passes: int) -> None:
         """Have the engines run a looped model's block `passes` times a draw (`passes` servers only)."""
@@ -1305,7 +1333,8 @@ class _RequestServer:
             return False
         for older in self._outstanding.values():
             if older is request:
-                return True
+                # A switch reaches every engine, so the sessions ended before it are let go first.
+                return request.passes == self._running or not self._releases()
             if older.passes != request.passes:
                 return False
         return False
@@ -1360,16 +1389,26 @@ class _RequestServer:
                 self._told()
 
     def drain(self, timeout: float | None = None) -> None:
-        """Wait until no draw is outstanding, each ended, failed or cancelled with its request; TimeoutError
-        past `timeout` seconds."""
+        """Wait until no draw is outstanding, each ended, failed or cancelled with its request, and every
+        session ended so far is let go (`SessionServer.close_session`); TimeoutError past `timeout`
+        seconds."""
         with interrupts_held(), self._changed:
             self._drained(timeout)
+
+    def _unfinished(self) -> dict[str, int]:
+        """What the server's engines still have to finish (`_drained`), counted by kind."""
+        return {"rollout draws": len(self._outstanding), "sessions' releases": self._releases()}
+
+    def _releases(self) -> int:
+        """The sessions ended whose release some engine has still to answer: none, where none keeps one."""
+        return 0
 
     def _drained(self, timeout: float | None) -> None:
         """`drain`, for a caller that holds `_changed`, which it takes no second time: the wait gives it back
         whole, so the draws it waits for end."""
-        if not self._until(lambda: not self._outstanding, timeout):
-            raise TimeoutError(f"{len(self._outstanding)} rollout draws outstanding after {timeout} s")
+        if not self._until(lambda: not any(self._unfinished().values()), timeout):
+            left = " and ".join(f"{count} {kind}" for kind, count in self._unfinished().items() if count)
+            raise TimeoutError(f"{left} outstanding after {timeout} s")
 
     def _until(self, ready: Callable[[], bool], timeout: float | None = None) -> bool:
         """Wait, holding `_changed` once, until `ready()` holds, or `timeout` seconds at most; whether it
@@ -1389,10 +1428,15 @@ class _RequestServer:
 
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
                loop_passes: int | None = None) -> Future[Draw]:
+        return self._queued(prompt, max_new_tokens, key=key, loop_passes=loop_passes)
+
+    def _queued(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
+                loop_passes: int | None, session: str | None = None) -> Future[Draw]:
+        """`submit`'s draw, sent for `session` where the server's engines keep one's cache."""
         seed = key_seed(key)
         assert seed is not None
         ids, budget = _prompt(prompt), _budget(max_new_tokens)
-        request = _Request(self._taken, session=self._session.session)
+        request = _Request(self._taken, session=session)
         future: Future[Draw] = Future()
 
         def drawn() -> Draw:
@@ -1749,9 +1793,9 @@ class VLLMGenerateServer(_RequestServer):
     so a weight push, which waits for the draws in flight, waits for no draw
     its caller gave up.
 
-    `base_url` names one replica, or several: a draw submitted in a session
-    (`session_scope`) goes to the one its name hashes to, whose cache keeps
-    the session's blocks until `close_session`, any other to each in turn.
+    `base_url` names one replica, or several: a draw submitted for a session
+    (`submit`'s `session_id`) goes to the one its name hashes to, whose cache
+    keeps the session's blocks until `close_session`, any other to each in turn.
     The fleet's control calls (a pass count's switch, sleep, wake, a
     session's release) reach every replica: `control_engines`, else those the
     weights push reaches (`SafetensorsReload.engines`, `NCCLPush.engines`),
@@ -1761,7 +1805,8 @@ class VLLMGenerateServer(_RequestServer):
     With `require_version`, each draw's answer must state the one weight
     version that drew it (`weight_versions`), the one it was sent under;
     a stated one is checked wherever given. A token-only service needs no
-    dev routes. Its initial `default` spans name the launch checkpoint until
+    dev routes: one without `/close_session` still draws a session on its one
+    replica, and ends it by its own eviction. Its initial `default` spans name the launch checkpoint until
     the first push. Version stamping, pass switching, explicit controls and
     replica weight pushes use vLLM's RL routes (VLLM_SERVER_DEV_MODE=1).
     With `colocated_sleep`, its
@@ -1797,6 +1842,12 @@ class VLLMGenerateServer(_RequestServer):
         self._require_version = require_version
         replicas = tuple(control_engines) or (weights.engines if isinstance(weights, _Replicas) else ())
         self._control = tuple(root.rstrip("/") for root in (replicas or roots))
+        self._releasing = self._control
+        """The replicas a session's release reaches: all but those that answered it has no such route."""
+        self._ended: deque[str] = deque()
+        """The sessions ended and not yet let go on every replica, in order (`close_session`)."""
+        self._letting_go = False
+        """Whether a thread is letting go of them (`_let_go`)."""
         self._launch_agreed = False
         controlled = replicas or require_version or loop_passes or colocated_sleep
         self._unstamped = version >= 0 and not controlled
@@ -1895,16 +1946,66 @@ class VLLMGenerateServer(_RequestServer):
             _own_part("vllm sleep", lambda: _vllm_sleep(self._control, self._sleep_level, self._timeout)
                       if jax.process_index() == 0 else None)
 
+    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
+               loop_passes: int | None = None, session_id: str | None = None) -> Future[Draw]:
+        """`RolloutServer.submit`, each draw of the session `session_id` sent to one replica and named to it
+        (`X-Session-Id`), whose cache then holds the session's earlier turns."""
+        return self._queued(prompt, max_new_tokens, key=key, loop_passes=loop_passes,
+                            session=None if session_id is None else _session(session_id))
+
     def close_session(self, session_id: str) -> None:
-        """Let every replica release what it keeps for session `session_id`: its idle blocks and its host
-        cache's."""
-        if not session_id:
-            raise ValueError(f"a session is named by a nonempty string, got {session_id!r}")
+        """Have every replica release what it keeps for session `session_id`: its idle blocks and its host
+        cache's. One thread tells them, session after session, and this returns at once: `drain`, a
+        cohort's switch and the engines' sleep wait for every session ended before them, as for the draws. A
+        replica started without vLLM's RL routes (`VLLM_SERVER_DEV_MODE=1`) has none to release it by: it is
+        asked once, which is logged, and its own eviction ends each session there. One that cannot be told is
+        logged, and keeps those blocks until it evicts them."""
+        named = _session(session_id)
+        with interrupts_held(), self._changed:
+            self._ended.append(named)
+            if not self._letting_go:
+                self._letting_go = True
+                threading.Thread(target=self._let_go, name="dew-session-release").start()
+
+    def _releases(self) -> int:
+        return len(self._ended)
+
+    def _let_go(self) -> None:
+        """Release every session ended (`_ended`) in turn, until none is left."""
+        while True:
+            with interrupts_held(), self._changed:
+                if not self._ended:
+                    self._letting_go = False
+                    return
+                named = self._ended[0]
+            try:
+                self._released(named)
+            except Exception as error:  # No caller is left to raise it to, and the next session's turn comes.
+                _log.warning("%s: %s", type(error).__name__, str(error))
+            finally:
+                with interrupts_held(), self._changed:
+                    self._ended.popleft()
+                    self._told()
+
+    def _released(self, named: str) -> None:
+        """Release session `named` on every replica that has the route (`close_session`)."""
+        if not self._releasing:
+            return
 
         def close(root: str) -> None:
-            _post(root, "/close_session", {"session_id": session_id}, self._timeout, reports=True)
+            _post(root, "/close_session", {"session_id": named}, self._timeout, reports=True)
 
-        _refused(-1, self._control, _on_every(self._control, close))
+        failures = _on_every(self._releasing, close)
+        without = [root for root, failure in failures.items() if isinstance(failure, AbsentRoute)]
+        if without:
+            self._releasing = tuple(root for root in self._releasing if root not in without)
+            _log.info("%s answered no /close_session, one of vLLM's RL routes (VLLM_SERVER_DEV_MODE=1): each "
+                      "session's blocks there end by the engine's own eviction", ", ".join(without))
+        failed = {root: failure for root, failure in failures.items() if root not in without}
+        if failed:
+            raise InfrastructureError(f"session {named} was not released on {len(failed)} of "
+                                      f"{len(self._control)} replicas: "
+                                      + "; ".join(f"{root}: {failure}" for root, failure in failed.items()))
 
     def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
         sampling = self._sampling

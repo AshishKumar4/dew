@@ -210,3 +210,105 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
         assert loaded.trainer.eval_every == AtSteps((2, 4), None), (earlier, accumulation)
         loaded.save(str(tmp_path / f"again-{index}"))
         assert RunConfig.load(str(tmp_path / f"again-{index}")).trainer.eval_every == AtSteps((2, 4), None)
+
+
+def test_a_resumed_sweep_goes_on_by_the_search_and_the_order_it_started(tmp_path):
+    """A sweep run again with its space's fields in another order trains each of the grid's points once, as
+    the sweep nobody stopped does; another search, or the same one from another seed, is refused. A ledger
+    written before ledgers named their search goes on."""
+    import json
+
+    from recording import RecordingTracker
+
+    from dew.config import TrainerConfig
+    from dew.config.sweep import GridSearch, RandomSearch
+
+    run = RunConfig(trainer=TrainerConfig(name="swept", checkpoint_dir=str(tmp_path)))
+    space = {"optim.lr": [0.01, 0.003], "trainer.steps": [1, 2, 3]}
+    other = dict(reversed(space.items()))
+
+    def swept(name, space, trials, search):
+        return [trial.overrides for trial in run.sweep(
+            space, train=lambda config: config.optim.lr * config.trainer.steps, trials=trials,
+            ledger=tmp_path / name, tracker=RecordingTracker(), search=search)]
+
+    whole = swept("whole.json", space, 6, GridSearch())
+    assert len({tuple(sorted(point.items())) for point in whole}) == 6
+    assert swept("stopped.json", space, 2, GridSearch()) == whole[:2]
+    assert swept("stopped.json", other, 6, GridSearch()) == whole
+
+    swept("drawn.json", space, 1, RandomSearch(1))
+    for search in (GridSearch(), RandomSearch(2)):
+        with pytest.raises(ValueError):
+            swept("drawn.json", space, 2, search)
+    older = json.loads((tmp_path / "drawn.json").read_text())
+    del older["search"]
+    (tmp_path / "older.json").write_text(json.dumps(older))
+    assert swept("older.json", space, 3, RandomSearch(1)) == swept("drawn.json", space, 3, RandomSearch(1))
+
+
+def turning(space, finished, *, start):
+    """A search drawing each field's values in turn from the one at `start`."""
+    return {path: values[(start + len(finished)) % len(values)] for path, values in space.items()}
+
+
+def staying(space, finished, *, start):
+    """A search drawing each field's value at `start`, every trial alike."""
+    return {path: values[start] for path, values in space.items()}
+
+
+class Turning:
+    """`turning` as an object that holds where it starts."""
+
+    def __init__(self, start):
+        self.start = start
+
+    def __call__(self, space, finished):
+        return turning(space, finished, start=self.start)
+
+
+def test_a_resumed_sweep_tells_a_callers_searches_and_values_apart(tmp_path):
+    """A caller's own search is the one that started the sweep only where its code and all it was given are:
+    a partial's function and arguments, a callable object's state. One whose class a function made, which no
+    later process can tell from another, runs and resumes nothing. A value is the one the sweep drew only in
+    its own type: the sweep's 1 is neither the 1.0 nor the True a rerun asks."""
+    import functools
+    import json
+
+    from recording import RecordingTracker
+
+    from dew.config import TrainerConfig
+
+    run = RunConfig(trainer=TrainerConfig(name="swept", checkpoint_dir=str(tmp_path)))
+
+    class Made(Turning):
+        pass
+
+    def swept(name, values, trials, search):
+        return [trial.overrides["optim.lr"] for trial in run.sweep(
+            {"optim.lr": values}, train=lambda config: config.optim.lr, trials=trials,
+            ledger=tmp_path / name, tracker=RecordingTracker(), search=search)]
+
+    values, bound = [0.01, 0.02, 0.03], functools.partial
+    for name, started, others in (("bound", bound(turning, start=1), (bound(turning, start=2),
+                                                                     bound(staying, start=1))),
+                                  ("held", Turning(1), (Turning(2),))):
+        assert swept(name, values, 1, started) == [0.02]
+        for other in others:
+            with pytest.raises(ValueError):
+                swept(name, values, 2, other)
+        assert swept(name, values, 2, started) == [0.02, 0.03]
+    assert swept("made", values, 1, Made(1)) == [0.02]
+    for other in (Made(1), Made(2), Turning(1)):
+        with pytest.raises(ValueError):
+            swept("made", values, 2, other)
+    # A ledger an earlier Dew wrote names no search: it goes on by the one given.
+    earlier = json.loads((tmp_path / "made").read_text())
+    del earlier["search"]
+    (tmp_path / "earlier").write_text(json.dumps(earlier))
+    assert swept("earlier", values, 2, Made(1)) == [0.02, 0.03]
+    only = bound(staying, start=0)
+    assert swept("typed", [1], 1, only) == [1]
+    for other in ([1.0], [True]):
+        with pytest.raises(ValueError):
+            swept("typed", other, 2, only)

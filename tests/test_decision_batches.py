@@ -61,6 +61,32 @@ IMAGE_SEEDS = 8
 of one row length (8, 2026-10-29)."""
 
 
+def joint_release(directory: Path) -> tuple[Decide, list[Image.Image]]:
+    """The joint checkpoint's head over a tiny Qwen vision backbone, linked into `directory` and loaded, and
+    two images of one size."""
+    release = FIXTURES / "joint_checkpoint" / "tiny"
+    backbone = FIXTURES / "hf" / "qwen38-dense-tiny"
+    for source in [*backbone.iterdir(), release / "joint_head_config.json",
+                   release / "joint_head.safetensors"]:
+        (directory / source.name).symlink_to(source.resolve())
+    return Decide.from_pretrained(directory), [
+        Image.fromarray(array) for array in np.load(backbone / "images.npy")][:2]
+
+
+@attending("xla")
+def test_an_image_pass_compiles_ahead_with_no_array_sent_to_a_device(tmp_path):
+    """A server's warm-up over a request with an image (`WireScoring.compile_passes`) lowers over the shapes
+    of its rows and its pixels, laid out on the host: neither is sent to a device, which a pass compiled for
+    devices this process does not hold could not do."""
+    decide, pictures = joint_release(tmp_path)
+    task, variables = decide.scoring()
+    plan = task.planned()
+    rows = task.admit({**CASES["quickstart"], "images": pictures[:1]}).rows
+    assert all(plan.add(row) for row in rows)
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        assert task.compile_passes(variables, [plan.final(rows)])
+
+
 @attending("xla")
 def test_two_requests_of_alike_images_join_one_pass_each_scored_as_alone(tmp_path):
     """Two requests of one state, each with its own image of one size, are rows as long as each other
@@ -69,13 +95,7 @@ def test_two_requests_of_alike_images_join_one_pass_each_scored_as_alone(tmp_pat
 
     from dew.nn.multimodal import MultimodalTransformer
 
-    release = FIXTURES / "joint_checkpoint" / "tiny"
-    backbone = FIXTURES / "hf" / "qwen38-dense-tiny"
-    for source in [*backbone.iterdir(), release / "joint_head_config.json",
-                   release / "joint_head.safetensors"]:
-        (tmp_path / source.name).symlink_to(source.resolve())
-    decide = Decide.from_pretrained(tmp_path)
-    pictures = [Image.fromarray(array) for array in np.load(backbone / "images.npy")][:2]
+    decide, pictures = joint_release(tmp_path)
     words = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
     task, variables = decide.scoring()
 
