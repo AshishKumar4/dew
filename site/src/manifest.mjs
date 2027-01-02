@@ -75,6 +75,7 @@ export const groups = [
 		label: 'Reference',
 		items: [
 			{ source: 'docs/design/architecture.md', slug: 'reference/architecture', label: 'How Dew works' },
+			{ source: 'docs/concepts/compiler-engine.md', slug: 'reference/compiler-engine', label: 'Compiler, algebra, and Rime' },
 			{ source: 'docs/models.md', slug: 'reference/models', label: 'Supported models' },
 			{ source: 'docs/guides/performance.md', slug: 'reference/performance', label: 'Performance' },
 			{ source: 'docs/references.md', slug: 'reference/papers', label: 'Papers and attribution' },
