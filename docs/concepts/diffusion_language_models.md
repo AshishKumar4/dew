@@ -196,3 +196,49 @@ dew train block_sft.py
 ```
 
 The token files must use the checkpoint's tokenizer and hold the clean prompt prefix followed by the response canvases you intend. Trainer checkpoints keep the optimizer and iterator state, and `Pretrained.save` writes a complete inference checkpoint in the source format.
+
+## Mechanics: SUBS ELBO, block-causal masks, and iterative unmasking
+
+Autoregressive decoders enforce a strict triangular attention mask so every token depends only on its left context. Discrete diffusion language models replace that single chain with three distinct attention and denoising mechanisms inside `dew.diffusion.discrete` and `dew.objectives.diffusion`.
+
+### Absorbing-state corruption and the SUBS ELBO
+
+Under `MDLM`, each clean sequence $x_0 \in \{0, \dots, V-1\}^S$ draws a continuous noise time $t \in (0, 1]$ with survival probability $\alpha_t = 1 - t$ (log-linear schedule) and independently replaces each position with `mask_id` with probability $1 - \alpha_t$. In the SUBS parameterization, the denoiser's logit column for `mask_id` is clamped to $-\infty$ before `log_softmax`, and unmasked positions carry over verbatim (`carry_over`):
+
+$$p_\theta(x_0^{(i)} = v \mid x_t) = \begin{cases} \mathbf{1}[v = x_t^{(i)}] & x_t^{(i)} \neq \text{mask} \\ \dfrac{\exp(\ell_\theta^{(i, v)})}{\sum_{u \neq \text{mask}} \exp(\ell_\theta^{(i, u)})} & x_t^{(i)} = \text{mask},\; v \neq \text{mask} \\ 0 & v = \text{mask} \end{cases}$$
+
+The continuous-time negative ELBO weights each masked position's cross-entropy by $-\alpha_t' / (1 - \alpha_t)$ (which simplifies to $1/t$ for the linear schedule):
+
+$$\mathcal{L}_{\text{MDLM}}(x_0) = \mathbb{E}_{t,\, x_t \sim q(\cdot \mid x_0)} \left[ \frac{-\alpha_t'}{1 - \alpha_t} \sum_{i : x_t^{(i)} = \text{mask}} -\log p_\theta\bigl(x_0^{(i)} \mid x_t\bigr) \right]$$
+
+Excluding `mask_id` from the softmax denominator removes an exact $-\log(1 - p_{\text{mask}})$ bias per masked token compared to full-vocabulary cross-entropy scripts (such as LLaDA's original training loop). During `MaskedDiffusionObjective` training, only masked positions contribute to `Ratio.total` while the count of valid non-pad tokens supplies `Ratio.mass`, keeping gradients unbiased across variable-length packed rows.
+
+### Block-causal attention masks vs bidirectional canvases
+
+Whole-sequence masked diffusion (`MDLM`, `Dream`, `LLaDA`) attends bidirectionally across the entire prompt and response span at every step, preventing KV caching across generated spans. Block-diffusion architectures reconcile bidirectional denoising with KV-cached prefix reuse in two ways:
+
+| Mechanism | Attention pattern during refinement | Corruption kernel | KV-cache reuse |
+|---|---|---|---|
+| **MDLM / LLaDA / Dream** | Full bidirectional attention over prompt + entire response | Absorbing `mask_id` | None (`use_cache=False`) |
+| **LLaDA 2.0 blockwise walk** | Causal over prompt and committed blocks $0 \dots b-1$; bidirectional inside active 32-token block $b$; masked out for blocks $> b$ | Absorbing `mask_id` per active block | Prefix and committed blocks stay fixed while block $b$ refines |
+| **DiffusionGemma** | Causal encoder over prompt + committed canvases; bidirectional denoiser over active canvas with detached self-conditioning ($p_{\text{sc}} = 0.5$, time margin $10^{-4}$) | Uniform over non-special vocabulary | Committed canvases append to the shared causal text cache |
+
+In `BlockDiffusionObjective`, training samples a valid canvas position, corrupts the response with uniform vocabulary noise, runs a detached first pass with probability $0.5$ to feed self-conditioning logits into the main pass, and combines `canvas_ce` and `encoder_ce` with independent per-row normalization.
+
+<!-- ILLUSTRATION: Bidirectional MDLM vs Block-Causal LLaDA2 and DiffusionGemma Self-Conditioning Masks - Side-by-side attention-mask heatmaps comparing (1) full bidirectional MDLM over prompt + response, (2) LLaDA 2.0 staircase block-causal mask with causal prefix/committed 32-token blocks and a bidirectional active block, and (3) DiffusionGemma's causal encoder + bidirectional self-conditioned canvas committing clean tokens into the shared KV cache. -->
+
+### `Confident` iterative unmasking schedule
+
+Uniform random unmasking (`Unmask`) commits low-confidence tokens early and locks in errors that downstream steps cannot revise without an edit pass. LLaDA 2.0's `Confident` sampler (`dew.diffusion.discrete`) unmasks high-certainty tokens first while guaranteeing forward progress on every step.
+
+Given an active span of $S$ masked positions over $T$ refinement steps (for LLaDA 2.0, $S = 32$ and $T = 32$), step $i \in \{0, \dots, T-1\}$ computes its minimum reveal quota:
+
+$$q_i = \min\Bigl(\lfloor S / T \rfloor + \mathbf{1}[i < S \bmod T],\; |M_i|\Bigr)$$
+
+where $M_i$ is the set of still-masked indices. At step $i$, the model draws candidate tokens $\hat{x}^{(j)}$ and records each candidate's probability $p_j = p_\theta(\hat{x}^{(j)} \mid x^{(i)})$ (with `mask_id` forced to zero probability, and greedy argmax when `temperature=0`). `Confident` then partitions $M_i$ by threshold $\tau = 0.95$:
+
+1. **Threshold override:** let $H_i = \{j \in M_i : p_j > 0.95\}$. If $|H_i| \ge q_i$, commit every position in $H_i$ at once, skipping extra model evaluations when the span resolves cleanly.
+2. **Quota fallback:** if $|H_i| < q_i$, commit the top $q_i$ masked positions ranked by $p_j$, breaking exact probability ties deterministically left-to-right by token index so batched and single-row trajectories agree.
+3. **Blockwise EOS termination:** once all positions in block $b$ are revealed, a blockwise walk checks whether EOS appeared inside block $b$. If so, the row stops immediately after block $b$ (avoiding refinement work on trailing blocks) and records the exact refinement steps executed across its active blocks.
+
+<!-- ILLUSTRATION: Confident Iterative Unmasking Schedule (Quota vs 0.95 Threshold Override) - Step-by-step visualization of a 32-token active block showing per-position token probabilities at steps t=0, t=1, t=2: positions exceeding the 0.95 confidence bar commit together under threshold override, while uncertain steps fall back to the exact top-q_i quota with left-to-right tie-breaking until the block commits and checks EOS. -->
