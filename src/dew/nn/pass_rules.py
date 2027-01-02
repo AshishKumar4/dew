@@ -1944,6 +1944,30 @@ def residual_reads(loop) -> ResidualReads | None:
     return loop.rule if loop is not None and isinstance(loop.rule, ResidualReads) else None
 
 
+def refuse_unexiting_reads(loop, owner: str) -> ResidualReads:
+    """Refuse a loop `owner` does not run: its stack loops by residual reads alone (`ResidualReads`), exits
+    at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering), reads its
+    sources once a layer, which their attention reads as it is (no sublayers or differential attention),
+    and passes its later passes nothing its first left (a decoder's shared selection or first pass's keys).
+    Its residual reads otherwise, classified once for the stack's setup (`read_modules`)."""
+    reads = residual_reads(loop)
+    if reads is None:
+        raise ValueError(f"{owner} loops its layers by residual reads (Loop(rule=ResidualReads(...)))")
+    if loop.exiting or loop.gathered is True:
+        raise ValueError(f"{owner}'s loop exits at its last pass alone and reads its layers where they lie: "
+                         "no exits, exit_gate or gathered")
+    if reads.sublayers or reads.differential_attention:
+        raise ValueError(f"{owner}'s blocks read their loop's sources once a layer, which their attention "
+                         "reads as it is: no sublayers or differential_attention")
+    if loop.share_selection or loop.pass_kv_window is not None:
+        raise ValueError(f"{owner}'s later passes read nothing its first pass leaves them, a decoder's "
+                         "attention's: no share_selection or pass_kv_window")
+    if loop.prelude:
+        raise ValueError(f"{owner} runs the layers before its loop once, a decoder's prelude visits "
+                         "(`Loop.prelude`) its own walk's")
+    return reads
+
+
 def answers_refined(loop) -> bool:
     """Whether `loop` (a `Loop`, or None) answers a refined query (`looping.refined`): residual reads by time
     (`TimeReads`), whose field a time between its knots reads. A loop by pass runs its forward alike, and

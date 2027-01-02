@@ -863,3 +863,27 @@ def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_b
                                      jax.tree.leaves(read.variables["params"]), strict=True):
             assert_rows_near(np.atleast_2d(np.asarray(got)), np.atleast_2d(np.asarray(want)),
                              jax.tree_util.keystr(path), scaled=2.0 ** -14)
+
+
+def test_a_one_stage_states_runs_name_who_holds_them():
+    """Each scanned run of a one-stage state by its path in `params` (`decoder_stages.row_owners`): a run of
+    four layers repeating a period of two, its period two and its norms under its first position, its
+    trained leaves a bank under `stages` and its frozen base the rows `FROZEN` keeps on its stored layers,
+    each frozen leaf's path inside the run under its position; an unrolled stack's runs none."""
+    from dew.batch import FROZEN
+    from dew.nn.backbones.decoder_stack import DecoderBank
+    from dew.nn.backbones.decoder_stages import row_owners
+    from dew.nn.backbones.stack_view import RunRows, StackView
+    from dew.nn.sharding import held_by_stage
+
+    view = StackView(((0, 4),), periods=(2,))
+    (run,) = view.bank_names()
+    adapter = {"lora": {"a": jnp.zeros((1, 2, 3))}}
+    stacked = {"stages": {run: {"layers_0": adapter, "layers_1": adapter}}}
+    base = {f"layers_{index}": {"kernel": jnp.zeros((3, 3))} for index in range(4)}
+    variables = {"params": {"decoder": stacked, "head": stacked}, FROZEN: {"decoder": base, "head": base}}
+    with held_by_stage((DecoderBank(("decoder",), view), DecoderBank(("head",), view, scanned=False))):
+        owners = row_owners(variables)
+    assert owners == {("decoder", "stages", run): RunRows(
+        {"params": frozenset({"bank"}), FROZEN: frozenset({"rows"})}, 2, ("layers_0",),
+        frozenset({("layers_0", "kernel"), ("layers_1", "kernel")}))}

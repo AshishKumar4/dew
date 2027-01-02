@@ -171,9 +171,12 @@ def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> floa
 def later_pass_flops(decoder: CausalTransformer, lengths) -> float:
     """What a loop's later passes' attention computes beyond each call's count where it reads its first
     pass's keys beside its own window's: each pass but the first of each layer, one later evaluation's
-    (`pass_window_flops`) a pass."""
+    (`pass_window_flops`) a pass; a prelude visit's laps (`Loop.prelude`) each a first pass's, reading
+    none."""
+    visited = {layer for visit in (decoder.loop.prelude if decoder.loop is not None else ())
+               for layer in range(*visit.span)}
     return sum((layer_passes(decoder, index) - 1) * pass_window_flops(decoder, lengths, index)
-               for index in range(decoder.num_layers))
+               for index in range(decoder.num_layers) if index not in visited)
 
 
 def pass_window_flops(decoder: CausalTransformer, lengths, index: int) -> float:
@@ -294,10 +297,14 @@ def _layer_flops(decoder: CausalTransformer, lengths, counter: Counter) -> float
 
 
 def layer_passes(decoder: CausalTransformer, index: int) -> int:
-    """How many times a call runs layer `index`: a loop's steps for a layer it repeats, once and once more for
-    each earlier pass that exits for one after its block (`Loop.exiting_passes`), else once."""
+    """How many times a call runs layer `index`: a loop's steps for a layer it repeats, a visit's laps for one
+    its prelude visits (`Loop.prelude`), once and once more for each earlier pass that exits for one after
+    its block (`Loop.exiting_passes`), else once."""
     if decoder.loop is None:
         return 1
+    for visit in decoder.loop.prelude:
+        if visit.span[0] <= index < visit.span[1]:
+            return visit.laps
     schedule = decoder.loop.schedule(decoder.num_layers)
     repeated = any(start <= index < end for start, end in schedule)
     if repeated:
