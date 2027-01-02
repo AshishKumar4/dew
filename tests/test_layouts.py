@@ -180,6 +180,7 @@ def test_a_config_that_omits_a_field_reads_as_its_class_completes_it():
         except (StrictDataclassError, ValueError) as error:
             return repr(error)
 
+    unstated = {"deepseek_v2": {"num_experts_per_tok": 6}}
     compared, apart = set(), {}
     for model_type, family in families().items():
         if model_type not in CONFIG_MAPPING:
@@ -189,7 +190,8 @@ def test_a_config_that_omits_a_field_reads_as_its_class_completes_it():
         wide, heads = ({name: 2 * getattr(default, name)} if hasattr(default, name) else {}
                        for name in ("hidden_size", "num_attention_heads"))
         for sizes in ({}, wide, {**wide, **heads}):
-            whole = completed(model_type, sizes)
+            # DeepSeek-V2's class leaves the experts a token picks unstated, which its reader asks.
+            whole = completed(model_type, {**sizes, **unstated.get(model_type, {})})
             if isinstance(whole, str) or isinstance(read(whole, family), str):
                 continue
             compared.add(model_type)
@@ -213,7 +215,7 @@ def test_a_config_that_omits_a_field_reads_as_its_class_completes_it():
                     apart[model_type, alias] = (name, meant if isinstance(meant, str) else {
                         key: (meant.get(key), held.get(key)) for key in {*meant, *held}
                         if meant.get(key) != held.get(key)})
-    assert {"gemma", "gptj", "deepseek_v3", "qwen3"} <= compared and not apart, "\n".join(
+    assert {"gemma", "gptj", "deepseek_v2", "deepseek_v3", "qwen3"} <= compared and not apart, "\n".join(
         f"{key}: {value!r:.300}" for key, value in apart.items())
 
 

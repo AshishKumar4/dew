@@ -362,7 +362,8 @@ ENTRY e {
   ROOT loop = (s32[], f32[2,8]) while(state), condition=cond, body=body
 }
 """
-"""One gather of two weights, 128 bytes each, and a loop of three trips whose condition reduces its counter."""
+"""One gather of two weights, 128 bytes each, and a loop of three trips whose condition reduces its
+counter."""
 
 
 def test_an_exchange_is_recorded_once_an_op_with_a_loops_conditions_beside_it():
